@@ -132,6 +132,9 @@ async def opera_webhook(request: Request):
 @router.post("/stripe")
 async def stripe_webhook(request: Request):
     """Stripe billing event webhook handler."""
+    if not settings.stripe_webhook_configured:
+        # Online billing is not enabled: refuse every event before reading or verifying it.
+        raise HTTPException(status_code=503, detail="Billing webhooks are not enabled")
     payload = await request.body()
     sig = request.headers.get("stripe-signature", "")
 

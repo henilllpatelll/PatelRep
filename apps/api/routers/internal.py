@@ -297,6 +297,11 @@ async def run_failure_predictions(x_cron_secret: str = Header(None)):
 def run_monthly_trueup(*, today: date | None = None, processor=None) -> dict:
     from routers.billing import true_up_tenant
     from services.billing_trueup import default_processor
+    if processor is None and not settings.stripe_api_configured:
+        # Online billing is not enabled: prepare, finalize and submit nothing, and send no Stripe request. No period is
+        # consumed, so every ended period is picked up once billing is configured (the query below is self-healing).
+        return {"status": "skipped", "reason": "billing_provider_not_configured",
+                "invoiced": 0, "errors": 0, "skipped": 0, "reconciled": {}}
     current_day = today or date.today()
     worker = processor or default_processor()
 
@@ -339,6 +344,11 @@ def run_monthly_trueup(*, today: date | None = None, processor=None) -> dict:
 async def monthly_trueup(x_cron_secret: str = Header(None)):
     verify_cron(x_cron_secret)
     result = run_monthly_trueup()
+    if result.get("reason") == "billing_provider_not_configured":
+        # Same visible-skip convention as the shift-summary cron: never recorded as a success.
+        logger.warning("Monthly true-up skipped: billing provider is not configured")
+        _record_cron_run("billing.monthly-trueup", error="skipped: billing provider is not configured")
+        return result
     _record_cron_run("billing.monthly-trueup")
     return {"status": "ok", **result}
 

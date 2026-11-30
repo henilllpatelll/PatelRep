@@ -122,22 +122,24 @@ async def create_hotel(
         "cap_cents": body.room_count * 250,
     }).execute()
 
-    # 5. Create Stripe customer (non-blocking — don't fail hotel creation if Stripe fails)
-    try:
-        import stripe
-        from core.config import settings
-        stripe.api_key = settings.stripe_secret_key
-        customer = stripe.Customer.create(
-            email=current_user.email or "",
-            name=body.name,
-            metadata={"hotel_id": hotel_id, "room_count": str(body.room_count)},
-        )
-        # Update subscription with stripe_customer_id
-        supabase.table("subscriptions").update({
-            "stripe_customer_id": customer.id
-        }).eq("tenant_id", hotel_id).execute()
-    except Exception:
-        pass  # Don't fail hotel creation if Stripe is unavailable
+    # 5. Create Stripe customer (non-blocking — don't fail hotel creation if Stripe fails).
+    #    Skipped, with no Stripe request, while online billing is not configured.
+    from core.config import settings
+    if settings.stripe_api_configured:
+        try:
+            import stripe
+            stripe.api_key = settings.stripe_secret_key
+            customer = stripe.Customer.create(
+                email=current_user.email or "",
+                name=body.name,
+                metadata={"hotel_id": hotel_id, "room_count": str(body.room_count)},
+            )
+            # Update subscription with stripe_customer_id
+            supabase.table("subscriptions").update({
+                "stripe_customer_id": customer.id
+            }).eq("tenant_id", hotel_id).execute()
+        except Exception:
+            pass  # Don't fail hotel creation if Stripe is unavailable
 
     sub_result = supabase.table("subscriptions").select("plan_status, credits_included, cap_cents").eq("tenant_id", hotel_id).maybe_single().execute()
     subscription = sub_result.data or {"plan_status": "trialing", "credits_included": 5000}

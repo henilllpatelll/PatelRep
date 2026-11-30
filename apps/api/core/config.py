@@ -118,6 +118,16 @@ class Settings(BaseSettings):
             return url[: -len("/rest/v1")]
         return url
 
+    @property
+    def stripe_api_configured(self) -> bool:
+        """Online billing calls Stripe only with a configured secret key; otherwise no Stripe request is sent."""
+        return bool(self.stripe_secret_key.strip())
+
+    @property
+    def stripe_webhook_configured(self) -> bool:
+        """Stripe webhooks are accepted only with a configured signing secret; otherwise they are refused."""
+        return bool(self.stripe_webhook_secret.strip())
+
     @model_validator(mode="after")
     def validate_environment_isolation(self) -> "Settings":
         """Fail closed if a staging API is not pointed at its staged database."""

@@ -18,6 +18,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/billing", tags=["billing"])
 
 
+def _require_online_billing() -> None:
+    """Refuse a Stripe-backed action while online billing is not configured (no Stripe request is sent)."""
+    if not settings.stripe_api_configured:
+        raise HTTPException(status_code=503, detail="Online billing is not enabled yet.")
+
+
 @router.get("/subscription")
 async def get_subscription(current_user: CurrentUser = Depends(require_role("gm"))):
     result = supabase.table("subscriptions")\
@@ -117,6 +123,7 @@ def _queue_cap_warning(hotel_id: str, user_id: str, period_label: str, cap_cents
 @router.post("/portal")
 async def create_portal_session(current_user: CurrentUser = Depends(require_role("gm"))):
     """Create a Stripe Customer Portal session for subscription management."""
+    _require_online_billing()
     sub_result = supabase.table("subscriptions")\
         .select("stripe_customer_id")\
         .eq("tenant_id", current_user.hotel_id)\
@@ -137,6 +144,7 @@ async def create_portal_session(current_user: CurrentUser = Depends(require_role
 @router.post("/checkout")
 async def create_checkout_session(current_user: CurrentUser = Depends(require_role("gm"))):
     """Create a Stripe Checkout session to upgrade from trial to paid."""
+    _require_online_billing()
     sub_result = supabase.table("subscriptions")\
         .select("stripe_customer_id, stripe_subscription_id")\
         .eq("tenant_id", current_user.hotel_id)\
@@ -169,6 +177,8 @@ async def create_checkout_session(current_user: CurrentUser = Depends(require_ro
 @router.get("/invoices")
 async def list_invoices(current_user: CurrentUser = Depends(require_role("gm"))):
     """Return last 10 Stripe invoices for this hotel."""
+    if not settings.stripe_api_configured:
+        return {"data": []}  # online billing not enabled: there are no Stripe invoices to show
     sub_result = supabase.table("subscriptions")\
         .select("stripe_customer_id")\
         .eq("tenant_id", current_user.hotel_id)\
