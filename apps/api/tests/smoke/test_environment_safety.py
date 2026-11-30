@@ -48,6 +48,20 @@ def test_staging_rejects_a_live_stripe_key():
         settings_for(stripe_secret_key="sk_live_example")
 
 
+def test_legacy_jwt_secret_is_optional_in_production():
+    settings = settings_for(app_env="production", staging_expected_supabase_host="", supabase_jwt_secret="")
+    assert settings.supabase_jwt_secret == ""
+
+
+def test_staging_without_any_opera_key_source_is_refused():
+    with pytest.raises(ValidationError, match="OPERA credential encryption key"):
+        settings_for(supabase_jwt_secret="", opera_credential_encryption_key="")
+
+
+def test_staging_with_an_opera_key_does_not_need_the_legacy_jwt_secret():
+    assert settings_for(supabase_jwt_secret="", opera_credential_encryption_key="k" * 44).supabase_jwt_secret == ""
+
+
 def test_app_env_accepts_all_supported_environments():
     for app_env in ("development", "test", "staging", "production"):
         kwargs = {"app_env": app_env}

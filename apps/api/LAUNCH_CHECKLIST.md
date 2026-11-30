@@ -11,7 +11,7 @@
 ### Railway (API)
 - [ ] `SUPABASE_URL` — production Supabase URL
 - [ ] `SUPABASE_SERVICE_ROLE_KEY` — service role key (never expose publicly)
-- [ ] `SUPABASE_JWT_SECRET` — from Supabase Auth settings
+- [ ] `SUPABASE_JWT_SECRET` — **not set in production** (tokens are verified as ES256 against the project JWKS; the API ignores this value there). Non-production only, for HS256 test tokens
 - [ ] `OPENAI_API_KEY` — production key with billing enabled
 - [ ] `ANTHROPIC_API_KEY` — production key with billing enabled
 - [ ] `STRIPE_SECRET_KEY` — production `sk_live_...` key

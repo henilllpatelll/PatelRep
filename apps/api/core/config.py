@@ -43,7 +43,11 @@ class Settings(BaseSettings):
     # Supabase
     supabase_url: str
     supabase_service_role_key: str
-    supabase_jwt_secret: str
+    # Legacy shared secret. Never used to verify tokens in production (ES256 via JWKS only);
+    # elsewhere it enables the HS256 fixture path and the non-production OPERA key fallback.
+    supabase_jwt_secret: str = ""
+    # Expected `iss` of Supabase access tokens. Empty = "<SUPABASE_URL project root>/auth/v1".
+    supabase_jwt_issuer: str = ""
 
     # AI
     ai_provider: str = "hosted"
@@ -118,6 +122,12 @@ class Settings(BaseSettings):
             return url[: -len("/rest/v1")]
         return url
 
+    @property
+    def supabase_jwt_issuer_expected(self) -> str:
+        """The only `iss` accepted on Supabase access tokens."""
+        configured = self.supabase_jwt_issuer.strip().rstrip("/")
+        return configured or f"{self.supabase_project_url}/auth/v1"
+
     @model_validator(mode="after")
     def validate_environment_isolation(self) -> "Settings":
         """Fail closed if a staging API is not pointed at its staged database."""
@@ -147,6 +157,9 @@ class Settings(BaseSettings):
             )
         if self.stripe_secret_key and not self.stripe_secret_key.startswith("sk_test_"):
             raise ValueError("APP_ENV=staging requires a Stripe test-mode secret key")
+        if not self.opera_credential_encryption_key.strip() and not self.supabase_jwt_secret:
+            # services.opera.crypto would otherwise derive its staging key from an empty value.
+            raise ValueError("APP_ENV=staging requires an OPERA credential encryption key")
         return self
 
 
