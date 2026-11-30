@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 import httpx
@@ -17,28 +18,34 @@ security = HTTPBearer(auto_error=False)
 _APPLICATION_ROLES = frozenset(ALL_ROLES)
 _AUDIENCE = "authenticated"
 # Supabase database roles that must never authenticate a PatelRep API request.
-_FORBIDDEN_DATABASE_ROLES = frozenset({"anon", "service_role", "supabase_admin", "postgres"})
+_FORBIDDEN_DATABASE_ROLES = frozenset({"anon", "service_role", "supabase_admin", "postgres", "agent_worker"})
 
 # JWKS cache. Keys are trusted for at most _JWKS_TTL_SECONDS after a successful fetch; an unknown
 # ``kid`` (key rotation) triggers an early refetch. Failed or empty fetches are never cached. When a
 # refresh fails, the last good key set stays usable until _JWKS_MAX_STALE_SECONDS, then nothing is.
-# Network attempts are spaced by _JWKS_MIN_REFETCH_SECONDS so random ``kid`` values cannot amplify
-# requests to Supabase.
+# Concurrent callers share one in-flight fetch. Network attempts are spaced by
+# _JWKS_MIN_REFETCH_SECONDS while a usable key set exists (random ``kid`` values cannot amplify
+# requests to Supabase), and by _JWKS_EMPTY_RETRY_SECONDS while none does (fast cold-start recovery).
+# A key removed from the JWKS therefore keeps verifying for at most TTL + throttle seconds, or up to
+# the stale limit while the JWKS endpoint is unreachable.
 _JWKS_TTL_SECONDS = 600
 _JWKS_MAX_STALE_SECONDS = 3600
 _JWKS_MIN_REFETCH_SECONDS = 10
+_JWKS_EMPTY_RETRY_SECONDS = 1
 _jwks_keys: dict[str, jwt.PyJWK] = {}
 _jwks_fetched_at: float = 0.0
 _jwks_last_attempt: float | None = None
+_jwks_inflight: "asyncio.Task | None" = None
 _now = time.monotonic  # cache clock (patched in tests)
 
 
 def _reset_jwks_cache() -> None:
     """Forget every cached signing key (tests and operational resets)."""
-    global _jwks_keys, _jwks_fetched_at, _jwks_last_attempt
+    global _jwks_keys, _jwks_fetched_at, _jwks_last_attempt, _jwks_inflight
     _jwks_keys = {}
     _jwks_fetched_at = 0.0
     _jwks_last_attempt = None
+    _jwks_inflight = None
 
 
 async def _fetch_jwks() -> dict:
@@ -82,26 +89,40 @@ def _usable_cached_keys(now: float) -> dict[str, jwt.PyJWK]:
     return {}
 
 
-async def _jwks_signing_keys(force_refresh: bool = False) -> dict[str, jwt.PyJWK]:
-    """Current ES256 verification keys, refreshed per the cache policy above."""
-    global _jwks_keys, _jwks_fetched_at, _jwks_last_attempt
-    now = _now()
-    if _jwks_keys and not force_refresh and (now - _jwks_fetched_at) < _JWKS_TTL_SECONDS:
-        return _jwks_keys
-    if _jwks_last_attempt is not None and (now - _jwks_last_attempt) < _JWKS_MIN_REFETCH_SECONDS:
-        return _usable_cached_keys(now)
-    _jwks_last_attempt = now
+async def _refresh_jwks() -> dict[str, jwt.PyJWK]:
+    """One network refresh. Stores the key set only when it holds at least one usable key."""
+    global _jwks_keys, _jwks_fetched_at
     try:
         keys = _parse_jwks(await _fetch_jwks())
     except Exception as e:  # noqa: BLE001 - any failure leaves the cache unchanged
         logger.warning("JWKS refresh failed: %s", type(e).__name__)
-        return _usable_cached_keys(now)
+        return _usable_cached_keys(_now())
     if not keys:
         logger.warning("JWKS refresh returned no usable ES256 keys")
-        return _usable_cached_keys(now)
+        return _usable_cached_keys(_now())
     _jwks_keys = keys
     _jwks_fetched_at = _now()
     return keys
+
+
+async def _jwks_signing_keys(force_refresh: bool = False) -> dict[str, jwt.PyJWK]:
+    """Current ES256 verification keys, refreshed per the cache policy above."""
+    global _jwks_last_attempt, _jwks_inflight
+    now = _now()
+    if _jwks_keys and not force_refresh and (now - _jwks_fetched_at) < _JWKS_TTL_SECONDS:
+        return _jwks_keys
+    loop = asyncio.get_running_loop()
+    task = _jwks_inflight
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return await asyncio.shield(task)  # join the fetch already in flight
+    usable = _usable_cached_keys(now)
+    spacing = _JWKS_MIN_REFETCH_SECONDS if usable else _JWKS_EMPTY_RETRY_SECONDS
+    if _jwks_last_attempt is not None and (now - _jwks_last_attempt) < spacing:
+        return usable
+    _jwks_last_attempt = now
+    task = loop.create_task(_refresh_jwks())
+    _jwks_inflight = task
+    return await asyncio.shield(task)
 
 
 @dataclass
@@ -126,9 +147,16 @@ def _legacy_hs256_enabled() -> bool:
 
     Production verifies Supabase-issued ES256 tokens against the project JWKS and nothing else,
     whatever SUPABASE_JWT_SECRET holds. Elsewhere HS256 stays available only while a secret is
-    configured (local development, CI fixtures, and a staging project that still signs HS256).
+    configured (local development, CI fixtures, and a staging project that still signs HS256), and
+    only when APP_ENV was set explicitly: an unset APP_ENV defaults to "development", so a
+    production process missing it must not fall back to HS256. A process pointed at the configured
+    production Supabase host never accepts HS256 either.
     """
-    return settings.app_env != "production" and bool(settings.supabase_jwt_secret)
+    if settings.app_env == "production" or not settings.supabase_jwt_secret:
+        return False
+    if not settings.app_env_explicit:
+        return False
+    return not settings.targets_production_supabase
 
 
 def _strict_claim_options() -> dict:
@@ -173,8 +201,9 @@ def _check_identity_claims(payload: dict) -> dict:
     subject = payload.get("sub")
     if not isinstance(subject, str) or not subject.strip():
         raise PyJWTError("Token subject is missing")
-    if payload.get("role") in _FORBIDDEN_DATABASE_ROLES:
-        raise PyJWTError("Token carries a Supabase database role")
+    role = payload.get("role")
+    if role is not None and (not isinstance(role, str) or role in _FORBIDDEN_DATABASE_ROLES):
+        raise PyJWTError("Token carries an unacceptable role claim")
     if payload.get("is_anonymous") is True:
         raise PyJWTError("Anonymous sessions cannot use the API")
     return payload

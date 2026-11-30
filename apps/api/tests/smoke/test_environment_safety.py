@@ -58,6 +58,33 @@ def test_staging_without_any_opera_key_source_is_refused():
         settings_for(supabase_jwt_secret="", opera_credential_encryption_key="")
 
 
+def test_development_without_any_opera_key_source_is_refused():
+    with pytest.raises(ValidationError, match="OPERA credential encryption key"):
+        settings_for(app_env="development", staging_expected_supabase_host="", supabase_jwt_secret="",
+                     opera_credential_encryption_key="")
+
+
+def test_app_env_explicit_distinguishes_a_configured_value_from_the_default(monkeypatch):
+    values = {
+        "supabase_url": "https://staging-project.supabase.co",
+        "supabase_service_role_key": "test-service-key",
+        "supabase_jwt_secret": "test-jwt-secret-minimum-32-characters-long!!",
+        "cron_secret": "test-cron-secret",
+    }
+    monkeypatch.delenv("APP_ENV", raising=False)
+    defaulted = Settings(_env_file=None, **values)
+    assert defaulted.app_env == "development" and defaulted.app_env_explicit is False
+    monkeypatch.setenv("APP_ENV", "test")
+    assert Settings(_env_file=None, **values).app_env_explicit is True
+
+
+def test_targets_production_supabase_compares_hosts_case_insensitively():
+    settings = settings_for(app_env="test", staging_expected_supabase_host="",
+                            production_supabase_host="STAGING-PROJECT.supabase.co")
+    assert settings.targets_production_supabase is True
+    assert settings_for(app_env="test", staging_expected_supabase_host="").targets_production_supabase is False
+
+
 def test_staging_with_an_opera_key_does_not_need_the_legacy_jwt_secret():
     assert settings_for(supabase_jwt_secret="", opera_credential_encryption_key="k" * 44).supabase_jwt_secret == ""
 

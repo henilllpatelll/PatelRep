@@ -128,6 +128,18 @@ class Settings(BaseSettings):
         configured = self.supabase_jwt_issuer.strip().rstrip("/")
         return configured or f"{self.supabase_project_url}/auth/v1"
 
+    @property
+    def app_env_explicit(self) -> bool:
+        """True when APP_ENV came from the environment or an argument, not from the default."""
+        return "app_env" in self.model_fields_set
+
+    @property
+    def targets_production_supabase(self) -> bool:
+        """True when SUPABASE_URL is the configured production Supabase host."""
+        production_host = self.production_supabase_host.strip().lower()
+        configured_host = (urlparse(self.supabase_project_url).hostname or "").lower()
+        return bool(production_host) and configured_host == production_host
+
     @model_validator(mode="after")
     def validate_environment_isolation(self) -> "Settings":
         """Fail closed if a staging API is not pointed at its staged database."""
@@ -136,6 +148,14 @@ class Settings(BaseSettings):
         )
         self.release_sha = packaged_identity.get("release_sha", self.release_sha)
         self.release_version = packaged_identity.get("release_version", self.release_version)
+
+        if (
+            self.app_env in ("development", "staging")
+            and not self.opera_credential_encryption_key.strip()
+            and not self.supabase_jwt_secret
+        ):
+            # services.opera.crypto would otherwise derive its non-production key from an empty value.
+            raise ValueError(f"APP_ENV={self.app_env} requires an OPERA credential encryption key")
 
         if self.app_env != "staging":
             return self
@@ -157,9 +177,6 @@ class Settings(BaseSettings):
             )
         if self.stripe_secret_key and not self.stripe_secret_key.startswith("sk_test_"):
             raise ValueError("APP_ENV=staging requires a Stripe test-mode secret key")
-        if not self.opera_credential_encryption_key.strip() and not self.supabase_jwt_secret:
-            # services.opera.crypto would otherwise derive its staging key from an empty value.
-            raise ValueError("APP_ENV=staging requires an OPERA credential encryption key")
         return self
 
 

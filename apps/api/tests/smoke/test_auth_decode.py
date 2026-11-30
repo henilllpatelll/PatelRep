@@ -3,6 +3,7 @@
 These use real signatures instead of mocking ``jwt.decode`` so a library swap
 cannot silently change which tokens are accepted.
 """
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -109,6 +110,25 @@ async def test_hs256_is_disabled_everywhere_when_no_secret_is_configured(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_hs256_is_refused_when_app_env_is_only_the_default(monkeypatch):
+    """A production process started without APP_ENV defaults to "development": no HS256 fallback."""
+    calls = []
+    _patch_jwks(monkeypatch, {"keys": []}, calls)
+    monkeypatch.setattr(type(settings), "app_env_explicit", property(lambda _self: False))
+    monkeypatch.setattr(settings, "app_env", "development")
+    await _assert_rejected(jwt.encode(_claims(), settings.supabase_jwt_secret, algorithm="HS256"))
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_hs256_is_refused_against_the_configured_production_supabase_host(monkeypatch):
+    _patch_jwks(monkeypatch, {"keys": []})
+    host = (settings.supabase_project_url.split("://", 1)[1]).split("/", 1)[0]
+    monkeypatch.setattr(settings, "production_supabase_host", host.upper())
+    await _assert_rejected(jwt.encode(_claims(), settings.supabase_jwt_secret, algorithm="HS256"))
+
+
+@pytest.mark.asyncio
 async def test_staging_hs256_requires_the_full_supabase_claim_set(monkeypatch):
     _patch_jwks(monkeypatch, {"keys": []})
     monkeypatch.setattr(settings, "app_env", "staging")
@@ -162,6 +182,7 @@ async def test_es256_expired_or_wrong_audience_is_rejected(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("claims", [{"sub": ""}, {"sub": 42}, {"role": "service_role"}, {"role": "anon"},
+                                    {"role": "agent_worker"}, {"role": ["gm"]}, {"role": {"r": "gm"}},
                                     {"is_anonymous": True}])
 async def test_es256_token_with_unacceptable_identity_claims_is_rejected(monkeypatch, claims):
     private, jwks = _ec_material()
@@ -194,9 +215,35 @@ async def test_es256_token_signed_by_untrusted_key_is_rejected(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alg", ["RS256", "ES384", "PS256", "EdDSA"])
 async def test_other_algorithms_are_rejected(monkeypatch, alg):
-    _patch_jwks(monkeypatch, {"keys": []})
+    """Refused on the header alone: no key source is consulted, so the signature never matters."""
+    private, jwks = _ec_material()
+    calls = []
+    _patch_jwks(monkeypatch, jwks, calls)
     forged = f"{_b64({'alg': alg, 'typ': 'JWT', 'kid': 'key-1'})}.{_b64(_claims())}.c2ln"
     await _assert_rejected(forged)
+    assert calls == []
+
+
+def test_parse_jwks_keeps_only_es256_p256_public_signing_keys():
+    _, good = _ec_material("good")
+    p384 = ec.generate_private_key(ec.SECP384R1())
+    p384_jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(p384.public_key()))
+    p384_jwk.update({"kid": "p384", "use": "sig"})
+    private, _ = _ec_material()
+    with_private = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(private))
+    with_private.update({"kid": "private", "alg": "ES256", "use": "sig"})
+    base = good["keys"][0]
+    entries = [
+        base,
+        p384_jwk,
+        with_private,
+        {**base, "kid": "alg-mismatch", "alg": "ES384"},
+        {**base, "kid": "enc", "use": "enc"},
+        {**base, "kid": ""},
+        {k: v for k, v in base.items() if k != "kid"},
+        "not-a-dict",
+    ]
+    assert set(auth._parse_jwks({"keys": entries})) == {"good"}
 
 
 @pytest.mark.asyncio
@@ -338,6 +385,36 @@ async def test_failed_fetch_is_not_cached(monkeypatch):
     await _assert_rejected(_es256(private))
     published["value"] = jwks
     _advance_clock(monkeypatch, auth._JWKS_MIN_REFETCH_SECONDS + 1)
+    assert (await auth._decode_token(_es256(private)))["sub"] == "user-1"
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_cold_start_concurrent_requests_share_one_fetch(monkeypatch):
+    """No burst of 401s while the first JWKS fetch is in flight."""
+    private, jwks = _ec_material()
+    calls = []
+
+    async def slow_fetch():
+        calls.append(1)
+        await asyncio.sleep(0.05)
+        return jwks
+
+    monkeypatch.setattr(auth, "_fetch_jwks", slow_fetch)
+    results = await asyncio.gather(*(auth._decode_token(_es256(private)) for _ in range(8)))
+    assert [r["sub"] for r in results] == ["user-1"] * 8
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_cold_start_retries_quickly_when_no_keys_are_cached(monkeypatch):
+    private, jwks = _ec_material()
+    published = {"value": RuntimeError("network down")}
+    calls = []
+    _patch_jwks(monkeypatch, lambda: published["value"], calls)
+    await _assert_rejected(_es256(private))
+    published["value"] = jwks
+    _advance_clock(monkeypatch, auth._JWKS_EMPTY_RETRY_SECONDS + 0.5)
     assert (await auth._decode_token(_es256(private)))["sub"] == "user-1"
     assert len(calls) == 2
 
