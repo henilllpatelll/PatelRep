@@ -136,6 +136,9 @@ jobs:
             const checkInput = {
               ...context.repo,
               status: 'in_progress',
+              // GitHub ignores details_url for workflow-token checks; external_id binds this gate to THIS run for consumers
+              // (only the evidence-publishing jobs of this workflow hold checks: write).
+              external_id: String(context.runId),
               details_url: `https://github.com/${sameRepository}/actions/runs/${context.runId}`,
               output: {
                 title: 'Staging candidate queued',
@@ -421,6 +424,11 @@ jobs:
         env:
           STAGING_API_URL: ${{ vars.STAGING_API_URL }}
           STAGING_EXPECTED_SUPABASE_HOST: ${{ vars.STAGING_EXPECTED_SUPABASE_HOST }}
+      - name: Refuse an API upload tree that is not plain data (before anything is written into it)
+        working-directory: .trusted-control-plane
+        run: node scripts/staging-railway-deploy.mjs --check "$CANDIDATE_UPLOAD_DIR"
+        env:
+          CANDIDATE_UPLOAD_DIR: ${{ github.workspace }}/candidate/apps/api
       - name: Embed exact API release identity in the staged build artifact
         run: |
           node -e 'const fs=require("fs"); fs.writeFileSync("candidate/apps/api/core/release_identity.json", JSON.stringify({release_sha: process.env.CANDIDATE_SHA, release_version: null}, null, 2) + "\n")'
@@ -532,6 +540,11 @@ jobs:
           echo "web_url=$STAGING_WEB_URL" >> "$GITHUB_OUTPUT"
         env:
           STAGING_WEB_URL: ${{ vars.STAGING_WEB_URL }}
+      - name: Refuse a web upload tree that is not plain data (before anything is written into it)
+        working-directory: .trusted-control-plane
+        run: node scripts/staging-railway-deploy.mjs --check "$CANDIDATE_UPLOAD_DIR"
+        env:
+          CANDIDATE_UPLOAD_DIR: ${{ github.workspace }}/candidate/apps/web
       - name: Embed exact web release identity in the staged build artifact
         run: |
           node -e 'const fs=require("fs"); fs.writeFileSync("candidate/apps/web/release-identity.json", JSON.stringify({release_sha: process.env.CANDIDATE_SHA, release_version: null}, null, 2) + "\n")'
@@ -555,6 +568,8 @@ jobs:
     name: Verify candidate identity and hotel workflows
     needs: [resolve-candidate, prepare-staging-database, deploy-api, deploy-web]
     runs-on: ubuntu-latest
+    # Bounded: a stuck candidate cannot hold the shared staging concurrency group for hours.
+    timeout-minutes: 45
     # CANDIDATE EXECUTION: the candidate's own install hooks, scripts and tests run here, so the job gets nothing that can
     # deploy, migrate or publish evidence: a read-only token never written to disk, and NOT the `staging` environment
     # (whose Railway, database and service-role secrets this workflow references elsewhere). Its environment holds only
@@ -580,7 +595,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-          # This run's Actions cache scope is main's: never let the candidate's package.json configure caching here.
+          # The candidate's package.json must not configure an Actions cache (this run's cache scope is main's). Code that
+          # runs in this job could still write that scope itself, so jobs holding secrets restore no Actions cache.
           package-manager-cache: false
       - name: Install browser test dependencies
         run: cd apps/web && npm ci && npx playwright install --with-deps chromium

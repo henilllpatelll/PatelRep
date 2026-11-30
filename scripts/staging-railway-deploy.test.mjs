@@ -173,6 +173,13 @@ test('NEGATIVE: an upload path that is itself a link, a file or missing is refus
   assert.throws(() => assertPlainUploadTree(join(base, 'alias')), /not a plain directory/)
 })
 
+test('NEGATIVE: an upload path reached through a linked parent directory is refused (no redirected upload)', (t) => {
+  const { base, root } = uploadTree(t)
+  if (!linkOrSkip(t, join(base, 'candidate', 'apps'), join(base, 'linked-apps'), 'dir')) return
+  assert.throws(() => assertPlainUploadTree(join(base, 'linked-apps', 'api')), /reached through a symbolic link/)
+  assert.equal(assertPlainUploadTree(root), 3, 'the real path itself is still accepted')
+})
+
 test('NEGATIVE: an unbounded tree is refused instead of being walked forever', (t) => {
   const { root } = uploadTree(t)
   assert.throws(() => assertPlainUploadTree(root, { maxEntries: 2 }), /more than 2 entries/)

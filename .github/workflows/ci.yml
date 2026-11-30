@@ -287,11 +287,10 @@ jobs:
     needs: build-web
     steps:
       - uses: actions/checkout@v7
+      # No Actions cache in a job that holds credentials: a restored cache entry is written to disk before this job's code runs.
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/web/package-lock.json
       - name: Install dependencies
         run: cd apps/web && npm ci
       # The image's bundled browser build only matches whatever @playwright/test

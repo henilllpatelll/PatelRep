@@ -2,8 +2,8 @@
 // Runs from the TRUSTED control-plane checkout (Staging Candidate) with the staging Railway Project Token in its
 // environment. The candidate tree it uploads is DATA: it is archived and sent to Railway, never installed or executed here.
 import { spawn } from 'node:child_process'
-import { lstatSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const CLI = '@railway/cli@4.30.0'
@@ -16,6 +16,8 @@ const CLI = '@railway/cli@4.30.0'
 export function assertPlainUploadTree(root, { maxEntries = 200_000 } = {}) {
   const top = lstatSync(root)
   if (!top.isDirectory()) throw new Error(`the upload path ${JSON.stringify(root)} is not a plain directory`)
+  // No ancestor may be a link either: the real path must be the path itself (a linked `apps` would redirect the upload).
+  if (realpathSync.native(root) !== resolve(root)) throw new Error(`the upload path ${JSON.stringify(root)} is reached through a symbolic link`)
   let entries = 0
   const pending = [root]
   while (pending.length > 0) {
@@ -165,6 +167,17 @@ function run(args, { tee }) {
 }
 
 async function main() {
+  // `--check <path>`: only prove the upload tree is plain data (run before anything is written into it); no upload.
+  if (process.argv[2] === '--check') {
+    try {
+      assertPlainUploadTree(process.argv[3] ?? '')
+      console.log('Upload tree is plain data.')
+      process.exit(0)
+    } catch (error) {
+      console.error(`::error::Refusing the upload tree: ${error.message}`)
+      process.exit(2)
+    }
+  }
   const [path] = process.argv.slice(2)
   const { STAGING_RAILWAY_PROJECT_ID: projectId, TARGET_SERVICE_ID: serviceId, RAILWAY_TOKEN } = process.env
   if (!path || !projectId || !serviceId || !RAILWAY_TOKEN) {

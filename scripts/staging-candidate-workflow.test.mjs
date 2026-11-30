@@ -325,7 +325,10 @@ test('staging API identity check retries inside the polling loop instead of abor
 const APPROVED_PERMISSIONS = { 'resolve-candidate': 'actions: read|checks: write|pull-requests: read', 'prepare-staging-database': 'contents: read', 'deploy-api': 'contents: read',
   'deploy-web': 'contents: read', 'verify-staging': 'contents: read', 'finalize-staging-gate': 'checks: write|pull-requests: write' }
 const CANDIDATE_REF = 'ref: ${{ needs.resolve-candidate.outputs.sha }}'
-const TRUSTED_DIR = (wd) => wd === '.trusted-control-plane' || String(wd).startsWith('.trusted-control-plane/')
+const TRUSTED_DIR = (wd) => !String(wd).split('/').includes('..') && (wd === '.trusted-control-plane' || String(wd).startsWith('.trusted-control-plane/'))
+const FINALIZE_WIRING = { CHECK_ID: '${{ needs.resolve-candidate.outputs.check_id }}', PR_NUMBER: '${{ needs.resolve-candidate.outputs.pr_number }}', SHA: '${{ needs.resolve-candidate.outputs.sha }}',
+  SHORT_SHA: '${{ needs.resolve-candidate.outputs.short_sha }}', DATABASE: '${{ needs.prepare-staging-database.result }}', API: '${{ needs.deploy-api.result }}', WEB: '${{ needs.deploy-web.result }}',
+  VERIFY: '${{ needs.verify-staging.result }}', STAGING_WEB_URL: '${{ needs.deploy-web.outputs.web_url }}' }
 const jobsIn = (text) => { const body = text.slice(text.indexOf('\njobs:\n') + 7); const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\n/gm)]; return Object.fromEntries(heads.map((m, i) => [m[1], body.slice(m.index, heads[i + 1]?.index ?? body.length)])) }
 const permissionsOf = (block) => { const m = /^ {4}permissions:[ \t]*(.*)\n((?: {6}.+\n)*)/m.exec(block); return m ? (m[1].trim() || m[2].trim().split('\n').map((l) => l.trim()).sort().join('|')) : null }
 const environmentOf = (block) => /^ {4}environment:[ \t]*(\S+)[ \t]*$/m.exec(block)?.[1] ?? /^ {4}environment:\n {6}name: (\S+)$/m.exec(block)?.[1] ?? null
@@ -341,7 +344,7 @@ function stepsIn(block) {
     return { text, keys, run, with: mapUnder(lines, 'with'), env: mapUnder(lines, 'env'), wd: keys['working-directory'] }
   })
 }
-const EXECUTES = (run) => /\b(?:npm|npx|yarn|pnpm|bun|python3?|pip3?|bash|sh|make)\b/.test(run) || /\bnode\s+(?!-e\b)/.test(run)
+const EXECUTES = (run) => /\b(?:npm|npx|yarn|pnpm|bun|python3?|pip3?|bash|sh|make|source)\b/.test(run) || /\bnode\s+(?!-e\b)/.test(run) || /(?:^|[\s;&|(])\.{1,2}\//.test(run)
 
 /** Every violated isolation rule (stable codes); empty means the shipped separation holds. */
 function isolationProblems(raw) {
@@ -361,6 +364,7 @@ function isolationProblems(raw) {
     if (checkouts.some((s) => s.with['persist-credentials'] !== 'false')) p.push(`CHECKOUT_PERSISTS_CREDENTIALS:${id}`)
     if (steps.some((s) => /^actions\/setup-node@/.test(s.keys.uses ?? '') && s.with['package-manager-cache'] !== 'false')) p.push('CACHE_ENABLED')
     if (checkouts.some((s) => s.text.includes(CANDIDATE_REF) && s.with.path === undefined)) executing.push(id)
+    if ((env === 'staging' || /: write\b|write-all/.test(perms ?? '')) && /^ {4}(?:env|defaults|container|services):/m.test(block)) p.push(`JOB_LEVEL_ENV_OR_CONTAINER:${id}`)
     if (/: write\b|write-all/.test(perms ?? '')) { // evidence publication: no repository code, no environment, no secret
       if (checkouts.length || steps.some((s) => s.wd !== undefined || EXECUTES(s.run))) p.push(`PUBLISHER_RUNS_REPOSITORY_CODE:${id}`)
       if (env !== null || secrets.length) p.push(`PUBLISHER_HOLDS_SECRETS:${id}`)
@@ -376,8 +380,13 @@ function isolationProblems(raw) {
         if (/\bnpm\s+(?:ci|install|i)\b/.test(s.run) && (!/--ignore-scripts\b/.test(s.run) || !/--workspaces=false\b/.test(s.run) || Object.keys(s.env).length)) p.push('TRUSTED_INSTALL_UNSAFE')
       }
       const firstSecret = steps.findIndex((s) => /\bsecrets\./.test(s.text))
-      const asserted = steps.findIndex((s) => s.run.trim() === 'node scripts/staging-trusted-control-plane.mjs assert' && s.wd === '.trusted-control-plane')
+      const asserted = steps.findIndex((s) => s.run.trim() === 'node scripts/staging-trusted-control-plane.mjs assert' && s.wd === '.trusted-control-plane' && s.keys.if === undefined)
       if (asserted < 0 || (firstSecret >= 0 && asserted > firstSecret)) p.push(`TRUSTED_ASSERT_MISSING:${id}`)
+      if (id.startsWith('deploy-')) { // the upload tree is proven plain data before anything is written into it
+        const checked = steps.findIndex((s) => s.run.trim() === 'node scripts/staging-railway-deploy.mjs --check "$CANDIDATE_UPLOAD_DIR"' && s.wd === '.trusted-control-plane' && s.keys.if === undefined)
+        const embed = steps.findIndex((s) => /release identity in the staged build artifact/.test(s.keys.name ?? ''))
+        if (checked < 0 || embed < 0 || checked > embed || stepsIn(block)[checked].env.CANDIDATE_UPLOAD_DIR !== steps[embed + 1]?.env.CANDIDATE_UPLOAD_DIR) p.push(`UPLOAD_TREE_NOT_CHECKED_FIRST:${id}`)
+      }
     } else if (secrets.some((name) => !(env === 'staging-verification' && name === 'STAGING_FIXTURE_PASSWORD'))) p.push(`SECRETS_OUTSIDE_STAGING_JOBS:${id}`)
     for (const s of steps) if (s.env.RAILWAY_TOKEN !== undefined && (env !== 'staging' || s.wd !== '.trusted-control-plane')) p.push('RAILWAY_TOKEN_OUTSIDE_TRUSTED_TREE')
   }
@@ -388,6 +397,10 @@ function isolationProblems(raw) {
   if (!vsteps.some((s) => /^cd apps\/web && npm run test:e2e:staging -- --trace off$/.test(s.run.trim()))) p.push('TRACE_NOT_DISABLED')
   const uploads = vsteps.filter((s) => /^actions\/upload-artifact@/.test(s.keys.uses ?? ''))
   if (uploads.length !== 1 || !/\n {10}path: \|\n {12}apps\/web\/test-results\/\*\*\/\*\.png\n {10}if-no-files-found/.test(uploads[0].text)) p.push('ARTIFACT_NOT_SCREENSHOTS_ONLY')
+  if (!/^ {4}timeout-minutes: \d+$/m.test(verify)) p.push('CANDIDATE_JOB_UNBOUNDED')
+  // The verdict is computed from GitHub's own job results, wired exactly; nothing else feeds the evidence publisher.
+  const finalize = jobs['finalize-staging-gate'] ?? ''; const publish = stepsIn(finalize)
+  if (!/\n {4}needs: \[resolve-candidate, prepare-staging-database, deploy-api, deploy-web, verify-staging\]\n/.test(finalize) || publish.length !== 1 || JSON.stringify(publish[0]?.env) !== JSON.stringify(FINALIZE_WIRING)) p.push('FINALIZE_WIRING')
   return [...new Set(p)]
 }
 
@@ -420,6 +433,15 @@ const ISOLATION_MUTATIONS = [
   ['failure artifact uploads the HTML report and traces', () => mutateJob('verify-staging', '            apps/web/test-results/**/*.png\n', '            apps/web/test-results/\n            apps/web/playwright-report/\n'), ['ARTIFACT_NOT_SCREENSHOTS_ONLY']],
   ["candidate's package.json may configure the Actions cache", () => mutateJob('verify-staging', '          package-manager-cache: false\n', ''), ['CACHE_ENABLED']],
   ['production credential referenced', () => mutateJob('deploy-web', '          TARGET_SERVICE_ID: ${{ vars.STAGING_RAILWAY_WEB_SERVICE_ID }}\n', '          TARGET_SERVICE_ID: ${{ vars.STAGING_RAILWAY_WEB_SERVICE_ID }}\n          P: ${{ secrets.PRODUCTION_RAILWAY_TOKEN }}\n'), ['PRODUCTION_BOUNDARY']],
+  ['trusted working directory escapes with ..', () => mutateJob('deploy-api', '        working-directory: .trusted-control-plane\n        run: |\n          node scripts/staging-railway-deploy.mjs', '        working-directory: .trusted-control-plane/../candidate\n        run: |\n          node scripts/staging-railway-deploy.mjs'), ['CANDIDATE_CODE_IN_TRUSTED_JOB:deploy-api', 'RAILWAY_TOKEN_OUTSIDE_TRUSTED_TREE']],
+  ['job-level env in a trusted job', () => mutateJob('deploy-api', '    permissions:\n      contents: read\n', '    env:\n      NODE_OPTIONS: --require ./candidate/x.js\n    permissions:\n      contents: read\n'), ['JOB_LEVEL_ENV_OR_CONTAINER:deploy-api']],
+  ['a trusted job runs in a container', () => mutateJob('prepare-staging-database', '    permissions:\n      contents: read\n', '    container:\n      image: node:22\n    permissions:\n      contents: read\n'), ['JOB_LEVEL_ENV_OR_CONTAINER:prepare-staging-database']],
+  ['trust assertion made conditional', () => mutateJob('deploy-web', '        run: node scripts/staging-trusted-control-plane.mjs assert\n', "        if: github.run_attempt == '1'\n        run: node scripts/staging-trusted-control-plane.mjs assert\n"), ['TRUSTED_ASSERT_MISSING:deploy-web']],
+  ['a trusted step sources a candidate file', () => mutateJob('deploy-web', '          test "$STAGING_RAILWAY_ENVIRONMENT" = staging\n', '          source ../candidate/env.sh\n          test "$STAGING_RAILWAY_ENVIRONMENT" = staging\n'), ['CANDIDATE_CODE_IN_TRUSTED_JOB:deploy-web']],
+  ['upload tree no longer proven plain before the identity is written into it', () => mutateJob('deploy-api', '        run: node scripts/staging-railway-deploy.mjs --check "$CANDIDATE_UPLOAD_DIR"\n', '        run: echo skipped\n'), ['UPLOAD_TREE_NOT_CHECKED_FIRST:deploy-api']],
+  ['candidate job without a timeout', () => mutateJob('verify-staging', '    timeout-minutes: 45\n', ''), ['CANDIDATE_JOB_UNBOUNDED']],
+  ['finalize fed a hard-coded stage result', () => mutateJob('finalize-staging-gate', '          VERIFY: ${{ needs.verify-staging.result }}\n', '          VERIFY: success\n'), ['FINALIZE_WIRING']],
+  ['finalize no longer waits for verification', () => mutateJob('finalize-staging-gate', ', verify-staging]\n', ']\n'), ['FINALIZE_WIRING']],
   ['a new job runs candidate code with a write token', () => mutateWorkflow('\n  finalize-staging-gate:\n', `\n  extra:\n    name: Extra\n    runs-on: ubuntu-latest\n    permissions:\n      checks: write\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          ${CANDIDATE_REF}\n          persist-credentials: false\n      - run: npm ci\n\n  finalize-staging-gate:\n`),
     ['JOB_SET_CHANGED', 'JOB_PERMISSIONS:extra', 'PUBLISHER_RUNS_REPOSITORY_CODE:extra', 'CANDIDATE_EXECUTION_JOBS']],
 ]
@@ -440,6 +462,13 @@ test('least privilege: every isolation rule rejects its weakening (disposable in
     const problems = isolationProblems(mutated)
     for (const code of codes) assert.ok(problems.includes(code), `${label}: expected ${code}, got [${problems.join(', ')}]`)
   }
+})
+
+test('evidence binding: the trusted resolve job stamps the Staging Gate with its own run id (external_id) when it creates or claims it', async () => {
+  const created = await resolve()
+  assert.deepEqual(created.mutations.map(([name, p]) => [name, p.external_id, p.head_sha]), [['checks.create', '1', HEAD]])
+  const claimed = await resolve({ checks: [gate(), { id: 800, name: 'Staging Gate', app: { slug: 'github-actions' }, head_sha: HEAD }] })
+  assert.deepEqual(claimed.mutations.map(([name, p]) => [name, p.external_id, p.check_run_id]), [['checks.update', '1', 800]])
 })
 
 test('stale workflow attempts: a workflow_run event of an older successful CI attempt never resolves once the newest attempt of that suite failed or is still running', async () => {
