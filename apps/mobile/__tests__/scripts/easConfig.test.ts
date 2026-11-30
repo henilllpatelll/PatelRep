@@ -43,12 +43,47 @@ describe('eas.json client configuration', () => {
     expect(minimum).toBeGreaterThanOrEqual(16);
   });
 
-  it('has an updates URL and runtime version so channels can deliver OTA updates', () => {
+  it('ties OTA compatibility to the native fingerprint, so a channel update never reaches an incompatible binary', () => {
     expect(app.expo.updates.url).toMatch(/^https:\/\/u\.expo\.dev\//);
-    expect(typeof app.expo.runtimeVersion).toBe('string');
+    expect(app.expo.runtimeVersion).toEqual({ policy: 'fingerprint' });
+  });
+
+  it('runs the client-key guard as the EAS post-install hook', () => {
+    const pkg = JSON.parse(read('package.json'));
+    expect(pkg.scripts['eas-build-post-install']).toBe('node scripts/check-eas-client-env.js');
   });
 
   it('the client still reads the key name the EAS environments provide', () => {
     expect(read('lib/supabase.ts')).toContain('process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY');
+  });
+});
+
+describe('scripts/check-eas-client-env.js', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { problemsFor } = require('../../scripts/check-eas-client-env.js');
+  // Synthetic values only: these are not real keys.
+  const publishable = ['sb', 'publishable', 'FAKEFAKEFAKEFAKE0000'].join('_');
+  const secret = ['sb', 'secret', 'FAKEFAKEFAKEFAKE0000'].join('_');
+  const legacyJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJyb2xlIjoiYW5vbiJ9', 'c2lnbmF0dXJl'].join('.');
+
+  it.each(['development', 'preview', 'production'])('accepts a publishable key for %s', (profile) => {
+    expect(problemsFor({ EAS_BUILD_PROFILE: profile, EXPO_PUBLIC_SUPABASE_ANON_KEY: publishable })).toEqual([]);
+  });
+
+  it.each([
+    ['missing', undefined, /not set/],
+    ['empty', '  ', /not set/],
+    ['secret', secret, /secret key/],
+    ['legacy JWT', legacyJwt, /publishable key/],
+    ['placeholder', 'SET_STAGING_ANON_KEY_BEFORE_BUILD', /publishable key/],
+  ])('refuses a %s key for production', (_label, key, message) => {
+    const problems = problemsFor({ EAS_BUILD_PROFILE: 'production', EXPO_PUBLIC_SUPABASE_ANON_KEY: key });
+    expect(problems.join(' ')).toMatch(message);
+    if (key && key.trim()) expect(problems.join(' ')).not.toContain(key.trim());
+  });
+
+  it('leaves staging-dev and local runs to their own guards', () => {
+    expect(problemsFor({ EAS_BUILD_PROFILE: 'staging-dev' })).toEqual([]);
+    expect(problemsFor({})).toEqual([]);
   });
 });
