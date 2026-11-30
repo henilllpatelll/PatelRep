@@ -39,8 +39,10 @@ test('injects only public candidate identity into the exact staging build artifa
     'uploads must target the explicit staging project, environment, and service',
   )
   assert.ok(wrapper.includes("'@railway/cli@4.30.0'"))
-  assert.ok(workflow.includes('node scripts/staging-railway-deploy.mjs apps/api'), 'API upload goes through the recovery wrapper')
-  assert.ok(workflow.includes('node scripts/staging-railway-deploy.mjs apps/web'), 'web upload goes through the recovery wrapper')
+  // Both uploads go through trusted main's recovery wrapper; the candidate's apps/api and apps/web are only its upload source.
+  assert.equal((workflow.match(/node scripts\/staging-railway-deploy\.mjs "\$CANDIDATE_UPLOAD_DIR"/g) ?? []).length, 2, 'API and web uploads go through the recovery wrapper')
+  assert.ok(workflow.includes('CANDIDATE_UPLOAD_DIR: ${{ github.workspace }}/candidate/apps/api'), 'API upload source is the candidate API tree')
+  assert.ok(workflow.includes('CANDIDATE_UPLOAD_DIR: ${{ github.workspace }}/candidate/apps/web'), 'web upload source is the candidate web tree')
   assert.doesNotMatch(workflow, /railway\/cli@4\.30\.0 up /, 'no deploy bypasses the wrapper')
   assert.equal((workflow.match(/TARGET_SERVICE_ID: \$\{\{ vars\.STAGING_RAILWAY_(API|WEB)_SERVICE_ID \}\}/g) ?? []).length, 2)
   assert.doesNotMatch(workflow, /railway\/cli@4\.30\.0 link /, 'a Project Token cannot run `railway link`; every command is explicitly targeted')
@@ -64,7 +66,7 @@ test('uses one self-contained Web build context in staging, production, and roll
   assert.match(webDockerfile, /^COPY \. \.\/\s*$/m)
   assert.doesNotMatch(webDockerfile, /^COPY apps\/web\//m)
 
-  assert.match(workflow, /staging-railway-deploy\.mjs apps\/web/)
+  assert.match(workflow, /CANDIDATE_UPLOAD_DIR: \$\{\{ github\.workspace \}\}\/candidate\/apps\/web/)
   assert.match(readFileSync('scripts/staging-railway-deploy.mjs', 'utf8'), /'--ci', '--no-gitignore', '--path-as-root'/)
   assert.match(productionRelease, /up --ci --project "\$PRODUCTION_RAILWAY_PROJECT_ID"/)
   assert.match(productionRollback, /up --ci --project "\$PRODUCTION_RAILWAY_PROJECT_ID"/)
@@ -176,7 +178,7 @@ test('Railway deploy recovery is narrow: no ignored exit codes, no re-upload, wr
   const wrapper = readFileSync('scripts/staging-railway-deploy.mjs', 'utf8')
   for (const step of ['Deploy API from exact checkout', 'Deploy web from exact checkout']) {
     const body = workflow.slice(workflow.indexOf(`- name: ${step}`), workflow.indexOf(`- name: ${step}`) + 600)
-    assert.match(body, /run: \|\s+node scripts\/staging-railway-deploy\.mjs apps\/(api|web)\s/)
+    assert.match(body, /working-directory: \.trusted-control-plane\n\s+run: \|\s+node scripts\/staging-railway-deploy\.mjs "\$CANDIDATE_UPLOAD_DIR"\s/)
     assert.doesNotMatch(body, /continue-on-error|\|\| true|set \+e/)
   }
   assert.doesNotMatch(workflow, /continue-on-error/)
@@ -226,7 +228,8 @@ test('R-25: workflow_dispatch has an OPTIONAL head_sha input; pr_number stays re
   const on = workflow.slice(workflow.indexOf('  workflow_dispatch:'), workflow.indexOf('concurrency:'))
   assert.match(on, /\n {6}pr_number:\n {8}description: [^\n]+\n {8}required: true\n {8}type: string\n/)
   assert.match(on, /\n {6}head_sha:\n {8}description: >-\n(?: {10}[^\n]+\n)+ {8}required: false\n {8}type: string\n/)
-  assert.match(workflow, /^permissions:\n {2}actions: read\n {2}checks: write\n {2}contents: read\n {2}pull-requests: write\n/m, 'workflow permissions unchanged')
+  // Least privilege (control-plane change): a read-only workflow default; each job declares its own scopes (pinned below).
+  assert.match(workflow, /^permissions:\n {2}contents: read\n\n/m, 'workflow default is read-only')
   assert.match(workflow, /concurrency:\n(?: {2}#[^\n]*\n)* {2}group: staging-release-candidate\n {2}cancel-in-progress: false\n/)
 })
 
@@ -312,4 +315,136 @@ test('staging API identity check retries inside the polling loop instead of abor
   assert.match(step, /if node -e '[^\n]*r\.release_sha!==process\.env\.CANDIDATE_SHA\) process\.exit\(1\)'; then\s+exit 0\s+fi/)
   assert.doesNotMatch(step, /^\s*node -e /m, 'a bare node check under bash -e aborts on the first stale-container response')
   assert.match(step, /sleep 10/)
+})
+
+// ── Least privilege and separated execution ─────────────────────────────────────────────────────────────────────────────────────
+// Candidate execution, trusted orchestration and trusted evidence publication never share a job. On a GitHub-hosted runner the JOB is
+// the isolation boundary (any step can read the job's token and every secret the job receives; GitHub scrubs only secrets the
+// WORKFLOW does not reference), so these rules are about jobs and environments, not steps. Each rule is proven by an in-memory
+// mutation of the real workflow below; the behaviour of the trusted steps is executed in staging-trusted-execution.test.mjs.
+const APPROVED_PERMISSIONS = { 'resolve-candidate': 'actions: read|checks: write|pull-requests: read', 'prepare-staging-database': 'contents: read', 'deploy-api': 'contents: read',
+  'deploy-web': 'contents: read', 'verify-staging': 'contents: read', 'finalize-staging-gate': 'checks: write|pull-requests: write' }
+const CANDIDATE_REF = 'ref: ${{ needs.resolve-candidate.outputs.sha }}'
+const TRUSTED_DIR = (wd) => wd === '.trusted-control-plane' || String(wd).startsWith('.trusted-control-plane/')
+const jobsIn = (text) => { const body = text.slice(text.indexOf('\njobs:\n') + 7); const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\n/gm)]; return Object.fromEntries(heads.map((m, i) => [m[1], body.slice(m.index, heads[i + 1]?.index ?? body.length)])) }
+const permissionsOf = (block) => { const m = /^ {4}permissions:[ \t]*(.*)\n((?: {6}.+\n)*)/m.exec(block); return m ? (m[1].trim() || m[2].trim().split('\n').map((l) => l.trim()).sort().join('|')) : null }
+const environmentOf = (block) => /^ {4}environment:[ \t]*(\S+)[ \t]*$/m.exec(block)?.[1] ?? /^ {4}environment:\n {6}name: (\S+)$/m.exec(block)?.[1] ?? null
+const mapUnder = (lines, key) => { const out = {}; const at = lines.findIndex((l) => l === `        ${key}:`); if (at < 0) return out
+  for (const l of lines.slice(at + 1)) { if (/^ {10}#/.test(l) || /^ {11,}\S/.test(l)) continue; const m = /^ {10}([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(l); if (!m) break; out[m[1]] = m[2].trim().replace(/^'(.*)'$/, '$1') } return out }
+function stepsIn(block) {
+  return block.split(/\n {6}- /).slice(1).map((text) => {
+    const lines = text.split('\n'); const keys = {}
+    lines.forEach((l, i) => { const m = (i === 0 ? /^([a-z-]+):[ \t]*(.*)$/ : /^ {8}([a-z-]+):[ \t]*(.*)$/).exec(l); if (m) keys[m[1]] = m[2].trim() })
+    let run = keys.run ?? ''
+    if (run === '|') { run = []; for (const l of lines.slice(lines.findIndex((x) => /^(?: {8})?run: \|$/.test(x)) + 1)) { if (l !== '' && !l.startsWith('          ')) break; run.push(l.slice(10)) } run = run.join('\n') }
+    run = run.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n') // shell comments are not commands
+    return { text, keys, run, with: mapUnder(lines, 'with'), env: mapUnder(lines, 'env'), wd: keys['working-directory'] }
+  })
+}
+const EXECUTES = (run) => /\b(?:npm|npx|yarn|pnpm|bun|python3?|pip3?|bash|sh|make)\b/.test(run) || /\bnode\s+(?!-e\b)/.test(run)
+
+/** Every violated isolation rule (stable codes); empty means the shipped separation holds. */
+function isolationProblems(raw) {
+  const p = []
+  const text = raw.replace(/\r\n?/g, '\n')
+  if ((text.match(/^permissions\b/gm) ?? []).length !== 1 || !/^permissions:\n {2}contents: read\n\n/m.test(text)) p.push('WORKFLOW_PERMISSIONS')
+  if (/secrets\s*\[|toJSON\(\s*secrets|secrets\.\*/i.test(text)) p.push('DYNAMIC_SECRET_ACCESS')
+  if (/secrets\.PRODUCTION_|environment:\s*(?:name:\s*)?production/i.test(text)) p.push('PRODUCTION_BOUNDARY')
+  const jobs = jobsIn(text)
+  if (Object.keys(jobs).join() !== Object.keys(APPROVED_PERMISSIONS).join()) p.push('JOB_SET_CHANGED')
+  const executing = []
+  for (const [id, block] of Object.entries(jobs)) {
+    const perms = permissionsOf(block); const env = environmentOf(block); const steps = stepsIn(block)
+    const secrets = [...new Set([...block.matchAll(/\bsecrets\.([A-Za-z0-9_]+)/gi)].map((m) => m[1]))]
+    const checkouts = steps.filter((s) => /^actions\/checkout@/.test(s.keys.uses ?? ''))
+    if (perms !== APPROVED_PERMISSIONS[id]) p.push(`JOB_PERMISSIONS:${id}`)
+    if (checkouts.some((s) => s.with['persist-credentials'] !== 'false')) p.push(`CHECKOUT_PERSISTS_CREDENTIALS:${id}`)
+    if (steps.some((s) => /^actions\/setup-node@/.test(s.keys.uses ?? '') && s.with['package-manager-cache'] !== 'false')) p.push('CACHE_ENABLED')
+    if (checkouts.some((s) => s.text.includes(CANDIDATE_REF) && s.with.path === undefined)) executing.push(id)
+    if (/: write\b|write-all/.test(perms ?? '')) { // evidence publication: no repository code, no environment, no secret
+      if (checkouts.length || steps.some((s) => s.wd !== undefined || EXECUTES(s.run))) p.push(`PUBLISHER_RUNS_REPOSITORY_CODE:${id}`)
+      if (env !== null || secrets.length) p.push(`PUBLISHER_HOLDS_SECRETS:${id}`)
+    }
+    if (env === 'staging') { // trusted orchestration: only trusted main's code; the candidate beside it, as data
+      const candidate = checkouts.find((s) => s.text.includes(CANDIDATE_REF)); const trusted = checkouts.find((s) => s.with.path === '.trusted-control-plane')
+      if (!candidate || candidate.with.path !== 'candidate') p.push(`CANDIDATE_NOT_BESIDE_TRUSTED:${id}`)
+      if (!trusted || trusted.with.ref !== '${{ github.sha }}') p.push(`TRUSTED_CHECKOUT:${id}`)
+      for (const s of steps) {
+        if (s.keys.uses && !/^(?:actions\/checkout|actions\/setup-node|actions\/setup-python|supabase\/setup-cli)@v\d+$/.test(s.keys.uses)) p.push(`UNAPPROVED_ACTION_IN_TRUSTED_JOB:${id}`)
+        if (/(?:^|[\s;&|(])cd\s/.test(s.run) || (EXECUTES(s.run) && !TRUSTED_DIR(s.wd))) p.push(`CANDIDATE_CODE_IN_TRUSTED_JOB:${id}`)
+        if (/\bsecrets\./.test(s.text) && !TRUSTED_DIR(s.wd)) p.push(`SECRET_STEP_OUTSIDE_TRUSTED_TREE:${id}`)
+        if (/\bnpm\s+(?:ci|install|i)\b/.test(s.run) && (!/--ignore-scripts\b/.test(s.run) || !/--workspaces=false\b/.test(s.run) || Object.keys(s.env).length)) p.push('TRUSTED_INSTALL_UNSAFE')
+      }
+      const firstSecret = steps.findIndex((s) => /\bsecrets\./.test(s.text))
+      const asserted = steps.findIndex((s) => s.run.trim() === 'node scripts/staging-trusted-control-plane.mjs assert' && s.wd === '.trusted-control-plane')
+      if (asserted < 0 || (firstSecret >= 0 && asserted > firstSecret)) p.push(`TRUSTED_ASSERT_MISSING:${id}`)
+    } else if (secrets.some((name) => !(env === 'staging-verification' && name === 'STAGING_FIXTURE_PASSWORD'))) p.push(`SECRETS_OUTSIDE_STAGING_JOBS:${id}`)
+    for (const s of steps) if (s.env.RAILWAY_TOKEN !== undefined && (env !== 'staging' || s.wd !== '.trusted-control-plane')) p.push('RAILWAY_TOKEN_OUTSIDE_TRUSTED_TREE')
+  }
+  if (executing.join() !== 'verify-staging') p.push('CANDIDATE_EXECUTION_JOBS')
+  const verify = jobs['verify-staging'] ?? ''; const vsteps = stepsIn(verify)
+  if (environmentOf(verify) !== 'staging-verification') p.push('CANDIDATE_JOB_ENVIRONMENT')
+  if ([...new Set([...verify.matchAll(/\bsecrets\.([A-Za-z0-9_]+)/gi)].map((m) => m[1]))].join() !== 'STAGING_FIXTURE_PASSWORD') p.push('CANDIDATE_JOB_SECRETS')
+  if (!vsteps.some((s) => /^cd apps\/web && npm run test:e2e:staging -- --trace off$/.test(s.run.trim()))) p.push('TRACE_NOT_DISABLED')
+  const uploads = vsteps.filter((s) => /^actions\/upload-artifact@/.test(s.keys.uses ?? ''))
+  if (uploads.length !== 1 || !/\n {10}path: \|\n {12}apps\/web\/test-results\/\*\*\/\*\.png\n {10}if-no-files-found/.test(uploads[0].text)) p.push('ARTIFACT_NOT_SCREENSHOTS_ONLY')
+  return [...new Set(p)]
+}
+
+const mutateWorkflow = (from, to) => { assert.equal(workflow.split(from).length, 2, `unique anchor: ${from.slice(0, 50)}`); return workflow.replace(from, () => to) }
+const mutateJob = (id, from, to) => { const block = jobsIn(workflow)[id]; assert.ok(block, id); assert.equal(block.split(from).length, 2, `${id}: unique anchor: ${from.slice(0, 50)}`); return workflow.replace(block, () => block.replace(from, () => to)) }
+const ISOLATION_MUTATIONS = [
+  ['candidate job gains a check-writing token', () => mutateJob('verify-staging', '    permissions:\n      contents: read\n', '    permissions:\n      checks: write\n      contents: read\n'), ['JOB_PERMISSIONS:verify-staging']],
+  ['candidate job keeps its token in .git/config', () => mutateJob('verify-staging', '          fetch-depth: 1\n          persist-credentials: false\n', '          fetch-depth: 1\n'), ['CHECKOUT_PERSISTS_CREDENTIALS:verify-staging']],
+  ['a deploy job keeps the candidate checkout token', () => mutateJob('deploy-api', '          path: candidate\n          fetch-depth: 1\n          persist-credentials: false\n', '          path: candidate\n          fetch-depth: 1\n'), ['CHECKOUT_PERSISTS_CREDENTIALS:deploy-api']],
+  ["deploy runs the candidate's copy of the wrapper", () => mutateJob('deploy-api', '        working-directory: .trusted-control-plane\n        run: |\n          node scripts/staging-railway-deploy.mjs', '        working-directory: candidate\n        run: |\n          node scripts/staging-railway-deploy.mjs'), ['CANDIDATE_CODE_IN_TRUSTED_JOB:deploy-api', 'SECRET_STEP_OUTSIDE_TRUSTED_TREE:deploy-api', 'RAILWAY_TOKEN_OUTSIDE_TRUSTED_TREE']],
+  ['deploy enters the candidate tree', () => mutateJob('deploy-web', '          node scripts/staging-railway-deploy.mjs "$CANDIDATE_UPLOAD_DIR"\n', '          cd "$GITHUB_WORKSPACE/candidate" && node scripts/staging-railway-deploy.mjs apps/web\n'), ['CANDIDATE_CODE_IN_TRUSTED_JOB:deploy-web']],
+  ['deploy diagnostics run npx inside the candidate tree', () => mutateJob('deploy-api', '        if: failure()\n        working-directory: .trusted-control-plane\n', '        if: failure()\n        working-directory: candidate\n'), ['CANDIDATE_CODE_IN_TRUSTED_JOB:deploy-api', 'RAILWAY_TOKEN_OUTSIDE_TRUSTED_TREE']],
+  ['candidate job binds the staging environment', () => mutateJob('verify-staging', '      name: staging-verification\n', '      name: staging\n'), ['CANDIDATE_JOB_ENVIRONMENT']],
+  ['candidate job is handed the Railway token', () => mutateJob('verify-staging', '          PLAYWRIGHT_BASE_URL: ${{ needs.deploy-web.outputs.web_url }}\n', '          PLAYWRIGHT_BASE_URL: ${{ needs.deploy-web.outputs.web_url }}\n          RAILWAY_TOKEN: ${{ secrets.STAGING_RAILWAY_PROJECT_TOKEN }}\n'), ['CANDIDATE_JOB_SECRETS', 'RAILWAY_TOKEN_OUTSIDE_TRUSTED_TREE']],
+  ['candidate job is handed the service-role key', () => mutateJob('verify-staging', '          DEPLOYMENT_TARGETS: ${{ needs.deploy-web.outputs.web_url }}\n', '          DEPLOYMENT_TARGETS: ${{ needs.deploy-web.outputs.web_url }}\n          KEY: ${{ secrets.STAGING_SUPABASE_SERVICE_ROLE_KEY }}\n'), ['CANDIDATE_JOB_SECRETS', 'SECRETS_OUTSIDE_STAGING_JOBS:verify-staging']],
+  ['candidate job reads every secret', () => mutateJob('verify-staging', '          EXPECTED_APP_ENV: staging\n', '          EXPECTED_APP_ENV: staging\n          ALL: ${{ toJSON(secrets) }}\n'), ['DYNAMIC_SECRET_ACCESS']],
+  ['workflow default widened', () => mutateWorkflow('\npermissions:\n  contents: read\n\njobs:\n', '\npermissions:\n  contents: read\n  checks: write\n\njobs:\n'), ['WORKFLOW_PERMISSIONS']],
+  ['a job relies on the workflow default', () => mutateJob('deploy-web', '    permissions:\n      contents: read\n', ''), ['JOB_PERMISSIONS:deploy-web']],
+  ['publisher checks out the repository', () => mutateJob('finalize-staging-gate', '    steps:\n', '    steps:\n      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n'), ['PUBLISHER_RUNS_REPOSITORY_CODE:finalize-staging-gate']],
+  ['publisher runs repository code', () => mutateJob('resolve-candidate', '          mkdir -p "$RUNNER_TEMP/staging-candidate-context"\n', '          mkdir -p "$RUNNER_TEMP/staging-candidate-context"\n          node scripts/anything.mjs\n'), ['PUBLISHER_RUNS_REPOSITORY_CODE:resolve-candidate']],
+  ['publisher binds the staging environment', () => mutateJob('resolve-candidate', '    runs-on: ubuntu-latest\n', '    runs-on: ubuntu-latest\n    environment: staging\n'), ['PUBLISHER_HOLDS_SECRETS:resolve-candidate']],
+  ['publisher is handed a secret', () => mutateJob('finalize-staging-gate', '          STAGING_WEB_URL: ${{ needs.deploy-web.outputs.web_url }}\n', '          STAGING_WEB_URL: ${{ needs.deploy-web.outputs.web_url }}\n          TOKEN: ${{ secrets.STAGING_RAILWAY_PROJECT_TOKEN }}\n'), ['PUBLISHER_HOLDS_SECRETS:finalize-staging-gate']],
+  ['trusted install re-enables workspace-root discovery', () => mutateJob('prepare-staging-database', ' --workspaces=false', ''), ['TRUSTED_INSTALL_UNSAFE']],
+  ['trusted install runs lifecycle scripts', () => mutateJob('prepare-staging-database', 'npm ci --ignore-scripts', 'npm ci'), ['TRUSTED_INSTALL_UNSAFE']],
+  ['candidate checked out around the trusted tree again', () => mutateJob('prepare-staging-database', '          path: candidate\n', ''), ['CANDIDATE_NOT_BESIDE_TRUSTED:prepare-staging-database', 'CANDIDATE_EXECUTION_JOBS']],
+  ['trusted checkout taken from the candidate ref', () => mutateJob('deploy-api', '          ref: ${{ github.sha }}\n', `          ${CANDIDATE_REF}\n`), ['TRUSTED_CHECKOUT:deploy-api']],
+  ['trusted-control-plane assertion removed before the deploy credential', () => mutateJob('deploy-api', '        run: node scripts/staging-trusted-control-plane.mjs assert\n', '        run: echo skipped\n'), ['TRUSTED_ASSERT_MISSING:deploy-api']],
+  ['a candidate-supplied action in a trusted job', () => mutateJob('deploy-api', '      - uses: actions/setup-node@v7\n', '      - uses: ./candidate/.github/actions/setup\n      - uses: actions/setup-node@v7\n'), ['UNAPPROVED_ACTION_IN_TRUSTED_JOB:deploy-api']],
+  ['smoke records traces again', () => mutateJob('verify-staging', ' -- --trace off', ''), ['TRACE_NOT_DISABLED']],
+  ['failure artifact uploads the HTML report and traces', () => mutateJob('verify-staging', '            apps/web/test-results/**/*.png\n', '            apps/web/test-results/\n            apps/web/playwright-report/\n'), ['ARTIFACT_NOT_SCREENSHOTS_ONLY']],
+  ["candidate's package.json may configure the Actions cache", () => mutateJob('verify-staging', '          package-manager-cache: false\n', ''), ['CACHE_ENABLED']],
+  ['production credential referenced', () => mutateJob('deploy-web', '          TARGET_SERVICE_ID: ${{ vars.STAGING_RAILWAY_WEB_SERVICE_ID }}\n', '          TARGET_SERVICE_ID: ${{ vars.STAGING_RAILWAY_WEB_SERVICE_ID }}\n          P: ${{ secrets.PRODUCTION_RAILWAY_TOKEN }}\n'), ['PRODUCTION_BOUNDARY']],
+  ['a new job runs candidate code with a write token', () => mutateWorkflow('\n  finalize-staging-gate:\n', `\n  extra:\n    name: Extra\n    runs-on: ubuntu-latest\n    permissions:\n      checks: write\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          ${CANDIDATE_REF}\n          persist-credentials: false\n      - run: npm ci\n\n  finalize-staging-gate:\n`),
+    ['JOB_SET_CHANGED', 'JOB_PERMISSIONS:extra', 'PUBLISHER_RUNS_REPOSITORY_CODE:extra', 'CANDIDATE_EXECUTION_JOBS']],
+]
+
+test('least privilege: the shipped workflow separates candidate execution, trusted orchestration and evidence publication', () => {
+  assert.deepEqual(isolationProblems(workflow), [])
+  const jobs = jobsIn(workflow)
+  assert.deepEqual(Object.fromEntries(Object.entries(jobs).map(([id, block]) => [id, permissionsOf(block)])), APPROVED_PERMISSIONS, 'every job declares exactly its own scopes')
+  assert.deepEqual(Object.keys(jobs).filter((id) => /write/.test(permissionsOf(jobs[id]))), ['resolve-candidate', 'finalize-staging-gate'], 'only the two publishers can write')
+  assert.deepEqual(Object.fromEntries(Object.entries(jobs).map(([id, block]) => [id, environmentOf(block)])), { 'resolve-candidate': null, 'prepare-staging-database': 'staging', 'deploy-api': 'staging', 'deploy-web': 'staging', 'verify-staging': 'staging-verification', 'finalize-staging-gate': null })
+  assert.equal((workflow.match(/^ {10}persist-credentials: false$/gm) ?? []).length, (workflow.match(/^ {6}- (?:name: [^\n]+\n {8})?uses: actions\/checkout@v\d+$/gm) ?? []).length, 'no checkout persists a credential')
+  assert.equal((workflow.match(/^ {6}- (?:name: [^\n]+\n {8})?uses: actions\/checkout@v\d+$/gm) ?? []).length, 7, 'prepare 2, deploy-api 2, deploy-web 2, verify 1')
+})
+
+test('least privilege: every isolation rule rejects its weakening (disposable in-memory mutations of the real workflow)', () => {
+  for (const [label, build, codes] of ISOLATION_MUTATIONS) {
+    const mutated = build(); assert.notEqual(mutated, workflow, label)
+    const problems = isolationProblems(mutated)
+    for (const code of codes) assert.ok(problems.includes(code), `${label}: expected ${code}, got [${problems.join(', ')}]`)
+  }
+})
+
+test('stale workflow attempts: a workflow_run event of an older successful CI attempt never resolves once the newest attempt of that suite failed or is still running', async () => {
+  for (const [why, checks] of [['attempt 2 failed', [gate({ id: 700 }), gate({ id: 701, conclusion: 'failure' })]], ['attempt 2 still running', [gate({ id: 700 }), gate({ id: 701, status: 'in_progress', conclusion: null })]]]) {
+    const r = await resolve({ event: 'workflow_run', checks })
+    assert.equal(r.outputs.eligible, 'false', why); assert.deepEqual(r.mutations, [], `${why}: no Staging Gate is created or claimed`)
+  }
 })
