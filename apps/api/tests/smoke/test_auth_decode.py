@@ -76,6 +76,12 @@ def _advance_clock(monkeypatch, seconds):
     monkeypatch.setattr(auth, "_now", lambda: time.monotonic() + seconds)
 
 
+async def _drain_background_refresh():
+    task = auth._jwks_inflight
+    if task is not None:
+        await task
+
+
 async def _assert_rejected(token):
     with pytest.raises(Exception) as exc:
         await auth._decode_token(token)
@@ -355,11 +361,13 @@ async def test_cached_keys_expire_after_the_ttl(monkeypatch):
     calls = []
     _patch_jwks(monkeypatch, lambda: published["value"], calls)
     assert (await auth._decode_token(_es256(private)))["sub"] == "user-1"
-    published["value"] = {"keys": []}  # the key was revoked
+    published["value"] = {"keys": []}  # the endpoint now returns nothing usable
     _advance_clock(monkeypatch, auth._JWKS_TTL_SECONDS + 1)
     # Empty refreshes are not cached, but the last good set stays usable until the stale limit.
     assert (await auth._decode_token(_es256(private)))["sub"] == "user-1"
+    await _drain_background_refresh()
     assert len(calls) == 2
+    assert (await auth._decode_token(_es256(private)))["sub"] == "user-1"
     _advance_clock(monkeypatch, auth._JWKS_MAX_STALE_SECONDS + 1)
     await _assert_rejected(_es256(private))
 
@@ -373,7 +381,47 @@ async def test_revoked_key_stops_verifying_after_a_successful_refresh(monkeypatc
     assert (await auth._decode_token(_es256(old_private, kid="old")))["sub"] == "user-1"
     published["value"] = new_jwks
     _advance_clock(monkeypatch, auth._JWKS_TTL_SECONDS + 1)
+    # The first request after the TTL is served from the cache while the refresh runs in the background
+    # (stale-while-revalidate); once that refresh lands, the removed key no longer verifies.
+    await auth._decode_token(_es256(old_private, kid="old"))
+    await _drain_background_refresh()
     await _assert_rejected(_es256(old_private, kid="old"))
+
+
+@pytest.mark.asyncio
+async def test_requests_after_the_ttl_do_not_wait_for_a_slow_refresh(monkeypatch):
+    private, jwks = _ec_material()
+    gate = asyncio.Event()
+    calls = []
+
+    async def fetch():
+        calls.append(1)
+        if len(calls) > 1:
+            await gate.wait()  # the refresh hangs until released
+        return jwks
+
+    monkeypatch.setattr(auth, "_fetch_jwks", fetch)
+    assert (await auth._decode_token(_es256(private)))["sub"] == "user-1"
+    _advance_clock(monkeypatch, auth._JWKS_TTL_SECONDS + 1)
+    results = await asyncio.wait_for(
+        asyncio.gather(*(auth._decode_token(_es256(private)) for _ in range(5))), timeout=1)
+    assert [r["sub"] for r in results] == ["user-1"] * 5
+    await asyncio.sleep(0)
+    assert len(calls) == 2  # one background refresh, shared
+    gate.set()
+    await _drain_background_refresh()
+
+
+@pytest.mark.asyncio
+async def test_a_hanging_jwks_fetch_is_bounded_by_the_overall_deadline(monkeypatch):
+    private, _ = _ec_material()
+
+    async def hang():
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(auth, "_fetch_jwks", hang)
+    monkeypatch.setattr(auth, "_JWKS_FETCH_DEADLINE_SECONDS", 0.05)
+    await asyncio.wait_for(_assert_rejected(_es256(private)), timeout=2)
 
 
 @pytest.mark.asyncio
