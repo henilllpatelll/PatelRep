@@ -25,9 +25,12 @@ const managedCommit = (root, attempt, { authorEmail = PUBLISHER_EMAIL } = {}) =>
 })
 const humanCommit = { message: 'human change\n', authorEmail: 'dev@example.com' }
 
-const makeDeps = ({ pr = openPr(), artifact, commit = humanCommit } = {}) => ({
+// A staging context is trusted only when bound to the Staging Gate its own run stamped (external_id = run id); see
+// resolve-release-engineer-context.test.mjs for the binding's negative cases. Lineage tests pass the run they resolve.
+const makeDeps = ({ pr = openPr(), artifact, commit = humanCommit, stagingRunId } = {}) => ({
   getPr: async () => pr,
   listOpenPrsForBranch: async () => [],
+  listStagingGateChecks: async () => (stagingRunId === undefined ? [] : [{ name: 'Staging Gate', app: { slug: 'github-actions', id: 15368 }, head_sha: PR_SHA, external_id: String(stagingRunId) }]),
   readArtifactJson: async () => {
     if (artifact === undefined) throw new Error('release-engineer context: artifact is missing')
     return artifact
@@ -65,7 +68,7 @@ test('managed CI failure of attempt 1 becomes attempt 2 on the same root, branch
 
 test('managed staging failure of attempt 1 becomes attempt 2; root survives CI then Staging failures', async () => {
   const pr = recoveryPr(ROOT)
-  const staging = await resolve(stagingRun(37170000003), makeDeps({ pr, artifact: stagingArtifact(recoveryBranch), commit: managedCommit(ROOT, 1) }))
+  const staging = await resolve(stagingRun(37170000003), makeDeps({ pr, artifact: stagingArtifact(recoveryBranch), commit: managedCommit(ROOT, 1), stagingRunId: 37170000003 }))
   assert.deepEqual([staging.rootFailedRunId, staging.repairAttempt, staging.repairBranch], [ROOT, 2, recoveryBranch])
   const next = await resolve(ciOn(37170000004, recoveryBranch), makeDeps({ pr, commit: managedCommit(ROOT, 2) }))
   assert.deepEqual([next.rootFailedRunId, next.repairAttempt, next.skip], [ROOT, 3, false])
@@ -78,7 +81,7 @@ test('the third attempt is the last automatic one and attempt 4 is denied', asyn
   assert.deepEqual([third.repairAttempt, third.skip, third.automaticRetryAllowed, third.retryExhausted], [3, false, true, false])
   const fourth = await resolve(ciOn(37170000006, recoveryBranch), makeDeps({ pr, commit: managedCommit(ROOT, 3) }))
   assert.deepEqual([fourth.repairAttempt, fourth.skip, fourth.automaticRetryAllowed, fourth.retryExhausted], [4, true, false, true])
-  const stagingFourth = await resolve(stagingRun(37170000007), makeDeps({ pr, artifact: stagingArtifact(recoveryBranch), commit: managedCommit(ROOT, 3) }))
+  const stagingFourth = await resolve(stagingRun(37170000007), makeDeps({ pr, artifact: stagingArtifact(recoveryBranch), commit: managedCommit(ROOT, 3), stagingRunId: 37170000007 }))
   assert.equal(stagingFourth.skip, true)
 })
 
@@ -108,7 +111,7 @@ test('an existing non-recovery PR is repaired in place and keeps its root across
   assert.deepEqual([first.rootFailedRunId, first.repairAttempt, first.repairBranch, first.repairPrNumber], ['37170000020', 1, 'feature/x', '12'])
   const retried = await resolve(ciOn(37170000021, 'feature/x', [{ number: 12 }]), makeDeps({ commit: managedCommit('37170000020', 1) }))
   assert.deepEqual([retried.rootFailedRunId, retried.repairAttempt, retried.repairBranch, retried.repairPrNumber], ['37170000020', 2, 'feature/x', '12'])
-  const stagingRetry = await resolve(stagingRun(37170000022), makeDeps({ artifact: stagingArtifact('feature/x', '12'), commit: managedCommit('37170000020', 1) }))
+  const stagingRetry = await resolve(stagingRun(37170000022), makeDeps({ artifact: stagingArtifact('feature/x', '12'), commit: managedCommit('37170000020', 1), stagingRunId: 37170000022 }))
   assert.deepEqual([stagingRetry.rootFailedRunId, stagingRetry.repairAttempt, stagingRetry.repairBranch], ['37170000020', 2, 'feature/x'])
 })
 

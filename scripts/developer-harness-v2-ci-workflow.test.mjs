@@ -4,7 +4,8 @@
 // step it guards). It is a TRIPWIRE against accidental or unnoticed weakening, not a security boundary: under `pull_request` a PR's
 // own ci.yml and this file both run, so one PR could edit both. Human review of .github/** and scripts/** remains the backstop.
 // It pins, against baselines taken from main eb597d55 (independent of the catalog this phase edits):
-//   * the workflow preamble and top-level keys (no workflow-wide `defaults:` / `env:` / `permissions:`), triggers and concurrency;
+//   * the workflow preamble and top-level keys (no workflow-wide `defaults:` / `env:`; exactly one workflow-wide `permissions:` block,
+//     the read-only `contents: read` default, so no job depends on the repository's default token setting), triggers and concurrency;
 //   * the exact harness step (command, timeout, no if/continue-on-error/env/shell) and its position after the existing step;
 //   * the whole approved Phase 8 `release-workflow-contract` job block, byte-for-byte (sha256, LF-normalized), uniquely identified —
 //     so alternate YAML spellings (`"if":`, `if :`, `? if`, flow mappings) or shell backgrounding cannot slip past the key readers;
@@ -49,14 +50,19 @@ const BASELINE_GATE_BLOCK_SHA256 = '49333cd7de5dbf7d6bce9a43437d4acbf46c1e9c9158
  */
 const BASELINE_RELEASE_BLOCK_SHA256 = 'f235c68e82a359483c990be04cdd880a5c8be9b1a5f8ea0791d9bd95474703fe'
 /**
- * sha256 of the ENTIRE approved Phase 8 ci.yml (LF line endings) — the content reviewed at 3f9e9667, literal on purpose (never derived
- * from the checkout). Any legitimate future change to ci.yml must come with a separately reviewed update of this pin. Like the block
- * pins it is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the
- * structural checks below stay in force independently of it.
+ * sha256 of the ENTIRE approved ci.yml (LF line endings), literal on purpose (never derived from the checkout). Reviewed at 3f9e9667
+ * (Phase 8, pin ad829248…); re-pinned by the CI/Staging least-privilege control-plane change, whose ONLY ci.yml edits are the
+ * read-only workflow-wide `permissions:` default (TOP_LEVEL_PERMISSIONS below) and no Actions cache in the credential-holding
+ * Room-Board Pixel-Diff Regression job (the CI Gate and Release Workflow Contract block pins are unchanged). Any legitimate future
+ * change to ci.yml must come with a separately reviewed update of this pin. Like the block pins it
+ * is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the structural
+ * checks below stay in force independently of it.
  */
-const BASELINE_WORKFLOW_SHA256 = 'ad829248a3f58ab1627ae4e64380d7f3ecda8504c7db25541433168daae711a6'
+const BASELINE_WORKFLOW_SHA256 = '77bbf066adaab952084709e86ec3d5224087480716a92734c91eb71ab73bdc27'
+/** The ONLY workflow-wide permissions ci.yml may declare: a read-only default, between `concurrency:` and `jobs:`. */
+const TOP_LEVEL_PERMISSIONS = 'permissions:\n  contents: read\n'
 /** Baseline counts of words that grant or identify authority (any case, any YAML spelling): `permissions`, and `CI Gate` / `ci-gate`. */
-const BASELINE_PERMISSIONS_WORDS = 3
+const BASELINE_PERMISSIONS_WORDS = 4
 const BASELINE_CI_GATE_WORDS = 6
 /** Keys whose effect on execution matters; they must never appear in a flow mapping (`{"if": false}`) anywhere in the file. */
 const EXEC_KEYS = 'if|permissions|environment|continue-on-error|shell|defaults|env|secrets|needs|uses|run|runs-on|timeout-minutes|with|strategy|container|services|steps'
@@ -173,11 +179,12 @@ function checkWorkflow(raw) {
   if (/^\s*(?:-\s+)?(?:"[^"\n]*"|'[^'\n]*')\s*:(?:\s|$)/m.test(text)) p.push('YAML_NONCANONICAL_KEY')
   if (/^\s*(?:-\s+)?[A-Za-z_][\w-]*\s+:(?:\s|$)/m.test(text)) p.push('YAML_NONCANONICAL_KEY')
   if (new RegExp(String.raw`[{,]\s*(?:\?\s*)?["']?(?:${EXEC_KEYS})["']?\s*:`).test(text)) p.push('YAML_NONCANONICAL_KEY')
-  if (/^permissions:/m.test(text)) p.push('TOP_LEVEL_PERMISSIONS')
-  // Workflow-wide keys (`defaults:`, `env:`, `permissions:` …) anywhere at column 0, or anything before `on:`, would reach every job.
+  // Exactly one workflow-wide permissions key, and it is exactly the approved read-only default right before `jobs:`.
+  if ((text.match(/^permissions\b/gm) ?? []).length !== 1 || !text.includes(`\n\n${TOP_LEVEL_PERMISSIONS}\njobs:\n`)) p.push('TOP_LEVEL_PERMISSIONS')
+  // Workflow-wide keys (`defaults:`, `env:`, a second `permissions:` …) anywhere at column 0, or anything before `on:`, would reach every job.
   const topLevel = text.split('\n').filter((l) => /^[^\s#]/.test(l)).map((l) => /^([A-Za-z_][\w-]*):/.exec(l)?.[1] ?? `<${l.slice(0, 20)}>`)
-  if (topLevel.join() !== 'name,on,concurrency,jobs' || !text.startsWith('name: CI\n\non:\n')) p.push('TOP_LEVEL_KEYS_CHANGED')
-  if (text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\njobs:\n') + 1) !== `${BASELINE_HEADER}\n`) p.push('TRIGGERS_OR_CONCURRENCY_CHANGED')
+  if (topLevel.join() !== 'name,on,concurrency,permissions,jobs' || !text.startsWith('name: CI\n\non:\n')) p.push('TOP_LEVEL_KEYS_CHANGED')
+  if (text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\njobs:\n') + 1) !== `${BASELINE_HEADER}\n${TOP_LEVEL_PERMISSIONS}\n`) p.push('TRIGGERS_OR_CONCURRENCY_CHANGED')
   if (/^\s+environment:/m.test(text)) p.push('ENVIRONMENT_ADDED')
   if (/secrets:\s*inherit/.test(text)) p.push('SECRETS_INHERITED')
   // Allowlist, not denylist, and no expression parsing to fool: GitHub expressions are case-insensitive and have many forms
@@ -338,6 +345,11 @@ const MUTATIONS = {
   'job-level if': ['    name: Release Workflow Contract\n', "    name: Release Workflow Contract\n    if: github.actor == 'nobody'\n", 'RELEASE_JOB_KEYS'],
   'job permissions broadened': ['    name: Release Workflow Contract\n', '    name: Release Workflow Contract\n    permissions:\n      contents: write\n', 'PERMISSIONS_CHANGED'],
   'top-level write-all permissions': ['\njobs:\n', '\npermissions: write-all\n\njobs:\n', 'TOP_LEVEL_PERMISSIONS'],
+  // Least-privilege default: the read-only workflow-wide block may be neither widened, replaced, upgraded nor removed.
+  'top-level permissions widened': [`\n${TOP_LEVEL_PERMISSIONS}`, '\npermissions:\n  contents: read\n  checks: write\n', 'TOP_LEVEL_PERMISSIONS'],
+  'top-level permissions replaced by write-all': [`\n${TOP_LEVEL_PERMISSIONS}`, '\npermissions: write-all\n', 'TOP_LEVEL_PERMISSIONS'],
+  'top-level contents upgraded to write': ['  contents: read\n\njobs:\n', '  contents: write\n\njobs:\n', 'TOP_LEVEL_PERMISSIONS'],
+  'top-level permissions removed': [`\n${TOP_LEVEL_PERMISSIONS}\n`, '\n', 'TOP_LEVEL_PERMISSIONS'],
   'secret handed to the harness step': [STEP, `${STEP}        env:\n          TOKEN: \${{ secrets.RAILWAY_TOKEN }}\n`, 'SECRETS_CHANGED'],
   'environment binding added': ['    name: Release Workflow Contract\n', '    name: Release Workflow Contract\n    environment: staging\n', 'ENVIRONMENT_ADDED'],
   'Node version changed': ['          node-version: "22"\n      - name: Verify release workflow contracts', '          node-version: "20"\n      - name: Verify release workflow contracts', 'RELEASE_NODE_VERSION'],
