@@ -149,3 +149,50 @@ R-38 (OPT-1) a same-suite spoofed CI Gate via a candidate job's GITHUB_TOKEN (un
 
 ### 7.9 Final state
 Final Windows Node 24 / Node 22 runs on the final head and the exact-head CI Gate / Mobile CI / Staging Gate are recorded in the PR description. Gate dispositions: §7.6 (none closed). D3.6 merge readiness: ready for owner review once those final checks are green; merging activates nothing; D3.7 not started.
+
+### 7.10 Post-merge verification evidence (LIVE — recorded 2026-11-27; supersedes nothing above)
+Unlike §1–§7.9 (SIMULATED or pre-merge), every row below is LIVE GitHub state, re-read through the GitHub API by an independent session after the owner performed the §7.8 actions. The owner ran the actions; V3 ran nothing (`dispatch_staging_candidate` stays inactive). This section records evidence only: it closes no gate, changes no executable gate definition and activates nothing.
+
+**Kinds of evidence, kept separate.** *Merged implementation*: #257 (`c557c5b0`) and #258 (`839144cd`) on `main`. *Simulated verification*: §1–§7.5. *Live control-plane evidence*: this section. *Gate satisfaction*: the recommendations in §7.10.5, each still needing a reviewed owner commit. *V3 runtime activation*: none. V3 is inactive and V2 stays authoritative.
+
+#### 7.10.1 §7.8 item 2: post-merge CI (positive)
+| Evidence | Live value |
+|---|---|
+| CI run | 45950629249 (`.github/workflows/ci.yml`, `pull_request`, attempt 1, success), PR #259, head `f4ebb44b595f72359e9bd9e05ed9f952636b0f49`. #259 is 4 commits ahead of / 0 behind `839144cd`, so it is a PR based on the integrated `main` |
+| Release Workflow Contract job 140345391311 | steps in order, all success: *Verify release workflow contracts* (1215/1215) → *Fetch pinned provenance commits* (`ok dh3-d33/dh3-cli 2f1a8c38abe3f3614cb156f066bce541acee9c7a files=96`) → *V2 suites* (`run-ci-suites.mjs`: 7 groups PASSED, 1353 tests, 0 failed, 0 unexpected skips, the 6 pinned allowlisted historical skips reported as NOT EXECUTED and not counted as passed) → *V3 suites* (`run-v3-suites.mjs`: `{"ok":true,"total_tests":719,"files":65,"problems":[]}`) |
+| CI Gate | check 140348479435, success, app `github-actions` (15368), in the run's own check suite 124314915651 |
+| Mobile CI | run 45950629216 (`mobile-ci.yml`), same head, success |
+| Push run on `main` | run 45955462882 at `62298d16` (#259 merge), success. The same Release Workflow Contract steps succeeded with identical V2/V3 totals (job 140360822972) |
+
+#### 7.10.2 §7.8 item 1: C2 staging from `main`, positive (`workflow_run`)
+| Evidence | Live value |
+|---|---|
+| Staging Candidate run | 45951621954, `.github/workflows/staging-candidate.yml`, event `workflow_run`, branch `main`, run `head_sha` `839144cdbd9588804ded2f3fca7badb1dcd2a962` (the trusted workflow baseline, which is `main` at that time, as R-35 predicts) |
+| Candidate identity | taken from the run's `staging-candidate-context` artifact (15177380575), not from the run's `head_sha`: `pr_number 259`, `candidate_sha f4ebb44b595f72359e9bd9e05ed9f952636b0f49`, `candidate_branch docs/patelrep-strategy-adoption`, `ci_run_id 45950629249`. That CI run is exactly the one in §7.10.1 |
+| Jobs | all six succeeded: Resolve trusted candidate (140348552365), Prepare persistent staging database (140348608034), Deploy exact API candidate (140348941035), Deploy exact web candidate (140349263783), Verify candidate identity and hotel workflows (140349811789), Report Staging Gate (140350377167) |
+| Staging Gate | check 140348584887, `head_sha f4ebb44b…`, app `github-actions` (15368), success, summary `PR #259 · f4ebb44b…` (database, API, web, identity + smoke all success). The check was created at 06:24:16Z during the Resolve job and completed by Report Staging Gate. It sits in a `github-actions` check suite of the candidate head (124314915551), not in the staging run's suite (124317539122). The binding to this run is the check `head_sha` plus the artifact, which is the read model R-35 requires |
+
+#### 7.10.3 §7.8 item 1: incorrect-head rejection, negative (owner-dispatched, not rerun)
+| Evidence | Live value |
+|---|---|
+| Run | 45955824829, `workflow_dispatch` by the owner, branch `main` (run `head_sha 62298d16…`), inputs `pr_number 249` and requested head `62298d1677de48c034f66bc39b71c97bddd65921` |
+| Actual PR #249 head | `19f7ce95686fb4eafbbab110cbaae7e266b1c0fe` (open, unchanged) |
+| Resolve trusted candidate | job 140361949065 emitted the notice `Staging candidate not eligible: PR #249 head 19f7ce95686fb4eafbbab110cbaae7e266b1c0fe is not the requested head 62298d1677de48c034f66bc39b71c97bddd65921`. The *Record/Upload sanitized candidate context* steps were skipped |
+| Downstream jobs | Prepare persistent staging database, Deploy exact API candidate, Deploy exact web candidate, Verify candidate identity and hotel workflows, Report Staging Gate: all **skipped** |
+| No Staging Gate / no mutation | the run has 0 artifacts. No `Staging Gate` check exists on `62298d16`. The only `Staging Gate` on `19f7ce95` is check 137908351344, created 2026-11-23, which predates the run. No staging job ran, so the run made no staging change |
+
+#### 7.10.4 §7.8 item 3: ruleset authentication
+Ruleset 17358515 `main`: enforcement `active`, target `refs/heads/main`, no bypass actors. `required_status_checks` has `strict_required_status_checks_policy: true` with `CI Gate` → integration 15368 and `Staging Gate` → integration 15368 (GitHub Actions, the same app id that published the checks above). Deletion and non-fast-forward rules are present. This resolves the §7.7 "Ruleset" owner item.
+
+#### 7.10.5 Recommended dispositions (recommendations only; each closure is a separate reviewed owner commit)
+| Item | Evidence above | Recommended disposition |
+|---|---|---|
+| G-V3-CI | §7.10.1 (PR on integrated `main` + push run on `main`), §7.10.4 (CI Gate required, bound to 15368) | its §7.6 remaining condition is met; recommend the owner close it |
+| G-V2-PROVENANCE-FETCH | §7.10.1 prep step + V2 suites | its §7.6 remaining condition is met; recommend closing it together with G-V3-CI |
+| R-25 | §7.10.2 + §7.10.3 (exact head enforced live: accepted when equal, refused before any privileged job when not) | recommend marking it verified live. The positive path was a `workflow_run` with no requested head, so the dispatch-with-correct-head path is shown live only through its refusal branch |
+| Ruleset (§7.7) | §7.10.4 | resolved |
+| R-35 | §7.10.2 confirms live that the staging run's `head_sha` is `main`'s, and that the Staging Gate check is not in the run's check suite | keep open for G-REMOTE-READER. A live reader must bind through the check `head_sha` and the context artifact |
+| G-TRUSTED-GIT, G-LIFECYCLE-P6, G-TECH-SUSPENSION-STATE | merged in #258; the pin at `2f1a8c38` is fetched and verified by CI (§7.10.1) | this section adds no new evidence for them. Whether the pre-merge re-pin `c104ad21` satisfies "merge + pin refresh" is an owner decision |
+| G-DELIVERY-AUTHORITY | — | unchanged: `prepared`, R-31 open |
+| R-38 … R-44, G-REMOTE-READER, G-INTENT-EVALUATOR, G-ISSUER-INDEPENDENT-FACTS, G-PUBLISHER-CREDENTIAL, owner-action authenticity | not addressed by §7.8 | unchanged and open |
+| V3 runtime | — | **inactive**. Nothing here activates V3 or starts D3.7 |
