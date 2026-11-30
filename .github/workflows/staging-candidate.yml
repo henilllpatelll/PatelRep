@@ -571,9 +571,11 @@ jobs:
     # Bounded: a stuck candidate cannot hold the shared staging concurrency group for hours.
     timeout-minutes: 45
     # CANDIDATE EXECUTION: the candidate's own install hooks, scripts and tests run here, so the job gets nothing that can
-    # deploy, migrate or publish evidence: a read-only token never written to disk, and NOT the `staging` environment
+    # deploy, migrate, or write a check or PR: a read-only token never written to disk, and NOT the `staging` environment
     # (whose Railway, database and service-role secrets this workflow references elsewhere). Its environment holds only
-    # the synthetic fixture password; the staging targets are identifiers published by the trusted deploy jobs.
+    # the synthetic fixture password; the staging targets are identifiers published by the trusted deploy jobs. Code here
+    # can still reach this run's artifacts and main's Actions cache through the job's runtime token: consumers bind the
+    # candidate context to the Staging Gate's external_id, and jobs that hold secrets restore no Actions cache.
     environment:
       name: staging-verification
       url: ${{ needs.deploy-web.outputs.web_url }}
