@@ -13,7 +13,8 @@
 // UNRESOLVED LIMITATIONS (Phase B review). Each one must be remediated as stated before Developer Harness V3 is activated:
 //   M4  Commit range. Only the tree of one exact commit is scanned. A value added and removed again within the commits of
 //       one pull request or push is never reported, although it was public from the moment it was pushed; and commits
-//       pushed to a branch that never gets a pull request are not scanned at all (CI runs for pull requests and main only).
+//       pushed to a branch that never gets a pull request are not scanned at all (CI runs only for pull requests to main
+//       and pushes to main).
 //       Required: scan every blob introduced by every commit in merge-base(main, head)..head (failing closed when the range
 //       cannot be resolved); scan pushes to every branch; scan the whole reachable history once (all branches, tags and
 //       pull refs) and rotate anything real it finds; under V3, scan every outgoing commit before the trusted publisher
@@ -31,8 +32,11 @@
 // placeholder, some value shapes (a 6-character run, a leading `$ @ ! & * % # ? : = . / ~`, `[ { < >`, Word.Word123,
 // letters only, quoted values with spaces or punctuation: the rest of review item M3d); some credential names are outside
 // its vocabulary (DB_PASS, SMTP_PASS, *_PW, most <service>_KEY names, .npmrc _auth), so a value assigned to one is found
-// only by a provider-format rule; one NUL byte in a file's first 8000 bytes turns the assignment rule off for that file
-// (provider-format rules still run); archive and compressed content (zip, docx, pdf, gz) is not decompressed.
+// only by a provider-format rule; a private key whose body lines start with other text than layout (one statement per
+// line, such as echo "<line>" >> file or key += "<line>") is taken for a header without key material; one NUL byte in a
+// file's first 8000 bytes turns the assignment rule off for that file (provider-format rules still run); archive and
+// compressed content (zip, docx, pdf, gz) is not decompressed, and base64-wrapped content is not decoded (for example a
+// PEM key base64-encoded as a Kubernetes Secret value such as tls.key or ssh-privatekey).
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'

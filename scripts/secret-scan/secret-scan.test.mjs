@@ -169,6 +169,10 @@ const POSITIVES = {
   'docs/ops/key-rotation.md': keyWithPrefix('> '),
   'deploy/signing.asc': armored('PGP PRIVATE KEY BLOCK', ['Version: GnuPG v2', 'Comment: synthetic fixture']),
   'deploy/legacy_rsa.txt': armored('RSA PRIVATE KEY', ['Proc-Type: 4,ENCRYPTED', `DEK-Info: AES-128-CBC,${draw(32, '0123456789ABCDEF')}`]),
+  // Review H1, second re-review (A): Python bytes literals, a leading `.` concatenation operator, `%` comments.
+  'apps/api/core/signing_bytes.py': `KEY = (\n${KEY_LINES.map((l) => `    b"${l}\\n"`).join('\n')}\n)\n`,
+  'apps/web/legacy/key.php': `<?php\n$key = ${KEY_LINES.map((l) => `"${l}\\n"`).join('\n    . ')};\n`,
+  'docs/ops/key.tex': keyWithPrefix('% '),
 }
 const EXPECTED = {
   'apps/api/core/settings_local.py': ['supabase-service-role-jwt'],
@@ -208,6 +212,9 @@ const EXPECTED = {
   'docs/ops/key-rotation.md': ['private-key'],
   'deploy/signing.asc': ['private-key'],
   'deploy/legacy_rsa.txt': ['private-key'],
+  'apps/api/core/signing_bytes.py': ['private-key'],
+  'apps/web/legacy/key.php': ['private-key'],
+  'docs/ops/key.tex': ['private-key'],
 }
 
 test('positive: each privileged credential is found at its exact path, including tool memory and development artifacts', () => {
@@ -461,6 +468,16 @@ test('trusted copy: candidate edits to the scanner and its exceptions have no ef
   assert.match(out, /NOTICE the scanned commit adds scripts\/secret-scan\/<a file whose name is withheld>;/)
   assert.doesNotMatch(out, /^::error::injected/m, 'a file name can never start a workflow command line')
   assertRedacted(out)
+})
+
+test('two private keys that share their first body line (the fixed OpenSSH preamble) are two findings with different fingerprints (re-review B)', () => {
+  const label = ['OPENSSH', 'PRIVATE', 'KEY'].join(' ')
+  const preamble = draw(70, B64, 3)
+  const key = () => [['-----BEGIN ', label, '-----'].join(''), preamble, draw(70, B64, 3), draw(40, B64, 3), ['-----END ', label, '-----'].join(''), ''].join('\n')
+  const dir = repoWith({ 'deploy/two_keys.txt': `${key()}${key()}` })
+  const keys = scanRepository({ repo: dir, exceptions: { digest: '0'.repeat(64), entries: [] } }).findings.filter((f) => f.rule === 'private-key')
+  assert.equal(keys.length, 2, 'the second key is not merged into the first')
+  assert.notEqual(keys[0].fingerprint, keys[1].fingerprint, 'an exception for one key can never cover the other')
 })
 
 test('a printed path can carry neither a legacy workflow command nor a bidi control (review M1 re-review, finding 2)', () => {

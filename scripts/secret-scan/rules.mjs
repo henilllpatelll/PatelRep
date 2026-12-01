@@ -69,25 +69,37 @@ const synthetic = (body, minLength = 16) => isPlaceholder(body) || !looksRandom(
 const keyMaterial = (body) => body.length >= 40 && !PLACEHOLDER_WORDS.test(body) && !TEMPLATE_SYNTAX.test(body) && shannon(body.slice(0, 256)) >= 3.5
 
 // A private key's BEGIN line is matched alone. Its body is the first LINE of key material in a bounded window after it, up
-// to the next BEGIN or END line: escaped and double-escaped line breaks count as line breaks, and indentation, string
-// quotes, `+` concatenation, separators and comment or quote markers (# // * > -) before a line are layout, not content.
-// So none of those, nor CRLF or armor header lines (Version:, Comment:, Proc-Type:, DEK-Info:), can hide a key (review H1
-// and its re-review). A run must begin its line (a long token in the middle of unrelated code is not a key body) and have
-// three character classes (a hex digest is not key material).
+// to the next BEGIN or END line (review H1 and its re-reviews). Recognised layout: CRLF; escaped and double-escaped line
+// breaks; indentation; string quotes, also with a one- or two-letter prefix (b"..", rb"..", u"..", L".."); `+` and `.`
+// concatenation; separators; comment and quote markers (# // * > - % ; |); armor header lines (Version:, Comment:,
+// Proc-Type:, DEK-Info:). A key line that starts with any other text, such as one statement per line (echo "<line>" >>
+// file, key += "<line>"), is NOT recognised: see the scanner header. A run must begin its line (a long token in the middle
+// of unrelated code is not a key body) and have three character classes (a hex digest is not key material).
 const KEY_BODY_WINDOW = 1024
-const KEY_LINE_LAYOUT = /^[\s"'`+,;#/*>|([-]*/
+const KEY_VALUE_WINDOW = 16384
+const KEY_LINE_LAYOUT = /^[\s"'`+,;#/*>|([.%@-]*/
+const KEY_STRING_PREFIX = /^(?:[A-Za-z]{1,2}|u8)(?=["'`])/
 const KEY_LINE_RUN = /^[A-Za-z0-9+/]{40,}/
-function keyBody(m) {
+// One start per run of backslashes (the lookbehind), so a long run cannot make the replacement quadratic.
+const keyLines = (text) => text.replace(/(?<!\\)\\+[nr]/g, '\n').replace(/(?<!\\)\\+t/g, ' ').split(/\r\n|\r|\n/)
+  .map((line) => line.replace(KEY_LINE_LAYOUT, '').replace(KEY_STRING_PREFIX, '').replace(KEY_LINE_LAYOUT, ''))
+const afterHeader = (m, limit) => {
   const from = m.index + m[0].length
-  const window = m.input.slice(from, from + KEY_BODY_WINDOW)
-  const stop = window.search(/-----(?:BEGIN|END) /)
-  const lines = (stop < 0 ? window : window.slice(0, stop)).replace(/\\+[nr]/g, '\n').replace(/\\+t/g, ' ').split(/\r\n|\r|\n/)
-  for (const line of lines) {
-    const run = KEY_LINE_RUN.exec(line.replace(KEY_LINE_LAYOUT, ''))?.[0]
+  const rest = m.input.slice(from, from + limit)
+  const stop = rest.search(/-----(?:BEGIN|END) /)
+  return stop < 0 ? rest : rest.slice(0, stop)
+}
+function keyBody(m) {
+  for (const line of keyLines(afterHeader(m, KEY_BODY_WINDOW))) {
+    const run = KEY_LINE_RUN.exec(line)?.[0]
     if (run && charClasses(run) >= 3 && keyMaterial(run)) return run
   }
   return null
 }
+// The fingerprinted value is the BEGIN line plus EVERY key line up to the END line (bounded): unencrypted OpenSSH keys of
+// one type share their first body line (a fixed preamble), so the first line alone would let one reviewed exception cover
+// a different key at the same path, and merge two keys of one file into one finding (re-review B).
+const keyValue = (m) => [m[0], ...keyLines(afterHeader(m, KEY_VALUE_WINDOW)).map((line) => /^[A-Za-z0-9+/=]*/.exec(line)[0]).filter(Boolean)].join('\n')
 
 // ── JWT and encoded-session decoding ──────────────────────────────────────────────────────────────────────────────────────
 function decodeJson(base64ish) {
@@ -157,9 +169,9 @@ const FIREBASE_CLIENT_CONFIG = /(?:^|\/)(?:google-services\.json|GoogleService-I
 const gen = (rule, severity, reason, body, minLength = 16) => (synthetic(body, minLength) ? inert(rule, 'placeholder or synthetic value') : priv(rule, severity, reason))
 
 export const RULES = [
-  // The fingerprinted value is the BEGIN line plus the key body, so an exception can never cover another key at its path.
+  // The fingerprinted value is the BEGIN line plus every key line up to the END line (see keyValue).
   { id: 'private-key', needles: ['PRIVATE KEY'], re: /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g,
-    value: (m) => [`${m[0]}${keyBody(m) ?? ''}`, 0],
+    value: (m) => [keyValue(m), 0],
     classify: (m) => (keyBody(m) ? priv('private-key', 'critical', 'private key material') : inert('private-key', 'key header without key material')) },
   { id: 'jwt', needles: ['eyJ'], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,8192}\.eyJ[A-Za-z0-9_-]{8,65536}\.[A-Za-z0-9_-]{0,2048}/g, classify: (m) => classifyJwt(m[0]) },
   { id: 'supabase-session', needles: ['base64-eyJ'], re: /base64-(eyJ[A-Za-z0-9+/_-]{16,65536}={0,2})/g, classify: (m) => classifySession(m[1]) },
