@@ -1,0 +1,38 @@
+{
+  "$comment": "Reviewed exceptions for scripts/secret-scan. Each entry binds ONE exact value (its fingerprint) of ONE privileged rule at ONE exact path; it never covers a pattern, a directory or another value. Fields: id (SSX-NNNN), path, rule, fingerprint (from a local run with --print-fingerprints, which CI refuses), reason (why the value grants no access), reviewed_in (#PR). After the initial baseline, add an entry only in a pull request of its own after an independent review: the trusted Staging Candidate scan reads this file only from main, so a candidate's own edits to it never apply to that candidate.",
+  "version": 1,
+  "exceptions": [
+    {
+      "id": "SSX-0001",
+      "path": "apps/api/tests/integration/test_agent_h7_decide_v2.py",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:1105d0edeb752a99e33928f2711beed7b329290cec1b9d9171322fa3815ef81b",
+      "reason": "Synthetic password that this integration test sets through the admin API for a fixture user of the throwaway CI database, then signs in with; it exists only in that ephemeral database.",
+      "reviewed_in": "#270"
+    },
+    {
+      "id": "SSX-0002",
+      "path": "apps/api/tests/test_settings_audit_writes.py",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:64c9af9e8b1cb43dfa80347a84872dc206c67b79978d94e8bbac8e3b6028f103",
+      "reason": "Synthetic OHIP integration password passed to a mocked connect call; the test proves it is encrypted before storage and never returned. It authenticates nothing.",
+      "reviewed_in": "#270"
+    },
+    {
+      "id": "SSX-0003",
+      "path": "apps/mobile/__tests__/screens/PasswordRecovery.test.tsx",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:063637645e3c0c92a11352521d1cc4f82f370198f5632747fa320551fa1eca20",
+      "reason": "Synthetic old password typed into the password-recovery screen test; the Supabase client is mocked, so it authenticates nothing.",
+      "reviewed_in": "#270"
+    },
+    {
+      "id": "SSX-0004",
+      "path": "scripts/developer-harness-v2/bypass-authorization.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:ceff9599b198b4401246ec391d9df031b6b392091527d907f6fd894852119deb",
+      "reason": "Deliberately real-looking, patterned synthetic value that the V2 bypass commit check must refuse (a regression test of that detector); it is not a credential.",
+      "reviewed_in": "#270"
+    }
+  ]
+}
