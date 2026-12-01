@@ -8,7 +8,11 @@
 // Rule ids are part of the exception contract (scripts/secret-scan/exceptions.json): rename one only together with its
 // exceptions. The regression fixtures in secret-scan.test.mjs are built at runtime, so no secret-shaped literal is committed.
 
+import { createHmac } from 'node:crypto'
+
 export const RULESET_VERSION = 1
+// The Supabase CLI's published local-development JWT signing key (public by design; assembled so no literal looks assigned).
+const DEMO_SIGNER = ['super', 'secret', 'jwt', 'token', 'with', 'at', 'least', '32', 'characters', 'long'].join('-')
 export const PRIVILEGED = 'privileged'
 export const PUBLIC = 'public'
 export const INERT = 'inert'
@@ -22,7 +26,9 @@ const inert = (rule, reason) => ({ cls: INERT, rule, severity: 'none', reason })
 // with a probability of about 1e-4, instead of the ~1e-2 of case-insensitive matching (which would hide real keys).
 const WORDS = ['example', 'placeholder', 'dummy', 'fake', 'sample', 'changeme', 'your', 'redacted', 'notreal', 'mock', 'synthetic', 'fixture',
   'lorem', 'replaceme', 'generate', 'test']
-const PLACEHOLDER_WORDS = new RegExp(WORDS.flatMap((w) => [w, w.toUpperCase(), w[0].toUpperCase() + w.slice(1)]).join('|'))
+// Whole tokens only: `test` counts in my-test-key or TestKey1, never inside Latest or fastest (review M3d).
+const PLACEHOLDER_WORDS = new RegExp(WORDS.flatMap((w) => [`(?<![a-z])${w}(?![a-z])`, `(?<![A-Z])${w.toUpperCase()}(?![A-Z])`,
+  `(?<![A-Za-z])${w[0].toUpperCase()}${w.slice(1)}(?![a-z])`]).join('|'))
 const PLACEHOLDER_PHRASES = /not[-_ ]a[-_ ]real|change[-_]me|replace[-_]me|insert[-_](?:your|key|token|secret)/i
 const TEMPLATE_SYNTAX = /[<>{}[\]]|\$\(|^\$[A-Za-z_]|%[A-Za-z_]+%|\*{3,}|\.{3}|…/
 
@@ -80,7 +86,10 @@ export function classifyJwt(token) {
   const header = decodeJson(h); const payload = decodeJson(p)
   if (!header || !payload || typeof header.alg !== 'string') return null
   if (header.alg.toLowerCase() === 'none') return inert('jwt-unsigned', 'unsigned token (alg none) verifies against no key')
-  if (payload.iss === 'supabase-demo') return inert('supabase-demo-key', 'well-known Supabase local-development demo key')
+  // Only a token actually signed with the Supabase CLI's PUBLIC demo signing key is the demo key (review M3g).
+  if (payload.iss === 'supabase-demo' && header.alg === 'HS256' && createHmac('sha256', DEMO_SIGNER).update(`${h}.${p}`).digest('base64url') === s) {
+    return inert('supabase-demo-key', 'well-known Supabase local-development demo key (signed with the public demo key)')
+  }
   // Every real algorithm's signature is at least 43 base64url characters (HS256) and random.
   if (s.length < 40 || synthetic(s, 40)) return inert('jwt-synthetic', 'signature too short or not random to verify against any key')
   if (payload.role === 'anon') return pub('supabase-anon-key', 'Supabase anon key: a publishable client key')
@@ -98,8 +107,9 @@ function classifySession(encoded) {
 }
 
 // ── Credentials embedded in URLs and Basic authorization ──────────────────────────────────────────────────────────────────
-const LOCAL_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|::1|host\.docker\.internal|[A-Za-z0-9_-]+)$/i // a single label is a container/service name
-const RESERVED_HOST = /\.(?:example|invalid|test|localhost|local|internal)$|(?:^|\.)example\.(?:com|net|org)$/i
+// Loopback and RFC 2606 names only: private networks (*.railway.internal, *.local, service names) carry real passwords (review M3c).
+const LOCAL_HOST = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|::1|host\.docker\.internal)$/i
+const RESERVED_HOST = /\.(?:example|invalid|test|localhost)$|(?:^|\.)example\.(?:com|net|org)$/i
 const DEFAULT_PASSWORDS = new Set(['postgres', 'password', 'pass', 'passwd', 'secret', 'admin', 'root', 'changeme', 'pw', 'pwd', 'user', 'guest', 'test'])
 const DATABASE_SCHEMES = /^(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver)$/i
 
@@ -126,10 +136,13 @@ const FIREBASE_CLIENT_CONFIG = /(?:^|\/)(?:google-services\.json|GoogleService-I
 const gen = (rule, severity, reason, body, minLength = 16) => (synthetic(body, minLength) ? inert(rule, 'placeholder or synthetic value') : priv(rule, severity, reason))
 
 export const RULES = [
-  { id: 'private-key', needles: ['PRIVATE KEY'], re: /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----(?:\\[nr]|\s){0,8}([A-Za-z0-9+/=]{0,4096})/g,
+  // Up to 256 characters of line breaks, escaped breaks and indentation before the key material (review H1: YAML/code indentation).
+  { id: 'private-key', needles: ['PRIVATE KEY'], re: /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----(?:\\[nrt]|\s){0,256}([A-Za-z0-9+/=]{0,4096})/g,
     classify: (m) => (keyMaterial(m[1]) ? priv('private-key', 'critical', 'private key material') : inert('private-key', 'key header without key material')) },
-  { id: 'jwt', needles: ['eyJ'], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,4096}\.eyJ[A-Za-z0-9_-]{8,8192}\.[A-Za-z0-9_-]{0,1024}/g, classify: (m) => classifyJwt(m[0]) },
-  { id: 'supabase-session', needles: ['base64-eyJ'], re: /base64-(eyJ[A-Za-z0-9+/_-]{16,16384}={0,2})/g, classify: (m) => classifySession(m[1]) },
+  { id: 'jwt', needles: ['eyJ'], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,8192}\.eyJ[A-Za-z0-9_-]{8,65536}\.[A-Za-z0-9_-]{0,2048}/g, classify: (m) => classifyJwt(m[0]) },
+  { id: 'supabase-session', needles: ['base64-eyJ'], re: /base64-(eyJ[A-Za-z0-9+/_-]{16,65536}={0,2})/g, classify: (m) => classifySession(m[1]) },
+  { id: 'supabase-access-token', needles: ['sbp_'], re: /(?<![A-Za-z0-9_])sbp_([A-Za-z0-9]{32,64})(?![A-Za-z0-9])/g,
+    classify: (m) => gen('supabase-access-token', 'critical', 'Supabase personal access token (Management API)', m[1], 30) },
   { id: 'supabase-secret-key', needles: ['sb_secret_'], re: /(?<![A-Za-z0-9_])sb_secret_([A-Za-z0-9_-]{20,256})/g,
     classify: (m) => gen('supabase-secret-key', 'critical', 'Supabase secret API key', m[1]) },
   { id: 'supabase-publishable-key', needles: ['sb_publishable_'], re: /(?<![A-Za-z0-9_])sb_publishable_[A-Za-z0-9_-]{20,256}/g,
@@ -184,14 +197,16 @@ const NON_SECRET_LAST = new Set(['id', 'ids', 'url', 'uri', 'urls', 'path', 'fil
   'status', 'source', 'provider', 'env', 'var', 'vars', 'ref', 'refs', 'required', 'enabled', 'min', 'max', 'rotation', 'at', 'used', 'usage', 'budget',
   'cost', 'rate', 'error', 'errors', 'message', 'text', 'title', 'description', 'help', 'schema', 'column', 'tokens'])
 // `::` (scope operators, annotation syntax) is never an assignment; `==`/`===` comparisons with a literal still count.
-const ASSIGN_TAIL = /(?:\\?["'])?[ \t]*(?:=>|:=|={1,3}|:(?!:))[ \t]*(\\?["'`])?([^\s"'`\\,;)}\]<>|]{1,512})/y
+// Markdown emphasis around the separator (`**Password:** x`) is skipped.
+const ASSIGN_TAIL = /(?:\\?["'])?(?:\*{1,2}|_{1,2})?[ \t]*(?:=>|:=|={1,3}|:(?!:))(?:\*{1,2}|_{1,2})?[ \t]*(\\?["'`])?([^\s"'`\\,;)}\]<>|]{1,4096})/y
 
 const segmentsOf = (key) => key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)
 
 export function sensitiveKey(key) {
   const seg = segmentsOf(key)
   if (!seg.length || NON_SECRET_LAST.has(seg[seg.length - 1])) return false
-  if (seg.some((s) => SENSITIVE_SEGMENT.has(s))) return true
+  // Glued names count too: PGPASSWORD, dbpassword, accesstoken, apitoken, clientsecret (review M3a).
+  if (seg.some((s) => SENSITIVE_SEGMENT.has(s) || /(?:password|passwd|secret|token|apikey)$/.test(s))) return true
   return seg.some((s, i) => s === 'key' && i > 0 && SENSITIVE_PAIR_FIRST.has(seg[i - 1]))
 }
 
@@ -222,7 +237,10 @@ export function scanAssignments(text, claimed, prose = false) {
     KEY_HIT.lastIndex = Math.max(KEY_HIT.lastIndex, end)
     const key = text.slice(start, end)
     if (!sensitiveKey(key)) continue
-    if (prose && !/^[ \t>*+\-#\d.)`"']*$/.test(text.slice(text.lastIndexOf('\n', start - 1) + 1, start))) continue
+    if (prose) { // bounded look-back (no quadratic scan of a long single line, review L1): the key must begin its line
+      const window = text.slice(Math.max(0, start - 200), start); const nl = window.lastIndexOf('\n')
+      if ((nl < 0 && start > 200) || !/^[ \t>*+\-#\d.)`"'|]*$/.test(nl < 0 ? window : window.slice(nl + 1))) continue
+    }
     ASSIGN_TAIL.lastIndex = end
     const tail = ASSIGN_TAIL.exec(text)
     if (!tail) continue
@@ -238,19 +256,20 @@ export function scanAssignments(text, claimed, prose = false) {
 
 // ── Tracked development artifacts that capture credentials by nature (path rules) ────────────────────────────────────────
 export const DEV_ARTIFACT_PATHS = [
-  /^\.playwright-(?:cli|mcp)\//, /(?:^|\/)(?:playwright-report|test-results|blob-report)\//, /\.(?:har|trace)$/i, /(?:^|\/)trace\.zip$/i,
+  /(?:^|\/)\.playwright-(?:cli|mcp)\//, /(?:^|\/)(?:playwright-report|test-results|blob-report)\//, /\.(?:har|trace)$/i, /(?:^|\/)trace\.zip$/i,
   /(?:^|\/)\.auth\//, /(?:^|\/)storage-?state[^/]*\.json$/i,
   /(?:^|\/)\.env(?:\.(?!(?:example|sample|template|dist|defaults)$)[^/]+)?$/i,
   /\.(?:pem|key|p12|pfx|jks|keystore|mobileprovision|ovpn)$/i, /(?:^|\/)id_(?:rsa|dsa|ecdsa|ed25519)$/, /(?:^|\/)\.(?:netrc|pgpass|git-credentials)$/,
 ]
 
 /** Privileged rule ids an exception may name. */
-export const PRIVILEGED_RULE_IDS = Object.freeze(['private-key', 'supabase-service-role-jwt', 'jwt-bearer-token', 'supabase-session', 'supabase-secret-key',
+export const PRIVILEGED_RULE_IDS = Object.freeze(['private-key', 'supabase-service-role-jwt', 'jwt-bearer-token', 'supabase-session', 'supabase-secret-key', 'supabase-access-token', 'unscannable-lfs-pointer',
   'stripe-secret-key', 'stripe-webhook-secret', 'anthropic-api-key', 'openai-api-key', 'github-token', 'aws-access-key-id', 'slack-token', 'slack-webhook',
   'google-api-key', 'google-oauth-client-secret', 'npm-token', 'sendgrid-api-key', 'resend-api-key', 'url-credentials', 'basic-auth-credentials',
   'generic-secret-assignment', 'encrypted-credential-envelope', 'tracked-dev-artifact', 'unscannable-blob', 'unscannable-gitlink'])
 
-const PROSE = /\.(?:md|mdx|markdown|txt|rst|adoc)$/i
+// Prose documents only; tool memory (.wolf, .claude) and .txt logs keep the strict assignment rule (review M3e).
+const proseFile = (p) => /\.(?:md|mdx|markdown|rst|adoc)$/i.test(p) && !/^\.(?:wolf|claude)\//.test(p)
 
 /**
  * Every classified match in `text`. `ctx.path` is the repository-relative path; `ctx.assignments` enables the
@@ -270,6 +289,6 @@ export function scanText(text, ctx) {
       out.push({ ...result, value, index: m.index + offset })
     }
   }
-  if (ctx.assignments) out.push(...scanAssignments(text, claimed, PROSE.test(ctx.path)))
+  if (ctx.assignments) out.push(...scanAssignments(text, claimed, proseFile(ctx.path)))
   return out
 }

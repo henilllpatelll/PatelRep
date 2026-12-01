@@ -108,7 +108,9 @@ function decodeUtf16(buf, bigEndian) {
 function viewsOf(buf) {
   const binary = buf.subarray(0, 8000).includes(0)
   const bom = buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff))
-  const views = [{ name: bom ? 'utf16' : 'text', text: bom ? decodeUtf16(buf, buf[0] === 0xfe) : buf.toString('utf8'), binary: binary && !bom }]
+  // The raw UTF-8 view is always scanned; a UTF-16 BOM adds a decoded view (review L3: BOM bytes must not hide ASCII content).
+  const views = [{ name: 'text', text: buf.toString('utf8'), binary }]
+  if (bom) views.push({ name: 'utf16', text: decodeUtf16(buf, buf[0] === 0xfe), binary: false })
   let nul = 0
   for (const b of buf) if (b === 0) nul += 1
   if (!bom && nul * 4 >= buf.length && buf.length > 0) views.push({ name: 'nul-stripped', text: Buffer.from(buf.filter((b) => b !== 0)).toString('utf8'), binary: true })
@@ -160,22 +162,25 @@ export function loadExceptions(file = EXCEPTIONS_FILE) {
 
 // ── Trusted-copy check: the scanner must run from outside the scanned tree; candidate edits to it are reported ──────────
 const gitBlobOid = (buf, long) => createHash(long ? 'sha256' : 'sha1').update(`blob ${buf.length}\0`).update(buf).digest('hex')
-const comparable = (p) => (process.platform === 'win32' ? p.toLowerCase() : p)
+const comparable = (p) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p)
+const outside = (rel) => rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)
+/** A candidate-supplied name is printed only when plainly safe; anything else (control characters, a credential) is withheld (review M1). */
+const safeName = (name) => (/^[A-Za-z0-9._-]{1,128}$/.test(name) && !scanText(name, { path: name, assignments: false }).some((r) => r.cls === PRIVILEGED) ? name : '<a file whose name is withheld>')
 
 function trustedCopyNotices(repoDir, entries, dir) {
   if (typeof dir !== 'string' || !/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(dir) || dir.split('/').some((s) => s === '.' || s === '..')) throw new ScanError('usage.bad_trusted_copy')
   let repoReal; let ownReal
   try { repoReal = realpathSync.native(repoDir); ownReal = realpathSync.native(SCANNER_DIR) } catch { throw new ScanError('trusted.unresolvable') }
   const rel = path.relative(comparable(repoReal), comparable(ownReal))
-  if (!rel || (!rel.startsWith('..') && !path.isAbsolute(rel))) throw new ScanError('trusted.scanner_inside_scanned_repository')
+  if (!rel || !outside(rel)) throw new ScanError('trusted.scanner_inside_scanned_repository')
   const long = entries.some((e) => e.oid.length === 64)
   const own = new Map()
   for (const d of readdirSync(SCANNER_DIR, { withFileTypes: true })) if (d.isFile()) own.set(d.name, gitBlobOid(readFileSync(path.join(SCANNER_DIR, d.name)), long))
   const theirs = new Map(entries.filter((e) => e.path.startsWith(`${dir}/`)).map((e) => [e.path.slice(dir.length + 1), e.oid]))
   const notices = []
-  for (const name of [...new Set([...own.keys(), ...theirs.keys()])].sort()) {
+  for (const name of [...new Set([...own.keys(), ...theirs.keys()])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
     const verb = !own.has(name) ? 'adds' : !theirs.has(name) ? 'removes' : own.get(name) !== theirs.get(name) ? 'changes' : null
-    if (verb) notices.push(`the scanned commit ${verb} ${dir}/${name}; this scan used the trusted copy (review that change before merge)`)
+    if (verb) notices.push(`the scanned commit ${verb} ${dir}/${safeName(name)}; this scan used the trusted copy (review that change before merge)`)
   }
   return notices
 }
@@ -223,6 +228,10 @@ export function scanRepository({ repo = '.', rev = 'HEAD', exceptions = loadExce
   }
   for (const [entry, content] of readBlobs(repoDir, scannable)) {
     bytes += content.length
+    // A Git LFS pointer stands in for content that is not in this repository: it cannot be scanned (review L3).
+    if (content.subarray(0, 64).toString('utf8').startsWith('version https://git-lfs.github.com/spec/v1')) {
+      record(entry, { cls: PRIVILEGED, rule: 'unscannable-lfs-pointer', severity: 'high', reason: 'Git LFS content is stored outside this repository and cannot be scanned', value: entry.oid }, { where: 'entry' })
+    }
     const seen = new Map()
     for (const view of viewsOf(content)) {
       const locate = locator(view.text)

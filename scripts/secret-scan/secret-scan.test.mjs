@@ -11,7 +11,9 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { charClasses, classifyJwt, hasRun, isPlaceholder, PRIVILEGED, PRIVILEGED_RULE_IDS, scanText, sensitiveKey } from './rules.mjs'
 import { fingerprint, scanRepository } from './scanner.mjs'
-import { parseArgs, runCli } from './secret-scan.mjs'
+import { parseArgs, runCli } from './cli.mjs'
+import { createHmac } from 'node:crypto'
+import { symlinkSync } from 'node:fs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const CLI = path.join(HERE, 'secret-scan.mjs')
@@ -39,13 +41,19 @@ const b64url = (v) => Buffer.from(JSON.stringify(v)).toString('base64url')
 const jwt = (payload, signature = draw(43, B64URL)) => [b64url({ alg: 'HS256', typ: 'JWT' }), b64url(payload), signature].join('.')
 const pem = (label) => ['-----BEGIN ', label, '-----\n', draw(64, B64), '\n', draw(64, B64), '\n', draw(40, B64), '\n-----END ', label, '-----\n'].join('')
 const uuid = () => [draw(8, HEX), draw(4, HEX), draw(4, HEX), draw(4, HEX), draw(12, HEX)].join('-')
+const DEMO_SIGNER = ['super', 'secret', 'jwt', 'token', 'with', 'at', 'least', '32', 'characters', 'long'].join('-') // public Supabase CLI demo key
+const demoSigned = (payload) => { const hp = [b64url({ alg: 'HS256', typ: 'JWT' }), b64url(payload)].join('.'); return [hp, createHmac('sha256', DEMO_SIGNER).update(hp).digest('base64url')].join('.') }
 const startsAlnum = (s) => /^[A-Za-z0-9]/.test(s)
 
 const V = {
   serviceRole: jwt({ iss: 'supabase', ref: draw(20, LOWER, 1), role: 'service_role', iat: 1700000000, exp: 2000000000 }),
   userSession: jwt({ iss: 'https://fixture.supabase.co/auth/v1', sub: uuid(), role: 'authenticated', exp: 2000000000 }),
   anon: jwt({ iss: 'supabase', ref: draw(20, LOWER, 1), role: 'anon', iat: 1700000000, exp: 2000000000 }),
-  demo: jwt({ iss: 'supabase-demo', role: 'service_role', exp: 1983812996 }),
+  demo: demoSigned({ iss: 'supabase-demo', role: 'service_role', exp: 1983812996 }),
+  demoIssuerRealKey: jwt({ iss: 'supabase-demo', role: 'service_role', exp: 1983812996 }),
+  supabasePat: ['sbp', draw(40, HEX)].join('_'),
+  pgPassword: draw(18, `${ALNUM}!%^`, 3, startsAlnum),
+  latestPassword: `Latest${draw(10, `${ALNUM}!%`, 3)}`,
   syntheticJwt: jwt({ role: 'service_role' }, 'sig'),
   sbSecret: ['sb', 'secret', draw(31, B64URL)].join('_'),
   sbPublishable: ['sb', 'publishable', draw(31, B64URL)].join('_'),
@@ -75,7 +83,7 @@ const dbUrl = ['postgresql', '://', 'postgres.', draw(20, LOWER, 1), ':', V.dbPa
 const slackWebhook = ['https://hooks.slack.com/services', draw(11, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'), draw(11, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'), draw(24, ALNUM)].join('/')
 const basicHeader = ['Basic', Buffer.from(`svc-reporter:${V.basicPassword}`).toString('base64')].join(' ')
 const sessionCookie = ['base64', Buffer.from(JSON.stringify({ access_token: V.userSession, token_type: 'bearer', refresh_token: V.refresh })).toString('base64')].join('-')
-const SECRET_VALUES = [V.serviceRole, V.userSession, V.sbSecret, V.stripeLive, V.stripeRestricted, V.stripeWebhook, V.anthropic, V.openai, V.github, V.aws, V.slack,
+const SECRET_VALUES = [V.serviceRole, V.userSession, V.demoIssuerRealKey, V.supabasePat, V.pgPassword, V.latestPassword, V.sbSecret, V.stripeLive, V.stripeRestricted, V.stripeWebhook, V.anthropic, V.openai, V.github, V.aws, V.slack,
   V.google, V.googleOauth, V.npm, V.sendgrid, V.resend, V.privateKey, V.dbPassword, V.basicPassword, V.memoryPassword, V.escapedPassword, V.railwayToken, V.refresh,
   dbUrl, basicHeader, sessionCookie, slackWebhook]
 
@@ -139,6 +147,13 @@ const POSITIVES = {
   'traces/run.har': JSON.stringify({ log: { entries: [{ request: { headers: [{ name: 'Authorization', value: `Bearer ${V.userSession}` }] } }] } }),
   '.env': `OPENAI_API_KEY=${V.openai}\n`,
   'apps/api/data/opera_row.json': JSON.stringify({ sftp_password: ['enc', 'v1', `gAAAAA${draw(100, B64URL)}`].join(':') }),
+  // Review H1: key material indented inside a workflow block (LF) and a CRLF file; M3: glued names, PATs, private hosts, demo issuer.
+  '.github/workflows/deploy-fixture.yml': `        run: |\n          cat > key <<'EOF'\n${V.privateKey.split('\n').map((l) => `            ${l}`).join('\n')}EOF\n`,
+  'infra/windows/key.txt': V.privateKey.replace(/\n/g, '\r\n').split('\r\n').map((l) => `        ${l}`).join('\r\n'),
+  'scripts/ops/restore.sh': `PGPASSWORD=${V.pgPassword} psql -h db.internal\nSUPABASE_ACCESS_TOKEN_FILE=none ${V.supabasePat}\n`,
+  'apps/api/core/private_net.yml': `url: ${['postgresql', '://', 'app_user', ':', V.dbPassword, '@', 'postgres.railway.internal', ':5432/app'].join('')}\n`,
+  'apps/api/tests/test_demo_issuer.py': `TOKEN = "${V.demoIssuerRealKey}"\n`,
+  '.wolf/knowledge/accounts.md': `- user: ops\n- **Password:** ${V.latestPassword}\n`,
 }
 const EXPECTED = {
   'apps/api/core/settings_local.py': ['supabase-service-role-jwt'],
@@ -164,6 +179,12 @@ const EXPECTED = {
   'traces/run.har': ['jwt-bearer-token', 'tracked-dev-artifact'],
   '.env': ['openai-api-key', 'tracked-dev-artifact'],
   'apps/api/data/opera_row.json': ['encrypted-credential-envelope'],
+  '.github/workflows/deploy-fixture.yml': ['private-key'],
+  'infra/windows/key.txt': ['private-key'],
+  'scripts/ops/restore.sh': ['generic-secret-assignment', 'supabase-access-token'],
+  'apps/api/core/private_net.yml': ['url-credentials'],
+  'apps/api/tests/test_demo_issuer.py': ['supabase-service-role-jwt'],
+  '.wolf/knowledge/accounts.md': ['generic-secret-assignment'],
 }
 
 test('positive: each privileged credential is found at its exact path, including tool memory and development artifacts', () => {
@@ -244,7 +265,9 @@ test('JWT classification follows the decoded role and signature, never the surro
 })
 
 test('placeholder and key heuristics', () => {
-  for (const s of ['abcdefgh', 'XXXXXXXX', '01234567', '<YOUR_KEY>', '${{ x }}', 'my-test-key', 'EXAMPLEKEY', 'not-a-real-key', 'value...']) assert.ok(isPlaceholder(s), s)
+  for (const s of ['abcdefgh', 'XXXXXXXX', '01234567', '<YOUR_KEY>', '${{ x }}', 'my-test-key', 'EXAMPLE_KEY', 'TestKey1', 'not-a-real-key', 'value...']) assert.ok(isPlaceholder(s), s)
+  for (const s of ['Latest9xQ', 'fastest-Wq7', 'Contest4Lp']) assert.ok(!isPlaceholder(s), `${s}: a marker word inside another word is not a marker`)
+  for (const k of ['PGPASSWORD', 'dbpassword', 'accesstoken', 'APITOKEN']) assert.ok(sensitiveKey(k), k)
   for (const s of [V.memoryPassword, V.dbPassword, V.stripeLive.slice(8)]) assert.ok(!isPlaceholder(s), 'generated value is not a placeholder')
   assert.ok(hasRun('zyxwvu', 6) && !hasRun('azbycx', 3))
   for (const k of ['password', 'DB_PASSWORD', 'api_key', 'apiKey', 'SUPABASE_SERVICE_ROLE_KEY', 'refresh_token', 'clientSecret']) assert.ok(sensitiveKey(k), k)
@@ -274,11 +297,11 @@ test('credentials in UTF-16 (with or without BOM), in binary blobs and in file n
 })
 
 test('unscannable entries fail closed: an oversized blob and a submodule are privileged findings, never skipped silently', () => {
-  const dir = repoWith({ 'big.txt': 'x'.repeat(64) })
+  const dir = repoWith({ 'big.txt': 'x'.repeat(200), 'assets/mock.psd': 'version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 9\n' })
   gitIn(dir, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor/sub`)
   gitIn(dir, 'commit', '-q', '-m', 'gitlink')
-  const report = scanRepository({ repo: dir, exceptions: { digest: '0'.repeat(64), entries: [] }, maxBlobBytes: 16 })
-  assert.deepEqual(report.findings.map((f) => [f.rule, f.path]).sort(), [['unscannable-blob', 'big.txt'], ['unscannable-gitlink', 'vendor/sub']])
+  const report = scanRepository({ repo: dir, exceptions: { digest: '0'.repeat(64), entries: [] }, maxBlobBytes: 100 })
+  assert.deepEqual(report.findings.map((f) => [f.rule, f.path]).sort(), [['unscannable-blob', 'big.txt'], ['unscannable-gitlink', 'vendor/sub'], ['unscannable-lfs-pointer', 'assets/mock.psd']])
 })
 
 // ── Exceptions: exact, narrow, reviewed ───────────────────────────────────────────────────────────────────────────────
@@ -389,6 +412,9 @@ function candidateWithScannerTamper() {
     'scripts/secret-scan/exceptions.json': JSON.stringify({ version: 1, exceptions: [entry({ path: 'apps/api/core/oauth.json' })] }),
     'apps/api/core/oauth.json': JSON.stringify({ client: V.googleOauth }),
     'package.json': JSON.stringify({ scripts: { preinstall: evil, postinstall: evil } }),
+    // Review M1: candidate-chosen names reach NOTICE lines; a credential-shaped name and (POSIX only) a newline name.
+    [`scripts/secret-scan/${V.github}.mjs`]: evil,
+    ...(process.platform === 'win32' ? {} : { 'scripts/secret-scan/x\n::error::injected-by-name.mjs': evil }),
   })
   return { dir, canary }
 }
@@ -402,7 +428,20 @@ test('trusted copy: candidate edits to the scanner and its exceptions have no ef
   for (const [verb, file] of [['changes', 'exceptions.json'], ['changes', 'rules.mjs'], ['changes', 'secret-scan.mjs'], ['adds', 'extra.mjs'], ['removes', 'scanner.mjs']]) {
     assert.match(out, new RegExp(`NOTICE the scanned commit ${verb} scripts/secret-scan/${file.replace('.', '\\.')}; this scan used the trusted copy`), `${verb} ${file}`)
   }
+  assert.match(out, /NOTICE the scanned commit adds scripts\/secret-scan\/<a file whose name is withheld>;/)
+  assert.doesNotMatch(out, /^::error::injected/m, 'a file name can never start a workflow command line')
   assertRedacted(out)
+})
+
+test('the entry point scans when reached through a symbolic link (no import guard can silently skip it; review M2)', (t) => {
+  const link = path.join(mkdtempSync(path.join(tmpdir(), 'secret-scan-link-')), 'scan.mjs'); temps.unshift(path.dirname(link))
+  try { symlinkSync(path.join(HERE, 'secret-scan.mjs'), link, 'file') } catch (error) {
+    if (process.platform === 'win32' && error.code === 'EPERM') return t.skip('symbolic links need privileges on this Windows host; CI runs on Linux')
+    throw error
+  }
+  const r = spawnSync(process.execPath, [link, '--repo', repoWith({ 'k.txt': `${V.npm}\n` })], { encoding: 'utf8', env: ENV })
+  assert.equal(r.status, 1)
+  assert.match(r.stdout, /^FINDING high npm-token k\.txt:1:1 /m)
 })
 
 test('trusted copy: a scanner running from inside the scanned repository refuses to certify it', () => {

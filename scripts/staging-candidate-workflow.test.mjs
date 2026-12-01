@@ -415,6 +415,7 @@ function isolationProblems(raw) {
     if (/\b(?:npm|npx|yarn|pnpm|bun|pip3?)\b/.test(s.run)) p.push('SECRET_SCAN_INSTALLS')
     if (s.keys.if !== undefined || s.keys['continue-on-error'] !== undefined) p.push('SECRET_SCAN_STEP_CONDITIONAL')
   }
+  if (!ssteps.some((s) => s.run.trim() === 'test "$GITHUB_REF" = refs/heads/main' && s.keys.if === undefined)) p.push('SECRET_SCAN_TRUSTED_REF')
   const scanSteps = ssteps.filter((s) => /secret-scan/.test(s.run))
   if (scanSteps.length !== 1 || scanSteps[0].run.trim() !== SCAN_COMMAND || scanSteps[0].wd !== '.trusted-control-plane' || JSON.stringify(scanSteps[0].env) !== JSON.stringify(SCAN_ENV)) p.push('SECRET_SCAN_COMMAND')
   if (!/\n {4}needs: \[resolve-candidate, trusted-secret-scan\]\n/.test(jobs['prepare-staging-database'] ?? '')) p.push('SECRET_SCAN_NOT_GATING_STAGING')
@@ -467,6 +468,7 @@ const ISOLATION_MUTATIONS = [
   ["secret scan runs the candidate's own scanner", () => mutateJob('trusted-secret-scan', '        working-directory: .trusted-control-plane\n        run: node scripts/secret-scan', '        working-directory: candidate\n        run: node scripts/secret-scan'), ['SECRET_SCAN_RUNS_CANDIDATE_CODE', 'SECRET_SCAN_COMMAND']],
   ['secret scan made non-blocking', () => mutateJob('trusted-secret-scan', '        run: node scripts/secret-scan/', '        continue-on-error: true\n        run: node scripts/secret-scan/'), ['SECRET_SCAN_STEP_CONDITIONAL']],
   ['secret scan step skipped by a condition', () => mutateJob('trusted-secret-scan', '        run: node scripts/secret-scan/', "        if: github.run_attempt == '1'\n        run: node scripts/secret-scan/"), ['SECRET_SCAN_STEP_CONDITIONAL']],
+  ['secret scan no longer refuses a non-main trusted tree', () => mutateJob('trusted-secret-scan', '        run: test "$GITHUB_REF" = refs/heads/main\n', '        run: echo skipped\n'), ['SECRET_SCAN_TRUSTED_REF']],
   ['secret scan pointed at another revision', () => mutateJob('trusted-secret-scan', '--rev "$CANDIDATE_SHA"', '--rev HEAD~1'), ['SECRET_SCAN_COMMAND']],
   ['secret scan loses its trusted-copy check', () => mutateJob('trusted-secret-scan', ' --trusted-copy-of scripts/secret-scan\n', '\n'), ['SECRET_SCAN_COMMAND']],
   ['secret scan reads a candidate path as the repository', () => mutateJob('trusted-secret-scan', '          CANDIDATE_REPO: ${{ github.workspace }}/candidate\n', '          CANDIDATE_REPO: ${{ github.workspace }}/.trusted-control-plane\n'), ['SECRET_SCAN_COMMAND']],

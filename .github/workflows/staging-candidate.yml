@@ -213,6 +213,8 @@ jobs:
         run: git checkout --detach "${{ needs.resolve-candidate.outputs.sha }}" && test "$(git rev-parse HEAD)" = "${{ needs.resolve-candidate.outputs.sha }}"
       - name: Refuse a candidate that shadows the trusted control-plane directory
         run: test ! -e .trusted-control-plane
+      - name: Refuse a trusted tree that is not main
+        run: test "$GITHUB_REF" = refs/heads/main
       - name: Check out the trusted control plane (workflow commit on main)
         uses: actions/checkout@v7
         with:
