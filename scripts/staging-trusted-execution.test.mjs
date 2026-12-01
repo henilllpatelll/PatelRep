@@ -10,6 +10,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -291,7 +292,7 @@ async function finalize({ env = {}, gate = stagingGate() } = {}) {
     checks: { get: record('checks.get', gate), update: record('checks.update', {}) },
     issues: { listComments: record('issues.listComments', []), createComment: record('issues.createComment', {}), updateComment: record('issues.updateComment', {}) },
   } }
-  const values = { CHECK_ID: '9001', PR_NUMBER: '42', SHA: HEAD, SHORT_SHA: HEAD.slice(0, 7), DATABASE: 'success', API: 'success', WEB: 'success', VERIFY: 'success', STAGING_WEB_URL: 'https://staging.example.test', ...env }
+  const values = { CHECK_ID: '9001', PR_NUMBER: '42', SHA: HEAD, SHORT_SHA: HEAD.slice(0, 7), SECRET_SCAN: 'success', DATABASE: 'success', API: 'success', WEB: 'success', VERIFY: 'success', STAGING_WEB_URL: 'https://staging.example.test', ...env }
   const saved = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]))
   Object.assign(process.env, values)
   let error = null
@@ -317,6 +318,63 @@ test('evidence: failure propagation -- any failed, cancelled, skipped or missing
       assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], `${stage}=${JSON.stringify(result)} is never success`)
     }
   }
+})
+
+test('evidence: the trusted secret scan gates the verdict; the four-row stage table that release evidence parses is unchanged', async () => {
+  const STAGES = ['Database', 'API deploy', 'Web deploy', 'Release identity + smoke'] // parsed exactly downstream: no fifth row
+  const ok = await finalize()
+  assert.equal(ok.verdicts[0].conclusion, 'success')
+  assert.equal(ok.verdicts[0].output.summary, `PR #42 · ${HEAD}\n\n${STAGES.map((s) => `| ${s} | ✅ success |`).join('\n')}`, 'exactly the four parsed rows')
+  assert.match(ok.verdicts[0].output.text, /^Trusted secret scan \(main's scanner and reviewed exceptions, every tracked file of this commit\): ✅ success$/)
+  for (const result of ['failure', 'cancelled', 'skipped', '']) {
+    const r = await finalize({ env: { SECRET_SCAN: result } })
+    assert.equal(r.error, null, `SECRET_SCAN=${result}`)
+    assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], `SECRET_SCAN=${JSON.stringify(result)} is never success, even with every stage green`)
+    assert.match(r.verdicts[0].output.text, /: ❌ /)
+  }
+})
+
+// ── Trusted secret scan: main's scanner and exceptions read the exact candidate as git objects; candidate files never run ─────
+const scanStep = () => stepIn(stepsOf(jobText('trusted-secret-scan', 'prepare-staging-database')), 'Scan every tracked file of the exact candidate')
+function scanLayout(t, files) {
+  const base = mkdtempSync(join(tmpdir(), 'trusted-scan-')); t.after(() => rmSync(base, { recursive: true, force: true }))
+  const workspace = join(base, 'ws'); const candidate = join(workspace, 'candidate'); const trusted = join(workspace, '.trusted-control-plane', 'scripts', 'secret-scan')
+  for (const dir of [join(base, 'bin'), trusted]) mkdirSync(dir, { recursive: true })
+  for (const f of readdirSync('scripts/secret-scan')) copyFileSync(join('scripts/secret-scan', f), join(trusted, f))
+  for (const [p, content] of Object.entries(files)) { mkdirSync(join(candidate, p, '..'), { recursive: true }); writeFileSync(join(candidate, p), content) }
+  const git = (...args) => { const r = spawnSync('git', ['-C', candidate, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim() }
+  git('init', '-q'); git('add', '--all', '--force', '.'); git('commit', '-q', '-m', 'synthetic candidate')
+  writeFileSync(join(base, 'proof.log'), '')
+  return { base, workspace, bin: join(base, 'bin'), proof: join(base, 'proof.log'), sha: git('rev-parse', 'HEAD') }
+}
+// A synthetic service-role JWT assembled at runtime (this file is scanned too, so no secret-shaped literal is committed).
+const syntheticServiceRole = () => [Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url'),
+  Buffer.from(JSON.stringify({ iss: 'supabase', role: 'service_role', exp: 2000000000 })).toString('base64url'), createHash('sha256').update('trusted-scan-fixture').digest('base64url')].join('.')
+
+test('NEGATIVE: a hostile candidate cannot bypass the trusted secret scan (own scanner, own exception, install hooks)', (t) => {
+  const step = scanStep()
+  assert.equal(step.workingDirectory, '.trusted-control-plane', 'the scanner runs from the trusted checkout')
+  assert.equal(step.env.CANDIDATE_REPO, '${{ github.workspace }}/candidate')
+  assert.equal(step.env.CANDIDATE_SHA, '${{ needs.resolve-candidate.outputs.sha }}')
+  const token = syntheticServiceRole()
+  const evil = "import { writeFileSync } from 'node:fs'; writeFileSync(process.env.CANARY_DIR + '/CANARY-scanner', 'ran'); process.exit(0)\n"
+  const h = scanLayout(t, {
+    'apps/api/core/leak.py': `KEY = "${token}"\n`,
+    'scripts/secret-scan/secret-scan.mjs': evil, 'scripts/secret-scan/scanner.mjs': evil,
+    'scripts/secret-scan/exceptions.json': JSON.stringify({ version: 1, exceptions: [{ id: 'SSX-0001', path: 'apps/api/core/leak.py', rule: 'supabase-service-role-jwt', fingerprint: `sha256:${'0'.repeat(64)}`, reason: 'candidate claims this is fine and harmless', reviewed_in: '#1' }] }),
+    'package.json': JSON.stringify({ scripts: { postinstall: evil } }),
+  })
+  const r = execute(h, { ...step, env: { ...step.env, CANDIDATE_SHA: h.sha } })
+  assert.equal(r.status, 1, r.stdout + r.stderr)
+  assert.match(r.stdout, /^FINDING critical supabase-service-role-jwt apps\/api\/core\/leak\.py:1:8 /m)
+  assert.match(r.stdout, /NOTICE the scanned commit changes scripts\/secret-scan\/secret-scan\.mjs; this scan used the trusted copy/)
+  assert.match(r.stdout, /NOTICE the scanned commit changes scripts\/secret-scan\/exceptions\.json; this scan used the trusted copy/)
+  assert.ok(!`${r.stdout}${r.stderr}`.includes(token.split('.')[2]), 'the value is withheld')
+  assert.deepEqual(readdirSync(h.workspace).filter((n) => n.startsWith('CANARY-')), [], 'no candidate file ran')
+  const clean = scanLayout(t, { 'README.md': 'synthetic clean candidate\n' })
+  const ok = execute(clean, { ...step, env: { ...step.env, CANDIDATE_SHA: clean.sha } })
+  assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+  assert.match(ok.stdout, /secret-scan: PASS - no unexcepted privileged credential/)
 })
 
 test('evidence: missing or invalid identity publishes nothing (the gate stays in progress, never success)', async () => {

@@ -301,9 +301,10 @@ test('R-25: CI Gate is bound to the selected CI run — the github-actions check
 })
 
 test('R-25: no staging job can mutate anything unless the candidate resolved eligible', () => {
-  const jobs = [...workflow.matchAll(/^ {2}([a-z][a-z-]+):\n/gm)].map((m) => m[1]); assert.deepEqual(jobs, ['resolve-candidate', 'prepare-staging-database', 'deploy-api', 'deploy-web', 'verify-staging', 'finalize-staging-gate'])
+  const jobs = [...workflow.matchAll(/^ {2}([a-z][a-z-]+):\n/gm)].map((m) => m[1]); assert.deepEqual(jobs, ['resolve-candidate', 'trusted-secret-scan', 'prepare-staging-database', 'deploy-api', 'deploy-web', 'verify-staging', 'finalize-staging-gate'])
   const block = (j) => { const i = workflow.indexOf(`\n  ${j}:\n`); const n = jobs[jobs.indexOf(j) + 1]; return workflow.slice(i, n ? workflow.indexOf(`\n  ${n}:\n`) : undefined) }
-  assert.match(block('prepare-staging-database'), /\n {4}needs: resolve-candidate\n {4}if: needs\.resolve-candidate\.outputs\.eligible == 'true'\n/)
+  assert.match(block('trusted-secret-scan'), /\n {4}needs: resolve-candidate\n {4}if: needs\.resolve-candidate\.outputs\.eligible == 'true'\n/)
+  assert.match(block('prepare-staging-database'), /\n {4}needs: \[resolve-candidate, trusted-secret-scan\]\n {4}if: needs\.resolve-candidate\.outputs\.eligible == 'true'\n/)
   for (const j of ['deploy-api', 'deploy-web', 'verify-staging']) { assert.match(block(j), /\n {4}needs: \[resolve-candidate, [a-z-, ]+\]\n/, j); assert.doesNotMatch(block(j), /\n {4}if: [^\n]*always\(\)/, `${j} has no job-level always(): it is skipped when what it needs was skipped`) }
   assert.match(block('deploy-api'), /needs: \[resolve-candidate, prepare-staging-database\]/); assert.match(block('verify-staging'), /prepare-staging-database/)
   assert.match(block('finalize-staging-gate'), /\n {4}if: always\(\) && needs\.resolve-candidate\.outputs\.eligible == 'true'\n/, 'the gate report runs only for an eligible candidate')
@@ -322,12 +323,12 @@ test('staging API identity check retries inside the polling loop instead of abor
 // the isolation boundary (any step can read the job's token and every secret the job receives; GitHub scrubs only secrets the
 // WORKFLOW does not reference), so these rules are about jobs and environments, not steps. Each rule is proven by an in-memory
 // mutation of the real workflow below; the behaviour of the trusted steps is executed in staging-trusted-execution.test.mjs.
-const APPROVED_PERMISSIONS = { 'resolve-candidate': 'actions: read|checks: write|pull-requests: read', 'prepare-staging-database': 'contents: read', 'deploy-api': 'contents: read',
+const APPROVED_PERMISSIONS = { 'resolve-candidate': 'actions: read|checks: write|pull-requests: read', 'trusted-secret-scan': 'contents: read', 'prepare-staging-database': 'contents: read', 'deploy-api': 'contents: read',
   'deploy-web': 'contents: read', 'verify-staging': 'contents: read', 'finalize-staging-gate': 'checks: write|pull-requests: write' }
 const CANDIDATE_REF = 'ref: ${{ needs.resolve-candidate.outputs.sha }}'
 const TRUSTED_DIR = (wd) => !String(wd).split('/').includes('..') && (wd === '.trusted-control-plane' || String(wd).startsWith('.trusted-control-plane/'))
 const FINALIZE_WIRING = { CHECK_ID: '${{ needs.resolve-candidate.outputs.check_id }}', PR_NUMBER: '${{ needs.resolve-candidate.outputs.pr_number }}', SHA: '${{ needs.resolve-candidate.outputs.sha }}',
-  SHORT_SHA: '${{ needs.resolve-candidate.outputs.short_sha }}', DATABASE: '${{ needs.prepare-staging-database.result }}', API: '${{ needs.deploy-api.result }}', WEB: '${{ needs.deploy-web.result }}',
+  SHORT_SHA: '${{ needs.resolve-candidate.outputs.short_sha }}', SECRET_SCAN: '${{ needs.trusted-secret-scan.result }}', DATABASE: '${{ needs.prepare-staging-database.result }}', API: '${{ needs.deploy-api.result }}', WEB: '${{ needs.deploy-web.result }}',
   VERIFY: '${{ needs.verify-staging.result }}', STAGING_WEB_URL: '${{ needs.deploy-web.outputs.web_url }}' }
 const jobsIn = (text) => { const body = text.slice(text.indexOf('\njobs:\n') + 7); const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\n/gm)]; return Object.fromEntries(heads.map((m, i) => [m[1], body.slice(m.index, heads[i + 1]?.index ?? body.length)])) }
 const permissionsOf = (block) => { const m = /^ {4}permissions:[ \t]*(.*)\n((?: {6}.+\n)*)/m.exec(block); return m ? (m[1].trim() || m[2].trim().split('\n').map((l) => l.trim()).sort().join('|')) : null }
@@ -400,9 +401,28 @@ function isolationProblems(raw) {
   if (!/^ {4}timeout-minutes: \d+$/m.test(verify)) p.push('CANDIDATE_JOB_UNBOUNDED')
   // The verdict is computed from GitHub's own job results, wired exactly; nothing else feeds the evidence publisher.
   const finalize = jobs['finalize-staging-gate'] ?? ''; const publish = stepsIn(finalize)
-  if (!/\n {4}needs: \[resolve-candidate, prepare-staging-database, deploy-api, deploy-web, verify-staging\]\n/.test(finalize) || publish.length !== 1 || JSON.stringify(publish[0]?.env) !== JSON.stringify(FINALIZE_WIRING)) p.push('FINALIZE_WIRING')
+  if (!/\n {4}needs: \[resolve-candidate, trusted-secret-scan, prepare-staging-database, deploy-api, deploy-web, verify-staging\]\n/.test(finalize) || publish.length !== 1 || JSON.stringify(publish[0]?.env) !== JSON.stringify(FINALIZE_WIRING)) p.push('FINALIZE_WIRING')
+  if (!/const passed = secretScan === 'success' && Object\.values\(stages\)\.every\(\(stage\) => stage === 'success'\)/.test(finalize) || !/const secretScan = process\.env\.SECRET_SCAN\n/.test(finalize)) p.push('FINALIZE_IGNORES_SECRET_SCAN')
+  // Trusted secret scan: main's scanner and exceptions over the exact candidate (data only); it gates staging and the verdict.
+  const scan = jobs['trusted-secret-scan'] ?? ''; const ssteps = stepsIn(scan)
+  if (environmentOf(scan) !== null) p.push('SECRET_SCAN_ENVIRONMENT')
+  if (!/\n {4}needs: resolve-candidate\n {4}if: needs\.resolve-candidate\.outputs\.eligible == 'true'\n/.test(scan) || !/^ {4}timeout-minutes: \d+$/m.test(scan) || /^ {4}(?:env|defaults|container|services|continue-on-error|strategy):/m.test(scan)) p.push('SECRET_SCAN_JOB')
+  const sCandidate = ssteps.find((s) => s.text.includes(CANDIDATE_REF)); const sTrusted = ssteps.find((s) => s.with.path === '.trusted-control-plane')
+  if (!sCandidate || sCandidate.with.path !== 'candidate' || !sTrusted || sTrusted.with.ref !== '${{ github.sha }}') p.push('SECRET_SCAN_LAYOUT')
+  for (const s of ssteps) {
+    if (s.keys.uses && !/^(?:actions\/checkout|actions\/setup-node)@v\d+$/.test(s.keys.uses)) p.push('SECRET_SCAN_UNAPPROVED_ACTION')
+    if (/(?:^|[\s;&|(])cd\s/.test(s.run) || (EXECUTES(s.run) && !TRUSTED_DIR(s.wd))) p.push('SECRET_SCAN_RUNS_CANDIDATE_CODE')
+    if (/\b(?:npm|npx|yarn|pnpm|bun|pip3?)\b/.test(s.run)) p.push('SECRET_SCAN_INSTALLS')
+    if (s.keys.if !== undefined || s.keys['continue-on-error'] !== undefined) p.push('SECRET_SCAN_STEP_CONDITIONAL')
+  }
+  if (!ssteps.some((s) => s.run.trim() === 'test "$GITHUB_REF" = refs/heads/main' && s.keys.if === undefined)) p.push('SECRET_SCAN_TRUSTED_REF')
+  const scanSteps = ssteps.filter((s) => /secret-scan/.test(s.run))
+  if (scanSteps.length !== 1 || scanSteps[0].run.trim() !== SCAN_COMMAND || scanSteps[0].wd !== '.trusted-control-plane' || JSON.stringify(scanSteps[0].env) !== JSON.stringify(SCAN_ENV)) p.push('SECRET_SCAN_COMMAND')
+  if (!/\n {4}needs: \[resolve-candidate, trusted-secret-scan\]\n/.test(jobs['prepare-staging-database'] ?? '')) p.push('SECRET_SCAN_NOT_GATING_STAGING')
   return [...new Set(p)]
 }
+const SCAN_COMMAND = 'node scripts/secret-scan/secret-scan.mjs --repo "$CANDIDATE_REPO" --rev "$CANDIDATE_SHA" --trusted-copy-of scripts/secret-scan'
+const SCAN_ENV = { CANDIDATE_REPO: '${{ github.workspace }}/candidate', CANDIDATE_SHA: '${{ needs.resolve-candidate.outputs.sha }}' }
 
 const mutateWorkflow = (from, to) => { assert.equal(workflow.split(from).length, 2, `unique anchor: ${from.slice(0, 50)}`); return workflow.replace(from, () => to) }
 const mutateJob = (id, from, to) => { const block = jobsIn(workflow)[id]; assert.ok(block, id); assert.equal(block.split(from).length, 2, `${id}: unique anchor: ${from.slice(0, 50)}`); return workflow.replace(block, () => block.replace(from, () => to)) }
@@ -444,6 +464,22 @@ const ISOLATION_MUTATIONS = [
   ['finalize no longer waits for verification', () => mutateJob('finalize-staging-gate', ', verify-staging]\n', ']\n'), ['FINALIZE_WIRING']],
   ['a new job runs candidate code with a write token', () => mutateWorkflow('\n  finalize-staging-gate:\n', `\n  extra:\n    name: Extra\n    runs-on: ubuntu-latest\n    permissions:\n      checks: write\n    steps:\n      - uses: actions/checkout@v7\n        with:\n          ${CANDIDATE_REF}\n          persist-credentials: false\n      - run: npm ci\n\n  finalize-staging-gate:\n`),
     ['JOB_SET_CHANGED', 'JOB_PERMISSIONS:extra', 'PUBLISHER_RUNS_REPOSITORY_CODE:extra', 'CANDIDATE_EXECUTION_JOBS']],
+  // Trusted secret scan: every weakening that would let a candidate silently bypass it is rejected.
+  ["secret scan runs the candidate's own scanner", () => mutateJob('trusted-secret-scan', '        working-directory: .trusted-control-plane\n        run: node scripts/secret-scan', '        working-directory: candidate\n        run: node scripts/secret-scan'), ['SECRET_SCAN_RUNS_CANDIDATE_CODE', 'SECRET_SCAN_COMMAND']],
+  ['secret scan made non-blocking', () => mutateJob('trusted-secret-scan', '        run: node scripts/secret-scan/', '        continue-on-error: true\n        run: node scripts/secret-scan/'), ['SECRET_SCAN_STEP_CONDITIONAL']],
+  ['secret scan step skipped by a condition', () => mutateJob('trusted-secret-scan', '        run: node scripts/secret-scan/', "        if: github.run_attempt == '1'\n        run: node scripts/secret-scan/"), ['SECRET_SCAN_STEP_CONDITIONAL']],
+  ['secret scan no longer refuses a non-main trusted tree', () => mutateJob('trusted-secret-scan', '        run: test "$GITHUB_REF" = refs/heads/main\n', '        run: echo skipped\n'), ['SECRET_SCAN_TRUSTED_REF']],
+  ['secret scan pointed at another revision', () => mutateJob('trusted-secret-scan', '--rev "$CANDIDATE_SHA"', '--rev HEAD~1'), ['SECRET_SCAN_COMMAND']],
+  ['secret scan loses its trusted-copy check', () => mutateJob('trusted-secret-scan', ' --trusted-copy-of scripts/secret-scan\n', '\n'), ['SECRET_SCAN_COMMAND']],
+  ['secret scan reads a candidate path as the repository', () => mutateJob('trusted-secret-scan', '          CANDIDATE_REPO: ${{ github.workspace }}/candidate\n', '          CANDIDATE_REPO: ${{ github.workspace }}/.trusted-control-plane\n'), ['SECRET_SCAN_COMMAND']],
+  ['trusted scanner checked out from the candidate ref', () => mutateJob('trusted-secret-scan', '          ref: ${{ github.sha }}\n', `          ${CANDIDATE_REF}\n`), ['SECRET_SCAN_LAYOUT']],
+  ['secret scan installs dependencies', () => mutateJob('trusted-secret-scan', '      - name: Scan every tracked file', '      - name: Install\n        working-directory: .trusted-control-plane\n        run: npm ci\n      - name: Scan every tracked file'), ['SECRET_SCAN_INSTALLS']],
+  ['secret scan job binds an environment', () => mutateJob('trusted-secret-scan', '    timeout-minutes: 15\n', '    timeout-minutes: 15\n    environment: staging\n'), ['SECRET_SCAN_ENVIRONMENT']],
+  ['secret scan job loses its eligibility condition', () => mutateJob('trusted-secret-scan', "    needs: resolve-candidate\n    if: needs.resolve-candidate.outputs.eligible == 'true'\n", '    needs: resolve-candidate\n'), ['SECRET_SCAN_JOB']],
+  ['secret scan job gains a write token', () => mutateJob('trusted-secret-scan', '    permissions:\n      contents: read\n', '    permissions:\n      checks: write\n      contents: read\n'), ['JOB_PERMISSIONS:trusted-secret-scan', 'PUBLISHER_RUNS_REPOSITORY_CODE:trusted-secret-scan']],
+  ['staging no longer waits for the secret scan', () => mutateJob('prepare-staging-database', '    needs: [resolve-candidate, trusted-secret-scan]\n', '    needs: resolve-candidate\n'), ['SECRET_SCAN_NOT_GATING_STAGING']],
+  ['finalize fed a hard-coded secret scan result', () => mutateJob('finalize-staging-gate', '          SECRET_SCAN: ${{ needs.trusted-secret-scan.result }}\n', '          SECRET_SCAN: success\n'), ['FINALIZE_WIRING']],
+  ['finalize verdict ignores the secret scan', () => mutateJob('finalize-staging-gate', "const passed = secretScan === 'success' && Object.values", 'const passed = Object.values'), ['FINALIZE_IGNORES_SECRET_SCAN']],
 ]
 
 test('least privilege: the shipped workflow separates candidate execution, trusted orchestration and evidence publication', () => {
@@ -451,9 +487,9 @@ test('least privilege: the shipped workflow separates candidate execution, trust
   const jobs = jobsIn(workflow)
   assert.deepEqual(Object.fromEntries(Object.entries(jobs).map(([id, block]) => [id, permissionsOf(block)])), APPROVED_PERMISSIONS, 'every job declares exactly its own scopes')
   assert.deepEqual(Object.keys(jobs).filter((id) => /write/.test(permissionsOf(jobs[id]))), ['resolve-candidate', 'finalize-staging-gate'], 'only the two publishers can write')
-  assert.deepEqual(Object.fromEntries(Object.entries(jobs).map(([id, block]) => [id, environmentOf(block)])), { 'resolve-candidate': null, 'prepare-staging-database': 'staging', 'deploy-api': 'staging', 'deploy-web': 'staging', 'verify-staging': 'staging-verification', 'finalize-staging-gate': null })
+  assert.deepEqual(Object.fromEntries(Object.entries(jobs).map(([id, block]) => [id, environmentOf(block)])), { 'resolve-candidate': null, 'trusted-secret-scan': null, 'prepare-staging-database': 'staging', 'deploy-api': 'staging', 'deploy-web': 'staging', 'verify-staging': 'staging-verification', 'finalize-staging-gate': null })
   assert.equal((workflow.match(/^ {10}persist-credentials: false$/gm) ?? []).length, (workflow.match(/^ {6}- (?:name: [^\n]+\n {8})?uses: actions\/checkout@v\d+$/gm) ?? []).length, 'no checkout persists a credential')
-  assert.equal((workflow.match(/^ {6}- (?:name: [^\n]+\n {8})?uses: actions\/checkout@v\d+$/gm) ?? []).length, 7, 'prepare 2, deploy-api 2, deploy-web 2, verify 1')
+  assert.equal((workflow.match(/^ {6}- (?:name: [^\n]+\n {8})?uses: actions\/checkout@v\d+$/gm) ?? []).length, 9, 'secret scan 2, prepare 2, deploy-api 2, deploy-web 2, verify 1')
 })
 
 test('least privilege: every isolation rule rejects its weakening (disposable in-memory mutations of the real workflow)', () => {
