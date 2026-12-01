@@ -7,6 +7,28 @@
 // code. Findings never contain a detected value, a fragment of one, or (for CI) a hash of one; a path that itself contains a
 // credential is withheld too. Exceptions are read only from THIS file's directory: in the trusted Staging Candidate job
 // that is main's reviewed copy, never the scanned candidate's.
+//
+// UNRESOLVED LIMITATIONS (Phase B review). Each one must be remediated as stated before Developer Harness V3 is activated:
+//   M4  Commit range. Only the tree of one exact commit is scanned. A value added and removed again within the commits of
+//       one pull request or push is never reported, although it was public from the moment it was pushed. Required: scan
+//       every blob introduced by every commit in merge-base(main, head)..head (failing closed when the range cannot be
+//       resolved); scan the whole reachable history once (all branches, tags and pull refs) and rotate anything real it
+//       finds; under V3, scan every outgoing commit before the trusted publisher pushes. GitHub secret scanning and push
+//       protection are not a substitute and do not count toward this: they recognise only the secret types GitHub
+//       supports, a pusher can bypass a push block, and the absence of an alert proves nothing about intermediate
+//       commits or history.
+//   M3e Free-form credentials. Values after space-separated flags (`--password value`), bearer tokens with no known
+//       provider format and no JWT shape (`Authorization: Bearer <opaque>`), and, in Markdown and other prose files, a
+//       credential that does not begin its line as `key: value` (table cells, mid-line mentions) are not detected.
+//       Required: a rule and positive and negative fixtures for each form, then a full-tree scan with no unreviewed finding.
+//   M3f Chunked Supabase SSR auth cookies (`sb-<ref>-auth-token.0`, `.1`, ...) do not decode as a session and are not
+//       detected. Required: treat a decoded chunk that carries an access or refresh token as privileged (or reassemble
+//       the chunks), with a positive fixture above the chunking size.
+// Further residuals (not V3 conditions unless the owner adds them): the assignment rule deliberately skips, or treats as a
+// placeholder, some value shapes (a 6-character run, a leading `$ @ ! & * % # ? : = . / ~`, `[ { < >`, Word.Word123,
+// letters only, quoted values with spaces or punctuation: the rest of review item M3d); one NUL byte in a file's first
+// 8000 bytes turns the assignment rule off for that file (provider-format rules still run); archive and compressed
+// content (zip, docx, pdf, gz) is not decompressed.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
