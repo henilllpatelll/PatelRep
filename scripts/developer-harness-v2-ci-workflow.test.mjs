@@ -113,17 +113,16 @@ const BASELINE_PERMISSIONS = { 'actions-runtime-contract-produce': 'contents: re
 const BASELINE_HARNESS_FILES = `contract policy-engine policy-hook m1-hardening copymove-remediation path-resolution runtime-sandbox-env context/archive context/context-packs
 context/instructions context/memory-curate context/openwolf-hooks routing/roles routing/router coordination/coordination evaluation/usage-import
 evaluation/evaluation testing/catalog testing/changes testing/select testing/runner testing/checklist testing/evaluate`.split(/\s+/).map((x) => `scripts/developer-harness-v2/${x}.test.mjs`)
-/** Independent copy of the approved expected-skip allowlist (file, name, nesting, reason). */
+/**
+ * Independent copy of the approved expected-skip allowlist (file, name, nesting, reason). DH-03 removed the five historical-provenance
+ * skips of the squash-merged PR #247 (that evidence is now required and prepared by the trusted CI step); only the optional local-only
+ * archive check may skip. Re-adding any entry needs a separately reviewed change to this pin.
+ */
 const PINNED_ALLOWED_SKIPS = [
-  ['scripts/developer-harness-v2/context/archive.test.mjs', 'manifest entries match the source commit blobs (when history is available)', 0, 'source commit not in local history'],
-  ['scripts/developer-harness-v2/context/archive.test.mjs', 'only approved paths were untracked relative to the source commit', 0, 'source commit not in local history'],
-  ['scripts/developer-harness-v2/context/memory-curate.test.mjs', 'old-to-new mapping re-derived from the source blob (when available in local history)', 0, 'source blob 8cccb11b944e not in local history (shallow clone)'],
-  ['scripts/developer-harness-v2/context/openwolf-hooks.test.mjs', 'simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the Phase 3 hooks write nothing', 0, 'Phase 2 settings not in local history'],
-  ['scripts/developer-harness-v2/context/openwolf-hooks.test.mjs', 'enforcement and hook source files are byte-identical to Phase 2; graphify auto_update untouched', 0, 'Phase 2 commit not in local history'],
   // PR #250 Linux CI: optional local-only evidence (the external Phase 3 archive is never present in CI) — not a squash-merge skip.
   ['scripts/developer-harness-v2/context/archive.test.mjs', 'external archive verifies byte-for-byte against the manifest (when the archive is present locally)', 0, 'external Phase 3 archive not available in this environment (optional local-only evidence)'],
 ]
-const PINNED_MAX_ALLOWED_SKIPS = 6
+const PINNED_MAX_ALLOWED_SKIPS = 1
 
 // ── Minimal, strict structure readers for this workflow's layout ──────────────────────────────────────────────────────────────
 const uncomment = (t) => t.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n')
@@ -500,8 +499,8 @@ test('job identity and permissions are strict and the whole approved ci.yml is p
 test('the approved expected-skip allowlist is pinned exactly', () => {
   assert.deepEqual(ALLOWED_SKIPS.map((a) => [a.file, a.name, a.nesting, a.reason]), PINNED_ALLOWED_SKIPS)
   assert.equal(MAX_ALLOWED_SKIPS, PINNED_MAX_ALLOWED_SKIPS)
-  assert.equal(ALLOWED_SKIPS.filter((a) => /squash-merged/.test(a.why)).length, 5, 'five historical-provenance skips')
-  assert.ok(/local-only evidence/.test(ALLOWED_SKIPS[5].why) && !/squash-merged into/.test(ALLOWED_SKIPS[5].why), 'the sixth has its own explanation')
+  assert.equal(ALLOWED_SKIPS.filter((a) => /squash-merged/.test(a.why)).length, 0, 'no historical-provenance skip is allowed (DH-03: required evidence)')
+  assert.ok(/local-only evidence/.test(ALLOWED_SKIPS[0].why) && !/squash-merged into/.test(ALLOWED_SKIPS[0].why), 'the only entry is optional local-only evidence')
 })
 
 test('the harness registry still covers every baseline suite and test file, and this phase\'s runner test', () => {

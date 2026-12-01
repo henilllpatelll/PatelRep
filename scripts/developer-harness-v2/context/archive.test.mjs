@@ -1,22 +1,43 @@
 // Developer Harness V2 — Phase 3 archive and untracking safety tests. Offline; never modifies the repository.
 // Run: node --test scripts/developer-harness-v2/context/archive.test.mjs
 // Optional: DH_V2_ARCHIVE=<dir> to verify a local copy of the external archive (default: the Phase 3 location if present).
+// Required: the historical provenance of PR #247 (docs/developer-harness-v2/historical-provenance.json). In a clone without it, run the
+// trusted preparation `node scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs` first; the historical tests FAIL (never skip) without it.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { loadEvidence, lsTree, readBlobs, verifyLineage, verifyTransition } from '../ci/historical-provenance.mjs'
 import { APPROVED_UNTRACK, ARCHIVE_SELECTORS, archive, isMangledRootPath, verify } from './archive-artifacts.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..', '..', '..')
 const manifest = JSON.parse(readFileSync(path.join(REPO, 'docs/developer-harness-v2/phase-3-archive-manifest.json'), 'utf8'))
+const HISTORICAL = loadEvidence(REPO)
 const git = (...a) => execFileSync('git', ['-C', REPO, ...a], { maxBuffer: 1 << 26 }).toString('utf8')
 const indexFiles = new Set(git('ls-files', '-z').split('\0').filter(Boolean))
 const hasCommit = (sha) => spawnSync('git', ['-C', REPO, 'cat-file', '-e', `${sha}^{commit}`]).status === 0
 const isUntrackSelected = (p) => isMangledRootPath(p) || APPROVED_UNTRACK.some((s) => (s.endsWith('/') ? p.startsWith(s) : p === s))
+const PREPARE = 'required historical evidence of PR #247 is missing or does not verify; run the trusted preparation: node scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs'
+let lineageResult = null
+const lineage = () => (lineageResult ??= verifyLineage(REPO, HISTORICAL))
+const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
+/** Problems between manifest entries and the source tree: blob id (SHA-1), size and independent SHA-256 of the bytes. */
+function manifestProblems(entries, treeOids, blobs) {
+  const p = []
+  for (const e of entries) {
+    const oid = treeOids.get(e.path)
+    if (!oid) { p.push(`${e.path}: not in the source commit`); continue }
+    if (oid !== e.git_blob) p.push(`${e.path}: blob id differs`)
+    const data = blobs.get(oid)
+    if (!data || data.length !== e.bytes || sha256(data) !== e.sha256) p.push(`${e.path}: bytes differ`)
+  }
+  return p
+}
 
 test('approved untrack selectors are a subset of the archived selectors', () => {
   for (const s of APPROVED_UNTRACK) assert.ok(ARCHIVE_SELECTORS.some((a) => a === s || (a.endsWith('/') && s.startsWith(a))), `${s} is covered by an archive selector`)
@@ -34,11 +55,18 @@ test('archive manifest is internally consistent', () => {
   assert.deepEqual(manifest.entries.map((e) => e.path), [...manifest.entries.map((e) => e.path)].sort())
 })
 
-test('manifest entries match the source commit blobs (when history is available)', (t) => {
-  if (!hasCommit(manifest.source_commit)) { t.skip('source commit not in local history'); return }
-  const tree = new Map(git('ls-tree', '-r', '-z', manifest.source_commit).split('\0').filter(Boolean).map((l) => { const [meta, p] = l.split('\t'); return [p, meta.split(' ')[2]] }))
-  for (const e of manifest.entries) assert.equal(tree.get(e.path), e.git_blob, e.path)
-  assert.equal(spawnSync('git', ['-C', REPO, 'merge-base', '--is-ancestor', manifest.source_commit, 'HEAD']).status, 0, 'no history rewrite: source commit is an ancestor of HEAD')
+test('manifest entries are byte-identical to the source commit blobs, and the reviewed lineage reaches HEAD (no history rewrite)', () => {
+  assert.equal(manifest.source_commit, HISTORICAL.commits.phase2_source.sha, 'the archive source is the recorded phase2_source')
+  // PR #247 was squash-merged, so the source commit was never an ancestor of main. "No history rewrite" is proven along the reviewed
+  // lineage instead: source -> reviewed PR head (ancestry), reviewed head tree == landed squash tree, landed commit -> HEAD (ancestry).
+  assert.deepEqual(lineage().problems, [], PREPARE)
+  const treeOids = new Map(lsTree(REPO, manifest.source_commit).filter((e) => e.type === 'blob').map((e) => [e.path, e.oid]))
+  const blobs = readBlobs(REPO, manifest.entries.map((e) => treeOids.get(e.path)).filter(Boolean))
+  assert.deepEqual(manifestProblems(manifest.entries, treeOids, blobs), [])
+  // A modified manifest is detected (negative control on copies of real entries: id, size and content digest).
+  const [a, b, c] = manifest.entries
+  const tampered = [{ ...a, git_blob: b.git_blob }, { ...b, bytes: b.bytes + 1 }, { ...c, sha256: a.sha256 }, { ...a, path: `${a.path}.moved` }]
+  assert.equal(manifestProblems(tampered, treeOids, blobs).length, 4)
 })
 
 test('every approved path is archived, removed from the index, and ignored for future work', () => {
@@ -62,10 +90,14 @@ test('curated knowledge and source files remain tracked and are not ignored', ()
   for (const p of ['.wolf/cerebrum.md', '.wolf/buglog.json', '.wolf/anatomy.md', 'graphify-out/auto_update.py']) assert.ok(indexFiles.has(p), `${p} tracked`)
 })
 
-test('only approved paths were untracked relative to the source commit', (t) => {
-  if (!hasCommit(manifest.source_commit)) { t.skip('source commit not in local history'); return }
-  const removed = git('diff', '--name-only', '--no-renames', '-z', '--diff-filter=D', manifest.source_commit, '--cached').split('\0').filter(Boolean)
-  for (const p of removed) assert.ok(isUntrackSelected(p), `unexpected removal: ${p}`)
+test('the reviewed Phase 3 transition untracked only approved, archived paths; later reviewed changes are outside it', () => {
+  assert.deepEqual(lineage().problems, [], PREPARE)
+  // The transition is source -> landed squash commit (tree == reviewed PR head), pinned by count and path-list digest. Later reviewed
+  // changes on main (for example #260's cleanup) come after the landed commit and cannot alter it; the test above guards the current tree.
+  const t = verifyTransition(REPO, HISTORICAL, isUntrackSelected)
+  assert.deepEqual(t.problems, [])
+  const archived = new Set(manifest.entries.map((e) => e.path))
+  for (const p of t.removed) assert.ok(archived.has(p), `${p} was archived before it was untracked`)
 })
 
 test('external archive verifies byte-for-byte against the manifest (when the archive is present locally)', (t) => {
