@@ -22988,8 +22988,8 @@
       "timestamp": "2026-09-17T15:05:27.826Z",
       "error_message": "Incorrect value in code",
       "file": "../../.claude.json",
-      "root_cause": "Had \"Bearer cd71d7d2-ba9c-4ac3-ad58-70f031e16c6f\"",
-      "fix": "Changed to \"Bearer c3e9266a-6033-4f27-b4a0-71624f5ff203\"",
+      "root_cause": "Had \"Bearer [REDACTED]\"",
+      "fix": "Changed to \"Bearer [REDACTED]\"",
       "tags": [
         "auto-detected",
         "wrong-value",
