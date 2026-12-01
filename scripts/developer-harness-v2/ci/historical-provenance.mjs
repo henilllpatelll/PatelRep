@@ -12,15 +12,20 @@
 //                    the tree id (SHA-1) AND an independent SHA-256 over every blob of the tree match the reviewed record, so an
 //                    object that merely carries the expected id cannot satisfy the check
 //   * ancestry       HIST.NOT_ANCESTOR:<a>-><b> (full history), HIST.ANCESTRY_UNPROVEN:<a>-><b> (shallow clone: cannot be decided)
-//   * approval       HIST.LANDED_NOT_REVIEWED                    the landed tree differs from the reviewed PR head tree
+//   * approval       EVIDENCE.LANDED_NOT_REVIEWED (record) / HIST.TREE_MISMATCH:landed (objects): the landed tree must be the reviewed
+//                    PR head tree. That 509197b2 was the head the owner reviewed is a fact of the owner-reviewed evidence record
+//                    (a protected file), not something git can prove offline.
 // and, for the Phase 3 untracking, HIST.TRANSITION_* (exact count and SHA-256 of the deleted-path list, each deletion approved).
+// Object redirection (replace refs, grafts, alternates) is refused outright (HIST.OBJECT_REDIRECTION:<kind>); commit-graph files are
+// ignored, so ancestry is always computed from the commit objects themselves.
 //
 // verifyLineage / verifyTransition are OFFLINE: they only read git objects. prepareHistoricalEvidence is the explicit trusted
 // preparation (ci/fetch-pinned-provenance.mjs): it fetches exactly the recorded commit ids from the fixed repository URL below —
 // never from the checkout's remotes or any configurable source — refuses a URL rewrite that would apply to it, then verifies everything.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { gitExecutable } from '../bypass-pins.mjs'
 
@@ -35,15 +40,39 @@ const FETCH_ORDER = ['reviewed_head', 'phase2_source', 'landed']
 const MAX_DEPTH = 64
 const MAX_DEEPEN_LIMIT = 8192
 
-// ── Hardened git (same rules as bypass-pins.mjs): absolute executable, no inherited GIT_* environment, no replace objects, no hooks.
-function gitEnv() {
+// ── Hardened git (same rules as bypass-pins.mjs): absolute executable, no inherited GIT_* environment, no replace objects, no grafts,
+// no commit-graph, no hooks. `isolated` (the fetch) additionally ignores the system and global configuration.
+let PRIVATE_DIR = null
+/** A fresh private directory (mkdtemp: unpredictable, created by this process), holding an empty global config; grafts never exist there. */
+function privateDir() {
+  if (!PRIVATE_DIR) {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'dhv2-hist-')); writeFileSync(path.join(dir, 'empty.gitconfig'), '')
+    process.once('exit', () => rmSync(dir, { recursive: true, force: true }))
+    PRIVATE_DIR = dir
+  }
+  return PRIVATE_DIR
+}
+function gitEnv(isolated) {
   const env = {}
   for (const [k, v] of Object.entries(process.env)) if (!/^GIT_/i.test(k) && v !== undefined) env[k] = v
-  return { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
+  return { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: path.join(privateDir(), 'no-grafts'), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+    ...(isolated ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(privateDir(), 'empty.gitconfig') } : {}) }
 }
-export function git(root, args, { buffer = false, input, timeout = 120_000 } = {}) {
-  return spawnSync(gitExecutable(root), ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', ...args],
-    { cwd: root, env: gitEnv(), encoding: buffer ? 'buffer' : 'utf8', input: input === undefined ? undefined : Buffer.from(input, 'utf8'), maxBuffer: 1 << 30, timeout, windowsHide: true })
+export function git(root, args, { buffer = false, input, timeout = 120_000, isolated = false } = {}) {
+  return spawnSync(gitExecutable(root), ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false', ...args],
+    { cwd: root, env: gitEnv(isolated), encoding: buffer ? 'buffer' : 'utf8', input: input === undefined ? undefined : Buffer.from(input, 'utf8'), maxBuffer: 1 << 30, timeout, windowsHide: true })
+}
+/** Ways to make one object read as another or to borrow objects from elsewhere; any one of them present => refuse (fail closed). */
+export function objectRedirection(root) {
+  const p = []
+  // The repository's own files (common dir), not `--git-path`, which would follow this module's GIT_GRAFT_FILE override.
+  const common = git(root, ['rev-parse', '--git-common-dir'])
+  for (const [kind, rel] of [['alternates', ['objects', 'info', 'alternates']], ['grafts', ['info', 'grafts']]]) {
+    if (common.status !== 0 || existsSync(path.resolve(root, out(common), ...rel))) p.push(`HIST.OBJECT_REDIRECTION:${kind}`)
+  }
+  const refs = git(root, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/'])
+  if (refs.status !== 0 || out(refs).length > 0) p.push('HIST.OBJECT_REDIRECTION:replace')
+  return p
 }
 const out = (r) => String(r.stdout ?? '').trim()
 export const hasCommit = (root, sha) => git(root, ['cat-file', '-e', `${sha}^{commit}`]).status === 0
@@ -139,12 +168,12 @@ export function verifyLineage(root, doc, { head = 'HEAD', digests = true } = {})
   const v = validateEvidence(doc)
   if (v.length) return { problems: v }
   const c = doc.commits
-  const p = []
+  const p = objectRedirection(root)
+  if (p.length) return { problems: p }
   for (const id of IDS) if (!hasCommit(root, c[id].sha)) p.push(`HIST.OBJECT_MISSING:${id}`)
   if (p.length) return { problems: p }
   for (const id of IDS) if (out(git(root, ['rev-parse', '--verify', `${c[id].sha}^{tree}`])) !== c[id].tree) p.push(`HIST.TREE_MISMATCH:${id}`)
   if (p.length) return { problems: p }
-  if (c.landed.tree !== c.reviewed_head.tree) p.push('HIST.LANDED_NOT_REVIEWED')
   if (digests) {
     for (const id of ['phase2_source', 'reviewed_head']) {
       let d = null
@@ -179,8 +208,20 @@ export function verifyTransition(root, doc, isApproved) {
  * `git ls-remote --get-url` applies git's own rewrite rules and prints the result without contacting any remote.
  */
 export function redirected(root, url) {
-  const r = git(root, ['ls-remote', '--get-url', url])
+  const r = git(root, ['ls-remote', '--get-url', url], { isolated: true })
   return r.status !== 0 || out(r) !== url
+}
+/**
+ * Repository configuration that could steer the fetch other than by rewriting the URL: a remote named by a URL (its url/vcs/helper
+ * settings apply to a fetch from that URL), a proxy, an askpass program or a credential helper. System and global configuration are
+ * ignored for the fetch (isolated), so only the repository's own configuration is checked here.
+ */
+export function steeringConfig(root) {
+  const r = git(root, ['config', '--local', '--name-only', '--get-regexp', '.'], { isolated: true })
+  if (r.status === 1) return []
+  if (r.status !== 0) return ['config unreadable']
+  return out(r).split('\n').filter(Boolean).map((k) => k.toLowerCase())
+    .filter((k) => /^remote\.[a-z][a-z0-9+.-]*:\/\//.test(k) || /^http\.(.*\.)?proxy$/.test(k) || k === 'core.askpass' || /^credential\./.test(k))
 }
 const fetchArgs = (source, sha, depth) => ['-c', 'protocol.allow=never', '-c', `protocol.${source.protocol}.allow=always`, '-c', 'credential.interactive=false',
   'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', ...(depth ? [`--depth=${depth}`] : []), source.url, sha]
@@ -195,22 +236,25 @@ export function prepareHistoricalEvidence(root, doc, { source = { url: FETCH_URL
   if (v.length) return { ok: false, problems: v, fetched: [] }
   if (!source || typeof source.url !== 'string' || !/^(https|file)$/.test(source.protocol ?? '') || source.url.startsWith('-')) return { ok: false, problems: ['HIST.SOURCE_INVALID'], fetched: [] }
   if (source.protocol === 'https' && source.url !== FETCH_URL) return { ok: false, problems: ['HIST.SOURCE_NOT_FIXED'], fetched: [] }
+  if (steeringConfig(root).length) return { ok: false, problems: ['HIST.FETCH_STEERING_CONFIG'], fetched: [] }
   if (redirected(root, source.url)) return { ok: false, problems: ['HIST.FETCH_REDIRECT_CONFIG'], fetched: [] }
+  const redirection = objectRedirection(root)
+  if (redirection.length) return { ok: false, problems: redirection, fetched: [] }
   const fetched = []
   const problems = []
   const shallow = isShallow(root)
   for (const id of FETCH_ORDER) {
     const { sha } = doc.commits[id]
     if (hasCommit(root, sha)) continue
-    const r = git(root, fetchArgs(source, sha, shallow ? doc.fetch_depth[id] : 0), { timeout: 240_000 })
+    const r = git(root, fetchArgs(source, sha, shallow ? doc.fetch_depth[id] : 0), { timeout: 240_000, isolated: true })
     if (r.status !== 0 || !hasCommit(root, sha)) problems.push(`HIST.FETCH_FAILED:${id}`)
     else fetched.push(id)
   }
   if (problems.length) return { ok: false, problems, fetched }
   if (shallow && git(root, ['merge-base', '--is-ancestor', doc.commits.landed.sha, head]).status !== 0) {
     const tip = out(git(root, ['rev-parse', '--verify', `${head}^{commit}`]))
-    for (let depth = 64; ; depth = Math.min(depth * 4, doc.max_deepen)) {
-      if (!SHA1.test(tip) || git(root, fetchArgs(source, tip, depth), { timeout: 240_000 }).status !== 0) { problems.push('HIST.DEEPEN_FAILED'); break }
+    for (let depth = Math.min(64, doc.max_deepen); ; depth = Math.min(depth * 4, doc.max_deepen)) {
+      if (!SHA1.test(tip) || git(root, fetchArgs(source, tip, depth), { timeout: 240_000, isolated: true }).status !== 0) { problems.push('HIST.DEEPEN_FAILED'); break }
       fetched.push(`HEAD~${depth}`)
       if (git(root, ['merge-base', '--is-ancestor', doc.commits.landed.sha, head]).status === 0 || depth >= doc.max_deepen) break
     }

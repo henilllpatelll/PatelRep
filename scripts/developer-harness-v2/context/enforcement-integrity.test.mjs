@@ -1,10 +1,14 @@
 // Developer Harness V2 — DH-03 history-independent integrity pins of the V2 enforcement set. Offline; reads only the working tree.
 //
 // The Phase 2 byte-identity test (openwolf-hooks.test.mjs) needs the historical commit; this test does not. It pins the LF-normalized
-// sha256 (bypass-digest.contentDigest: CRLF -> LF, so Windows and Linux checkouts agree) of every enforcement and instruction file,
-// INCLUDING AGENTS.md and .claude/hooks/local-hook.mjs, and requires exact set equality for the enumerated directories, so an added,
-// removed or edited module fails. Any legitimate change must update PINS in a separately reviewed change (owner-approved, like the
-// earlier V2 transitions). A regression tripwire, not a boundary against a change authorized to edit both a file and this pin.
+// sha256 (bypass-digest.contentDigest: CRLF -> LF, so Windows and Linux checkouts agree) of: the V2 policy enforcement set (hooks,
+// contract, scopes, every top-level V2 module), AGENTS.md, .claude/settings.json, the historical-provenance record and tests, and the
+// full relative-import closure of the CI accounting runner, the trusted preparation and both hooks (so an unpinned helper they load
+// cannot change results unnoticed). Exact set equality for the enumerated directories: an added, removed or edited module fails.
+// NOT pinned (changes often, owner-maintained): CLAUDE.md, .claude/rules/*, .wolf/OPENWOLF.md, .mcp.json. Modules loaded through a
+// computed path (not a string literal) are outside the closure walk. Any legitimate change must update PINS in a separately reviewed
+// change (owner-approved, like the earlier V2 transitions). A regression tripwire, not a boundary against a change authorized to edit
+// both a file and this pin.
 //
 // Files are read defensively: a symbolic link or junction (on the file or on any parent directory), a special file, a path whose real
 // location differs from its repository path, or a file replaced between the check and the read is refused (the test fails).
@@ -58,9 +62,28 @@ export function readRegular(root, rel, { beforeOpen } = {}) {
     return buf
   } finally { closeSync(fd) }
 }
+/** Entry points whose relative-import closure is part of the set. */
+export const ENTRY_POINTS = Object.freeze(['scripts/developer-harness-v2/ci/run-ci-suites.mjs', 'scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs',
+  '.claude/hooks/policy-hook.mjs', '.claude/hooks/local-hook.mjs'])
+const IMPORT_RE = /\b(?:import|export)\s*(?:[^'"`;]*?\sfrom\s*)?['"](\.{1,2}\/[^'"\n]+)['"]|\bimport\(\s*['"](\.{1,2}\/[^'"\n]+)['"]\s*\)/g
+/** Every repository module reachable from ENTRY_POINTS through string-literal relative imports (static, re-export or dynamic). */
+export function importClosure(read) {
+  const seen = new Set(); const queue = [...ENTRY_POINTS]
+  while (queue.length) {
+    const rel = queue.shift()
+    if (seen.has(rel)) continue
+    seen.add(rel)
+    for (const m of read(rel).toString('utf8').matchAll(IMPORT_RE)) {
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), m[1] ?? m[2]))
+      if (target.startsWith('../') || path.posix.isAbsolute(target)) throw new Error(`${rel}: imports outside the repository`)
+      queue.push(target)
+    }
+  }
+  return [...seen].sort()
+}
 /** { rel: LF-normalized sha256 } of the enforcement set under `root`; throws on any structural violation. */
 export function digestSet(root, opts = {}) {
-  const rels = new Set(FIXED)
+  const rels = new Set([...FIXED, ...importClosure((rel) => readRegular(root, rel, opts))])
   for (const { dir, match } of DIRS) {
     const abs = path.join(root, ...dir.split('/'))
     const st = lstatSync(abs)
@@ -104,13 +127,23 @@ const PINS = Object.freeze({
   'scripts/developer-harness-v2/bypass-pins.mjs': '5bd3e965d0c9337856c36cc8fd4de08b49d06365f8ca232730a27568c1cc7419',
   'scripts/developer-harness-v2/ci/ci-integration.test.mjs': 'e4bac433693ffff6d38228ec05b03527bf84e43a5da71cab9bd91cb9d39b1a4b',
   'scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs': 'c51bcf08c18968ed2c6f7ddbbcf50837f5f42334879f4137bfe8f50afa69a3b4',
-  'scripts/developer-harness-v2/ci/historical-provenance.mjs': 'b9d276c490857601b1237a322f70f4f89b55bc2bf2ac917117bbde02029effff',
-  'scripts/developer-harness-v2/ci/historical-provenance.test.mjs': '5fd6562d1cc15a52305820b52e2496ea4f47106f33cdf033565268c3b9754b11',
+  'scripts/developer-harness-v2/ci/historical-provenance.mjs': '306d6baa436909885fab03dabdd1eb39a81ac7d0fd86e604a71721f11031400d',
+  'scripts/developer-harness-v2/ci/historical-provenance.test.mjs': '62bf87431ed828c15d7950e5d3673ad596d82568c2176fe609d7ec4ea8e465c3',
   'scripts/developer-harness-v2/ci/run-ci-suites.mjs': 'aac6f6346a89e2887203bc888980fa5249c93ab009b28ff03895a6b692170c45',
   'scripts/developer-harness-v2/command-policy.mjs': 'ac0305f531c8f89c769854eb80ef84afa856dac9b582e5423410558ad2dbd841',
   'scripts/developer-harness-v2/command-tools.mjs': '19eaa90245c95606d9b896d8c7fe52eb2206f01ea2317683cb60775315503b4f',
   'scripts/developer-harness-v2/context/archive-artifacts.mjs': 'aa2780c2f13b123075f50c88a919396813076a79ee5a935b77bb3bcecaa53c24',
-  'scripts/developer-harness-v2/context/archive.test.mjs': '9a5ed69bc3230e75f025dcb006225b9fb79906e9ff4b6e28b93d9b5978331254',
+  'scripts/developer-harness-v2/context/archive.test.mjs': '3bcdd6e549e9339b4b8921c9a2895bb7e9e07607c3ab122ab809d6bec1ebb8e2',
+  'scripts/developer-harness-v2/context/context-packs.mjs': '18f74ef7acce0665ec7d23e78bafa696e83580b5636753d2aea81fede148af3d',
+  'scripts/developer-harness-v2/context/knowledge-topics.mjs': 'dffb28b813204fb878e17db72c9b99c6ad0e2c38b64e78570cf3d21e6627fe32',
+  'scripts/developer-harness-v2/coordination/checkpoint.mjs': '392ea4ef344087a9d7e173e03e5032cc8738d76c76724e8f19293b40fe596a5f',
+  'scripts/developer-harness-v2/coordination/evidence.mjs': 'a68011262024f49b781dc7d3cdf2fb8c6fcb846cde951c19222a9ba776025b75',
+  'scripts/developer-harness-v2/coordination/resume.mjs': '2dc44ff1ec29c8b4b8a4440ce9e0c7e724309d466a1829154286bffe53a4c3e9',
+  'scripts/developer-harness-v2/coordination/states.mjs': 'a88d510f547f5292a4402acaaa8e74b3960979ef14f5fe2c50c5d4a5408d5a54',
+  'scripts/developer-harness-v2/routing/router.mjs': '6460ff3a2640d554a5af6dc54bbc8f21060df3ae1d37113bc3b59157575a8276',
+  'scripts/developer-harness-v2/testing/catalog.mjs': '82c94df10bd64d803bebae1993a12802c0c5d1aa19347ec0e1a4f7665e9e9c71',
+  'scripts/developer-harness-v2/testing/rules.mjs': '82689b684734735a014257f68e43922c437ec27216716cb17de7541157cd682c',
+  'scripts/developer-harness-v2/testing/runner.mjs': 'cbad8eabc567f74321758d667564b13f1b7713cac19b363cf0b7bc52c5a32f73',
   'scripts/developer-harness-v2/context/memory-curate.test.mjs': '94fd9f787566acb7e7e3b4522c7a6d0cf35b390b71b7a5f8ca642bdef8bf5d3e',
   'scripts/developer-harness-v2/context/openwolf-hooks.test.mjs': 'b047d268149344e2a32eb479cced73ebea42aa0736cab69ae2102665f2a2c939',
   'scripts/developer-harness-v2/contract.test.mjs': 'c5cc14c89e61c971ce0bc09539540521a564a45686e17b4b68d0a2118283c7a9',
@@ -173,7 +206,7 @@ test('tampering is detected: an appended instruction, an edited hook, an added o
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('link, junction and substitution attempts are refused even when the content is identical', (t) => {
+test('link, junction and substitution attempts are refused even when the content is identical', () => {
   const dir = copySet(); const elsewhere = mkdtempSync(path.join(os.tmpdir(), 'dhv2-integrity-elsewhere-'))
   try {
     // A directory of the set replaced by a junction/symlink to an identical copy outside.
@@ -191,13 +224,42 @@ test('link, junction and substitution attempts are refused even when the content
     const victim = 'scripts/developer-harness-v2/policy-engine.mjs'
     const decoy = path.join(dir, 'decoy.tmp'); writeFileSync(decoy, readFileSync(path.join(dir, ...victim.split('/'))))
     assert.throws(() => digestSet(dir, { beforeOpen: (abs) => { if (abs.endsWith('policy-engine.mjs')) renameSync(decoy, abs) } }), /changed between check and read/)
-    // A file of the set replaced by a symbolic link to an identical file (needs symlink privilege on Windows).
+  } finally { rmSync(dir, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true }) }
+})
+
+test('a file of the set replaced by a symbolic link to an identical file is refused', (t) => {
+  const dir = copySet(); const elsewhere = mkdtempSync(path.join(os.tmpdir(), 'dhv2-integrity-elsewhere-'))
+  try {
     const target = path.join(elsewhere, 'AGENTS.md'); cpSync(path.join(dir, 'AGENTS.md'), target); rmSync(path.join(dir, 'AGENTS.md'))
     try { symlinkSync(target, path.join(dir, 'AGENTS.md'), 'file') } catch (e) {
-      if (e.code !== 'EPERM') throw e
-      t.diagnostic('file-symlink case NOT EXECUTED: this Windows account lacks the symlink privilege (the junction cases above ran)')
-      return
+      // Not allowlisted: on a Windows account without the symlink privilege this is an UNEXPECTED skip and the CI runner fails (Linux runs it).
+      if (e.code === 'EPERM') { t.skip('file symlinks not permitted on this machine'); return }
+      throw e
     }
     assert.throws(() => digestSet(dir), /not a regular file/)
+    // The same through the import closure: a linked module reached only by an import is refused as well.
+    const mod = 'scripts/developer-harness-v2/testing/runner.mjs'
+    rmSync(path.join(dir, 'AGENTS.md')); cpSync(target, path.join(dir, 'AGENTS.md'))
+    cpSync(path.join(dir, ...mod.split('/')), path.join(elsewhere, 'runner.mjs')); rmSync(path.join(dir, ...mod.split('/')))
+    symlinkSync(path.join(elsewhere, 'runner.mjs'), path.join(dir, ...mod.split('/')), 'file')
+    assert.throws(() => digestSet(dir), /not a regular file/)
   } finally { rmSync(dir, { recursive: true, force: true }); rmSync(elsewhere, { recursive: true, force: true }) }
+})
+
+test('the import closure covers the runner\'s helpers, and an unpinned helper module fails the pins', () => {
+  const closure = importClosure((rel) => readRegular(ROOT, rel))
+  for (const rel of ['scripts/developer-harness-v2/testing/runner.mjs', 'scripts/developer-harness-v2/testing/catalog.mjs', 'scripts/developer-harness-v2/testing/rules.mjs',
+    'scripts/developer-harness-v2/coordination/evidence.mjs', 'scripts/developer-harness-v2/coordination/resume.mjs', 'scripts/developer-harness-v2/ci/historical-provenance.mjs',
+    'scripts/developer-harness-v2/context/archive-artifacts.mjs', 'scripts/developer-harness-v2/policy-engine.mjs']) {
+    assert.ok(closure.includes(rel), `${rel} is in the closure`); assert.ok(rel in PINS, `${rel} is pinned`)
+  }
+  for (const rel of closure) assert.ok(rel in PINS, `${rel} (import closure) is pinned`)
+  const dir = copySet()
+  try {
+    const runner = path.join(dir, 'scripts/developer-harness-v2/testing/runner.mjs')
+    writeFileSync(runner, `${readFileSync(runner, 'utf8')}\nimport './fake-results.mjs'\n`)
+    writeFileSync(path.join(dir, 'scripts/developer-harness-v2/testing/fake-results.mjs'), 'export const pass = true\n')
+    assert.deepEqual(changes(dir), ['scripts/developer-harness-v2/testing/fake-results.mjs', 'scripts/developer-harness-v2/testing/runner.mjs'])
+    assert.throws(() => importClosure((rel) => (rel.endsWith('run-ci-suites.mjs') ? Buffer.from("import x from '../../../../outside.mjs'\n") : readRegular(dir, rel))), /outside the repository/)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

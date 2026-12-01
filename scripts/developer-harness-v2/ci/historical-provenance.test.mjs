@@ -11,6 +11,7 @@ import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { EVIDENCE_FILE, FETCH_URL, isShallow, loadEvidence, prepareHistoricalEvidence, redirected, treeContentDigest, validateEvidence, verifyLineage,
   verifyTransition } from './historical-provenance.mjs'
+// Note: verifyLineage, verifyTransition and prepareHistoricalEvidence all start from validateEvidence, so malformed records are covered once.
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..', '..', '..')
@@ -58,7 +59,7 @@ test('the repository evidence record is valid, names PR #247 and the fixed publi
   assert.equal(doc.commits.phase2_source.sha, JSON.parse(readFileSync(path.join(ROOT, 'docs/developer-harness-v2/phase-3-archive-manifest.json'), 'utf8')).source_commit)
   assert.equal(FETCH_URL, 'https://github.com/henilllpatelll/PatelRep.git')
   const src = readFileSync(path.join(HERE, 'historical-provenance.mjs'), 'utf8')
-  assert.doesNotMatch(src, /['"]origin['"]|['"]remote\.|remote\.[a-z*]+\.url|process\.env\.[A-Z_]*(URL|REMOTE|SOURCE)|GIT_CONFIG/, 'no configurable remote or source')
+  assert.doesNotMatch(src, /['"]origin['"]|['"]remote\.|remote\.[a-z*]+\.url|process\.env\.[A-Z_]*(URL|REMOTE|SOURCE|CONFIG)/, 'no configurable remote or source')
   const cli = readFileSync(path.join(HERE, 'fetch-pinned-provenance.mjs'), 'utf8')
   assert.match(cli, /prepareHistoricalEvidence\(REPO, historical, \{ isApproved \}\)/, 'the CLI passes no source override')
   assert.doesNotMatch(cli, /process\.argv|process\.env/, 'the CLI reads no arguments or environment')
@@ -88,7 +89,6 @@ test('malformed evidence is rejected (exact shape, full ids, bounded depths, lan
   for (const [label, mutate] of Object.entries(cases)) {
     let d = clone(good); const r = mutate(d); if (r !== undefined) d = r
     assert.notDeepEqual(validateEvidence(d), [], label)
-    withFixture((f) => assert.notDeepEqual(verifyLineage(f.dir, d).problems, [], `${label}: verification refuses it too`))
   }
 })
 
@@ -132,11 +132,37 @@ test('a landed commit whose tree differs from the reviewed head is refused', () 
   assert.ok(validateEvidence(honest).includes('EVIDENCE.LANDED_NOT_REVIEWED'))
 }))
 
-test('replace refs cannot substitute a historical object', () => withFixture((f) => {
-  run(f.dir, 'replace', f.S, f.L)
+test('object redirection (replace refs, grafts, alternates) is refused before anything is read', () => withFixture((f) => {
+  // A replace ref, even one git itself would ignore here, fails closed: nothing that can make an object read as another is tolerated.
   run(f.dir, 'replace', f.Q, f.L)
+  assert.deepEqual(verifyLineage(f.dir, f.doc).problems, ['HIST.OBJECT_REDIRECTION:replace'])
+  assert.deepEqual(prepareHistoricalEvidence(f.dir, f.doc, { source: f.source, isApproved: approved }).problems, ['HIST.OBJECT_REDIRECTION:replace'])
+  run(f.dir, 'replace', '-d', f.Q)
   assert.deepEqual(verifyLineage(f.dir, f.doc).problems, [])
-  assert.deepEqual(verifyTransition(f.dir, f.doc, approved).problems, [])
+  // A graft that would make the landed commit look like a parent of an unrelated HEAD.
+  run(f.dir, 'checkout', '-q', '--orphan', 'unrelated'); run(f.dir, 'commit', '-qm', 'unrelated')
+  const grafts = path.join(f.dir, '.git', 'info', 'grafts'); mkdirSync(path.dirname(grafts), { recursive: true })
+  writeFileSync(grafts, `${run(f.dir, 'rev-parse', 'HEAD')} ${f.Q}\n`)
+  assert.deepEqual(verifyLineage(f.dir, f.doc).problems, ['HIST.OBJECT_REDIRECTION:grafts'])
+  rmSync(grafts)
+  assert.deepEqual(verifyLineage(f.dir, f.doc).problems, ['HIST.NOT_ANCESTOR:landed->HEAD'], 'without the graft the truth is visible')
+  // Borrowed objects from another object store.
+  writeFileSync(path.join(f.dir, '.git', 'objects', 'info', 'alternates'), `${path.join(os.tmpdir(), 'elsewhere', 'objects')}\n`)
+  assert.deepEqual(verifyLineage(f.dir, f.doc).problems, ['HIST.OBJECT_REDIRECTION:alternates'])
+}))
+
+test('repository configuration that could steer the fetch (URL-named remote, proxy, askpass, credential helper) is refused', () => withFixture((f) => {
+  for (const [key, value] of [[`remote.${f.source.url}.vcs`, 'evil'], ['http.proxy', 'http://127.0.0.1:9'], ['http.https://github.com/.proxy', 'http://127.0.0.1:9'],
+    ['core.askPass', '/bin/true'], ['credential.helper', 'store']]) {
+    const dir = tmp('dhv2-hist-cfg-')
+    try {
+      execFileSync('git', [...G, 'clone', '-q', '--depth=1', '--branch', 'main', f.source.url, dir], { stdio: 'pipe' })
+      assert.deepEqual(prepareHistoricalEvidence(dir, f.doc, { source: f.source, isApproved: approved }).ok, true, 'a plain clone prepares')
+      run(dir, 'config', key, value)
+      const r = prepareHistoricalEvidence(dir, f.doc, { source: f.source, isApproved: approved })
+      assert.deepEqual([r.ok, r.problems], [false, ['HIST.FETCH_STEERING_CONFIG']], key)
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  }
 }))
 
 test('the transition: unapproved, missing or extra deletions and a modified record all fail', () => withFixture((f) => {

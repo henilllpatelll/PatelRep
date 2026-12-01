@@ -64,7 +64,9 @@ test('manifest entries are byte-identical to the source commit blobs, and the re
   const blobs = readBlobs(REPO, manifest.entries.map((e) => treeOids.get(e.path)).filter(Boolean))
   assert.deepEqual(manifestProblems(manifest.entries, treeOids, blobs), [])
   // A modified manifest is detected (negative control on copies of real entries: id, size and content digest).
-  const [a, b, c] = manifest.entries
+  const distinct = manifest.entries.filter((e, i, all) => all.findIndex((x) => x.git_blob === e.git_blob || x.sha256 === e.sha256) === i)
+  const [a, b, c] = distinct
+  assert.ok(c, 'three entries with distinct blob ids and digests')
   const tampered = [{ ...a, git_blob: b.git_blob }, { ...b, bytes: b.bytes + 1 }, { ...c, sha256: a.sha256 }, { ...a, path: `${a.path}.moved` }]
   assert.equal(manifestProblems(tampered, treeOids, blobs).length, 4)
 })
