@@ -278,7 +278,8 @@ test('negative: public identifiers, publishable keys, placeholders, local URLs a
   assert.match(out, /^INERT aws-access-key-id docs\/setup\.md:/m)
   assert.match(out, /^INERT encrypted-credential-envelope apps\/api\/tests\/test_sftp_fixture\.py:1:/m)
   assert.match(out, /^INERT generic-secret-assignment apps\/api\/\.env\.example:3:/m)
-  assert.match(out, /^INERT private-key docs\/security\/keys\.md:1:/m) // both BEGIN lines: the same body-less value, reported once
+  assert.match(out, /^INERT private-key docs\/security\/keys\.md:1:/m) // body-less BEGIN line; the hex and the mid-line token are not a body
+  assert.match(out, /^INERT private-key docs\/security\/keys\.md:5:/m) // placeholder block up to its END line
   assertRedacted(out, [V.anon, V.google, V.sbPublishable, V.stripePublishable, V.dbPassword])
 })
 
