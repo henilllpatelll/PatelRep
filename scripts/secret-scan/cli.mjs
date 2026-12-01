@@ -32,10 +32,14 @@ export function parseArgs(argv) {
   return opts
 }
 
-// C0/C1 controls plus the Unicode line and paragraph separators (built from code points: never written raw in this source).
-const UNPRINTABLE = new RegExp(`[${String.fromCharCode(0)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}-${String.fromCharCode(0x9f)}${String.fromCharCode(0x2028, 0x2029)}]`, 'g')
-/** Printable form of a repository path: control characters escaped; a withheld path is never shown. */
-const showPath = (f) => (f.path === null ? `entry #${f.entry} (path withheld: it contains a credential)` : f.path.replace(UNPRINTABLE, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`))
+// Everything outside printable ASCII (controls, line separators, bidi and zero-width characters), plus `#` and `\`: a printed
+// path can then never start a workflow command (`::` needs the line start; the runner's legacy syntax, accepted anywhere in
+// a line, starts with two `#` and a bracket), never disguise itself, and an escape in it is never ambiguous (review M1
+// re-review, finding 2).
+const UNSAFE_PATH_CHAR = /[^\x20-\x22\x24-\x5b\x5d-\x7e]/gu
+const escapeChar = (c) => { const cp = c.codePointAt(0); return cp <= 0xff ? `\\x${cp.toString(16).padStart(2, '0')}` : `\\u{${cp.toString(16)}}` }
+/** Printable form of a repository path (see UNSAFE_PATH_CHAR); a withheld path is never shown. */
+const showPath = (f) => (f.path === null ? `entry #${f.entry} (path withheld: it contains a credential)` : f.path.replace(UNSAFE_PATH_CHAR, escapeChar))
 const where = (f) => (f.where === 'line' ? `${showPath(f)}:${f.line}:${f.column}` : `${showPath(f)} (${f.where})`)
 const annotationProperty = (s) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/:/g, '%3A').replace(/,/g, '%2C')
 const tally = (list) => [...list.reduce((m, f) => m.set(f.rule, (m.get(f.rule) ?? 0) + 1), new Map())].sort(([a], [b]) => (a < b ? -1 : 1)).map(([rule, n]) => `${rule} x${n}`).join(', ')

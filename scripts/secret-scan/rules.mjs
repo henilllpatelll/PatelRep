@@ -68,6 +68,27 @@ const synthetic = (body, minLength = 16) => isPlaceholder(body) || !looksRandom(
 /** Key material (DER/OpenSSH bodies legitimately contain AAAAAA runs, so no run heuristic here). */
 const keyMaterial = (body) => body.length >= 40 && !PLACEHOLDER_WORDS.test(body) && !TEMPLATE_SYNTAX.test(body) && shannon(body.slice(0, 256)) >= 3.5
 
+// A private key's BEGIN line is matched alone. Its body is the first LINE of key material in a bounded window after it, up
+// to the next BEGIN or END line: escaped and double-escaped line breaks count as line breaks, and indentation, string
+// quotes, `+` concatenation, separators and comment or quote markers (# // * > -) before a line are layout, not content.
+// So none of those, nor CRLF or armor header lines (Version:, Comment:, Proc-Type:, DEK-Info:), can hide a key (review H1
+// and its re-review). A run must begin its line (a long token in the middle of unrelated code is not a key body) and have
+// three character classes (a hex digest is not key material).
+const KEY_BODY_WINDOW = 1024
+const KEY_LINE_LAYOUT = /^[\s"'`+,;#/*>|([-]*/
+const KEY_LINE_RUN = /^[A-Za-z0-9+/]{40,}/
+function keyBody(m) {
+  const from = m.index + m[0].length
+  const window = m.input.slice(from, from + KEY_BODY_WINDOW)
+  const stop = window.search(/-----(?:BEGIN|END) /)
+  const lines = (stop < 0 ? window : window.slice(0, stop)).replace(/\\+[nr]/g, '\n').replace(/\\+t/g, ' ').split(/\r\n|\r|\n/)
+  for (const line of lines) {
+    const run = KEY_LINE_RUN.exec(line.replace(KEY_LINE_LAYOUT, ''))?.[0]
+    if (run && charClasses(run) >= 3 && keyMaterial(run)) return run
+  }
+  return null
+}
+
 // ── JWT and encoded-session decoding ──────────────────────────────────────────────────────────────────────────────────────
 function decodeJson(base64ish) {
   if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(base64ish) || base64ish.replace(/=+$/, '').length % 4 === 1) return null
@@ -136,9 +157,10 @@ const FIREBASE_CLIENT_CONFIG = /(?:^|\/)(?:google-services\.json|GoogleService-I
 const gen = (rule, severity, reason, body, minLength = 16) => (synthetic(body, minLength) ? inert(rule, 'placeholder or synthetic value') : priv(rule, severity, reason))
 
 export const RULES = [
-  // Up to 256 characters of line breaks, escaped breaks and indentation before the key material (review H1: YAML/code indentation).
-  { id: 'private-key', needles: ['PRIVATE KEY'], re: /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----(?:\\[nrt]|\s){0,256}([A-Za-z0-9+/=]{0,4096})/g,
-    classify: (m) => (keyMaterial(m[1]) ? priv('private-key', 'critical', 'private key material') : inert('private-key', 'key header without key material')) },
+  // The fingerprinted value is the BEGIN line plus the key body, so an exception can never cover another key at its path.
+  { id: 'private-key', needles: ['PRIVATE KEY'], re: /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g,
+    value: (m) => [`${m[0]}${keyBody(m) ?? ''}`, 0],
+    classify: (m) => (keyBody(m) ? priv('private-key', 'critical', 'private key material') : inert('private-key', 'key header without key material')) },
   { id: 'jwt', needles: ['eyJ'], re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,8192}\.eyJ[A-Za-z0-9_-]{8,65536}\.[A-Za-z0-9_-]{0,2048}/g, classify: (m) => classifyJwt(m[0]) },
   { id: 'supabase-session', needles: ['base64-eyJ'], re: /base64-(eyJ[A-Za-z0-9+/_-]{16,65536}={0,2})/g, classify: (m) => classifySession(m[1]) },
   { id: 'supabase-access-token', needles: ['sbp_'], re: /(?<![A-Za-z0-9_])sbp_([A-Za-z0-9]{32,64})(?![A-Za-z0-9])/g,

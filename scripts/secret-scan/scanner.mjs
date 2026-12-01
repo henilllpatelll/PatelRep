@@ -1,22 +1,25 @@
 // PatelRep secret scan: scans EVERY tracked file of one exact commit, read as git objects (never the working tree, so
 // symbolic links, ignored files, filters and local edits cannot change what is scanned). Tool memory (.wolf, .claude,
-// graphify-out, .planning), documentation and development artifacts get no special treatment: everything tracked is scanned,
-// and path rules additionally refuse tracked artifacts that capture credentials by nature (traces, HAR, auth state, .env).
+// graphify-out, .planning), documentation and development artifacts are all scanned; the one difference is that in
+// Markdown and other prose documents the credential-name rule counts a key only where it begins its line (rules.mjs).
+// Path rules additionally refuse tracked artifacts that capture credentials by nature (traces, HAR, auth state, .env).
 //
 // Fail closed: any git, parsing, configuration or internal error aborts the scan with exit 2 and prints only a fixed error
 // code. Findings never contain a detected value, a fragment of one, or (for CI) a hash of one; a path that itself contains a
-// credential is withheld too. Exceptions are read only from THIS file's directory: in the trusted Staging Candidate job
-// that is main's reviewed copy, never the scanned candidate's.
+// provider-format credential is withheld too (paths are not checked with the credential-name rule). Exceptions are read
+// only from THIS file's directory: in the trusted Staging Candidate job that is main's reviewed copy, never the scanned
+// candidate's.
 //
 // UNRESOLVED LIMITATIONS (Phase B review). Each one must be remediated as stated before Developer Harness V3 is activated:
 //   M4  Commit range. Only the tree of one exact commit is scanned. A value added and removed again within the commits of
-//       one pull request or push is never reported, although it was public from the moment it was pushed. Required: scan
-//       every blob introduced by every commit in merge-base(main, head)..head (failing closed when the range cannot be
-//       resolved); scan the whole reachable history once (all branches, tags and pull refs) and rotate anything real it
-//       finds; under V3, scan every outgoing commit before the trusted publisher pushes. GitHub secret scanning and push
-//       protection are not a substitute and do not count toward this: they recognise only the secret types GitHub
-//       supports, a pusher can bypass a push block, and the absence of an alert proves nothing about intermediate
-//       commits or history.
+//       one pull request or push is never reported, although it was public from the moment it was pushed; and commits
+//       pushed to a branch that never gets a pull request are not scanned at all (CI runs for pull requests and main only).
+//       Required: scan every blob introduced by every commit in merge-base(main, head)..head (failing closed when the range
+//       cannot be resolved); scan pushes to every branch; scan the whole reachable history once (all branches, tags and
+//       pull refs) and rotate anything real it finds; under V3, scan every outgoing commit before the trusted publisher
+//       pushes. GitHub secret scanning and push protection are not a substitute and do not count toward this: they
+//       recognise only the secret types GitHub supports, a pusher can bypass a push block, and the absence of an alert
+//       proves nothing about intermediate commits or history.
 //   M3e Free-form credentials. Values after space-separated flags (`--password value`), bearer tokens with no known
 //       provider format and no JWT shape (`Authorization: Bearer <opaque>`), and, in Markdown and other prose files, a
 //       credential that does not begin its line as `key: value` (table cells, mid-line mentions) are not detected.
@@ -26,9 +29,10 @@
 //       the chunks), with a positive fixture above the chunking size.
 // Further residuals (not V3 conditions unless the owner adds them): the assignment rule deliberately skips, or treats as a
 // placeholder, some value shapes (a 6-character run, a leading `$ @ ! & * % # ? : = . / ~`, `[ { < >`, Word.Word123,
-// letters only, quoted values with spaces or punctuation: the rest of review item M3d); one NUL byte in a file's first
-// 8000 bytes turns the assignment rule off for that file (provider-format rules still run); archive and compressed
-// content (zip, docx, pdf, gz) is not decompressed.
+// letters only, quoted values with spaces or punctuation: the rest of review item M3d); some credential names are outside
+// its vocabulary (DB_PASS, SMTP_PASS, *_PW, most <service>_KEY names, .npmrc _auth), so a value assigned to one is found
+// only by a provider-format rule; one NUL byte in a file's first 8000 bytes turns the assignment rule off for that file
+// (provider-format rules still run); archive and compressed content (zip, docx, pdf, gz) is not decompressed.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
@@ -209,6 +213,13 @@ function trustedCopyNotices(repoDir, entries, dir) {
 
 // ── Scan ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 const BUCKET = { [PRIVILEGED]: 'privileged', [PUBLIC]: 'public', [INERT]: 'inert' }
+// Git LFS reads at most 1024 bytes as a pointer. Matched by shape (version line, oid, size), so the pre-release spec URLs
+// (hawser.github.com, git-media.io) count too, not only git-lfs.github.com/spec/v1 (review L3 re-review, finding 3).
+const lfsPointer = (buf) => {
+  if (buf.length > 1024) return false
+  const text = buf.toString('utf8')
+  return /^version \S+\n/.test(text) && /\noid [a-z0-9]+:[0-9a-f]+\n/.test(text) && /\nsize [0-9]+(?:\n|$)/.test(text)
+}
 
 /**
  * @returns {{ commit, files, bytes, findings: object[], excepted: object[], publicFindings: object[], inertFindings: object[],
@@ -251,7 +262,7 @@ export function scanRepository({ repo = '.', rev = 'HEAD', exceptions = loadExce
   for (const [entry, content] of readBlobs(repoDir, scannable)) {
     bytes += content.length
     // A Git LFS pointer stands in for content that is not in this repository: it cannot be scanned (review L3).
-    if (content.subarray(0, 64).toString('utf8').startsWith('version https://git-lfs.github.com/spec/v1')) {
+    if (lfsPointer(content)) {
       record(entry, { cls: PRIVILEGED, rule: 'unscannable-lfs-pointer', severity: 'high', reason: 'Git LFS content is stored outside this repository and cannot be scanned', value: entry.oid }, { where: 'entry' })
     }
     const seen = new Map()

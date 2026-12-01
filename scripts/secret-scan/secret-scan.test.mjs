@@ -86,6 +86,11 @@ const sessionCookie = ['base64', Buffer.from(JSON.stringify({ access_token: V.us
 const SECRET_VALUES = [V.serviceRole, V.userSession, V.demoIssuerRealKey, V.supabasePat, V.pgPassword, V.latestPassword, V.sbSecret, V.stripeLive, V.stripeRestricted, V.stripeWebhook, V.anthropic, V.openai, V.github, V.aws, V.slack,
   V.google, V.googleOauth, V.npm, V.sendgrid, V.resend, V.privateKey, V.dbPassword, V.basicPassword, V.memoryPassword, V.escapedPassword, V.railwayToken, V.refresh,
   dbUrl, basicHeader, sessionCookie, slackWebhook]
+// The synthetic key's own lines, re-laid out the ways that once hid its body (review H1 re-review).
+const [KEY_BEGIN, ...KEY_BODY] = V.privateKey.trimEnd().split('\n'); const KEY_END = KEY_BODY.pop()
+const KEY_LINES = [KEY_BEGIN, ...KEY_BODY, KEY_END]
+const keyWithPrefix = (prefix) => `${KEY_LINES.map((l) => `${prefix}${l}`).join('\n')}\n`
+const armored = (label, headers) => [['-----BEGIN ', label, '-----'].join(''), ...headers, '', ...KEY_BODY, ['-----END ', label, '-----'].join(''), ''].join('\n')
 
 // ── Fixture repositories ──────────────────────────────────────────────────────────────────────────────────────────────────
 const temps = []
@@ -154,6 +159,16 @@ const POSITIVES = {
   'apps/api/core/private_net.yml': `url: ${['postgresql', '://', 'app_user', ':', V.dbPassword, '@', 'postgres.railway.internal', ':5432/app'].join('')}\n`,
   'apps/api/tests/test_demo_issuer.py': `TOKEN = "${V.demoIssuerRealKey}"\n`,
   '.wolf/knowledge/accounts.md': `- user: ops\n- **Password:** ${V.latestPassword}\n`,
+  // Review H1 re-review: non-whitespace between the BEGIN line and the body must not hide the key: quoted string
+  // concatenation (Python, JS), a double-escaped JSON string, comment and quote prefixes, and armor header lines.
+  'apps/api/core/signing_keys.py': `KEY = (\n${KEY_LINES.map((l) => `    "${l}\\n"`).join('\n')}\n)\n`,
+  'apps/web/lib/sign.ts': `const key =\n${KEY_LINES.map((l) => `  '${l}\\n'`).join(' +\n')}\n`,
+  'apps/api/tests/__snapshots__/service_account.json': JSON.stringify({ body: JSON.stringify({ private_key: V.privateKey }) }),
+  'scripts/ops/keys.sh': keyWithPrefix('# '),
+  'apps/web/lib/keys.ts': keyWithPrefix('// '),
+  'docs/ops/key-rotation.md': keyWithPrefix('> '),
+  'deploy/signing.asc': armored('PGP PRIVATE KEY BLOCK', ['Version: GnuPG v2', 'Comment: synthetic fixture']),
+  'deploy/legacy_rsa.txt': armored('RSA PRIVATE KEY', ['Proc-Type: 4,ENCRYPTED', `DEK-Info: AES-128-CBC,${draw(32, '0123456789ABCDEF')}`]),
 }
 const EXPECTED = {
   'apps/api/core/settings_local.py': ['supabase-service-role-jwt'],
@@ -185,6 +200,14 @@ const EXPECTED = {
   'apps/api/core/private_net.yml': ['url-credentials'],
   'apps/api/tests/test_demo_issuer.py': ['supabase-service-role-jwt'],
   '.wolf/knowledge/accounts.md': ['generic-secret-assignment'],
+  'apps/api/core/signing_keys.py': ['private-key'],
+  'apps/web/lib/sign.ts': ['private-key'],
+  'apps/api/tests/__snapshots__/service_account.json': ['private-key'],
+  'scripts/ops/keys.sh': ['private-key'],
+  'apps/web/lib/keys.ts': ['private-key'],
+  'docs/ops/key-rotation.md': ['private-key'],
+  'deploy/signing.asc': ['private-key'],
+  'deploy/legacy_rsa.txt': ['private-key'],
 }
 
 test('positive: each privileged credential is found at its exact path, including tool memory and development artifacts', () => {
@@ -228,6 +251,9 @@ const NEGATIVES = {
   'scripts/log-redaction.test.mjs': "const secretLog = 'AssertionError: expected true'\n",
   'docs/agent-harness/runbook.md': ['* One token: `worker-credential-revoke` makes the next request fail.\n4. The SkeletonItem (already token-styled', ': `bg-surface-2`) stays.\n'].join(''),
   'apps/api/tests/test_sftp_fixture.py': '"sftp_password": "enc:v1:should-never-appear",\n"sftp_private_key": "enc:v1:key",\n',
+  // A BEGIN line with no key body: a hex digest on its own line and a random token in the middle of a line within the window
+  // (as in a redaction test), then a placeholder block up to its END line.
+  'docs/security/keys.md': `Refuse any file that starts with ${KEY_BEGIN} (policy).\n${draw(64, HEX)}\nverify(${draw(48, B64, 3)})\n\n${KEY_BEGIN}\n...\n${KEY_END}\n`,
 }
 
 test('negative: public identifiers, publishable keys, placeholders, local URLs and ordinary code never fail the scan', () => {
@@ -245,6 +271,7 @@ test('negative: public identifiers, publishable keys, placeholders, local URLs a
   assert.match(out, /^INERT aws-access-key-id docs\/setup\.md:/m)
   assert.match(out, /^INERT encrypted-credential-envelope apps\/api\/tests\/test_sftp_fixture\.py:1:/m)
   assert.match(out, /^INERT generic-secret-assignment apps\/api\/\.env\.example:3:/m)
+  assert.match(out, /^INERT private-key docs\/security\/keys\.md:1:/m) // both BEGIN lines: the same body-less value, reported once
   assertRedacted(out, [V.anon, V.google, V.sbPublishable, V.stripePublishable, V.dbPassword])
 })
 
@@ -297,11 +324,14 @@ test('credentials in UTF-16 (with or without BOM), in binary blobs and in file n
 })
 
 test('unscannable entries fail closed: an oversized blob and a submodule are privileged findings, never skipped silently', () => {
-  const dir = repoWith({ 'big.txt': 'x'.repeat(200), 'assets/mock.psd': 'version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 9\n' })
+  // LFS pointers of the current spec and of a pre-release one (review L3 re-review, finding 3).
+  const dir = repoWith({ 'big.txt': 'x'.repeat(200), 'assets/mock.psd': 'version https://git-lfs.github.com/spec/v1\noid sha256:1\nsize 9\n',
+    'assets/old.psd': 'version https://hawser.github.com/spec/v1\noid sha256:2\nsize 9\n' })
   gitIn(dir, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},vendor/sub`)
   gitIn(dir, 'commit', '-q', '-m', 'gitlink')
   const report = scanRepository({ repo: dir, exceptions: { digest: '0'.repeat(64), entries: [] }, maxBlobBytes: 100 })
-  assert.deepEqual(report.findings.map((f) => [f.rule, f.path]).sort(), [['unscannable-blob', 'big.txt'], ['unscannable-gitlink', 'vendor/sub'], ['unscannable-lfs-pointer', 'assets/mock.psd']])
+  assert.deepEqual(report.findings.map((f) => [f.rule, f.path]).sort(), [['unscannable-blob', 'big.txt'], ['unscannable-gitlink', 'vendor/sub'],
+    ['unscannable-lfs-pointer', 'assets/mock.psd'], ['unscannable-lfs-pointer', 'assets/old.psd']])
 })
 
 // ── Exceptions: exact, narrow, reviewed ───────────────────────────────────────────────────────────────────────────────
@@ -431,6 +461,19 @@ test('trusted copy: candidate edits to the scanner and its exceptions have no ef
   assert.match(out, /NOTICE the scanned commit adds scripts\/secret-scan\/<a file whose name is withheld>;/)
   assert.doesNotMatch(out, /^::error::injected/m, 'a file name can never start a workflow command line')
   assertRedacted(out)
+})
+
+test('a printed path can carry neither a legacy workflow command nor a bidi control (review M1 re-review, finding 2)', () => {
+  const bidi = String.fromCodePoint(0x202e)
+  const legacy = `${'#'.repeat(2)}[` // the runner's legacy command prefix, never written literally in this source
+  const dir = repoWith({ [`docs/${legacy}error]x${bidi}y.txt`]: `${V.npm}\n` })
+  for (const { status, out } of [cli(['--repo', dir]), inProcess(['--repo', dir], { env: { GITHUB_ACTIONS: 'true' } })]) {
+    assert.equal(status, 1)
+    assert.ok(!out.includes(legacy), 'no legacy workflow command prefix in any output line')
+    assert.ok(!out.includes(bidi), 'no raw bidi control in any output line')
+    assert.match(out, /^FINDING high npm-token docs\/\\x23\\x23\[error\]x\\u\{202e\}y\.txt:1:1 /m)
+    assertRedacted(out)
+  }
 })
 
 test('the entry point scans when reached through a symbolic link (no import guard can silently skip it; review M2)', (t) => {
