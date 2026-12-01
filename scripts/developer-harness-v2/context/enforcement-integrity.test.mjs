@@ -20,6 +20,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { contentDigest } from '../bypass-digest.mjs'
+// Pinned below: every file in FIXED, every DIRS match and the import closure of ENTRY_POINTS. This file itself cannot pin itself.
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..', '..', '..')
@@ -66,6 +67,27 @@ export function readRegular(root, rel, { beforeOpen } = {}) {
 export const ENTRY_POINTS = Object.freeze(['scripts/developer-harness-v2/ci/run-ci-suites.mjs', 'scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs',
   '.claude/hooks/policy-hook.mjs', '.claude/hooks/local-hook.mjs'])
 const IMPORT_RE = /\b(?:import|export)\s*(?:[^'"`;]*?\sfrom\s*)?['"](\.{1,2}\/[^'"\n]+)['"]|\bimport\(\s*['"](\.{1,2}\/[^'"\n]+)['"]\s*\)/g
+/**
+ * Reviewed computed (non-literal) dynamic imports, by file and exact count. policy-hook.mjs loads policy-engine.mjs, bypass-digest.mjs and
+ * bypass-git-index.mjs through pathToFileURL; those are top-level V2 modules, pinned through DIRS. Any other computed import fails.
+ */
+export const COMPUTED_IMPORTS = Object.freeze({ '.claude/hooks/policy-hook.mjs': 3 })
+/**
+ * Forms the walk cannot follow fail closed (so a future edit cannot shrink the closure silently): a dynamic import whose argument is not
+ * a relative string literal (beyond COMPUTED_IMPORTS), require()/createRequire, and any `from '<spec>'` or side-effect `import '<spec>'`
+ * that is neither a `node:` builtin nor a relative specifier the walk followed.
+ */
+export function unfollowedImports(rel, src, followed) {
+  const p = []
+  const dynamic = [...src.matchAll(/\bimport\s*\(\s*([^)]*)\)/g)].filter((m) => !/^['"]\.{1,2}\/[^'"\n]+['"]\s*$/.test(m[1]))
+  if (dynamic.length !== (COMPUTED_IMPORTS[rel] ?? 0)) p.push(`${rel}: ${dynamic.length} computed or non-relative dynamic import(s)`)
+  if (/\brequire\s*\(|\bcreateRequire\b/.test(src)) p.push(`${rel}: require/createRequire`)
+  for (const m of src.matchAll(/(?:^|[\s}*])from\s*['"]([^'"\n]*)['"]|^\s*import\s*['"]([^'"\n]*)['"]/gm)) {
+    const spec = m[1] ?? m[2]
+    if (!spec.startsWith('node:') && !followed.has(spec)) p.push(`${rel}: import form not followed: ${spec}`)
+  }
+  return p
+}
 /** Every repository module reachable from ENTRY_POINTS through string-literal relative imports (static, re-export or dynamic). */
 export function importClosure(read) {
   const seen = new Set(); const queue = [...ENTRY_POINTS]
@@ -73,17 +95,26 @@ export function importClosure(read) {
     const rel = queue.shift()
     if (seen.has(rel)) continue
     seen.add(rel)
-    for (const m of read(rel).toString('utf8').matchAll(IMPORT_RE)) {
-      const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), m[1] ?? m[2]))
+    const src = read(rel).toString('utf8')
+    const followed = new Set()
+    for (const m of src.matchAll(IMPORT_RE)) {
+      const spec = m[1] ?? m[2]
+      followed.add(spec)
+      const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec))
       if (target.startsWith('../') || path.posix.isAbsolute(target)) throw new Error(`${rel}: imports outside the repository`)
       queue.push(target)
     }
+    const unfollowed = unfollowedImports(rel, src, followed)
+    if (unfollowed.length) throw new Error(`unfollowed imports: ${unfollowed.join('; ')}`)
   }
   return [...seen].sort()
 }
 /** { rel: LF-normalized sha256 } of the enforcement set under `root`; throws on any structural violation. */
 export function digestSet(root, opts = {}) {
-  const rels = new Set([...FIXED, ...importClosure((rel) => readRegular(root, rel, opts))])
+  // Each closure file is read ONCE: the bytes the walk followed are the bytes that are digested (no second read to race).
+  const cache = new Map()
+  const once = (rel) => { if (!cache.has(rel)) cache.set(rel, readRegular(root, rel, opts)); return cache.get(rel) }
+  const rels = new Set([...FIXED, ...importClosure(once)])
   for (const { dir, match } of DIRS) {
     const abs = path.join(root, ...dir.split('/'))
     const st = lstatSync(abs)
@@ -92,7 +123,7 @@ export function digestSet(root, opts = {}) {
     for (const name of readdirSync(abs)) if (match.test(name)) rels.add(`${dir}/${name}`)
   }
   const out = {}
-  for (const rel of [...rels].sort()) out[rel] = contentDigest(readRegular(root, rel, opts))
+  for (const rel of [...rels].sort()) out[rel] = contentDigest(once(rel))
   return out
 }
 
@@ -127,8 +158,8 @@ const PINS = Object.freeze({
   'scripts/developer-harness-v2/bypass-pins.mjs': '5bd3e965d0c9337856c36cc8fd4de08b49d06365f8ca232730a27568c1cc7419',
   'scripts/developer-harness-v2/ci/ci-integration.test.mjs': 'e4bac433693ffff6d38228ec05b03527bf84e43a5da71cab9bd91cb9d39b1a4b',
   'scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs': 'c51bcf08c18968ed2c6f7ddbbcf50837f5f42334879f4137bfe8f50afa69a3b4',
-  'scripts/developer-harness-v2/ci/historical-provenance.mjs': '306d6baa436909885fab03dabdd1eb39a81ac7d0fd86e604a71721f11031400d',
-  'scripts/developer-harness-v2/ci/historical-provenance.test.mjs': '62bf87431ed828c15d7950e5d3673ad596d82568c2176fe609d7ec4ea8e465c3',
+  'scripts/developer-harness-v2/ci/historical-provenance.mjs': '6fe1922e61f60fcdc9a62716344406a2d36299bf678fd50b7ef9b4f3ad1d1130',
+  'scripts/developer-harness-v2/ci/historical-provenance.test.mjs': 'bd00bb4161c9f0bc10239b5a3a9e5dda10c3e519f7e5b7088d605439c8b8080f',
   'scripts/developer-harness-v2/ci/run-ci-suites.mjs': 'aac6f6346a89e2887203bc888980fa5249c93ab009b28ff03895a6b692170c45',
   'scripts/developer-harness-v2/command-policy.mjs': 'ac0305f531c8f89c769854eb80ef84afa856dac9b582e5423410558ad2dbd841',
   'scripts/developer-harness-v2/command-tools.mjs': '19eaa90245c95606d9b896d8c7fe52eb2206f01ea2317683cb60775315503b4f',
@@ -262,4 +293,28 @@ test('the import closure covers the runner\'s helpers, and an unpinned helper mo
     assert.deepEqual(changes(dir), ['scripts/developer-harness-v2/testing/fake-results.mjs', 'scripts/developer-harness-v2/testing/runner.mjs'])
     assert.throws(() => importClosure((rel) => (rel.endsWith('run-ci-suites.mjs') ? Buffer.from("import x from '../../../../outside.mjs'\n") : readRegular(dir, rel))), /outside the repository/)
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('import forms the walk cannot follow fail closed instead of shrinking the closure', () => {
+  const runner = 'scripts/developer-harness-v2/ci/run-ci-suites.mjs'
+  const base = readRegular(ROOT, runner).toString('utf8')
+  for (const [label, extra] of [
+    ['no space before from', "import {x}from'./sneaky.mjs'\n"],
+    ['template-literal dynamic import', 'await import(`./sneaky.mjs`)\n'],
+    ['computed dynamic import', "const m = './sneaky.mjs'; await import(m)\n"],
+    ['require', "const s = require('./sneaky.cjs')\n"],
+    ['createRequire', "import { createRequire } from 'node:module'\nconst r = createRequire(import.meta.url)\n"],
+    ['package import', "import x from 'left-pad'\n"],
+    ['side-effect package import', "import 'some-package'\n"],
+    ['absolute file URL', "import x from 'file:///tmp/sneaky.mjs'\n"],
+  ]) {
+    assert.throws(() => importClosure((rel) => (rel === runner ? Buffer.from(`${base}\n${extra}`) : readRegular(ROOT, rel))), /unfollowed imports/, label)
+  }
+  // Object keys or strings that merely contain the word "from" are not imports.
+  assert.deepEqual(unfollowedImports('x.mjs', "const k = ['from', 'to']; if (t.from !== 'a') {}\n", new Set()), [])
+  // The reviewed computed imports are allowed only in their file and only in their exact number.
+  const hook = '.claude/hooks/policy-hook.mjs'
+  const hookSrc = readRegular(ROOT, hook).toString('utf8')
+  assert.deepEqual(unfollowedImports(hook, hookSrc, new Set(['../../scripts/developer-harness-v2/policy-engine.mjs'])).filter((x) => /dynamic/.test(x)), [])
+  assert.equal(unfollowedImports(hook, `${hookSrc}\nawait import(somewhere)\n`, new Set()).filter((x) => /dynamic/.test(x)).length, 1)
 })

@@ -214,16 +214,17 @@ export function redirected(root, url) {
 /**
  * Repository configuration that could steer the fetch other than by rewriting the URL: a remote named by a URL (its url/vcs/helper
  * settings apply to a fetch from that URL), a proxy, an askpass program or a credential helper. System and global configuration are
- * ignored for the fetch (isolated), so only the repository's own configuration is checked here.
+ * ignored for the fetch (isolated); everything else the fetch reads is checked here: the repository config, config.worktree and every
+ * file they include (`--includes`), so a steering key cannot hide in an included file.
  */
 export function steeringConfig(root) {
-  const r = git(root, ['config', '--local', '--name-only', '--get-regexp', '.'], { isolated: true })
+  const r = git(root, ['config', '--includes', '--name-only', '--get-regexp', '.'], { isolated: true })
   if (r.status === 1) return []
   if (r.status !== 0) return ['config unreadable']
   return out(r).split('\n').filter(Boolean).map((k) => k.toLowerCase())
     .filter((k) => /^remote\.[a-z][a-z0-9+.-]*:\/\//.test(k) || /^http\.(.*\.)?proxy$/.test(k) || k === 'core.askpass' || /^credential\./.test(k))
 }
-const fetchArgs = (source, sha, depth) => ['-c', 'protocol.allow=never', '-c', `protocol.${source.protocol}.allow=always`, '-c', 'credential.interactive=false',
+const fetchArgs = (source, sha, depth) => ['-c', 'protocol.allow=never', '-c', `protocol.${source.protocol}.allow=always`, '-c', 'credential.interactive=false', '-c', 'fetch.fsckObjects=true',
   'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', ...(depth ? [`--depth=${depth}`] : []), source.url, sha]
 /**
  * Make the recorded commits and the landed -> HEAD history available, then verify (fail closed). The fixed https source is the only

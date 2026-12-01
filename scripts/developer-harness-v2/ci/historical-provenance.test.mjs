@@ -163,6 +163,14 @@ test('repository configuration that could steer the fetch (URL-named remote, pro
       assert.deepEqual([r.ok, r.problems], [false, ['HIST.FETCH_STEERING_CONFIG']], key)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   }
+  // The same key hidden in a file the repository config includes.
+  const dir = tmp('dhv2-hist-cfg-inc-')
+  try {
+    execFileSync('git', [...G, 'clone', '-q', '--depth=1', '--branch', 'main', f.source.url, dir], { stdio: 'pipe' })
+    const inc = path.join(dir, '.git', 'extra.gitconfig'); writeFileSync(inc, '[credential]\n\thelper = store\n')
+    run(dir, 'config', 'include.path', inc)
+    assert.deepEqual(prepareHistoricalEvidence(dir, f.doc, { source: f.source, isApproved: approved }).problems, ['HIST.FETCH_STEERING_CONFIG'], 'included file')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 }))
 
 test('the transition: unapproved, missing or extra deletions and a modified record all fail', () => withFixture((f) => {
