@@ -187,9 +187,53 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  trusted-secret-scan:
+    name: Trusted secret scan of the exact candidate
+    needs: resolve-candidate
+    if: needs.resolve-candidate.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Trusted check: trusted main's scanner (scripts/secret-scan) and main's reviewed exceptions read every tracked file of the
+    # exact candidate commit as git objects. The candidate is checked out BESIDE the trusted tree as data only: no candidate
+    # file, hook or dependency runs here, and its own copy of the scanner and exceptions is never used (differences are
+    # reported). No environment, no secret, a read-only token never written to disk. Staging is not prepared unless this job
+    # succeeds, and Report Staging Gate requires its success.
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the exact candidate (scanned as git objects; data only)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve-candidate.outputs.sha }}
+          path: candidate
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Prove exact candidate checkout
+        working-directory: candidate
+        run: git checkout --detach "${{ needs.resolve-candidate.outputs.sha }}" && test "$(git rev-parse HEAD)" = "${{ needs.resolve-candidate.outputs.sha }}"
+      - name: Refuse a candidate that shadows the trusted control-plane directory
+        run: test ! -e .trusted-control-plane
+      - name: Check out the trusted control plane (workflow commit on main)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .trusted-control-plane
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Scan every tracked file of the exact candidate (trusted scanner and reviewed exceptions from main)
+        working-directory: .trusted-control-plane
+        run: node scripts/secret-scan/secret-scan.mjs --repo "$CANDIDATE_REPO" --rev "$CANDIDATE_SHA" --trusted-copy-of scripts/secret-scan
+        env:
+          CANDIDATE_REPO: ${{ github.workspace }}/candidate
+          CANDIDATE_SHA: ${{ needs.resolve-candidate.outputs.sha }}
+
   prepare-staging-database:
     name: Prepare persistent staging database (forward-only)
-    needs: resolve-candidate
+    needs: [resolve-candidate, trusted-secret-scan]
     if: needs.resolve-candidate.outputs.eligible == 'true'
     runs-on: ubuntu-latest
     environment: staging
@@ -641,7 +685,7 @@ jobs:
 
   finalize-staging-gate:
     name: Report Staging Gate
-    needs: [resolve-candidate, prepare-staging-database, deploy-api, deploy-web, verify-staging]
+    needs: [resolve-candidate, trusted-secret-scan, prepare-staging-database, deploy-api, deploy-web, verify-staging]
     if: always() && needs.resolve-candidate.outputs.eligible == 'true'
     runs-on: ubuntu-latest
     # Evidence publication: completes exactly the Staging Gate check this run's resolve job created or claimed. No
@@ -656,6 +700,7 @@ jobs:
           PR_NUMBER: ${{ needs.resolve-candidate.outputs.pr_number }}
           SHA: ${{ needs.resolve-candidate.outputs.sha }}
           SHORT_SHA: ${{ needs.resolve-candidate.outputs.short_sha }}
+          SECRET_SCAN: ${{ needs.trusted-secret-scan.result }}
           DATABASE: ${{ needs.prepare-staging-database.result }}
           API: ${{ needs.deploy-api.result }}
           WEB: ${{ needs.deploy-web.result }}
@@ -675,20 +720,24 @@ jobs:
               throw new Error(`check ${CHECK_ID} is not the GitHub Actions Staging Gate of ${SHA}; nothing published`)
             }
             const stages = { Database: process.env.DATABASE, 'API deploy': process.env.API, 'Web deploy': process.env.WEB, 'Release identity + smoke': process.env.VERIFY }
-            const passed = Object.values(stages).every((stage) => stage === 'success')
+            // The trusted secret scan gates the verdict but is reported outside the four-row stage table, which downstream release
+            // evidence parses exactly (these four stage names, nothing else).
+            const secretScan = process.env.SECRET_SCAN
+            const passed = secretScan === 'success' && Object.values(stages).every((stage) => stage === 'success')
             const icon = (stage) => stage === 'success' ? '✅' : '❌'
             const rows = Object.entries(stages).map(([name, stage]) => `| ${name} | ${icon(stage)} ${stage} |`).join('\n')
             const summary = `PR #${PR_NUMBER} · ${SHA}\n\n${rows}`
+            const scanLine = `Trusted secret scan (main's scanner and reviewed exceptions, every tracked file of this commit): ${icon(secretScan)} ${secretScan || 'missing'}`
             await github.rest.checks.update({
               ...context.repo,
               check_run_id: checkId,
               status: 'completed',
               conclusion: passed ? 'success' : 'failure',
               details_url: `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-              output: { title: passed ? 'Staging Gate passed' : 'Staging Gate failed', summary },
+              output: { title: passed ? 'Staging Gate passed' : 'Staging Gate failed', summary, text: scanLine },
             })
             const marker = '<!-- patelrep-staging-candidate -->'
-            const body = `${marker}\n## Staging Candidate\n\nCommit: \`${SHORT_SHA}\`\n\n| Check | Status |\n| --- | --- |\n${rows}\n\nStaging: ${process.env.STAGING_WEB_URL || 'n/a'}\n\nResult: ${passed ? 'Ready for human review' : 'Fix the branch and push a new commit; production was untouched.'}`
+            const body = `${marker}\n## Staging Candidate\n\nCommit: \`${SHORT_SHA}\`\n\n| Check | Status |\n| --- | --- |\n${rows}\n\n${scanLine}\n\nStaging: ${process.env.STAGING_WEB_URL || 'n/a'}\n\nResult: ${passed ? 'Ready for human review' : 'Fix the branch and push a new commit; production was untouched.'}`
             const comments = await github.rest.issues.listComments({ ...context.repo, issue_number: Number(PR_NUMBER), per_page: 100 })
             const existing = comments.data.find((comment) => comment.user?.type === 'Bot' && comment.body?.includes(marker))
             if (existing) await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body })
