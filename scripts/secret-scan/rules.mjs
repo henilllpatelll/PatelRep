@@ -96,10 +96,12 @@ function keyBody(m) {
   }
   return null
 }
-// The fingerprinted value is the BEGIN line plus EVERY key line up to the END line (bounded): unencrypted OpenSSH keys of
-// one type share their first body line (a fixed preamble), so the first line alone would let one reviewed exception cover
-// a different key at the same path, and merge two keys of one file into one finding (re-review B).
-const keyValue = (m) => [m[0], ...keyLines(afterHeader(m, KEY_VALUE_WINDOW)).map((line) => /^[A-Za-z0-9+/=]*/.exec(line)[0]).filter(Boolean)].join('\n')
+// The fingerprinted value is the BEGIN line plus EVERY run of 16+ base64 characters on every line up to the END line
+// (bounded): unencrypted OpenSSH keys of one type share their first body line or chunk (a fixed preamble), so that alone
+// would let one reviewed exception cover a different key at the same path, and merge two keys of one file into one
+// finding. Every run, not only each line's first: a key flattened onto one line (space-separated chunks, a one-line array,
+// %0A-encoded breaks) is covered too (re-review B and B1).
+const keyValue = (m) => [m[0], ...keyLines(afterHeader(m, KEY_VALUE_WINDOW)).flatMap((line) => line.match(/[A-Za-z0-9+/=]{16,}/g) ?? [])].join('\n')
 
 // ── JWT and encoded-session decoding ──────────────────────────────────────────────────────────────────────────────────────
 function decodeJson(base64ish) {
@@ -169,7 +171,7 @@ const FIREBASE_CLIENT_CONFIG = /(?:^|\/)(?:google-services\.json|GoogleService-I
 const gen = (rule, severity, reason, body, minLength = 16) => (synthetic(body, minLength) ? inert(rule, 'placeholder or synthetic value') : priv(rule, severity, reason))
 
 export const RULES = [
-  // The fingerprinted value is the BEGIN line plus every key line up to the END line (see keyValue).
+  // The fingerprinted value is the BEGIN line plus every run of key material up to the END line (see keyValue).
   { id: 'private-key', needles: ['PRIVATE KEY'], re: /-----BEGIN (?:[A-Z0-9]+ ){0,4}PRIVATE KEY(?: BLOCK)?-----/g,
     value: (m) => [keyValue(m), 0],
     classify: (m) => (keyBody(m) ? priv('private-key', 'critical', 'private key material') : inert('private-key', 'key header without key material')) },

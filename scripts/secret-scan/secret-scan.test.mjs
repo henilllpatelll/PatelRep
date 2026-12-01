@@ -470,14 +470,16 @@ test('trusted copy: candidate edits to the scanner and its exceptions have no ef
   assertRedacted(out)
 })
 
-test('two private keys that share their first body line (the fixed OpenSSH preamble) are two findings with different fingerprints (re-review B)', () => {
+test('two private keys that share their first body line or chunk (the fixed OpenSSH preamble) are two findings with different fingerprints (re-review B, B1)', () => {
   const label = ['OPENSSH', 'PRIVATE', 'KEY'].join(' ')
   const preamble = draw(70, B64, 3)
-  const key = () => [['-----BEGIN ', label, '-----'].join(''), preamble, draw(70, B64, 3), draw(40, B64, 3), ['-----END ', label, '-----'].join(''), ''].join('\n')
-  const dir = repoWith({ 'deploy/two_keys.txt': `${key()}${key()}` })
-  const keys = scanRepository({ repo: dir, exceptions: { digest: '0'.repeat(64), entries: [] } }).findings.filter((f) => f.rule === 'private-key')
-  assert.equal(keys.length, 2, 'the second key is not merged into the first')
-  assert.notEqual(keys[0].fingerprint, keys[1].fingerprint, 'an exception for one key can never cover the other')
+  const key = (sep) => [['-----BEGIN ', label, '-----'].join(''), preamble, draw(70, B64, 3), draw(40, B64, 3), ['-----END ', label, '-----'].join('')].join(sep)
+  // One line per chunk, and each key flattened onto one line with space-separated chunks (a common .env paste).
+  for (const [file, content] of [['deploy/two_keys.txt', `${key('\n')}\n${key('\n')}\n`], ['deploy/flat_keys.txt', `${key(' ')}\n${key(' ')}\n`]]) {
+    const keys = scanRepository({ repo: repoWith({ [file]: content }), exceptions: { digest: '0'.repeat(64), entries: [] } }).findings.filter((f) => f.rule === 'private-key')
+    assert.equal(keys.length, 2, `${file}: the second key is not merged into the first`)
+    assert.notEqual(keys[0].fingerprint, keys[1].fingerprint, `${file}: an exception for one key can never cover the other`)
+  }
 })
 
 test('a printed path can carry neither a legacy workflow command nor a bidi control (review M1 re-review, finding 2)', () => {
