@@ -53,12 +53,15 @@ const BASELINE_RELEASE_BLOCK_SHA256 = 'f235c68e82a359483c990be04cdd880a5c8be9b1a
  * sha256 of the ENTIRE approved ci.yml (LF line endings), literal on purpose (never derived from the checkout). Reviewed at 3f9e9667
  * (Phase 8, pin ad829248…); re-pinned by the CI/Staging least-privilege control-plane change, whose ONLY ci.yml edits are the
  * read-only workflow-wide `permissions:` default (TOP_LEVEL_PERMISSIONS below) and no Actions cache in the credential-holding
- * Room-Board Pixel-Diff Regression job (the CI Gate and Release Workflow Contract block pins are unchanged). Any legitimate future
+ * Room-Board Pixel-Diff Regression job (the CI Gate and Release Workflow Contract block pins are unchanged). Re-pinned again by
+ * Phase B secret scanning, whose ONLY ci.yml edits are inside the Security Scan job: setup-node moved before setup-python, and two
+ * credential-scan steps plus their comment added before any dependency install (no job, permission, secret or gate change; the
+ * previous pin was 77bbf066adaab952084709e86ec3d5224087480716a92734c91eb71ab73bdc27). Any legitimate future
  * change to ci.yml must come with a separately reviewed update of this pin. Like the block pins it
  * is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the structural
  * checks below stay in force independently of it.
  */
-const BASELINE_WORKFLOW_SHA256 = '77bbf066adaab952084709e86ec3d5224087480716a92734c91eb71ab73bdc27'
+const BASELINE_WORKFLOW_SHA256 = 'f0336028efb577e939a031db8e554f7d8f42881de15ea7ea85eca8bd815ce182'
 /** The ONLY workflow-wide permissions ci.yml may declare: a read-only default, between `concurrency:` and `jobs:`. */
 const TOP_LEVEL_PERMISSIONS = 'permissions:\n  contents: read\n'
 /** Baseline counts of words that grant or identify authority (any case, any YAML spelling): `permissions`, and `CI Gate` / `ci-gate`. */
