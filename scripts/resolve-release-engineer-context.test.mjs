@@ -22,10 +22,14 @@ const stagingContext = (overrides = {}) => ({
 // Staging workflow_run payloads report main, not the PR candidate.
 const stagingRun = { id: 500, name: 'Staging Candidate', head_sha: MAIN_SHA, head_branch: 'main', head_repository: { full_name: REPO } }
 
-const makeDeps = ({ pr = openPr(), artifact, openPrs = [], commitKnown = true, commit = { message: 'feat: x', authorEmail: 'dev@example.com' } } = {}) => ({
+// The Staging Gate that the failed staging run's trusted resolve job stamped with its own run id (external_id).
+const gateCheck = (overrides = {}) => ({ name: 'Staging Gate', app: { slug: 'github-actions', id: 15368 }, head_sha: PR_SHA, external_id: '500', ...overrides })
+
+const makeDeps = ({ pr = openPr(), artifact, openPrs = [], commitKnown = true, commit = { message: 'feat: x', authorEmail: 'dev@example.com' }, gates = [gateCheck()] } = {}) => ({
   getCommit: async () => commit,
   getPr: async () => pr,
   listOpenPrsForBranch: async () => openPrs,
+  listStagingGateChecks: async (sha) => gates.filter((check) => check.head_sha === sha),
   readArtifactJson: async (_runId, name) => {
     if (artifact === undefined) throw new Error(`release-engineer context: artifact ${name} is missing`)
     return artifact
@@ -44,6 +48,18 @@ test('staging failure resolves the candidate from the artifact, not the run head
   assert.equal(result.repairPrNumber, '12')
   assert.equal(result.rootFailedRunId, '500')
   assert.equal(result.skip, false)
+})
+
+test('NEGATIVE: a staging context is trusted only when bound to the Staging Gate this failed run claimed on the candidate head', async () => {
+  // A run that executes candidate code can replace its own artifact: a forged context naming ANOTHER open PR at that PR's
+  // real head must be refused, because that head's Staging Gate was claimed by a different run.
+  const otherPr = openPr({ number: 34, head: prHead({ sha: OTHER_SHA, ref: 'feature/victim' }) })
+  const forged = stagingContext({ pr_number: '34', candidate_sha: OTHER_SHA, candidate_branch: 'feature/victim' })
+  await assert.rejects(resolve(stagingRun, makeDeps({ artifact: forged, pr: otherPr, gates: [gateCheck(), gateCheck({ head_sha: OTHER_SHA, external_id: '777' })] })), /not bound to the Staging Gate that run 500 claimed/)
+  for (const [why, gates] of [['no gate at all', []], ['a gate from another app', [gateCheck({ app: { slug: 'spoofer', id: 15368 } })]], ['another app id', [gateCheck({ app: { slug: 'github-actions', id: 1 } })]],
+    ['a gate claimed by a later run', [gateCheck({ external_id: '501' })]], ['a gate without a run binding', [gateCheck({ external_id: null })]], ['another check name', [gateCheck({ name: 'CI Gate' })]]]) {
+    await assert.rejects(resolve(stagingRun, makeDeps({ artifact: stagingContext(), gates })), /not bound to the Staging Gate/, why)
+  }
 })
 
 test('staging failure fails closed when the artifact is missing', async () => {

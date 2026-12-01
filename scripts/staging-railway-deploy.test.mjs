@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
-import { deployWithRecovery, evaluateDeployment, isRecoverableLogStreamFailure, parseDeploymentId } from './staging-railway-deploy.mjs'
+import { assertPlainUploadTree, deployWithRecovery, evaluateDeployment, isRecoverableLogStreamFailure, parseDeploymentId } from './staging-railway-deploy.mjs'
 
 const projectId = '8df4a541-5d84-4b2a-b180-049e3fbe2ed1'
 const serviceId = '157e3a7a-a9cc-49a3-8944-ddb6dba28392'
@@ -128,4 +131,56 @@ test('signature helpers', () => {
   assert.equal(isRecoverableLogStreamFailure(STREAM_FAILURE), true)
   assert.equal(isRecoverableLogStreamFailure('all good'), false)
   assert.equal(parseDeploymentId(buildLogsLine(), { projectId, serviceId }), deploymentId)
+})
+
+// The wrapper archives the candidate tree while it holds the deploy token: the tree must be plain data (synthetic fixtures only).
+function uploadTree(t) {
+  const base = mkdtempSync(join(tmpdir(), 'upload-tree-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const root = join(base, 'candidate', 'apps', 'api')
+  mkdirSync(join(root, 'core'), { recursive: true })
+  writeFileSync(join(root, 'Dockerfile'), 'FROM scratch\n')
+  writeFileSync(join(root, 'core', 'release_identity.json'), '{}\n')
+  writeFileSync(join(base, 'outside-secret.txt'), 'synthetic-not-a-credential\n')
+  return { base, root }
+}
+const linkOrSkip = (t, target, path, type) => {
+  try { symlinkSync(target, path, type); return true } catch (error) {
+    if (process.platform === 'win32' && error.code === 'EPERM') { t.skip('symbolic links need privileges on this Windows host; CI runs on Linux'); return false }
+    throw error
+  }
+}
+
+test('the upload tree guard accepts plain directories and regular files and counts them', (t) => {
+  const { root } = uploadTree(t)
+  assert.equal(assertPlainUploadTree(root), 3)
+})
+
+test('NEGATIVE: a symbolic link anywhere in the candidate upload tree is refused before any upload', (t) => {
+  const { base, root } = uploadTree(t)
+  if (!linkOrSkip(t, join(base, 'outside-secret.txt'), join(root, 'core', 'leak.txt'), 'file')) return
+  assert.throws(() => assertPlainUploadTree(root), /symbolic link or special file: .*leak\.txt/)
+  rmSync(join(root, 'core', 'leak.txt'))
+  if (!linkOrSkip(t, base, join(root, 'parent'), 'dir')) return
+  assert.throws(() => assertPlainUploadTree(root), /symbolic link or special file: .*parent/, 'a directory link is refused too, never followed')
+})
+
+test('NEGATIVE: an upload path that is itself a link, a file or missing is refused', (t) => {
+  const { base, root } = uploadTree(t)
+  assert.throws(() => assertPlainUploadTree(join(root, 'Dockerfile')), /not a plain directory/)
+  assert.throws(() => assertPlainUploadTree(join(base, 'missing')), /ENOENT/)
+  if (!linkOrSkip(t, root, join(base, 'alias'), 'dir')) return
+  assert.throws(() => assertPlainUploadTree(join(base, 'alias')), /not a plain directory/)
+})
+
+test('NEGATIVE: an upload path reached through a linked parent directory is refused (no redirected upload)', (t) => {
+  const { base, root } = uploadTree(t)
+  if (!linkOrSkip(t, join(base, 'candidate', 'apps'), join(base, 'linked-apps'), 'dir')) return
+  assert.throws(() => assertPlainUploadTree(join(base, 'linked-apps', 'api')), /reached through a symbolic link/)
+  assert.equal(assertPlainUploadTree(root), 3, 'the real path itself is still accepted')
+})
+
+test('NEGATIVE: an unbounded tree is refused instead of being walked forever', (t) => {
+  const { root } = uploadTree(t)
+  assert.throws(() => assertPlainUploadTree(root, { maxEntries: 2 }), /more than 2 entries/)
 })

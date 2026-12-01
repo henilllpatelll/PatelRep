@@ -212,10 +212,26 @@ test('the privileged import closure equals the pinned privileged file list (no u
   visit('apps/web/e2e/fixtures/seed-staging-tenant.mjs')
   visit('apps/web/scripts/apply-feature-flag.mjs')
   visit('scripts/check-feature-flag-registry.mjs')
+  visit('scripts/staging-railway-deploy.mjs')
   const closure = [...seen].sort()
   assert.deepEqual(closure.filter((file) => !PRIVILEGED_STAGING_FILES.includes(file)), [], 'every transitive import of a privileged script is pinned')
   for (const file of PRIVILEGED_STAGING_FILES) assert.ok(existsSync(file), `${file} exists`)
   assert.ok(PRIVILEGED_STAGING_FILES.includes('scripts/schema-contracts.sql'), 'the SQL run with the staging DB credential is pinned')
+  assert.ok(PRIVILEGED_STAGING_FILES.includes('scripts/staging-railway-deploy.mjs'), 'the wrapper run with the staging Railway token is pinned')
+})
+
+// A bare specifier is resolved by walking UP the directory tree into node_modules. Privileged scripts therefore import only
+// node: builtins and relative files; the two fixture scripts in apps/web may import @supabase/supabase-js, which the
+// trusted, lockfile-pinned `npm ci --ignore-scripts --workspaces=false` installs inside the trusted tree. Anything else could
+// be satisfied by a module planted above the trusted checkout (the Staging Reviewed Migration Preview still nests it).
+test('privileged scripts import only node: builtins and relative files (apps/web fixtures: plus the trusted-installed Supabase client)', () => {
+  const allowedBare = { 'apps/web/e2e/fixtures/seed-staging-tenant.mjs': ['@supabase/supabase-js'], 'apps/web/scripts/apply-feature-flag.mjs': ['@supabase/supabase-js'] }
+  for (const file of PRIVILEGED_STAGING_FILES.filter((path) => path.endsWith('.mjs'))) {
+    const source = readFileSync(file, 'utf8')
+    const specifiers = [...source.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]/gm)].map((match) => match[1])
+    const bare = specifiers.filter((specifier) => !specifier.startsWith('node:') && !specifier.startsWith('./') && !specifier.startsWith('../'))
+    assert.deepEqual(bare, allowedBare[file] ?? [], `${file} imports only builtins and relative files`)
+  }
 })
 
 // ---- Workflow contracts -----------------------------------------------------------------------------------------------
@@ -285,8 +301,10 @@ test('privileged steps receive the candidate migrations only as the data directo
   for (const command of ['staging-migration-apply-workspace.mjs plan', 'staging-migration-apply-workspace.mjs apply', 'check-db-drift.mjs --environment staging']) {
     const step = prepareSteps.find((item) => item.includes(`node scripts/${command}`))
     assert.ok(step, command)
-    assert.match(step, /STAGING_CANDIDATE_MIGRATIONS_DIR: \$\{\{ github\.workspace \}\}\/supabase\/migrations/)
+    // The candidate is checked out BESIDE the trusted tree (github.workspace/candidate), never at its parent.
+    assert.match(step, /STAGING_CANDIDATE_MIGRATIONS_DIR: \$\{\{ github\.workspace \}\}\/candidate\/supabase\/migrations/)
   }
+  assert.doesNotMatch(prepareJob, /\$\{\{ github\.workspace \}\}\/supabase\/migrations/, 'no privileged step reads migrations from a workspace-root candidate')
   assert.match(prepareJob, /node scripts\/check-migrations\.mjs --migration-dir "\$STAGING_CANDIDATE_MIGRATIONS_DIR"/)
   assert.doesNotMatch(prepareJob, /--manifest/, 'the released-migration manifest is the trusted main copy')
 })
