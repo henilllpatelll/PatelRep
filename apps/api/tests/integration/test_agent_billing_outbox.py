@@ -39,6 +39,13 @@ from services.agent_billing.webhooks import handle_invoice_event
 pytestmark = requires_db
 _ids = itertools.count(1)
 
+# The most recent calendar month that has ended for billing purposes. agent_billing_operation_prepare treats a period as
+# ended only when period_end < CURRENT_DATE - max(grace_days, 1), so on the 1st of a month the previous month is still
+# inside the minimum one-day grace. Taking the month before the month that contains CURRENT_DATE - 2 days gives a
+# period that ended at least two days ago on every calendar day.
+ENDED_MONTH_START = "(date_trunc('month', CURRENT_DATE - interval '2 days') - interval '1 month')::date"
+ENDED_MONTH_END = "(date_trunc('month', CURRENT_DATE - interval '2 days') - interval '1 day')::date"
+
 
 class FakeStripe:
     def __init__(self) -> None:
@@ -112,26 +119,27 @@ def billed_hotel(*, attempts: int = 2, plan_status: str = "active"):
 
 
 def end_month(tenant_id: str) -> str:
-    """Fault injection standing in for the calendar: move this hotel's open period (and its charges/holds) to last
-    month. Guards are disabled only around this one statement batch, in the throwaway test database."""
+    """Fault injection standing in for the calendar: move this hotel's open period (and its charges/holds) to the most
+    recent month that has ended for billing (ENDED_MONTH_START). Guards are disabled only around this one statement
+    batch, in the throwaway test database."""
     run_sql(f"""
       ALTER TABLE public.agent_customer_credit_charges DISABLE TRIGGER agent_customer_credit_charges_guard;
       ALTER TABLE public.agent_customer_credit_holds DISABLE TRIGGER agent_customer_credit_holds_guard;
-      UPDATE public.credit_ledger SET period_start = date_trunc('month', CURRENT_DATE - interval '1 month')::date,
-             period_end = (date_trunc('month', CURRENT_DATE) - interval '1 day')::date
+      UPDATE public.credit_ledger SET period_start = {ENDED_MONTH_START},
+             period_end = {ENDED_MONTH_END}
        WHERE tenant_id = '{tenant_id}' AND period_start = date_trunc('month', CURRENT_DATE)::date;
-      UPDATE public.agent_customer_credit_charges SET period_start = date_trunc('month', CURRENT_DATE - interval '1 month')::date
+      UPDATE public.agent_customer_credit_charges SET period_start = {ENDED_MONTH_START}
        WHERE tenant_id = '{tenant_id}';
-      UPDATE public.agent_customer_credit_holds SET period_start = date_trunc('month', CURRENT_DATE - interval '1 month')::date
+      UPDATE public.agent_customer_credit_holds SET period_start = {ENDED_MONTH_START}
        WHERE tenant_id = '{tenant_id}';
       ALTER TABLE public.agent_customer_credit_charges ENABLE TRIGGER agent_customer_credit_charges_guard;
       ALTER TABLE public.agent_customer_credit_holds ENABLE TRIGGER agent_customer_credit_holds_guard;
     """)
-    return sql_value("SELECT date_trunc('month', CURRENT_DATE - interval '1 month')::date::text;")
+    return sql_value(f"SELECT {ENDED_MONTH_START}::text;")
 
 
 def prepare(bh) -> dict:
-    period = sql_value("SELECT date_trunc('month', CURRENT_DATE - interval '1 month')::date::text;")
+    period = sql_value(f"SELECT {ENDED_MONTH_START}::text;")
     result = bstore().prepare_operation(tenant_id=bh.tenant_id, period_start=period, actor="it-trueup", grace_days=0)
     assert result.get("ok"), result
     return result
