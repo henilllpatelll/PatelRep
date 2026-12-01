@@ -68,6 +68,9 @@ it were allowlisted skips, so CI never executed the Phase 2 byte-identity pins. 
   files are ignored, so ancestry is computed from the commit objects.
 * That 509197b2 was the head the owner reviewed is a fact of the owner-reviewed record. Git cannot prove it offline; the checks
   prove that what landed is byte-identical to it.
+* Residual: ancestry trusts the local object store. Git does not re-hash objects on read, so a forged loose or packed commit
+  object with the right name could claim other parents. Tree and blob contents are covered by the SHA-256 digests, and fetched
+  objects are fsck-checked. Re-hashing the commit objects on the lineage path is a follow-up.
 * The five historical skips were **removed** from the allowlist. A historical skip is now an unexpected skip and fails the run,
   and so does the known partial diagnostic below. `context/archive.test.mjs` fails, rather than skips, without the evidence.
 * `context/enforcement-integrity.test.mjs` pins the LF-normalized SHA-256 of the V2 policy enforcement set, without history. The set
@@ -112,8 +115,8 @@ weakening, not a security boundary**: under `pull_request` a PR's own `ci.yml` a
 Human review of `.github/**` and `scripts/**` remains the backstop.
 
 It compares `ci.yml` against baselines from `eb597d55`:
-* the preamble and top-level keys (exactly `name, on, concurrency, jobs`, so no workflow-wide `defaults:`, `env:` or
-  `permissions:`), and the triggers and concurrency;
+* the preamble and top-level keys (no workflow-wide `defaults:` or `env:`; since #267 the only workflow-wide `permissions:` allowed
+  is the read-only `permissions: contents: read` default between `concurrency:` and `jobs:`), and the triggers and concurrency;
 * the 20 jobs and their names;
 * the 67-file release list, pinned by sha256 as an **ordered prefix**, so nothing can be removed or reordered;
 * the **entire CI Gate job, byte for byte** (sha256), together with its 18 `needs` and 17 always-required checks and the

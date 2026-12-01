@@ -82,6 +82,8 @@ export function unfollowedImports(rel, src, followed) {
   const dynamic = [...src.matchAll(/\bimport\s*\(\s*([^)]*)\)/g)].filter((m) => !/^['"]\.{1,2}\/[^'"\n]+['"]\s*$/.test(m[1]))
   if (dynamic.length !== (COMPUTED_IMPORTS[rel] ?? 0)) p.push(`${rel}: ${dynamic.length} computed or non-relative dynamic import(s)`)
   if (/\brequire\s*\(|\bcreateRequire\b/.test(src)) p.push(`${rel}: require/createRequire`)
+  // A comment between `import`/`from` and the specifier would hide the specifier from both scans: refuse that layout outright.
+  if (/\b(?:import|from)\s*\/[*/]|\bfrom\s+\/\*|\/\*[^*]*\*\/\s*from\b/.test(src)) p.push(`${rel}: comment adjacent to an import keyword`)
   for (const m of src.matchAll(/(?:^|[\s}*])from\s*['"]([^'"\n]*)['"]|^\s*import\s*['"]([^'"\n]*)['"]/gm)) {
     const spec = m[1] ?? m[2]
     if (!spec.startsWith('node:') && !followed.has(spec)) p.push(`${rel}: import form not followed: ${spec}`)
@@ -307,6 +309,10 @@ test('import forms the walk cannot follow fail closed instead of shrinking the c
     ['package import', "import x from 'left-pad'\n"],
     ['side-effect package import', "import 'some-package'\n"],
     ['absolute file URL', "import x from 'file:///tmp/sneaky.mjs'\n"],
+    ['block comment before from', "import a/*c*/from './sneaky.mjs'\n"],
+    ['block comment after from', "export { a } from /*c*/ './sneaky.mjs'\n"],
+    ['line comment after from', "export { a } from // c\n  './sneaky.mjs'\n"],
+    ['comment in side-effect import', "import /*c*/ './sneaky.mjs'\n"],
   ]) {
     assert.throws(() => importClosure((rel) => (rel === runner ? Buffer.from(`${base}\n${extra}`) : readRegular(ROOT, rel))), /unfollowed imports/, label)
   }
