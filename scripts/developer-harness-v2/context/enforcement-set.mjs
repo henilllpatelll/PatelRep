@@ -221,9 +221,9 @@ export const PINS = Object.freeze({
   'scripts/developer-harness-v2/shell-recognizer.mjs': 'a071f1182785eebe30bee71129258a57101e6fc48d9e0c60e0628bc2dc9bf848',
   'scripts/developer-harness-v2/writer-options.mjs': '4565a45477372a83a8dff4c696f020799d7e1a8ac4a33b31b206a79fab7ae3e4',
   'scripts/developer-harness-v2/ci/historical-reads.test.mjs': '938d5fde987baa1fe22241f348d8081a644bc57949df99b1b225b8fd97912f35',
-  'scripts/developer-harness-v2/ci/trusted-provenance.mjs': '3ffea823007ce1023b49079fd941424d3138d107c74ea381b783784a91e1c944',
+  'scripts/developer-harness-v2/ci/trusted-provenance.mjs': 'aa297143bd3e0d75a2afc3d3229e37b0d0f6c8647143618f9b73346da05997ba',
   'scripts/developer-harness-v2/ci/trusted-provenance.test.mjs': 'e7cd7f52ac233720752ade98246a3bc9c7c4a83f60b4d8c47bdbcc179ec999c0',
-  'scripts/developer-harness-v2/ci/carry-forward.mjs': 'ce0915886c7aae2e9963b039dbf00668e0ccb3bcff4cc3cedf58be072beefd98',
-  'scripts/developer-harness-v2/ci/carry-forward.test.mjs': '7461db9633fe88fd498019eeda75d3810b2da19da704824087f261957cd42c46',
+  'scripts/developer-harness-v2/ci/carry-forward.mjs': '57b2158a50d339d3cfaefdf4120bfd4823aa2961c2c3e591e7df4f09612aa426',
+  'scripts/developer-harness-v2/ci/carry-forward.test.mjs': 'f12828d5db50932e52d585091c9d40dcbaa31ad0725d87f3bee0fd6133bda4b5',
   'scripts/developer-harness-v2/ci/provenance-fixtures.mjs': '5aecb61ad6e7cc727cb283162ebe528162f5baa177bfde3f67d6236ce13226d5',
 })
