@@ -280,8 +280,10 @@ H passes only when all of these hold (`ci/carry-forward.mjs`):
    longer contains X is refused (`PROV.CARRY_FORWARD_NOT_CURRENT_WITH_MAIN`, `PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR`). The history is
    bound as well as the content: the first-parent path from H back to X must consist only of two-parent merges whose second parent is
    main history (at most 32 updates). An extra commit is refused even when it leaves the tree unchanged (an empty commit, a commit and
-   its revert, an octopus merge with a discarded parent, a non-main branch merged with `-s ours`), so no unreviewed commit reaches main's
-   history (`PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE`);
+   its revert, an octopus merge with a discarded parent, a non-main branch merged with `-s ours`)
+   (`PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE`). Every intermediate update merge M must itself have exactly the tree merge(X, M's main
+   parent), computed the same way, so content added in one update and dropped in a later one is refused too (`..._TREE_MISMATCH`). No
+   unreviewed commit or content reaches main's history;
 4. X and T have exactly one merge base B, proved exact under a bounded history. Candidate and main are fetched by id from the fixed URL
    with `--depth` 64, then 256, then 1024, and every shallow boundary commit must be an ancestor of B, so no hidden commit can be a
    better or second base. Otherwise the proof deepens, and at the last depth it refuses (`PROV.CARRY_FORWARD_MERGE_BASE_UNPROVEN`,

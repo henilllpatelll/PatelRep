@@ -85,6 +85,22 @@ test('a clean update merge is proved exactly; extra edits, evil merges, rebases 
   assert.deepEqual(prove(r, { candidate: H, trusted: T2, reviewed: [X] }).result.problems, [`PROV.CARRY_FORWARD_NOT_CURRENT_WITH_MAIN:${X}`], 'not updated: behind main')
 })
 
+test('every intermediate update merge must itself be exactly merge(X, its main parent): content smuggled through history is refused', () => {
+  const r = repo()
+  r.write('a.txt', 'a\n'); r.commit('base')
+  run(r.dir, 'checkout', '-qb', 'pr'); r.write('protected.mjs', 'export const v = 2\n'); const X = r.commit('X')
+  run(r.dir, 'checkout', '-qf', 'main'); r.write('old.txt', 'older main change\n'); const O = r.commit('O: main before the authorization')
+  r.write('register.json', '{"authorizes":"X"}\n'); const T = r.commit('T')
+  // Legitimate: two successive "merge main" updates (O, then T).
+  const ok = mergeInto(r, mergeInto(r, X, O), T)
+  assert.equal(prove(r, { candidate: ok, trusted: T, reviewed: [X] }).result.ok, true, 'two clean update merges pass')
+  // Smuggled: M1 = merge(X, O) plus an unreviewed file, M2 = merge(M1, T) with that file removed again: the final tree is exact.
+  run(r.dir, 'checkout', '-qf', '--detach', X); spawnSync('git', [...G, '-C', r.dir, 'merge', '-q', '--no-commit', '--no-ff', O]); r.write('smuggled.txt', 'unreviewed\n'); const M1 = r.commit('M1 with an unreviewed file')
+  run(r.dir, 'checkout', '-qf', '--detach', M1); spawnSync('git', [...G, '-C', r.dir, 'merge', '-q', '--no-commit', '--no-ff', T]); run(r.dir, 'rm', '-q', 'smuggled.txt'); const M2 = r.commit('M2 drops it again')
+  assert.equal(run(r.dir, 'rev-parse', `${M2}^{tree}`), run(r.dir, 'rev-parse', `${ok}^{tree}`), 'the final tree is exactly merge(X, T)')
+  assert.deepEqual(prove(r, { candidate: M2, trusted: T, reviewed: [X] }).result.problems, [`PROV.CARRY_FORWARD_TREE_MISMATCH:${X}`])
+})
+
 test('conflicts refuse, including ones a candidate-controlled merge=union attribute resolves silently on a developer checkout', () => {
   const r = repo()
   r.write('list.txt', 'a\n'); r.write('.gitattributes', 'list.txt merge=union\n'); const B = r.commit('base with a union attribute')

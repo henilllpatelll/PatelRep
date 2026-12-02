@@ -6,7 +6,8 @@
 // with the trusted main commit T" and nothing else:
 //   * T and X are ancestors of H, and the first-parent path from H back to X consists ONLY of two-parent merges whose second parent is
 //     main history (an ancestor of T): "merge main into the branch", nothing else. A rebase, an extra commit (even an empty one or a
-//     commit and its revert, which leave the tree unchanged) or an octopus merge is refused, so no unreviewed commit reaches main's history;
+//     commit and its revert, which leave the tree unchanged) or an octopus merge is refused, and every intermediate update merge M must
+//     itself have exactly the tree merge(X, M's main parent), so no unreviewed commit or content reaches main's history;
 //   * X and T have exactly one merge base B, and B is proved exact although the history is fetched with a bounded depth: every shallow
 //     boundary commit must be an ancestor of B, so no hidden commit can be a better (or a second) merge base;
 //   * H's COMPLETE tree (every path, mode and byte) equals `git merge-tree --write-tree --merge-base=B X T`, computed in a private bare
@@ -58,11 +59,12 @@ export function cleanMergeTree(repo, base, reviewed, trusted) {
 
 /**
  * The first-parent path from the candidate back to the reviewed commit: every commit on it must be a merge with exactly two parents whose
- * second parent is an ancestor of trusted main. null when it holds, otherwise { code, final } (final: false = may be hidden by the bounded
- * history, so the caller deepens).
+ * second parent is an ancestor of trusted main. { merges: [{ commit, main }] } when it holds, otherwise { code, final } (final: false =
+ * may be hidden by the bounded history, so the caller deepens).
  */
 function updateMergesOnly(repo, { candidate, trusted, reviewed }, shallow) {
   const no = (code, final = true) => ({ code, final })
+  const merges = []
   let c = candidate
   for (let i = 0; i < MAX_UPDATE_MERGES; i++) {
     const r = run(repo, ['rev-list', '--parents', '-n', '1', c])
@@ -73,10 +75,28 @@ function updateMergesOnly(repo, { candidate, trusted, reviewed }, shallow) {
     const fromMain = isAncestor(repo, ids[2], trusted)
     if (fromMain === null) return no('PROV.CARRY_FORWARD_GIT_ERROR')
     if (!fromMain) return no('PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE', false)
+    merges.push({ commit: c, main: ids[2] })
     c = ids[1]
-    if (c === reviewed) return null
+    if (c === reviewed) return { merges }
   }
   return no('PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE')
+}
+/**
+ * The single merge base of X and a main commit, proved exact under the bounded history (every shallow boundary commit must be its
+ * ancestor, so no hidden commit can be a better or second base): { base } or { code, final }.
+ */
+function provenBase(repo, reviewed, main, shallow) {
+  const no = (code, final = true) => ({ code, final })
+  const mb = run(repo, ['merge-base', '--all', reviewed, main])
+  if (mb.status !== 0 && mb.status !== 1) return no('PROV.CARRY_FORWARD_GIT_ERROR')
+  const bases = out(mb).split('\n').filter(Boolean)
+  if (bases.length === 0) return no('PROV.CARRY_FORWARD_NO_MERGE_BASE', false)
+  if (bases.length > 1 || !SHA1.test(bases[0])) return no('PROV.CARRY_FORWARD_AMBIGUOUS_MERGE_BASE', false)
+  const anc = run(repo, ['rev-list', bases[0]])
+  if (anc.status !== 0) return no('PROV.CARRY_FORWARD_GIT_ERROR')
+  const ancestors = new Set(out(anc).split('\n'))
+  if ([...shallow].some((s) => !ancestors.has(s))) return no('PROV.CARRY_FORWARD_MERGE_BASE_UNPROVEN', false)
+  return { base: bases[0] }
 }
 
 /**
@@ -97,18 +117,20 @@ export function evaluateCarryForward(repo, { candidate, trusted, reviewed }) {
   if (!contains) return no('PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR', false)
   const shallow = new Set(shallowCommits(repo))
   const history = updateMergesOnly(repo, { candidate, trusted, reviewed }, shallow)
-  if (history) return no(history.code, history.final)
-  const mb = run(repo, ['merge-base', '--all', reviewed, trusted])
-  if (mb.status !== 0 && mb.status !== 1) return no('PROV.CARRY_FORWARD_GIT_ERROR')
-  const bases = out(mb).split('\n').filter(Boolean)
-  if (bases.length === 0) return no('PROV.CARRY_FORWARD_NO_MERGE_BASE', false)
-  if (bases.length > 1 || !SHA1.test(bases[0])) return no('PROV.CARRY_FORWARD_AMBIGUOUS_MERGE_BASE', false)
-  const base = bases[0]
-  // Exactness of B under a bounded history: a boundary commit that is not an ancestor of B could hide a better or second merge base.
-  const anc = run(repo, ['rev-list', base])
-  if (anc.status !== 0) return no('PROV.CARRY_FORWARD_GIT_ERROR')
-  const ancestors = new Set(out(anc).split('\n'))
-  if ([...shallow].some((s) => !ancestors.has(s))) return no('PROV.CARRY_FORWARD_MERGE_BASE_UNPROVEN', false)
+  if (history.code) return no(history.code, history.final)
+  // Every intermediate update merge M must itself be exactly merge(X, M's main parent): an unreviewed change in an intermediate tree
+  // (later merged away) would otherwise reach main's history even though the final tree is correct.
+  for (const m of history.merges) {
+    if (m.commit === candidate && m.main === trusted) continue // checked below against trusted main
+    const b = provenBase(repo, reviewed, m.main, shallow)
+    if (b.code) return no(b.code, b.final)
+    const mt = cleanMergeTree(repo, b.base, reviewed, m.main)
+    if (mt.problem) return no(mt.problem)
+    if (out(run(repo, ['rev-parse', '--verify', `${m.commit}^{tree}`])) !== mt.tree) return no('PROV.CARRY_FORWARD_TREE_MISMATCH')
+  }
+  const proven = provenBase(repo, reviewed, trusted, shallow)
+  if (proven.code) return no(proven.code, proven.final)
+  const base = proven.base
   const merged = cleanMergeTree(repo, base, reviewed, trusted)
   if (merged.problem) return no(merged.problem)
   const actual = out(run(repo, ['rev-parse', '--verify', `${candidate}^{tree}`]))
