@@ -1,0 +1,6 @@
+{
+  "$comment": "DH-03 authorization register for protected V2 enforcement changes (owner-reviewed control-plane record; changes need human approval and a human merge). Only TRUSTED MAIN's copy is ever read: the Staging Candidate job trusted-provenance (scripts/developer-harness-v2/ci/trusted-provenance.mjs) compares the exact candidate's enforcement set and ROOT_FILES with main's PINS and main's copies; any difference passes only when an entry here, already merged to main, names that candidate's pull request and exact head commit, is valid on the run's UTC date (approved_on <= date <= expires_on, window <= 31 days) and lists exactly the observed changes (repository path, from = main's LF-normalized sha256 or null when absent, to = the candidate's or null when removed). A candidate's own copy of this file approves nothing. Procedure: docs/developer-harness-v2/13-phase-8-ci-integration.md, section 9. A run that uses an entry also requires its trusted commit to still be main's tip. An entry added by a PR must name an existing, lower-numbered PR. Entry shape: {id: PT-NNNN, pull_request, head_sha, approved_by (a label; the authority is the human merge), approved_on, expires_on, reason, changes: [{path, from, to}]}. At most 32 entries: prune expired ones.",
+  "kind": "developer-harness-v2/protected-transitions",
+  "version": 1,
+  "transitions": []
+}

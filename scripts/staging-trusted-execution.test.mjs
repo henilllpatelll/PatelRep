@@ -292,7 +292,7 @@ async function finalize({ env = {}, gate = stagingGate() } = {}) {
     checks: { get: record('checks.get', gate), update: record('checks.update', {}) },
     issues: { listComments: record('issues.listComments', []), createComment: record('issues.createComment', {}), updateComment: record('issues.updateComment', {}) },
   } }
-  const values = { CHECK_ID: '9001', PR_NUMBER: '42', SHA: HEAD, SHORT_SHA: HEAD.slice(0, 7), SECRET_SCAN: 'success', DATABASE: 'success', API: 'success', WEB: 'success', VERIFY: 'success', STAGING_WEB_URL: 'https://staging.example.test', ...env }
+  const values = { CHECK_ID: '9001', PR_NUMBER: '42', SHA: HEAD, SHORT_SHA: HEAD.slice(0, 7), SECRET_SCAN: 'success', PROVENANCE: 'success', PROVENANCE_AUTHORIZATION: 'none', PROVENANCE_REGISTER_CHANGES: 'none', DATABASE: 'success', API: 'success', WEB: 'success', VERIFY: 'success', STAGING_WEB_URL: 'https://staging.example.test', ...env }
   const saved = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]))
   Object.assign(process.env, values)
   let error = null
@@ -325,17 +325,44 @@ test('evidence: the trusted secret scan gates the verdict; the four-row stage ta
   const ok = await finalize()
   assert.equal(ok.verdicts[0].conclusion, 'success')
   assert.equal(ok.verdicts[0].output.summary, `PR #42 · ${HEAD}\n\n${STAGES.map((s) => `| ${s} | ✅ success |`).join('\n')}`, 'exactly the four parsed rows')
-  assert.match(ok.verdicts[0].output.text, /^Trusted secret scan \(main's scanner and reviewed exceptions, every tracked file of this commit\): ✅ success$/)
+  assert.match(ok.verdicts[0].output.text, /^Trusted secret scan \(main's scanner and reviewed exceptions, every tracked file of this commit\): ✅ success\n/)
   for (const result of ['failure', 'cancelled', 'skipped', '']) {
     const r = await finalize({ env: { SECRET_SCAN: result } })
     assert.equal(r.error, null, `SECRET_SCAN=${result}`)
     assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], `SECRET_SCAN=${JSON.stringify(result)} is never success, even with every stage green`)
-    assert.match(r.verdicts[0].output.text, /: ❌ /)
+    assert.match(r.verdicts[0].output.text, /^Trusted secret scan [^\n]*: ❌ /)
   }
 })
 
+test('evidence: the trusted provenance check gates the verdict independently; failure, cancellation, timeout, skip or a missing result is never success', async () => {
+  const STAGES = ['Database', 'API deploy', 'Web deploy', 'Release identity + smoke']
+  const ok = await finalize()
+  assert.equal(ok.verdicts[0].conclusion, 'success')
+  assert.equal(ok.verdicts[0].output.summary, `PR #42 · ${HEAD}\n\n${STAGES.map((s) => `| ${s} | ✅ success |`).join('\n')}`, 'still exactly the four parsed rows: provenance is reported outside the table')
+  assert.match(ok.verdicts[0].output.text, /\nTrusted provenance \(main's verifier, pins, evidence and authorizations; this commit read as git objects\): ✅ success · protected-change authorization: none · authorization-register changes in this PR: none$/)
+  assert.match(ok.calls.find(([n]) => n === 'issues.createComment')[1].body, /\nTrusted provenance \([^\n]*\): ✅ success · protected-change authorization: none · authorization-register changes in this PR: none\n/)
+  // A timed-out job reports 'failure', a cancelled one 'cancelled'; a job skipped because a need failed reports 'skipped'.
+  for (const result of ['failure', 'cancelled', 'skipped', '', 'neutral']) {
+    const r = await finalize({ env: { PROVENANCE: result } })
+    assert.equal(r.error, null, `PROVENANCE=${result}`)
+    assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], `PROVENANCE=${JSON.stringify(result)} is never success, even with every stage and the secret scan green`)
+    assert.match(r.verdicts[0].output.text, /\nTrusted provenance [^\n]*: ❌ [^\n]*· protected-change authorization: n\/a · /)
+  }
+  // The secret scan still gates on its own: provenance success cannot rescue a failed scan.
+  assert.deepEqual((await finalize({ env: { SECRET_SCAN: 'failure', PROVENANCE: 'success' } })).verdicts.map((v) => v.conclusion), ['failure'])
+  // An authorization value outside the two exact forms the trusted job produces is not echoed into the check or the comment.
+  const shown = await finalize({ env: { PROVENANCE_AUTHORIZATION: 'PT-0001\n::error::spoof' } })
+  assert.equal(shown.verdicts[0].conclusion, 'success'); assert.match(shown.verdicts[0].output.text, /protected-change authorization: n\/a · /); assert.doesNotMatch(JSON.stringify(shown.calls), /spoof/)
+  const authorized = await finalize({ env: { PROVENANCE_AUTHORIZATION: 'PT-0007' } })
+  assert.match(authorized.verdicts[0].output.text, /protected-change authorization: PT-0007 · /)
+  // Register entries added, changed or removed by the PR are always shown; anything outside the exact form is shown as unknown.
+  assert.match((await finalize({ env: { PROVENANCE_REGISTER_CHANGES: 'PT-0003+,PT-0001-' } })).verdicts[0].output.text, /authorization-register changes in this PR: PT-0003\+,PT-0001-$/)
+  const spoofed = await finalize({ env: { PROVENANCE_REGISTER_CHANGES: 'none\n::warning::x' } })
+  assert.match(spoofed.verdicts[0].output.text, /authorization-register changes in this PR: unknown$/); assert.doesNotMatch(JSON.stringify(spoofed.calls), /::warning/)
+})
+
 // ── Trusted secret scan: main's scanner and exceptions read the exact candidate as git objects; candidate files never run ─────
-const scanStep = () => stepIn(stepsOf(jobText('trusted-secret-scan', 'prepare-staging-database')), 'Scan every tracked file of the exact candidate')
+const scanStep = () => stepIn(stepsOf(jobText('trusted-secret-scan', 'trusted-provenance')), 'Scan every tracked file of the exact candidate')
 function scanLayout(t, files) {
   const base = mkdtempSync(join(tmpdir(), 'trusted-scan-')); t.after(() => rmSync(base, { recursive: true, force: true }))
   const workspace = join(base, 'ws'); const candidate = join(workspace, 'candidate'); const trusted = join(workspace, '.trusted-control-plane', 'scripts', 'secret-scan')

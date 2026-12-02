@@ -194,7 +194,7 @@ const API = { cwd: 'apps/api', areas: ['api'], env: 'api_test' }
 
 export const SUITES = Object.freeze([
   // ── Developer harness (Phases 1–6): node --test only, no dependencies ──
-  S('harness.contract', 'Harness Phase 1 contract tests', 'lightweight', { areas: ['harness'], steps: [nodeTest(hf('contract.test.mjs', 'ci/ci-integration.test.mjs', 'ci/historical-provenance.test.mjs'))], discovery: 'node_test' }),
+  S('harness.contract', 'Harness Phase 1 contract tests', 'lightweight', { areas: ['harness'], timeout_ms: 15 * 60 * 1000, steps: [nodeTest(hf('contract.test.mjs', 'ci/ci-integration.test.mjs', 'ci/historical-provenance.test.mjs', 'ci/historical-reads.test.mjs', 'ci/trusted-provenance.test.mjs'))], discovery: 'node_test' }),
   S('harness.policy', 'Harness Phase 2 policy and security regressions', 'lightweight', { areas: ['harness', 'security'], timeout_ms: 15 * 60 * 1000, discovery: 'node_test',
     steps: [nodeTest(hf('policy-engine.test.mjs', 'policy-hook.test.mjs', 'm1-hardening.test.mjs', 'copymove-remediation.test.mjs', 'path-resolution.test.mjs', 'runtime-sandbox-env.test.mjs',
       'bypass-authorization.test.mjs', 'bypass-hook.test.mjs'))] }),

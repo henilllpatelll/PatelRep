@@ -61,34 +61,38 @@ it were allowlisted skips, so CI never executed the Phase 2 byte-identity pins. 
     `config.worktree`) names the URL as a remote or sets a proxy, an askpass program or a credential helper.
 
   In a shallow clone it deepens HEAD, within a bound, until HEAD reaches the landed commit; a full clone is never made shallow.
-  It then verifies availability, byte identity (tree id and content SHA-256), ancestry and approval (landed tree == reviewed tree),
-  each reported separately. Any failure fails the step.
+  It then verifies availability, literal byte identity of the historical objects (tree id, and a SHA-256 over every RAW blob of the
+  tree), ancestry and approval (landed tree == reviewed tree), each reported separately. Any failure fails the step.
 * Object redirection is refused before anything is read: any `refs/replace/*`, an `info/grafts` file or an `objects/info/alternates`
   file fails closed (`HIST.OBJECT_REDIRECTION`). Grafts are also disabled through a private `GIT_GRAFT_FILE`, and commit-graph
   files are ignored, so ancestry is computed from the commit objects.
 * That 509197b2 was the head the owner reviewed is a fact of the owner-reviewed record. Git cannot prove it offline; the checks
-  prove that what landed is byte-identical to it.
+  prove that what landed has exactly its tree object (raw byte identity of the tree, not a normalized comparison).
 * Residual: ancestry trusts the local object store. Git does not re-hash objects on read, so a forged loose or packed commit
   object with the right name could claim other parents. Tree and blob contents are covered by the SHA-256 digests, and fetched
   objects are fsck-checked. Re-hashing the commit objects on the lineage path is a follow-up.
 * The five historical skips were **removed** from the allowlist. A historical skip is now an unexpected skip and fails the run,
   and so does the known partial diagnostic below. `context/archive.test.mjs` fails, rather than skips, without the evidence.
-* `context/enforcement-integrity.test.mjs` pins the LF-normalized SHA-256 of the V2 policy enforcement set, without history. The set
-  covers:
+* `context/enforcement-integrity.test.mjs` pins the LF-normalized SHA-256 of the V2 policy enforcement set, without history. This is
+  **normalized working-tree integrity** (CRLF and LF checkouts of the same content agree), not literal byte identity. Since the Phase C
+  follow-up the set and its pins are defined once in `context/enforcement-set.mjs`, shared with the trusted Staging Candidate verifier
+  (section 9). The set covers:
   * hooks, contract, scopes and every top-level V2 module;
   * `AGENTS.md` and `.claude/settings.json`;
   * the provenance record, module and tests;
-  * the full relative-import closure of the CI runner, the trusted preparation and both hooks (`testing/*`, `coordination/*`,
-    `routing/router.mjs`, context helpers).
+  * the full relative-import closure of the CI runner, the trusted preparation, the trusted Staging Candidate verifier and both hooks
+    (`testing/*`, `coordination/*`, `routing/router.mjs`, context helpers). `context/enforcement-set.mjs` (it holds the pins) and the
+    integrity test are ROOT_FILES: they cannot pin themselves, so the trusted verifier compares them with trusted main's copies.
 
   Import forms the closure walk cannot follow fail closed: a computed dynamic import (other than the three reviewed ones in
   `policy-hook.mjs`, which load pinned top-level modules), `require`, `createRequire`, and package or URL specifiers. The test
   requires exact set equality and reads every file once, refusing links, junctions on any path component and a file swapped
   between check and read. Not pinned, because they are owner-maintained and change often: `CLAUDE.md`, `.claude/rules/*`,
   `.wolf/OPENWOLF.md` and `.mcp.json`.
-* Follow-up, not in DH-03: `context/openwolf-hooks.test.mjs` and `context/memory-curate.test.mjs` (pinned and protected) still read
-  history with plain `git show`. A replace ref planted between the archive test's redirection check and those tests could change
-  what they read. Harden them to the module's git in a reviewed re-pin.
+* Phase C follow-up (D2, done): `context/openwolf-hooks.test.mjs` and `context/memory-curate.test.mjs` no longer read history with
+  plain `git show`. They read the Phase 2 baseline only through `historical-provenance.verifiedTreeContents`: hardened git, object
+  redirection refused, the recorded tree id, and the recorded SHA-256 recomputed from exactly the bytes they then use. Missing or
+  unverifiable evidence fails them; neither test can skip (pinned by `ci/ci-integration.test.mjs`).
 
 The only remaining entry has a **different cause** (added after the first Linux CI run of PR #250). It is not a squash-merge
 skip: the external Phase 3 archive is optional, local-only evidence kept outside the repository on a developer machine, so it is
@@ -104,9 +108,10 @@ Matching is exact on file, full name, nesting level 0 and full reason (`===`, wi
 **NOT EXECUTED** and never counted as passed. The entry must be observed exactly once per run (as a skip or a pass), so a renamed
 or deleted test fails the run. Any change to the list needs human approval.
 
-`context/openwolf-hooks.test.mjs`, test 1, emits the diagnostic `SKIPPED deep-equal vs Phase 2: commit not in local history
-(shallow clone)` when its historical comparison cannot execute. Since DH-03 the runner treats that diagnostic as a **failure**
-(`RESULT.REQUIRED_ASSERTION_SKIPPED`), because the evidence is required.
+`context/openwolf-hooks.test.mjs` used to emit the diagnostic `SKIPPED deep-equal vs Phase 2: commit not in local history (shallow
+clone)` when its historical comparison could not execute. Since DH-03 the runner treats that diagnostic as a **failure**
+(`RESULT.REQUIRED_ASSERTION_SKIPPED`); since the Phase C follow-up the test no longer emits it at all (it fails instead). The runner
+keeps the entry as a defence.
 
 ## 4. Workflow-contract guard (`scripts/developer-harness-v2-ci-workflow.test.mjs`)
 
@@ -223,3 +228,84 @@ evidence of production reliability.
 
 Revert PR B. The change is additive (one step, one appended test file, two catalog lines, new files), so CI returns to its
 `eb597d55` behaviour.
+
+## 9. Trusted Staging Candidate provenance and authorized protected changes (Phase C follow-up, D1)
+
+**What runs.** Staging Candidate (whose definition GitHub always takes from `main`) has a job `trusted-provenance`. It checks out only
+trusted main at the workflow commit and runs `scripts/developer-harness-v2/ci/trusted-provenance.mjs --candidate <sha> --pull-request
+<n> --trusted-sha <github.sha>`. The candidate is never checked out: the verifier creates a fresh private bare repository, fetches
+exactly the candidate commit by id from the fixed public repository URL (https only, fsck, system/global git config ignored), and
+reads it as git objects. No candidate file, hook, script, test, pin or dependency is executed or trusted. The job has no environment,
+no secret, a read-only token and a 15-minute timeout. `prepare-staging-database` needs it, and `Report Staging Gate` fails unless its
+result is exactly `success` (failure, cancellation, timeout, skip or a missing result all fail the gate). The result is reported in
+the check text and the PR comment, outside the four-row stage table that release evidence parses. The trusted secret scan keeps its
+own, independent gate.
+
+**What it checks** (each failure has its own code; nothing is skipped):
+
+1. Trusted base: the checkout is the workflow commit and clean; main's own enforcement set equals main's PINS; main's authorization
+   register and evidence record are valid (`PROV.TRUSTED_*`, `PROV.AUTHORIZATION_REGISTER_INVALID`, `PROV.EVIDENCE_INVALID`).
+2. Protected enforcement integrity: the candidate's set (main's definition, computed from its objects), its ROOT_FILES, and every
+   `.gitattributes` that could apply to them (the repository root's and each ancestor directory's: attributes such as
+   `working-tree-encoding` or `ident` change the bytes a checkout writes) equal main's PINS and main's copies. These make the set
+   unverifiable (`PROV.CANDIDATE_SET_UNVERIFIABLE`, never authorizable): a link, submodule or linked directory; an oversized file; an
+   unfollowable import; a changed file of any extension beyond the walk bounds (256 KiB; a quote/semicolon-free run over 8,192
+   characters; an `import(` not closed within 8,192 characters; more than 2 MiB of changed files in total); a path that differs from a
+   member or member directory only by case (including Unicode case mappings such as `ſ` and `ı`) or ignorable code points, which would
+   replace it on a case-insensitive checkout; and any Windows 8.3 short-name component anywhere in the tree (`CLAUDE~1`), which an NTFS
+   volume with short names can resolve to a member's long path. Every other difference is a protected change.
+3. The candidate's own register, its future main copy: it must be present and valid (a malformed register merged to main would block
+   every candidate). Every entry it adds, changes or removes is reported in the summary, the check and the PR comment
+   (`PT-0003+`, `~`, `-`). An entry it adds or changes must name an existing pull request, numbered lower than the candidate's own
+   (`PROV.REGISTER_ENTRY_FOR_FUTURE_PR`), so no PR can pre-authorize a future PR number.
+4. Required historical provenance (main's evidence record) along the candidate's own history (`HIST.*`).
+
+**Authorized protected changes.** A protected change passes only when trusted main's `docs/developer-harness-v2/protected-transitions.json`
+already holds an entry that names the candidate's pull request AND its exact head commit (`head_sha`), is valid on the run's UTC date
+(`approved_on <= date <= expires_on`, window at most 31 days) and lists exactly the observed changes (path, `from` = main's
+LF-normalized SHA-256 or null, `to` = the candidate's or null). A subset, a superset, other content, a stale `from`, another pull
+request, another head or an expired entry never authorizes. A run that uses an authorization also requires its trusted commit to still
+be main's tip (`git ls-remote` of the fixed URL; `PROV.AUTHORIZATION_REGISTER_STALE` otherwise), so an entry removed from main stops
+working even through an older run or a re-run; re-dispatch after main moves. `approved_by` is a label for the reader: the authority is
+the human merge of the entry to main.
+The candidate's own register, pins, tests and verifier are data and approve nothing. The register is deliberately unpinned: adding an
+authorization must not itself need one, and it only takes effect once a human has merged it to main.
+
+Procedure for an owner-approved protected change:
+
+1. Open the implementation PR (implementation commit plus a separate re-pin commit, as before). Its Staging Gate fails with
+   `PROV.UNAUTHORIZED_PROTECTED_CHANGE:<path>` for each changed path; the job summary lists every change with both digests.
+2. The owner reviews the change and the digests. A separate, human-reviewed PR adds one register entry with exactly those changes for
+   that pull request, and the owner merges it (human merge; agents never merge, and write an entry only on the owner's explicit request).
+3. Re-run Staging Candidate for exactly that head (owner `workflow_dispatch` with `pr_number` and `head_sha`). The entry is bound to
+   that head: any new push, even one that leaves protected files alone, needs a new entry.
+4. After the implementation PR merges, main's PINS equal the authorized `to` digests and the entry no longer matches anything (its
+   `from` no longer equals main). Prune expired entries in a later reviewed change: the register holds at most 32 entries, and a full
+   or malformed register fails every candidate (fail closed).
+
+Removing a FIXED member or an entry point cannot be authorized in one step: main's definition treats a missing member as
+unverifiable. First change the definition in `context/enforcement-set.mjs` (an authorized root-file change), then remove the file.
+
+**Bootstrap and staleness.** Staging Candidate runs main's definition, so a PR that introduces or changes this job cannot run its own
+version; it is exercised live only by the next candidate after merge. A branch whose V2 enforcement set differs from main's only
+because main moved on (for example, a branch created before this change) fails with protected changes until it merges `origin/main`.
+
+**Operational consequences (fail closed).** A stale branch whose register still holds an entry since pruned on main reports it as
+added and fails with `PROV.REGISTER_ENTRY_FOR_FUTURE_PR` when that entry's PR is not older than the branch's own, until the branch merges
+`origin/main`. Any edit to the root `.gitattributes` (or one in a directory holding a member) is a protected change needing an
+authorization. A legitimately changed member over 256 KiB is unverifiable (the largest pinned file today is 86 KB). The walk bounds
+apply to every changed file, including ones the walk never scans (for example an AGENTS.md edit with more than 8,192 characters
+without a quote or semicolon, or a register over 256 KiB); such a change cannot be authorized until the bound is changed in a
+reviewed root-file change. Any file anywhere in the tree with a Windows 8.3-shaped name component (for example \`notes~1.txt\`) fails
+every candidate; main has none today. Paths whose Unicode case folding expands (\`ß\`, ligatures) can be refused as collisions.
+
+**Re-run behaviour.** A re-run of a Staging Candidate run uses that run's trusted commit (`github.sha`), and "re-run failed jobs" does not
+re-run a `trusted-provenance` job that already succeeded; the freshness rule above covers authorizations.
+
+**Git versions.** The R1 regression test observes automatic maintenance through `maintenance.incremental-repack` (git 2.29 or newer;
+CI runs 2.56.1). On an older git its control assertion fails, never passes falsely.
+
+**Limitations (unchanged pre-activation requirements).** Ancestry still trusts git's object store for commit objects (re-hashing the
+commit objects along the reviewed lineage is required before V3 activation). Retrieval still depends on GitHub retaining the historical
+PR objects (a durable, verified retrieval strategy is required before V3 activation; loss stays fail-closed). The checked set is the V2
+enforcement set; workflow files are protected by being taken from main, not by this check.
