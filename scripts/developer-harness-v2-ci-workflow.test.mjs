@@ -47,8 +47,11 @@ const BASELINE_GATE_BLOCK_SHA256 = '49333cd7de5dbf7d6bce9a43437d4acbf46c1e9c9158
  * sha256 of the whole approved Phase 8 `release-workflow-contract` job block (LF line endings; from its `  release-workflow-contract:`
  * head up to, not including, the next job head): eb597d55's checkout / Node 22 / contract step plus this phase's guard entry and
  * harness step. A regression tripwire, NOT a security boundary — a PR that edits this guard and ci.yml together can re-pin it.
+ * Re-pinned by the DH-03 Phase C follow-up, whose ONLY edit to this block is the corrected comment above the `Fetch pinned provenance
+ * commits` step (it now names the historical-provenance fetch and the enforcing Staging Candidate copy; no command, step, key or
+ * permission changed). Previous pin: f235c68e82a359483c990be04cdd880a5c8be9b1a5f8ea0791d9bd95474703fe.
  */
-const BASELINE_RELEASE_BLOCK_SHA256 = 'f235c68e82a359483c990be04cdd880a5c8be9b1a5f8ea0791d9bd95474703fe'
+const BASELINE_RELEASE_BLOCK_SHA256 = '59024bf6f65c7cf9c753beb80407ad61150d660a90780c5abf5afc96aceec8e2'
 /**
  * sha256 of the ENTIRE approved ci.yml (LF line endings), literal on purpose (never derived from the checkout). Reviewed at 3f9e9667
  * (Phase 8, pin ad829248…); re-pinned by the CI/Staging least-privilege control-plane change, whose ONLY ci.yml edits are the
@@ -56,12 +59,13 @@ const BASELINE_RELEASE_BLOCK_SHA256 = 'f235c68e82a359483c990be04cdd880a5c8be9b1a
  * Room-Board Pixel-Diff Regression job (the CI Gate and Release Workflow Contract block pins are unchanged). Re-pinned again by
  * Phase B secret scanning, whose ONLY ci.yml edits are inside the Security Scan job: setup-node moved before setup-python, and two
  * credential-scan steps plus their comment added before any dependency install (no job, permission, secret or gate change; the
- * previous pin was 77bbf066adaab952084709e86ec3d5224087480716a92734c91eb71ab73bdc27). Any legitimate future
+ * previous pin was 77bbf066adaab952084709e86ec3d5224087480716a92734c91eb71ab73bdc27). Re-pinned by the DH-03 Phase C follow-up, whose ONLY
+ * ci.yml edit is that same Release Workflow Contract comment (previous pin f0336028efb577e939a031db8e554f7d8f42881de15ea7ea85eca8bd815ce182). Any legitimate future
  * change to ci.yml must come with a separately reviewed update of this pin. Like the block pins it
  * is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the structural
  * checks below stay in force independently of it.
  */
-const BASELINE_WORKFLOW_SHA256 = 'f0336028efb577e939a031db8e554f7d8f42881de15ea7ea85eca8bd815ce182'
+const BASELINE_WORKFLOW_SHA256 = 'd137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd'
 /** The ONLY workflow-wide permissions ci.yml may declare: a read-only default, between `concurrency:` and `jobs:`. */
 const TOP_LEVEL_PERMISSIONS = 'permissions:\n  contents: read\n'
 /** Baseline counts of words that grant or identify authority (any case, any YAML spelling): `permissions`, and `CI Gate` / `ci-gate`. */

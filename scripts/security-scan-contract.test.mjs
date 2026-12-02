@@ -122,7 +122,8 @@ test('the trusted copy of the scan runs from main in Staging Candidate and gates
   const staging = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'staging-candidate.yml'), 'utf8')
   assert.match(staging, /^ {2}trusted-secret-scan:\n {4}name: Trusted secret scan of the exact candidate\n/m)
   assert.match(staging, /\n {8}working-directory: \.trusted-control-plane\n {8}run: node scripts\/secret-scan\/secret-scan\.mjs --repo "\$CANDIDATE_REPO" --rev "\$CANDIDATE_SHA" --trusted-copy-of scripts\/secret-scan\n/)
-  assert.match(staging, /\n {4}needs: \[resolve-candidate, trusted-secret-scan\]\n/)
+  // Staging preparation waits for the trusted secret scan (and, since DH-03, for the trusted provenance check as well).
+  assert.match(staging, /\n {2}prepare-staging-database:\n {4}name: [^\n]+\n {4}needs: \[resolve-candidate, trusted-secret-scan, trusted-provenance\]\n/)
   assert.match(staging, /SECRET_SCAN: \$\{\{ needs\.trusted-secret-scan\.result \}\}/)
 })
 

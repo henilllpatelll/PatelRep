@@ -13,8 +13,10 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { createRequire } from 'node:module'
 import { delimiter, join } from 'node:path'
 import test from 'node:test'
+import { entryDigest } from './developer-harness-v2/ci/trusted-provenance.mjs'
 
 const workflow = readFileSync('.github/workflows/staging-candidate.yml', 'utf8').replace(/\r\n?/g, '\n')
 const jobText = (job, next) => workflow.slice(workflow.indexOf(`\n  ${job}:\n`), next ? workflow.indexOf(`\n  ${next}:\n`) : undefined)
@@ -276,7 +278,7 @@ test('NEGATIVE: a trusted script never resolves a module planted in the candidat
 // ── Trusted evidence publication: the finalize script, executed against fixture GitHub objects (no live check is touched) ──────
 const AsyncFunction = (async () => {}).constructor
 const REPO = { owner: 'henilllpatelll', repo: 'PatelRep' }
-const HEAD = 'a'.repeat(40); const NEWER = 'b'.repeat(40)
+const HEAD = 'a'.repeat(40); const NEWER = 'b'.repeat(40); const MAIN = 'c'.repeat(40); const REVIEWED = 'd'.repeat(40)
 function finalizeScript() {
   const lines = jobText('finalize-staging-gate').split('\n')
   const start = lines.indexOf('          script: |'); assert.ok(start > 0, 'finalize script present')
@@ -285,18 +287,26 @@ function finalizeScript() {
   return body.join('\n')
 }
 const stagingGate = (over = {}) => ({ id: 9001, name: 'Staging Gate', app: { slug: 'github-actions', id: 15368 }, head_sha: HEAD, status: 'in_progress', ...over })
-async function finalize({ env = {}, gate = stagingGate() } = {}) {
+const PR_42 = { number: 42, state: 'open', head: { sha: HEAD }, base: { ref: 'main', repo: { full_name: 'henilllpatelll/PatelRep' } } }
+/** Fixture API: main's ref, pull requests by number and trusted main's register (any value may be an Error to simulate a failure). */
+async function finalize({ env = {}, gate = stagingGate(), mainTip = MAIN, pulls = { 42: PR_42 }, register = null, sha = MAIN } = {}) {
   const calls = []
   const record = (name, result) => async (params) => { calls.push([name, params]); if (result instanceof Error) throw result; return { data: result } }
+  const lookup = (name, fn) => async (params) => { calls.push([name, params]); const v = fn(params); if (v === undefined || v instanceof Error) throw v ?? new Error('Not Found'); return { data: v } }
   const github = { rest: {
     checks: { get: record('checks.get', gate), update: record('checks.update', {}) },
     issues: { listComments: record('issues.listComments', []), createComment: record('issues.createComment', {}), updateComment: record('issues.updateComment', {}) },
+    git: { getRef: lookup('git.getRef', () => (mainTip instanceof Error ? mainTip : { object: { sha: mainTip } })) },
+    pulls: { get: lookup('pulls.get', (p) => pulls[p.pull_number]) },
+    repos: { getContent: lookup('repos.getContent', () => (register instanceof Error || register === null ? register ?? undefined : { type: 'file', encoding: 'base64', content: Buffer.from(typeof register === 'string' ? register : JSON.stringify(register)).toString('base64') })) },
   } }
-  const values = { CHECK_ID: '9001', PR_NUMBER: '42', SHA: HEAD, SHORT_SHA: HEAD.slice(0, 7), SECRET_SCAN: 'success', DATABASE: 'success', API: 'success', WEB: 'success', VERIFY: 'success', STAGING_WEB_URL: 'https://staging.example.test', ...env }
+  const values = { CHECK_ID: '9001', PR_NUMBER: '42', SHA: HEAD, SHORT_SHA: HEAD.slice(0, 7), SECRET_SCAN: 'success', PROVENANCE: 'success', PROVENANCE_AUTHORIZATION: 'none', PROVENANCE_REGISTER_CHANGES: 'none',
+    PROVENANCE_RESULT: 'PASS', PROVENANCE_REGISTER_PULL_REQUESTS: 'none', PROVENANCE_AUTHORIZED_HEAD: 'none', PROVENANCE_AUTHORIZATION_WINDOW: 'none', PROVENANCE_AUTHORIZATION_DIGEST: 'none',
+    PROVENANCE_CANDIDATE: HEAD, PROVENANCE_CANDIDATE_PR: '42', PROVENANCE_TRUSTED_COMMIT: MAIN, DATABASE: 'success', API: 'success', WEB: 'success', VERIFY: 'success', STAGING_WEB_URL: 'https://staging.example.test', ...env }
   const saved = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]))
   Object.assign(process.env, values)
   let error = null
-  try { await new AsyncFunction('github', 'context', 'core', finalizeScript())(github, { repo: REPO, runId: 4242 }, {}) } catch (caught) { error = caught } finally {
+  try { await new AsyncFunction('github', 'context', 'core', 'require', finalizeScript())(github, { repo: REPO, runId: 4242, sha }, {}, createRequire(import.meta.url)) } catch (caught) { error = caught } finally {
     for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value }
   }
   return { calls, error, verdicts: calls.filter(([name]) => name === 'checks.update').map(([, params]) => params) }
@@ -325,17 +335,117 @@ test('evidence: the trusted secret scan gates the verdict; the four-row stage ta
   const ok = await finalize()
   assert.equal(ok.verdicts[0].conclusion, 'success')
   assert.equal(ok.verdicts[0].output.summary, `PR #42 · ${HEAD}\n\n${STAGES.map((s) => `| ${s} | ✅ success |`).join('\n')}`, 'exactly the four parsed rows')
-  assert.match(ok.verdicts[0].output.text, /^Trusted secret scan \(main's scanner and reviewed exceptions, every tracked file of this commit\): ✅ success$/)
+  assert.match(ok.verdicts[0].output.text, /^Trusted secret scan \(main's scanner and reviewed exceptions, every tracked file of this commit\): ✅ success\n/)
   for (const result of ['failure', 'cancelled', 'skipped', '']) {
     const r = await finalize({ env: { SECRET_SCAN: result } })
     assert.equal(r.error, null, `SECRET_SCAN=${result}`)
     assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], `SECRET_SCAN=${JSON.stringify(result)} is never success, even with every stage green`)
-    assert.match(r.verdicts[0].output.text, /: ❌ /)
+    assert.match(r.verdicts[0].output.text, /^Trusted secret scan [^\n]*: ❌ /)
   }
 })
 
+test('evidence: the trusted provenance check gates the verdict independently; failure, cancellation, timeout, skip or a missing result is never success', async () => {
+  const STAGES = ['Database', 'API deploy', 'Web deploy', 'Release identity + smoke']
+  const ok = await finalize()
+  assert.equal(ok.verdicts[0].conclusion, 'success')
+  assert.equal(ok.verdicts[0].output.summary, `PR #42 · ${HEAD}\n\n${STAGES.map((s) => `| ${s} | ✅ success |`).join('\n')}`, 'still exactly the four parsed rows: provenance is reported outside the table')
+  assert.match(ok.verdicts[0].output.text, /\nTrusted provenance \(main's verifier, pins, evidence and authorizations; this commit read as git objects\): ✅ success · protected-change authorization: none · authorization-register changes in this PR: none\nPublication-time revalidation: ✅ evidence bound to this candidate; no protected-change authorization used$/)
+  assert.match(ok.calls.find(([n]) => n === 'issues.createComment')[1].body, /\nTrusted provenance \([^\n]*\): ✅ success · protected-change authorization: none · authorization-register changes in this PR: none\n/)
+  // A timed-out job reports 'failure', a cancelled one 'cancelled'; a job skipped because a need failed reports 'skipped'.
+  for (const result of ['failure', 'cancelled', 'skipped', '', 'neutral']) {
+    const r = await finalize({ env: { PROVENANCE: result } })
+    assert.equal(r.error, null, `PROVENANCE=${result}`)
+    assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], `PROVENANCE=${JSON.stringify(result)} is never success, even with every stage and the secret scan green`)
+    assert.match(r.verdicts[0].output.text, /\nTrusted provenance [^\n]*: ❌ [^\n]*· protected-change authorization: n\/a · /)
+  }
+  // The secret scan still gates on its own: provenance success cannot rescue a failed scan.
+  assert.deepEqual((await finalize({ env: { SECRET_SCAN: 'failure', PROVENANCE: 'success' } })).verdicts.map((v) => v.conclusion), ['failure'])
+  // An authorization value outside the two exact forms the trusted job produces is not echoed into the check or the comment.
+  const shown = await finalize({ env: { PROVENANCE_AUTHORIZATION: 'PT-0001\n::error::spoof' } })
+  assert.equal(shown.verdicts[0].conclusion, 'failure', 'an authorization outside the exact forms is unknown: never success')
+  assert.match(shown.verdicts[0].output.text, /protected-change authorization: n\/a · /); assert.doesNotMatch(JSON.stringify(shown.calls), /spoof/)
+  const authorized = await finalize(authorizedCase())
+  assert.equal(authorized.verdicts[0].conclusion, 'success')
+  assert.match(authorized.verdicts[0].output.text, /protected-change authorization: PT-0007 · /)
+  // Register entries added, changed or removed by the PR are always shown; anything outside the exact form is shown as unknown.
+  assert.match((await finalize({ env: { PROVENANCE_REGISTER_CHANGES: 'PT-0003+,PT-0001-' } })).verdicts[0].output.text, /authorization-register changes in this PR: PT-0003\+,PT-0001-\n/)
+  const spoofed = await finalize({ env: { PROVENANCE_REGISTER_CHANGES: 'none\n::warning::x' } })
+  assert.match(spoofed.verdicts[0].output.text, /authorization-register changes in this PR: unknown\n/); assert.doesNotMatch(JSON.stringify(spoofed.calls), /::warning/)
+})
+
+// ── Publication-time revalidation (DH-03 Option A) ────────────────────────────────────────────────────────────────────────────
+const utcDay = (offset = 0) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10)
+/** A run whose trusted provenance used PT-0007 (reviewed commit REVIEWED); `over` alters main, the PR, the register or the evidence. */
+function authorizedCase(over = {}) {
+  const entry = { id: 'PT-0007', pull_request: 42, head_sha: REVIEWED, approved_by: 'henilllpatelll', approved_on: utcDay(-1), expires_on: utcDay(1), reason: 'owner-approved protected change',
+    changes: [{ path: 'AGENTS.md', from: '1'.repeat(64), to: '2'.repeat(64) }], ...over.entry }
+  const evidence = over.evidence ?? entry
+  return {
+    register: over.register ?? { $comment: 'x', kind: 'developer-harness-v2/protected-transitions', version: 1, transitions: [entry] }, mainTip: over.mainTip ?? MAIN, pulls: over.pulls ?? { 42: PR_42 },
+    env: { PROVENANCE_AUTHORIZATION: 'PT-0007', PROVENANCE_AUTHORIZED_HEAD: evidence.head_sha, PROVENANCE_AUTHORIZATION_WINDOW: `${evidence.approved_on}..${evidence.expires_on}`, PROVENANCE_AUTHORIZATION_DIGEST: entryDigest(evidence), ...over.env },
+  }
+}
+
+test('evidence: a used authorization is revalidated against trusted main at publication; revoked, expired, altered or superseded never publishes success', async () => {
+  const ok = await finalize(authorizedCase())
+  assert.equal(ok.error, null)
+  assert.deepEqual(ok.verdicts.map((v) => v.conclusion), ['success'])
+  assert.match(ok.verdicts[0].output.text, /\nPublication-time revalidation: ✅ PT-0007 still on trusted main, unchanged and valid today; main has not moved; the pull request head is this candidate$/)
+  assert.deepEqual(ok.calls.find(([n]) => n === 'repos.getContent')[1], { ...REPO, path: 'docs/developer-harness-v2/protected-transitions.json', ref: MAIN }, 'the register is read from TRUSTED main (the workflow commit), never the candidate')
+  assert.deepEqual(ok.calls.find(([n]) => n === 'git.getRef')[1], { ...REPO, ref: 'heads/main' })
+  const register = (transitions) => ({ $comment: 'x', kind: 'developer-harness-v2/protected-transitions', version: 1, transitions })
+  const base = authorizedCase().register.transitions[0]
+  for (const [label, run, re] of [
+    ['main moved: revoked or superseded (the re-run-failed-jobs case: the old provenance success is reused)', authorizedCase({ mainTip: NEWER }), /main has moved since trusted verification, so PT-0007 may be revoked or superseded/],
+    ['expired by publication time', authorizedCase({ entry: { approved_on: utcDay(-10), expires_on: utcDay(-1) } }), /PT-0007 is not valid on \d{4}-\d{2}-\d{2} \(approved for /],
+    ['not yet valid', authorizedCase({ entry: { approved_on: utcDay(1), expires_on: utcDay(5) } }), /PT-0007 is not valid on /],
+    ['entry removed from main', authorizedCase({ register: register([]) }), /PT-0007 on trusted main does not match the authorization the verifier used/],
+    ['entry altered on main (another transition)', authorizedCase({ register: register([{ ...base, changes: [{ path: 'AGENTS.md', from: '1'.repeat(64), to: '3'.repeat(64) }] }]) }), /does not match the authorization the verifier used/],
+    ['entry re-pointed at another PR', authorizedCase({ register: register([{ ...base, pull_request: 41 }]) }), /does not match/],
+    ['window widened on main', authorizedCase({ register: register([{ ...base, expires_on: utcDay(20) }]) }), /does not match/],
+    ['duplicate entry ids on main', authorizedCase({ register: register([base, base]) }), /does not match/],
+    ['evidence names another reviewed commit', authorizedCase({ env: { PROVENANCE_AUTHORIZED_HEAD: NEWER } }), /does not match/],
+    ['the pull request head moved', authorizedCase({ pulls: { 42: { ...PR_42, head: { sha: NEWER } } } }), /the pull request head is no longer the verified candidate/],
+    ['the pull request was closed', authorizedCase({ pulls: { 42: { ...PR_42, state: 'closed' } } }), /no longer the verified candidate/],
+    ['the register cannot be read', authorizedCase({ register: new Error('boom') }), /PT-0007 could not be revalidated against trusted main/],
+    ['main cannot be read', authorizedCase({ mainTip: new Error('boom') }), /could not be revalidated/],
+    ['the register is not JSON', authorizedCase({ register: '{not json' }), /could not be revalidated/],
+    ['malformed digest evidence', authorizedCase({ env: { PROVENANCE_AUTHORIZATION_DIGEST: 'xyz' } }), /could not be revalidated/],
+    ['malformed window evidence', authorizedCase({ env: { PROVENANCE_AUTHORIZATION_WINDOW: 'always' } }), /could not be revalidated/],
+  ]) {
+    const r = await finalize(run)
+    assert.equal(r.error, null, label)
+    assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], `${label}: never success`)
+    assert.match(r.verdicts[0].output.text, re, label)
+    assert.match(r.calls.find(([n]) => n === 'issues.createComment')[1].body, /Publication-time revalidation: ❌ /, `${label}: the PR comment says why`)
+  }
+})
+
+test('evidence: provenance evidence is bound to this candidate, PR and trusted commit; register-named pull requests must exist', async () => {
+  for (const [label, env, sha] of [
+    ['another candidate', { PROVENANCE_CANDIDATE: NEWER }], ['another pull request', { PROVENANCE_CANDIDATE_PR: '41' }], ['another trusted commit', { PROVENANCE_TRUSTED_COMMIT: NEWER }],
+    ['a result other than PASS', { PROVENANCE_RESULT: 'FAIL' }], ['missing evidence', { PROVENANCE_CANDIDATE: '' }], ['no workflow commit', {}, ''],
+  ]) {
+    const r = await finalize({ env, ...(sha === undefined ? {} : { sha }) })
+    assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], label)
+    assert.match(r.verdicts[0].output.text, /Publication-time revalidation: ❌ the trusted provenance evidence is not bound to this candidate, pull request and trusted main commit/, label)
+  }
+  const existing = { 42: PR_42, 12: { number: 12, base: { repo: { full_name: 'henilllpatelll/PatelRep' } } }, 50: { number: 50, base: { repo: { full_name: 'henilllpatelll/PatelRep' } } } }
+  const named = (list) => finalize({ env: { PROVENANCE_REGISTER_PULL_REQUESTS: list }, pulls: existing })
+  assert.deepEqual((await named('12')).verdicts.map((v) => v.conclusion), ['success'], 'an existing earlier pull request')
+  for (const [label, list, re] of [['a number with no pull request', '13', /names #13, which is not an existing earlier pull request/], ['a later pull request', '50', /names #50, which is not an existing earlier/],
+    ['one bad among good', '12,13', /names #13/], ['malformed list', '12;rm', /are unknown/], ['unknown', 'unknown', /are unknown/]]) {
+    const r = await named(list)
+    assert.deepEqual(r.verdicts.map((v) => v.conclusion), ['failure'], label); assert.match(r.verdicts[0].output.text, re, label)
+  }
+  // With no authorization and no register change, publication makes no extra API call.
+  assert.deepEqual((await finalize()).calls.map(([n]) => n), ['checks.get', 'checks.update', 'issues.listComments', 'issues.createComment'])
+  // A failed provenance job is reported as such; no revalidation line is invented for it.
+  assert.doesNotMatch((await finalize({ env: { PROVENANCE: 'failure' } })).verdicts[0].output.text, /Publication-time revalidation/)
+})
+
 // ── Trusted secret scan: main's scanner and exceptions read the exact candidate as git objects; candidate files never run ─────
-const scanStep = () => stepIn(stepsOf(jobText('trusted-secret-scan', 'prepare-staging-database')), 'Scan every tracked file of the exact candidate')
+const scanStep = () => stepIn(stepsOf(jobText('trusted-secret-scan', 'trusted-provenance')), 'Scan every tracked file of the exact candidate')
 function scanLayout(t, files) {
   const base = mkdtempSync(join(tmpdir(), 'trusted-scan-')); t.after(() => rmSync(base, { recursive: true, force: true }))
   const workspace = join(base, 'ws'); const candidate = join(workspace, 'candidate'); const trusted = join(workspace, '.trusted-control-plane', 'scripts', 'secret-scan')

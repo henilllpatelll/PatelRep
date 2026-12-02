@@ -41,6 +41,10 @@ export function gitExecutable(root, env = process.env, platform = process.platfo
 /**
  * Object reads that cannot be redirected (review N1): `--no-replace-objects` (a planted refs/replace/<X> would otherwise make X read as other
  * content), literal pathspecs, no hooks or fsmonitor, and no inherited GIT_* environment (GIT_DIR, GIT_OBJECT_DIRECTORY, GIT_REPLACE_REF_BASE…).
+ * No automatic repository maintenance (DH-03 residual R1; same flags as ci/historical-provenance.mjs and the V3 trusted-git.mjs): since
+ * git 2.47 the pinned-commit fetch of verifyPinProvenance would start `git maintenance run --auto --detach`, whose background repack can
+ * delete packs while the next object read (or the historical preparation in the same CI step) is using them. Command-line `-c` values
+ * take precedence over every configuration file, includes included, so repository configuration cannot re-enable it.
  */
 function gitEnv() {
   const env = {}
@@ -48,7 +52,7 @@ function gitEnv() {
   return { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
 }
 const git = (root, args, { buffer = false, timeout = 60_000 } = {}) => spawnSync(gitExecutable(root),
-  ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', ...args],
+  ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args],
   { cwd: root, env: gitEnv(), encoding: buffer ? 'buffer' : 'utf8', maxBuffer: 64 * 1024 * 1024, timeout })
 
 /**

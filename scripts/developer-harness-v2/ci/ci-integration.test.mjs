@@ -83,7 +83,16 @@ test('the real allowlist is exactly one plain entry (optional local-only evidenc
   const archiveSrc = readFileSync(path.join(ROOT, archive.file), 'utf8')
   assert.equal(archiveSrc.split(`t.skip('${archive.reason}')`).length, 2, 'the archive test skips with exactly this literal reason, once')
   assert.ok(!/t\.skip\(`[^`]*\$\{/.test(archiveSrc), 'no interpolated (path- or platform-dependent) skip reason remains in the archive test')
-  for (const d of KNOWN_PARTIAL_DIAGNOSTICS) assert.ok(readFileSync(path.join(ROOT, d.file), 'utf8').includes(`t.diagnostic('${d.message}')`))
+  // DH-03 follow-up (D2): the historical reads of openwolf-hooks / memory-curate are verified and REQUIRED, so neither test may skip or
+  // emit a skip-like diagnostic at all. The known partial diagnostic stays listed in the runner as a defence: if it ever reappears, the
+  // run fails (RESULT.REQUIRED_ASSERTION_SKIPPED).
+  for (const d of KNOWN_PARTIAL_DIAGNOSTICS) assert.ok(!readFileSync(path.join(ROOT, d.file), 'utf8').includes(`t.diagnostic('${d.message}')`), `${d.file} no longer emits "${d.message}"`)
+  for (const file of ['context/openwolf-hooks.test.mjs', 'context/memory-curate.test.mjs']) {
+    const src = readFileSync(path.join(ROOT, HARNESS_DIR, ...file.split('/')), 'utf8')
+    assert.doesNotMatch(src, /\bt\.(?:skip|todo|diagnostic)\s*\(|\btest\.(?:skip|todo)\s*\(|\{\s*skip\s*:/, `${file}: no optional skip of a required historical assertion`)
+    assert.match(src, /verifiedTreeContents\(REPO, HISTORICAL, 'phase2_source'\)/, `${file}: historical bytes come only from the verified tree`)
+    assert.doesNotMatch(src, /execFileSync\(\s*'git'\s*,\s*\[\s*'-C'\s*,\s*REPO\s*,\s*'(?:show|cat-file)'/, `${file}: no unhardened historical git read`)
+  }
 })
 
 test('DH-03: each former historical-provenance skip, emitted exactly as before, now fails the run as an unexpected skip', () => {

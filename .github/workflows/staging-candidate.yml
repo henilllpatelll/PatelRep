@@ -233,9 +233,58 @@ jobs:
           CANDIDATE_REPO: ${{ github.workspace }}/candidate
           CANDIDATE_SHA: ${{ needs.resolve-candidate.outputs.sha }}
 
+  trusted-provenance:
+    name: Trusted provenance of the exact candidate
+    needs: resolve-candidate
+    if: needs.resolve-candidate.outputs.eligible == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Trusted check (DH-03): trusted main's verifier, pins, historical evidence and authorization register. The candidate is NOT
+    # checked out: the verifier fetches exactly the candidate commit by id from the fixed public repository into a fresh private bare
+    # repository and reads it as git objects, so no candidate file, hook, script, test, pin or dependency runs or is trusted here. It
+    # requires the candidate's V2 enforcement set to equal main's reviewed pins (or a matching authorization merged to main for this PR)
+    # and the required historical provenance of PR #247 along the candidate's history. No environment, no secret, a read-only token
+    # never written to disk. Staging is not prepared unless this job succeeds, and Report Staging Gate requires its success.
+    permissions:
+      contents: read
+    # Fixed-form evidence for the publication job, which revalidates any authorization it names before it publishes success.
+    outputs:
+      authorization: ${{ steps.provenance.outputs.authorization }}
+      register_changes: ${{ steps.provenance.outputs.register_changes }}
+      result: ${{ steps.provenance.outputs.result }}
+      register_pull_requests: ${{ steps.provenance.outputs.register_pull_requests }}
+      authorized_head: ${{ steps.provenance.outputs.authorized_head }}
+      authorization_window: ${{ steps.provenance.outputs.authorization_window }}
+      authorization_digest: ${{ steps.provenance.outputs.authorization_digest }}
+      candidate: ${{ steps.provenance.outputs.candidate }}
+      candidate_pr: ${{ steps.provenance.outputs.candidate_pr }}
+      trusted_commit: ${{ steps.provenance.outputs.trusted_commit }}
+    steps:
+      - name: Refuse a trusted tree that is not main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - name: Check out the trusted control plane (workflow commit on main)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: .trusted-control-plane
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify protected enforcement integrity and historical provenance of the exact candidate (trusted verifier from main)
+        id: provenance
+        working-directory: .trusted-control-plane
+        run: node scripts/developer-harness-v2/ci/trusted-provenance.mjs --candidate "$CANDIDATE_SHA" --pull-request "$PR_NUMBER" --trusted-sha "$TRUSTED_SHA"
+        env:
+          CANDIDATE_SHA: ${{ needs.resolve-candidate.outputs.sha }}
+          PR_NUMBER: ${{ needs.resolve-candidate.outputs.pr_number }}
+          TRUSTED_SHA: ${{ github.sha }}
+
   prepare-staging-database:
     name: Prepare persistent staging database (forward-only)
-    needs: [resolve-candidate, trusted-secret-scan]
+    needs: [resolve-candidate, trusted-secret-scan, trusted-provenance]
     if: needs.resolve-candidate.outputs.eligible == 'true'
     runs-on: ubuntu-latest
     environment: staging
@@ -687,13 +736,16 @@ jobs:
 
   finalize-staging-gate:
     name: Report Staging Gate
-    needs: [resolve-candidate, trusted-secret-scan, prepare-staging-database, deploy-api, deploy-web, verify-staging]
+    needs: [resolve-candidate, trusted-secret-scan, trusted-provenance, prepare-staging-database, deploy-api, deploy-web, verify-staging]
     if: always() && needs.resolve-candidate.outputs.eligible == 'true'
     runs-on: ubuntu-latest
     # Evidence publication: completes exactly the Staging Gate check this run's resolve job created or claimed. No
-    # checkout, no repository code, no environment, no secret; the verdict comes only from GitHub's own job results.
+    # checkout, no repository code, no environment, no secret; the verdict comes from GitHub's own job results and, when a
+    # protected-change authorization was used, from revalidating it against trusted main through the API at publication time
+    # (contents: read is for main's ref and its authorization register only; nothing from the candidate is read or run).
     permissions:
       checks: write
+      contents: read
       pull-requests: write
     steps:
       - uses: actions/github-script@v9
@@ -703,6 +755,17 @@ jobs:
           SHA: ${{ needs.resolve-candidate.outputs.sha }}
           SHORT_SHA: ${{ needs.resolve-candidate.outputs.short_sha }}
           SECRET_SCAN: ${{ needs.trusted-secret-scan.result }}
+          PROVENANCE: ${{ needs.trusted-provenance.result }}
+          PROVENANCE_AUTHORIZATION: ${{ needs.trusted-provenance.outputs.authorization }}
+          PROVENANCE_REGISTER_CHANGES: ${{ needs.trusted-provenance.outputs.register_changes }}
+          PROVENANCE_RESULT: ${{ needs.trusted-provenance.outputs.result }}
+          PROVENANCE_REGISTER_PULL_REQUESTS: ${{ needs.trusted-provenance.outputs.register_pull_requests }}
+          PROVENANCE_AUTHORIZED_HEAD: ${{ needs.trusted-provenance.outputs.authorized_head }}
+          PROVENANCE_AUTHORIZATION_WINDOW: ${{ needs.trusted-provenance.outputs.authorization_window }}
+          PROVENANCE_AUTHORIZATION_DIGEST: ${{ needs.trusted-provenance.outputs.authorization_digest }}
+          PROVENANCE_CANDIDATE: ${{ needs.trusted-provenance.outputs.candidate }}
+          PROVENANCE_CANDIDATE_PR: ${{ needs.trusted-provenance.outputs.candidate_pr }}
+          PROVENANCE_TRUSTED_COMMIT: ${{ needs.trusted-provenance.outputs.trusted_commit }}
           DATABASE: ${{ needs.prepare-staging-database.result }}
           API: ${{ needs.deploy-api.result }}
           WEB: ${{ needs.deploy-web.result }}
@@ -722,24 +785,79 @@ jobs:
               throw new Error(`check ${CHECK_ID} is not the GitHub Actions Staging Gate of ${SHA}; nothing published`)
             }
             const stages = { Database: process.env.DATABASE, 'API deploy': process.env.API, 'Web deploy': process.env.WEB, 'Release identity + smoke': process.env.VERIFY }
-            // The trusted secret scan gates the verdict but is reported outside the four-row stage table, which downstream release
-            // evidence parses exactly (these four stage names, nothing else).
+            // The trusted secret scan and the trusted provenance check gate the verdict but are reported outside the four-row stage
+            // table, which downstream release evidence parses exactly (these four stage names, nothing else). Anything but 'success'
+            // (failure, cancelled, skipped, timed out, missing) fails the gate.
             const secretScan = process.env.SECRET_SCAN
-            const passed = secretScan === 'success' && Object.values(stages).every((stage) => stage === 'success')
+            const provenance = process.env.PROVENANCE
+            // The authorization id comes from the trusted job's output; only the two exact forms it can produce are shown.
+            const authorization = /^(?:none|PT-[0-9]{4})$/.test(process.env.PROVENANCE_AUTHORIZATION ?? '') ? process.env.PROVENANCE_AUTHORIZATION : 'n/a'
+            // Publication-time freshness (DH-03 Option A). The provenance evidence must name THIS candidate, pull request and trusted
+            // commit. Pull requests named by authorization-register entries this PR adds or changes must exist (verified here, not
+            // inferred from their numbers). An authorization the verifier relied on is revalidated NOW against trusted main: "re-run
+            // failed jobs" reuses an earlier successful provenance job, so this is where a revoked (main moved), expired, superseded or
+            // altered authorization is caught. Any lookup failure fails the gate. Nothing from the candidate is read or run here.
+            const freshness = []
+            if (provenance === 'success') {
+              const ev = process.env
+              if (ev.PROVENANCE_RESULT !== 'PASS' || ev.PROVENANCE_CANDIDATE !== SHA || ev.PROVENANCE_CANDIDATE_PR !== PR_NUMBER || !/^[0-9a-f]{40}$/.test(context.sha ?? '') || ev.PROVENANCE_TRUSTED_COMMIT !== context.sha) {
+                freshness.push('the trusted provenance evidence is not bound to this candidate, pull request and trusted main commit')
+              }
+              const named = ev.PROVENANCE_REGISTER_PULL_REQUESTS ?? ''
+              if (!/^(?:none|[1-9][0-9]{0,9}(?:,[1-9][0-9]{0,9}){0,31})$/.test(named)) freshness.push('the pull requests named by authorization-register changes are unknown')
+              else if (named !== 'none') {
+                for (const n of named.split(',').map(Number)) {
+                  let exists = false
+                  try { const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: n }); exists = pr?.number === n && pr?.base?.repo?.full_name === `${context.repo.owner}/${context.repo.repo}` } catch { exists = false }
+                  if (!exists || n >= Number(PR_NUMBER)) freshness.push(`an authorization-register entry names #${n}, which is not an existing earlier pull request of this repository`)
+                }
+              }
+              if (/^PT-[0-9]{4}$/.test(authorization)) {
+                const head = ev.PROVENANCE_AUTHORIZED_HEAD ?? ''; const window = ev.PROVENANCE_AUTHORIZATION_WINDOW ?? ''; const digest = ev.PROVENANCE_AUTHORIZATION_DIGEST ?? ''
+                try {
+                  if (!/^[0-9a-f]{40}$/.test(head) || !/^\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}$/.test(window) || !/^[0-9a-f]{64}$/.test(digest)) throw new Error('malformed')
+                  const { data: main } = await github.rest.git.getRef({ ...context.repo, ref: 'heads/main' })
+                  if (main?.object?.sha !== context.sha) freshness.push(`main has moved since trusted verification, so ${authorization} may be revoked or superseded: re-dispatch Staging Candidate for this head`)
+                  const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(PR_NUMBER) })
+                  if (pr?.state !== 'open' || pr?.head?.sha !== SHA || pr?.base?.ref !== 'main') freshness.push('the pull request head is no longer the verified candidate')
+                  const today = new Date().toISOString().slice(0, 10)
+                  const [validFrom, validTo] = window.split('..')
+                  if (!(validFrom <= today && today <= validTo)) freshness.push(`${authorization} is not valid on ${today} (approved for ${window})`)
+                  const { data: file } = await github.rest.repos.getContent({ ...context.repo, path: 'docs/developer-harness-v2/protected-transitions.json', ref: context.sha })
+                  if (file?.type !== 'file' || file?.encoding !== 'base64') throw new Error('register unreadable')
+                  const doc = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8'))
+                  // Same canonical form as trusted-provenance.mjs entryDigest: PR, reviewed commit, window and content transition.
+                  const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+                  const canonical = (t) => JSON.stringify({ id: t.id, pull_request: t.pull_request, head_sha: t.head_sha, approved_by: t.approved_by, approved_on: t.approved_on, expires_on: t.expires_on, reason: t.reason, changes: [...t.changes].sort(byPath).map((c) => ({ path: c.path, from: c.from, to: c.to })) })
+                  const entries = (Array.isArray(doc?.transitions) ? doc.transitions : []).filter((t) => t?.id === authorization)
+                  const entry = entries.length === 1 ? entries[0] : null
+                  if (!entry || entry.pull_request !== Number(PR_NUMBER) || entry.head_sha !== head || `${entry.approved_on}..${entry.expires_on}` !== window || !Array.isArray(entry.changes) ||
+                    require('node:crypto').createHash('sha256').update(canonical(entry)).digest('hex') !== digest) freshness.push(`${authorization} on trusted main does not match the authorization the verifier used`)
+                } catch { freshness.push(`${authorization} could not be revalidated against trusted main`) }
+              } else if (authorization !== 'none') freshness.push('the protected-change authorization is unknown')
+            }
+            const passed = secretScan === 'success' && provenance === 'success' && Object.values(stages).every((stage) => stage === 'success') && freshness.length === 0
             const icon = (stage) => stage === 'success' ? '✅' : '❌'
             const rows = Object.entries(stages).map(([name, stage]) => `| ${name} | ${icon(stage)} ${stage} |`).join('\n')
             const summary = `PR #${PR_NUMBER} · ${SHA}\n\n${rows}`
             const scanLine = `Trusted secret scan (main's scanner and reviewed exceptions, every tracked file of this commit): ${icon(secretScan)} ${secretScan || 'missing'}`
+            // Authorization-register entries this PR adds (+), changes (~) or removes (-): always visible, so none is merged unnoticed.
+            const registerChanges = /^(?:none|PT-[0-9]{4}[+~-](?:,PT-[0-9]{4}[+~-]){0,63})$/.test(process.env.PROVENANCE_REGISTER_CHANGES ?? '') ? process.env.PROVENANCE_REGISTER_CHANGES : 'unknown'
+            const provenanceLine = `Trusted provenance (main's verifier, pins, evidence and authorizations; this commit read as git objects): ${icon(provenance)} ${provenance || 'missing'} · protected-change authorization: ${provenance === 'success' ? authorization : 'n/a'} · authorization-register changes in this PR: ${registerChanges}`
+            // Every message is a fixed sentence with validated identifiers, dates and numbers only.
+            const freshnessLine = provenance !== 'success' ? '' : freshness.length
+              ? `\nPublication-time revalidation: ❌ ${freshness.join('; ')}`
+              : `\nPublication-time revalidation: ✅ ${authorization === 'none' ? 'evidence bound to this candidate; no protected-change authorization used' : `${authorization} still on trusted main, unchanged and valid today; main has not moved; the pull request head is this candidate`}`
             await github.rest.checks.update({
               ...context.repo,
               check_run_id: checkId,
               status: 'completed',
               conclusion: passed ? 'success' : 'failure',
               details_url: `https://github.com/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-              output: { title: passed ? 'Staging Gate passed' : 'Staging Gate failed', summary, text: scanLine },
+              output: { title: passed ? 'Staging Gate passed' : 'Staging Gate failed', summary, text: `${scanLine}\n${provenanceLine}${freshnessLine}` },
             })
             const marker = '<!-- patelrep-staging-candidate -->'
-            const body = `${marker}\n## Staging Candidate\n\nCommit: \`${SHORT_SHA}\`\n\n| Check | Status |\n| --- | --- |\n${rows}\n\n${scanLine}\n\nStaging: ${process.env.STAGING_WEB_URL || 'n/a'}\n\nResult: ${passed ? 'Ready for human review' : 'Fix the branch and push a new commit; production was untouched.'}`
+            const body = `${marker}\n## Staging Candidate\n\nCommit: \`${SHORT_SHA}\`\n\n| Check | Status |\n| --- | --- |\n${rows}\n\n${scanLine}\n\n${provenanceLine}${freshnessLine}\n\nStaging: ${process.env.STAGING_WEB_URL || 'n/a'}\n\nResult: ${passed ? 'Ready for human review' : 'Fix the branch and push a new commit; production was untouched.'}`
             const comments = await github.rest.issues.listComments({ ...context.repo, issue_number: Number(PR_NUMBER), per_page: 100 })
             const existing = comments.data.find((comment) => comment.user?.type === 'Bot' && comment.body?.includes(marker))
             if (existing) await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body })

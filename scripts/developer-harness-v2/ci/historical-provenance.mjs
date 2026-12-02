@@ -60,7 +60,8 @@ function gitEnv(isolated) {
   const env = {}
   for (const [k, v] of Object.entries(process.env)) if (!/^GIT_/i.test(k) && v !== undefined) env[k] = v
   return { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: path.join(privateDir(), 'no-grafts'), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
-    ...(isolated ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(privateDir(), 'empty.gitconfig') } : {}) }
+    // isolated also ignores the system attributes file (carry-forward merges must see no attributes from anywhere).
+    ...(isolated ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(privateDir(), 'empty.gitconfig'), GIT_ATTR_NOSYSTEM: '1' } : {}) }
 }
 export function git(root, args, { buffer = false, input, timeout = 120_000, isolated = false } = {}) {
   return spawnSync(gitExecutable(root), ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false',
@@ -148,16 +149,40 @@ export function lsTree(root, treeish) {
   if (r.status !== 0) throw new Error(`git ls-tree ${String(treeish).slice(0, 12)} failed`)
   return r.stdout.split('\0').filter(Boolean).map((l) => { const tab = l.indexOf('\t'); const [mode, type, oid] = l.slice(0, tab).split(' '); return { mode, type, oid, path: l.slice(tab + 1) } })
 }
-/** SHA-256 over every entry of a tree: `mode type path NUL sha256(raw blob bytes)` (submodule entries carry their commit id). */
-export function treeContentDigest(root, treeish) {
-  const entries = lsTree(root, treeish)
-  const blobs = readBlobs(root, entries.filter((e) => e.type === 'blob').map((e) => e.oid))
+/** SHA-256 over tree entries and the given raw blob bytes: `mode type path NUL sha256(raw blob bytes)` (submodules carry their commit id). */
+function digestEntries(entries, blobs) {
   const h = createHash('sha256')
   for (const e of entries) {
     const v = e.type === 'blob' ? createHash('sha256').update(blobs.get(e.oid)).digest('hex') : e.oid
     h.update(`${e.mode} ${e.type} ${e.path}\0${v}\n`)
   }
   return h.digest('hex')
+}
+/** SHA-256 over every entry of a tree: `mode type path NUL sha256(raw blob bytes)` (submodule entries carry their commit id). */
+export function treeContentDigest(root, treeish) {
+  const entries = lsTree(root, treeish)
+  return digestEntries(entries, readBlobs(root, entries.filter((e) => e.type === 'blob').map((e) => e.oid)))
+}
+/**
+ * Verified historical file contents (DH-03 follow-up D2). For a recorded commit with a content digest (phase2_source, reviewed_head):
+ * no object redirection, the commit present with its recorded tree id, and the SHA-256 tree digest recomputed from EXACTLY the bytes
+ * returned equal to the recorded tree_sha256. Returns Map(path -> raw Buffer) of that tree's blobs: literal historical byte identity,
+ * with no second read that could differ from what was verified. A path absent from the map is absent from the verified tree.
+ * Throws an Error whose message lists HIST codes when anything does not hold (missing evidence fails; it never degrades to a skip).
+ */
+export function verifiedTreeContents(root, doc, id) {
+  const v = validateEvidence(doc)
+  if (v.length) throw new Error(v.join(', '))
+  if (id !== 'phase2_source' && id !== 'reviewed_head') throw new Error(`HIST.NO_CONTENT_DIGEST:${id}`)
+  const c = doc.commits[id]
+  const redirection = objectRedirection(root)
+  if (redirection.length) throw new Error(redirection.join(', '))
+  if (!hasCommit(root, c.sha)) throw new Error(`HIST.OBJECT_MISSING:${id} (run node scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs first)`)
+  if (out(git(root, ['rev-parse', '--verify', `${c.sha}^{tree}`])) !== c.tree) throw new Error(`HIST.TREE_MISMATCH:${id}`)
+  let entries; let blobs
+  try { entries = lsTree(root, c.sha); blobs = readBlobs(root, entries.filter((e) => e.type === 'blob').map((e) => e.oid)) } catch { throw new Error(`HIST.CONTENT_DIGEST_MISMATCH:${id}`) }
+  if (digestEntries(entries, blobs) !== c.tree_sha256) throw new Error(`HIST.CONTENT_DIGEST_MISMATCH:${id}`)
+  return new Map(entries.filter((e) => e.type === 'blob').map((e) => [e.path, blobs.get(e.oid)]))
 }
 function ancestry(root, a, b, label, shallow) {
   const r = git(root, ['merge-base', '--is-ancestor', a, b])
