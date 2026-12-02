@@ -219,7 +219,9 @@ test('enforcement and hook source files are byte-identical to Phase 2; graphify 
     // Predecessor pins: bypass-authorization.mjs d4fae120…, bypass-pins.mjs d73e1bd2…, bypass-authorization.test.mjs 100e518c…, bypass-hook.test.mjs 883e3dd7….
     'scripts/developer-harness-v2/bypass-authorization.mjs': '44b39eb07d3a5a8d12e882d5bc2202f1d271cf4866ac0429dff7bc4ed3262371',
     'scripts/developer-harness-v2/bypass-digest.mjs': '79fc4296a5368df224e92e9e059f23acbde92f605f861c179829a0d224fb091a',
-    'scripts/developer-harness-v2/bypass-pins.mjs': '5bd3e965d0c9337856c36cc8fd4de08b49d06365f8ca232730a27568c1cc7419',
+    // DH-03 Phase C follow-up (R1; separately reviewed re-pin, owner approval required before merge): the only change to bypass-pins.mjs
+    // is `-c gc.auto=0 -c maintenance.auto=false` in its hardened git, plus the comment. Predecessor pin: bypass-pins.mjs 5bd3e965….
+    'scripts/developer-harness-v2/bypass-pins.mjs': '92b4523140d3fb0268aa9ae25e24a7f9e7d9a67c54c99f4f4e612ac053fb6d9a',
     'scripts/developer-harness-v2/bypass-git-index.mjs': 'dd900befa6258c3cd23c050f98ae1d0f8f423776ba302edd257d831f18d22b99',
     'scripts/developer-harness-v2/bypass-authorization.test.mjs': '97f82fc1ee6c06c54f4331eadb1e4138c10aac545b8a5827f17168d2106d81fd',
     'scripts/developer-harness-v2/bypass-hook.test.mjs': 'af49f37f8e7af80ee311a545989389cf11211b0de6db71e2c6f252991f2a5b63',
