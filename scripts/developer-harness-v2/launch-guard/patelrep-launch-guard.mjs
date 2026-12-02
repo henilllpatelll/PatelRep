@@ -5,25 +5,27 @@
 // would not contain it, which is the failure it exists to catch.
 //
 // When a tool call involves PatelRep, the guard requires the session to have been LAUNCHED in a PatelRep checkout whose V2
-// policy configuration is present and equal (LF-normalized SHA-256) to an owner-pinned set. Otherwise every privileged tool
-// is denied (exit 2). Read-only tools stay available (except credential paths) so an unverified session can still report.
-// Sessions that do not involve PatelRep are unaffected, apart from the self-protection rule.
+// policy configuration is present and equal (LF-normalized SHA-256) to an owner-pinned set, both AT LAUNCH and NOW. Otherwise
+// every privileged tool is denied (exit 2). Read-only tools stay available (except credential paths) so an unverified session
+// can still report. Sessions that do not involve PatelRep are unaffected, apart from the self-protection rule.
 //
-// ENFORCEMENT POINT. Claude Code has no hook that can stop a session from starting. The SessionStart entry only prints a
-// banner; enforcement happens at the first privileged tool invocation (PreToolUse). Project SessionStart hooks of a stale
-// checkout still run before any tool call (DH-02 residual).
+// ENFORCEMENT POINT. Claude Code has no hook that can stop a session from starting, and it loads hooks when the session starts.
+// So the SessionStart entry verifies the launch checkout and writes a write-once record for the session (review H1); it prints
+// a banner but cannot block. Enforcement happens at the first privileged tool invocation (PreToolUse): it needs a VERIFIED
+// launch record for this session AND a checkout that still verifies. Fixing a stale checkout in place therefore never unlocks
+// a running session; relaunch. Project SessionStart hooks of a stale checkout still run before any tool call (DH-02 residual).
 //
-// It adds a check and never relaxes one: the V2 policy hook still makes every per-call decision. The decision does not
-// depend on the permission mode, and exit 2 blocks in every mode, bypassPermissions included. All configuration comes from
-// argv (never env), so a project's settings `env` cannot redirect it. Diagnostics are fixed codes: no path, command, tool
-// input or file content is echoed.
+// It adds a check and never relaxes one: the V2 policy hook still makes every per-call decision. The decision does not depend
+// on the permission mode, and exit 2 blocks in every mode, bypassPermissions included. Configuration comes from argv; the one
+// environment input, CLAUDE_PROJECT_DIR, is cross-checked against the launch directory Claude Code reports at SessionStart and
+// the transcript location. Diagnostics are fixed codes: no path, command, tool input or file content is echoed.
 //
 //   hook:    node <wrapper> --pins <pins.json> --home <home> [--session-start]   (reads the hook event on stdin)
-//   owner:   node <guard> --pins <pins.json> --pin <checkout> [--ref origin/main] [--label text] [--replace]
+//   owner:   node <guard> --pins <pins.json> --pin <checkout> [--ref origin/main] [--expect <40-hex>] [--label text] [--replace]
 //            node <guard> --pins <pins.json> --home <home> --verify <checkout>
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -32,36 +34,42 @@ export const ORIGIN_RE = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|git@github\.co
 export const POLICY_COMMAND = 'node "$CLAUDE_PROJECT_DIR/.claude/hooks/local-hook.mjs" policy'
 export const FIXED_PINNED = Object.freeze(['.claude/settings.json', '.claude/hooks/local-hook.mjs', '.claude/hooks/policy-hook.mjs',
   'docs/developer-harness-v2/contract.json', 'docs/developer-harness-v2/bypass-scopes.json'])
-/** Top-level, non-test V2 modules (the policy engine and what it imports). */
-const PINNED_DIR_RE = /^scripts\/developer-harness-v2\/[^/]+\.mjs$/
-/** The V2 policy closure every pin set must cover (floor; pin() also walks the real closure and refuses gaps). */
+/** The V2 policy closure every pin set must cover (floor; pin() walks the real closure and pins exactly FIXED + closure). */
 export const REQUIRED_CLOSURE = Object.freeze(['policy-engine', 'path-policy', 'command-policy', 'policy-common', 'github-write-policy',
   'bypass-authorization', 'bypass-digest', 'bypass-git-index', 'shell-recognizer', 'command-tools', 'file-command-policy',
   'http-request-policy', 'github-api-policy', 'writer-options', 'git-policy'].map((m) => `scripts/developer-harness-v2/${m}.mjs`))
 const HOOK_ENTRIES = ['.claude/hooks/local-hook.mjs', '.claude/hooks/policy-hook.mjs']
+/** policy-hook.mjs loads policy-engine, bypass-digest and bypass-git-index through pathToFileURL (all REQUIRED_CLOSURE members). */
+const POLICY_HOOK_COMPUTED_IMPORTS = 3
 /** Tools that change no file, repository or remote state, so an unverified session can still report. */
 export const READ_ONLY_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'TodoWrite', 'TodoRead', 'AskUserQuestion', 'ToolSearch',
   'SendMessage', 'BashOutput', 'TaskList', 'TaskGet', 'TaskOutput', 'EnterPlanMode', 'ExitPlanMode'])
+/** Launch sources at which Claude Code (re)loads the session's hooks, so a VERIFIED launch record may be created. */
+const LAUNCH_SOURCES = new Set(['startup', 'resume'])
 const CREDENTIAL_PATH_RE = /(^|[\\/])(\.env(\.[^\\/]*)?|[^\\/]+\.(pem|p12|pfx|key)|\.credentials\.json|\.git-credentials|\.netrc|\.npmrc|\.claude\.json)$|[\\/]\.(ssh|aws|railway|supabase)[\\/]|[\\/]\.config[\\/]gh[\\/]/i
 const CREDENTIAL_FILTER_RE = /\.env|\.pem|\.p12|\.pfx|credentials|\.netrc|\.npmrc|\.git-credentials|\.claude\.json|id_rsa|id_ed25519/i
 const MAX_INPUT = 5 * 1024 * 1024
 const MAX_PINS = 1024 * 1024
-/** Keys the unpinned settings.local.json may not carry: they execute commands or load code. */
+/** Keys the unpinned settings.local.json may not carry: they execute commands, load code, or set the session environment. */
 const LOCAL_EXEC_KEY_RE = /^(hooks|statusLine|apiKeyHelper|awsAuthRefresh|awsCredentialExport|otelHeadersHelper|[A-Za-z]*Helper|enabledPlugins|extraKnownMarketplaces|enableAllProjectMcpServers|enabledMcpjsonServers)$/
-/** Variables a project's settings `env` must not override: they could redirect the launch identity, home, node or git. */
-const PROTECTED_ENV_RE = /^(CLAUDE_PROJECT_DIR|CLAUDE_CONFIG_DIR|USERPROFILE|HOME|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PATH|PATHEXT|COMSPEC|SHELL|NODE_OPTIONS|NODE_PATH|GIT_[A-Z_]*)$/i
+/** Variables the pinned project settings must not set: they redirect identity, home, node, git or the shell, or make V2 inert. */
+const PROTECTED_ENV_RE = /^(CLAUDE_PROJECT_DIR|CLAUDE_CONFIG_DIR|CLAUDE_CODE_[A-Z_]*|USERPROFILE|HOME|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PATH|PATHEXT|COMSPEC|SHELL|BASH_ENV|ENV|NODE_OPTIONS|NODE_PATH|GIT_[A-Z_]*|GITHUB_ACTIONS|RUNNER_TEMP|GITHUB_RUN_ID)$/i
 const HEX64 = /^[0-9a-f]{64}$/
 const HEX40 = /^[0-9a-f]{40}$/
 const SAFE_REL = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/
+const SESSIONS_DIR = 'patelrep-launch-guard.sessions'
 
 /** Stable diagnostic codes. The text is fixed: nothing from the event, the file system or the pins is interpolated. */
 export const CODES = Object.freeze({
   MALFORMED_EVENT: 'malformed hook event',
-  SELF_PROTECTION: 'the launch guard, its pins and the user-level Claude settings are owner-only; edit them by hand outside Claude Code',
+  SELF_PROTECTION: 'the launch guard, its pins, its session records and the user-level Claude settings are owner-only; edit them by hand outside Claude Code',
   CREDENTIAL_PATH: 'credential-like path in a PatelRep context',
   LAUNCHED_OUTSIDE: 'PatelRep is touched from a session that was not launched in a PatelRep checkout',
   LAUNCH_UNPROVEN: 'cannot establish the launch directory (transcript path missing or outside the Claude projects directory)',
   LAUNCH_MISMATCH: 'the launch directory does not match the project directory',
+  SESSION_NOT_VERIFIED: 'this session was not verified when it was launched (Claude Code loads hooks at launch); relaunch from a verified checkout',
+  V2_INERT_ENVIRONMENT: 'the session environment marks a GitHub Actions runner, which makes the V2 policy hook inert',
   PINS_UNAVAILABLE: 'launch-guard pins missing, unreadable or invalid',
   NOT_PATELREP: 'the launch checkout is not a PatelRep checkout (origin remote does not match)',
   ALIAS_PATH: 'launch path is an alias (junction, symlink, 8.3 name or case variant); launch from the real path',
@@ -71,6 +79,7 @@ export const CODES = Object.freeze({
   POLICY_ENTRY_MISSING: '.claude/settings.json lacks the V2 PreToolUse policy entry (matcher "*", onFailure "block")',
   HOOKS_DISABLED: 'project settings set disableAllHooks',
   ENV_OVERRIDE: 'project settings override a protected environment variable',
+  LOCAL_ENV: 'settings.local.json sets session environment variables; they belong in reviewed settings',
   LOCAL_EXEC_KEYS: 'settings.local.json sets command-executing keys; they belong in reviewed settings',
   PIN_MISMATCH: 'V2 policy files do not match any owner-pinned set (stale checkout, local modification, link, or pins need refreshing)',
   INTERNAL: 'internal error',
@@ -106,8 +115,10 @@ export function sha256(buf) {
 }
 function real(p) { try { return norm(realpathSync.native(p)) } catch { return norm(p) } }
 
-/** Claude Code's project key for a launch directory (transcripts live in <home>/.claude/projects/<key>/). */
+/** Claude Code's project key for a launch directory (transcripts live in <home>/.claude/projects/<key>/). Lossy: see the session record. */
 export const launchKey = (dir) => path.resolve(dir).replace(/[^A-Za-z0-9]/g, '-')
+/** A GitHub Actions runner environment makes .claude/hooks/local-hook.mjs return before the V2 policy (review M1). */
+const v2InertEnv = (env) => env.GITHUB_ACTIONS === 'true' && Boolean(env.RUNNER_TEMP) && Boolean(env.GITHUB_RUN_ID)
 
 /** Root, origin URL, all remote URLs and repository markers of the checkout containing `start` (files only, no subprocess). */
 export function findCheckout(start) {
@@ -180,23 +191,28 @@ function readJson(file) { return existsSync(file) ? JSON.parse(readFileSync(file
 /** Problem codes for the checkout at `root` (empty array = verified). */
 export function verifyCheckout(root, pins) {
   const problems = []
+  const add = (c) => { if (!problems.includes(c)) problems.push(c) }
   const co = findCheckout(root)
   if (!isPatelRep(co)) return ['NOT_PATELREP']
   // Exact comparison (only the drive letter normalised): Node's entry check in the V2 hook is case-sensitive.
   const driveNorm = (p) => p.replace(/^[a-z]:/, (d) => d.toUpperCase())
-  if (driveNorm(norm(root)) !== driveNorm(real(root))) problems.push('ALIAS_PATH')
-  if (!same(co.root, real(root))) problems.push('SUBDIRECTORY')
+  if (driveNorm(norm(root)) !== driveNorm(real(root))) add('ALIAS_PATH')
+  if (!same(co.root, real(root))) add('SUBDIRECTORY')
   let settings = null
   let local = null
-  try { settings = readJson(path.join(co.root, '.claude', 'settings.json')) } catch { problems.push('SETTINGS_INVALID') }
-  try { local = readJson(path.join(co.root, '.claude', 'settings.local.json')) } catch { if (!problems.includes('SETTINGS_INVALID')) problems.push('SETTINGS_INVALID') }
-  if (settings === null && !problems.includes('SETTINGS_INVALID')) problems.push('SETTINGS_MISSING')
-  else if (settings && !hasPolicyEntry(settings)) problems.push('POLICY_ENTRY_MISSING')
+  try { settings = readJson(path.join(co.root, '.claude', 'settings.json')) } catch { add('SETTINGS_INVALID') }
+  try { local = readJson(path.join(co.root, '.claude', 'settings.local.json')) } catch { add('SETTINGS_INVALID') }
+  if (settings === null && !problems.includes('SETTINGS_INVALID')) add('SETTINGS_MISSING')
+  else if (settings && !hasPolicyEntry(settings)) add('POLICY_ENTRY_MISSING')
   for (const [name, s] of [['settings.json', settings], ['settings.local.json', local]]) {
     if (!s || typeof s !== 'object') continue
-    if (s.disableAllHooks === true && !problems.includes('HOOKS_DISABLED')) problems.push('HOOKS_DISABLED')
-    if (s.env && typeof s.env === 'object' && Object.keys(s.env).some((k) => PROTECTED_ENV_RE.test(k)) && !problems.includes('ENV_OVERRIDE')) problems.push('ENV_OVERRIDE')
-    if (name === 'settings.local.json' && Object.keys(s).some((k) => LOCAL_EXEC_KEY_RE.test(k))) problems.push('LOCAL_EXEC_KEYS')
+    if (s.disableAllHooks === true) add('HOOKS_DISABLED')
+    if (name === 'settings.json' && s.env && typeof s.env === 'object' && Object.keys(s.env).some((k) => PROTECTED_ENV_RE.test(k))) add('ENV_OVERRIDE')
+    if (name === 'settings.local.json') {
+      // The local file is unpinned: no environment at all (review M1), and no key that executes commands or loads code.
+      if (Object.hasOwn(s, 'env')) add('LOCAL_ENV')
+      if (Object.keys(s).some((k) => LOCAL_EXEC_KEY_RE.test(k))) add('LOCAL_EXEC_KEYS')
+    }
   }
   // Every pinned file must be a real file at its own path: a link inside the checkout (e.g. a junctioned .claude/hooks)
   // would make the V2 hook's main-module check a silent no-op while the bytes still match.
@@ -204,8 +220,60 @@ export function verifyCheckout(root, pins) {
     const file = norm(path.join(co.root, ...rel.split('/')))
     try { return statSync(file).isFile() && real(file) === file && sha256(readFileSync(file)) === digest } catch { return false }
   }))
-  if (!matches) problems.push('PIN_MISMATCH')
+  if (!matches) add('PIN_MISMATCH')
   return problems
+}
+
+/** Session launch records live next to the pins (guard-owned; self-protection covers them). */
+const sessionsDir = (pinsPath) => path.join(path.dirname(path.resolve(pinsPath)), SESSIONS_DIR)
+const recordPath = (pinsPath, sessionId) => path.join(sessionsDir(pinsPath), `${sessionId}.json`)
+function readRecord(pinsPath, sessionId) {
+  try {
+    const file = recordPath(pinsPath, sessionId)
+    const st = statSync(file)
+    if (!st.isFile() || st.size > 4096) return null
+    const r = JSON.parse(readFileSync(file, 'utf8'))
+    return r && r.v === 1 && r.session_id === sessionId && typeof r.project === 'string' && typeof r.verdict === 'string' ? r : null
+  } catch { return null }
+}
+
+/**
+ * SessionStart: verify the launch checkout and write the session's launch record once (review H1). A VERIFIED record is created only
+ * for a launch source at which Claude Code loads hooks (startup, resume) and only when CLAUDE_PROJECT_DIR is the launch directory
+ * Claude Code reports (review L1); an existing record is never overwritten (compact keeps the launch verdict). Returns the problem
+ * codes for the banner, or null when the session does not involve PatelRep.
+ */
+export function sessionStart(event, { pinsPath, env = process.env }) {
+  const cwd = typeof event?.cwd === 'string' && event.cwd ? event.cwd : ''
+  const projectDir = (typeof env.CLAUDE_PROJECT_DIR === 'string' && env.CLAUDE_PROJECT_DIR) || cwd
+  let co = null
+  try { co = projectDir ? findCheckout(projectDir) : null } catch { co = null }
+  if (!looksLikePatelRep(co)) return null
+  const problems = []
+  let pins = null
+  try { pins = loadPins(pinsPath) } catch { problems.push('PINS_UNAVAILABLE') }
+  if (pins) problems.push(...verifyCheckout(projectDir, pins))
+  if (!cwd || !same(norm(projectDir), norm(cwd))) problems.push('LAUNCH_MISMATCH')
+  if (v2InertEnv(env)) problems.push('V2_INERT_ENVIRONMENT')
+  if (!LAUNCH_SOURCES.has(event?.source)) problems.push('SESSION_NOT_VERIFIED')
+  const sessionId = event?.session_id
+  if (typeof sessionId === 'string' && SESSION_ID_RE.test(sessionId)) {
+    try {
+      mkdirSync(sessionsDir(pinsPath), { recursive: true })
+      pruneRecords(pinsPath)
+      const record = { v: 1, session_id: sessionId, project: norm(projectDir), verdict: problems.length ? 'NOT_VERIFIED' : 'VERIFIED', codes: problems, source: String(event?.source ?? '').slice(0, 16), at: new Date().toISOString() }
+      writeFileSync(recordPath(pinsPath, sessionId), `${JSON.stringify(record)}\n`, { flag: 'wx' })
+    } catch { /* exists (write-once) or unwritable: a missing record denies later */ }
+  } else problems.push('MALFORMED_EVENT')
+  return problems
+}
+/** Bounded housekeeping: remove launch records older than 30 days once more than 256 exist. */
+function pruneRecords(pinsPath) {
+  const dir = sessionsDir(pinsPath)
+  const names = readdirSync(dir).filter((n) => /\.json$/.test(n))
+  if (names.length <= 256) return
+  const cutoff = Date.now() - 30 * 24 * 3600 * 1000
+  for (const n of names.slice(0, 2048)) { try { const f = path.join(dir, n); if (statSync(f).mtimeMs < cutoff) rmSync(f) } catch { /* ignore */ } }
 }
 
 /** Paths a tool call targets, its serialized input, and Grep's file selectors. */
@@ -218,23 +286,24 @@ function targets(event) {
   const filters = event.tool_name === 'Grep' ? ['glob', 'type'].map((k) => input[k]).filter((v) => typeof v === 'string' && v) : []
   return { paths, text, filters }
 }
-const SELF_TEXT_RE = /(~|\$\{?HOME\}?|\$env:USERPROFILE|%USERPROFILE%|[A-Za-z]:[\\/]+Users[\\/]+[^\\/"']+|\/[A-Za-z]\/Users\/[^/"']+|\/home\/[^/"']+|\/Users\/[^/"']+)[\\/]+\.claude[\\/]+(settings(\.local)?\.json|hooks\b)/i
+/** Accident tripwire for shell text that names the user's Claude settings or hooks (not complete; see doc 14 residuals). */
+const SELF_TEXT_RE = /(~|\$\{?HOME\}?|\$\{?USERPROFILE\}?|\$env:(USERPROFILE|HOME)|%USERPROFILE%|%HOMEPATH%|[A-Za-z]:[\\/]+Users[\\/]+[^\\/"']+|\/[A-Za-z]\/Users\/[^/"']+|\/home\/[^/"']+|\/Users\/[^/"']+)[\\/]+\.claude[\\/]+(settings(\.local)?\.json|hooks\b)|homedir\(\)[^\n]{0,80}\.claude/i
 
 /** Decision for one PreToolUse event: { allow: true } or { allow: false, codes: [CODE, ...] }. Independent of permission_mode. */
 export function decide(event, { pinsPath, home, env = process.env }) {
   if (!event || typeof event !== 'object' || Array.isArray(event) || typeof event.tool_name !== 'string' || !event.tool_name) return deny('MALFORMED_EVENT')
-  if (typeof home !== 'string' || !home) return deny('INTERNAL')
+  if (typeof home !== 'string' || !home || typeof pinsPath !== 'string' || !pinsPath) return deny('INTERNAL')
   const tool = event.tool_name
   const homeN = canon(home)
   const cwd = typeof event.cwd === 'string' && event.cwd ? event.cwd : null
   const { paths, text, filters } = targets(event)
   const resolved = paths.map((p) => canon(path.isAbsolute(toNative(p)) ? p : path.join(cwd ?? '.', p)))
 
-  // 1. Self-protection, for every project: the guard, its pins and the user settings that register it.
+  // 1. Self-protection, for every project: the guard, its pins, its session records and the user settings that register it.
   if (!READ_ONLY_TOOLS.has(tool)) {
-    const guardDir = `${homeN}/.claude/hooks`
+    const guardDirs = [`${homeN}/.claude/hooks`, canon(path.dirname(path.resolve(pinsPath)))]
     const protectedFiles = [`${homeN}/.claude/settings.json`, `${homeN}/.claude/settings.local.json`]
-    const hitsGuard = resolved.some((p) => protectedFiles.some((f) => same(p, f)) || (within(p, guardDir) && /patelrep-launch-guard/i.test(p)))
+    const hitsGuard = resolved.some((p) => protectedFiles.some((f) => same(p, f)) || guardDirs.some((d) => within(p, d) && /patelrep-launch-guard/i.test(p)))
     if (hitsGuard || /patelrep-launch-guard/i.test(text) || SELF_TEXT_RE.test(text)) return deny('SELF_PROTECTION')
   }
 
@@ -254,6 +323,7 @@ export function decide(event, { pinsPath, home, env = process.env }) {
 
   // 4. Privileged tool touching PatelRep: the session must have been launched in a verified PatelRep checkout.
   if (!isPatelRep(project)) return deny('LAUNCHED_OUTSIDE')
+  if (v2InertEnv(env)) return deny('V2_INERT_ENVIRONMENT')
   const tp = typeof event.transcript_path === 'string' ? norm(event.transcript_path) : ''
   const base = `${homeN}/.claude/projects/`
   if (!tp || !tp.toLowerCase().startsWith(base.toLowerCase())) return deny('LAUNCH_UNPROVEN')
@@ -261,10 +331,15 @@ export function decide(event, { pinsPath, home, env = process.env }) {
   const expected = launchKey(projectDir)
   const keyOk = key.length > 0 && (same(key, expected) || (expected.length > 200 && key.toLowerCase().startsWith(expected.slice(0, 200).toLowerCase())))
   if (!keyOk) return deny('LAUNCH_MISMATCH')
-  // Work in another PatelRep checkout is then governed by the launch checkout's V2 hook (which denies it in bypass).
   let pins
   try { pins = loadPins(pinsPath) } catch { return deny('PINS_UNAVAILABLE') }
+  // Work in another PatelRep checkout is then governed by the launch checkout's V2 hook (which denies it in bypass).
   const problems = verifyCheckout(projectDir, pins)
+  // The launch record binds the verdict to the hooks Claude Code loaded for THIS session (review H1) and to the launch
+  // directory Claude Code reported at SessionStart, not to CLAUDE_PROJECT_DIR alone (review L1).
+  const sessionId = typeof event.session_id === 'string' && SESSION_ID_RE.test(event.session_id) ? event.session_id : null
+  const record = sessionId ? readRecord(pinsPath, sessionId) : null
+  if (!record || record.verdict !== 'VERIFIED' || !same(record.project, norm(projectDir))) problems.push('SESSION_NOT_VERIFIED')
   return problems.length ? deny(...problems) : { allow: true }
 }
 
@@ -275,7 +350,11 @@ export function denialText(codes) {
   return `PatelRep launch guard (DH-01): denied: ${list.map((c) => `DH01.${c} (${CODES[c]})`).join('; ')}.`
 }
 
-/** Relative-import closure of the V2 hooks at `commit`; refuses forms the walk cannot follow. */
+/**
+ * Relative-import closure of the V2 hooks, read through `show(rel)`. Refuses every form the walk cannot follow (review L4, mirroring
+ * context/enforcement-set.mjs): computed imports other than policy-hook's exact three, require/createRequire, a comment next to an
+ * import keyword, and any `from '<spec>'` / side-effect import that is neither a node: builtin nor a followed relative specifier.
+ */
 export function hookClosure(show) {
   const IMPORT_RE = /\b(?:import|export)\s*(?:[^'"`;]*?\sfrom\s*)?['"](\.{1,2}\/[^'"\n]+)['"]|\bimport\(\s*['"](\.{1,2}\/[^'"\n]+)['"]\s*\)/g
   const seen = new Set()
@@ -283,39 +362,69 @@ export function hookClosure(show) {
   while (queue.length) {
     const rel = queue.shift()
     if (seen.has(rel)) continue
+    if (!SAFE_REL.test(rel) || rel.split('/').includes('..') || seen.size >= 128) throw new Error('the hook closure leaves the repository or is unbounded')
     seen.add(rel)
     const src = show(rel).toString('utf8')
-    for (const m of src.matchAll(IMPORT_RE)) queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(rel), m[1] ?? m[2])))
-    const computed = [...src.matchAll(/\bimport\s*\(\s*([^)]*)\)/g)].filter((m) => !/^['"]\.{1,2}\/[^'"\n]+['"]\s*$/.test(m[1]))
-    // policy-hook.mjs loads policy-engine, bypass-digest and bypass-git-index through pathToFileURL; all are REQUIRED_CLOSURE members.
-    if (computed.length && rel !== '.claude/hooks/policy-hook.mjs') throw new Error(`${rel}: computed import the closure walk cannot follow`)
-    if (/\brequire\s*\(|\bcreateRequire\b/.test(src)) throw new Error(`${rel}: require/createRequire`)
+    const followed = new Set()
+    for (const m of src.matchAll(IMPORT_RE)) {
+      const spec = m[1] ?? m[2]
+      followed.add(spec)
+      queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec)))
+    }
+    const computed = [...src.matchAll(/\bimport\s*\(\s*([^)]*)\)/g)].filter((m) => !/^['"]\.{1,2}\/[^'"\n]+['"]\s*$/.test(m[1])).length
+    if (computed !== (rel === '.claude/hooks/policy-hook.mjs' ? POLICY_HOOK_COMPUTED_IMPORTS : 0)) throw new Error('the hook closure has a computed import the walk cannot follow')
+    if (/\brequire\s*\(|\bcreateRequire\b/.test(src)) throw new Error('the hook closure uses require/createRequire')
+    if (/\b(?:import|from)\s*\/[*/]|\bfrom\s+\/\*|\/\*[^*]*\*\/\s*from\b/.test(src)) throw new Error('the hook closure has a comment adjacent to an import keyword')
+    for (const m of src.matchAll(/(?:^|[\s}*])from\s*['"]([^'"\n]*)['"]|^\s*import\s*['"]([^'"\n]*)['"]/gm)) {
+      const spec = m[1] ?? m[2]
+      if (!spec.startsWith('node:') && !followed.has(spec)) throw new Error('the hook closure has an import form the walk does not follow')
+    }
   }
   return [...seen].sort()
 }
 
-/** Owner-only: pin the V2 policy files as they exist at `ref` in `checkout` (read through git, not the work tree). */
-export function pin(checkout, ref, label, pinsPath, replace) {
+/** git.exe from an absolute PATH entry outside `checkout` (a planted git in the checkout or the current directory never runs). */
+function gitExecutable(checkout) {
+  const names = process.platform === 'win32' ? ['git.exe'] : ['git']
+  const top = canon(checkout)
+  for (const dir of String(process.env.PATH ?? process.env.Path ?? '').split(path.delimiter)) {
+    if (!dir || !path.isAbsolute(dir) || within(canon(dir), top)) continue
+    for (const n of names) { const f = path.join(dir, n); try { if (statSync(f).isFile()) return f } catch { /* next */ } }
+  }
+  throw new Error('git not found on an absolute PATH entry outside the checkout')
+}
+
+/**
+ * Owner-only: pin exactly the V2 hook configuration and import closure as they exist at `ref` in `checkout`, read as git objects with
+ * hardened reads (review M2: no replacement objects or grafts, no inherited GIT_* environment, no hooks/fsmonitor/maintenance).
+ * `expect` (a full sha, e.g. from `git ls-remote origin refs/heads/main`) refuses any other commit.
+ */
+export function pin(checkout, ref, label, pinsPath, replace, expect) {
+  const exe = gitExecutable(checkout)
+  const env = {}
+  for (const [k, v] of Object.entries(process.env)) if (!/^GIT_/i.test(k) && v !== undefined) env[k] = v
+  Object.assign(env, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: path.join(sessionsDir(pinsPath), 'no-grafts-here'), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' })
   const git = (...args) => {
-    const r = spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', checkout, ...args], { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 })
+    const r = spawnSync(exe, ['--no-replace-objects', '--literal-pathspecs', '-C', checkout, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false',
+      '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { cwd: checkout, env, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024, timeout: 60_000 })
     if (r.status !== 0) throw new Error(`git ${args[0]} failed`)
     return r.stdout
   }
   const commit = git('rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).toString().trim()
   if (!HEX40.test(commit)) throw new Error('could not resolve the ref to a commit')
-  const listed = git('ls-tree', '-r', '--name-only', commit, '--', 'scripts/developer-harness-v2').toString().split('\n')
-  const files = [...FIXED_PINNED, ...listed.filter((p) => PINNED_DIR_RE.test(p) && !p.endsWith('.test.mjs'))]
-  const show = (rel) => git('show', `${commit}:${rel}`)
+  if (expect !== undefined && (typeof expect !== 'string' || !HEX40.test(expect) || commit !== expect)) throw new Error('the ref does not resolve to the expected commit; refusing to pin')
+  const show = (rel) => git('cat-file', 'blob', `${commit}:${rel}`)
   const settings = JSON.parse(show('.claude/settings.json').toString())
   if (!hasPolicyEntry(settings)) throw new Error(`${commit} has no V2 policy entry; refusing to pin it`)
-  const missing = [...REQUIRED_CLOSURE, ...hookClosure(show)].filter((rel) => !files.includes(rel))
-  if (missing.length) throw new Error(`the V2 hook closure at ${commit} reaches ${missing.length} unpinnable file(s); refusing to pin`)
+  // Review M3: exactly the hook configuration and what the hooks load, not every top-level module.
+  const files = [...new Set([...FIXED_PINNED, ...REQUIRED_CLOSURE, ...hookClosure(show)])].sort()
   const digests = {}
   for (const rel of files) digests[rel] = sha256(show(rel))
   let pins = { version: 1, sets: [] }
   if (!replace && existsSync(pinsPath)) pins = loadPins(pinsPath)
   pins.sets = pins.sets.filter((s) => s.commit !== commit)
   pins.sets.push({ label: String(label || ref).slice(0, 80), ref: String(ref).slice(0, 200), commit, pinned_at: new Date().toISOString(), files: digests })
+  if (pins.sets.length > 16) throw new Error('at most 16 pin sets; use --replace')
   const tmp = `${pinsPath}.tmp`
   writeFileSync(tmp, `${JSON.stringify(pins, null, 2)}\n`)
   renameSync(tmp, pinsPath)
@@ -335,7 +444,8 @@ export async function main(argv = process.argv.slice(2)) {
   const pinsPath = arg(argv, '--pins')
   if (!pinsPath) { process.stderr.write('PatelRep launch guard (DH-01): --pins is required; denying.\n'); return 2 }
   if (argv.includes('--pin')) {
-    const r = pin(arg(argv, '--pin'), arg(argv, '--ref') || 'origin/main', arg(argv, '--label'), pinsPath, argv.includes('--replace'))
+    const expect = argv.includes('--expect') ? (arg(argv, '--expect') ?? '') : undefined
+    const r = pin(arg(argv, '--pin'), arg(argv, '--ref') || 'origin/main', arg(argv, '--label'), pinsPath, argv.includes('--replace'), expect)
     process.stdout.write(`pinned ${r.files} files at ${r.commit}; ${r.sets} set(s)\n`)
     return 0
   }
@@ -350,16 +460,13 @@ export async function main(argv = process.argv.slice(2)) {
   let event
   try { const raw = await readStdin(); event = raw === null ? null : JSON.parse(raw) } catch { event = null }
   if (argv.includes('--session-start')) {
-    // Advisory only: a SessionStart hook cannot stop a session. Enforcement is the PreToolUse decision.
-    const dir = process.env.CLAUDE_PROJECT_DIR || (typeof event?.cwd === 'string' ? event.cwd : '')
-    let co = null
-    try { co = dir ? findCheckout(dir) : null } catch { co = null }
-    if (!looksLikePatelRep(co)) return 0
+    // Advisory output only: a SessionStart hook cannot stop a session. The record it writes is what PreToolUse requires.
     let problems
-    try { problems = verifyCheckout(dir, loadPins(pinsPath)) } catch { problems = ['PINS_UNAVAILABLE'] }
+    try { problems = sessionStart(event, { pinsPath }) } catch { problems = ['INTERNAL'] }
+    if (problems === null) return 0
     process.stdout.write(problems.length
       ? `PATELREP LAUNCH GUARD: NOT VERIFIED (${problems.map((c) => `DH01.${c}`).join(', ')}). Privileged tools will be denied at their first use in this session. Relaunch from a verified main-based checkout.\n`
-      : 'PatelRep launch guard: launch checkout verified (V2 policy hook present and pinned).\n')
+      : 'PatelRep launch guard: launch checkout verified (V2 policy hook present and pinned); session recorded.\n')
     return 0
   }
   let d

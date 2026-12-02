@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -101,6 +101,25 @@ test('main(): backup first, atomic write, nothing printed but counts and key nam
   assert.ok(!existsSync(`${settings}.dh01.tmp`))
   const second = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' })
   assert.equal(second.status, 0); assert.match(second.stdout, /Already registered/)
+  // A later registration (e.g. another node path) never reuses the first backup: it writes its own, timestamped one.
+  const moved = JSON.parse(readFileSync(settings, 'utf8')); moved.model = 'changed-later'; writeFileSync(settings, JSON.stringify(moved))
+  const third = spawnSync(process.execPath, [SCRIPT, '--settings', settings, '--backup', backup, '--hooks-dir', path.join(dir, 'hooks2'), '--home', dir], { encoding: 'utf8' })
+  assert.equal(third.status, 2) // hooks2 has no guard installed
+  mkdirSync(path.join(dir, 'hooks2')); for (const f of GUARD_FILES) writeFileSync(path.join(dir, 'hooks2', f), '// placeholder\n')
+  const fourth = spawnSync(process.execPath, [SCRIPT, '--settings', settings, '--backup', backup, '--hooks-dir', path.join(dir, 'hooks2'), '--home', dir], { encoding: 'utf8' })
+  assert.equal(fourth.status, 0, fourth.stderr)
+  assert.equal(readFileSync(backup, 'utf8'), JSON.stringify(USER, null, 2)) // the first backup is untouched
+  assert.ok(readdirSync(dir).some((n) => n.startsWith('settings.json.bak.') && JSON.parse(readFileSync(path.join(dir, n), 'utf8')).model === 'changed-later'))
+  // A linked settings file is refused (the atomic rename would replace the link with a plain file).
+  const linkDir = path.join(ROOT, 'linked'); mkdirSync(linkDir)
+  const realFile = path.join(linkDir, 'real.json'); writeFileSync(realFile, '{}')
+  const linkFile = path.join(linkDir, 'settings.json')
+  let linked = true
+  try { symlinkSync(realFile, linkFile, 'file') } catch { linked = false } // file links may need privileges on Windows
+  if (linked) {
+    const l = spawnSync(process.execPath, [SCRIPT, '--settings', linkFile, '--backup', `${linkFile}.bak`, '--hooks-dir', hooksDir, '--home', dir], { encoding: 'utf8' })
+    assert.equal(l.status, 2); assert.match(l.stderr, /is a link/); assert.equal(readFileSync(realFile, 'utf8'), '{}')
+  }
   const noArgs = spawnSync(process.execPath, [SCRIPT], { encoding: 'utf8' })
   assert.equal(noArgs.status, 2)
   const broken = path.join(dir, 'broken.json'); writeFileSync(broken, `{"env":{"K":"${DUMMY}"},`)

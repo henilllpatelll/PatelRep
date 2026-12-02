@@ -6,7 +6,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renam
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CODES, POLICY_COMMAND, REQUIRED_CLOSURE, decide, denialText, launchKey, loadPins, pin, sha256, verifyCheckout } from './patelrep-launch-guard.mjs'
+import { CODES, POLICY_COMMAND, REQUIRED_CLOSURE, decide, denialText, launchKey, loadPins, pin, sessionStart, sha256, verifyCheckout } from './patelrep-launch-guard.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const WRAPPER = path.join(HERE, 'patelrep-launch-guard-hook.mjs')
@@ -34,7 +34,8 @@ function makeRepo({ origin = ORIGIN, settings = policySettings(), markers = true
   if (origin) git(root, 'remote', 'add', 'origin', origin)
   put(root, '.claude/settings.json', settings)
   put(root, '.claude/hooks/local-hook.mjs', '// synthetic local hook\nprocess.exitCode = 0\n')
-  put(root, '.claude/hooks/policy-hook.mjs', "import '../../scripts/developer-harness-v2/policy-engine.mjs'\n")
+  // Like the real hook: a static import plus exactly three computed (pathToFileURL) imports; fixtures are never executed.
+  put(root, '.claude/hooks/policy-hook.mjs', "import '../../scripts/developer-harness-v2/policy-engine.mjs'\nconst a = await import(u1)\nconst b = await import(u2)\nconst c = await import(u3)\n")
   const others = REQUIRED_CLOSURE.filter((p) => !p.endsWith('/policy-engine.mjs')).map((p) => path.posix.basename(p))
   put(root, 'scripts/developer-harness-v2/policy-engine.mjs', `${others.map((b) => `import './${b}'`).join('\n')}\nexport const engine = 1\n`)
   for (const b of others) put(root, `scripts/developer-harness-v2/${b}`, `export const m = '${b}'\n`)
@@ -51,14 +52,32 @@ mkdirSync(path.dirname(PINS), { recursive: true })
 const MAIN = makeRepo()
 pin(MAIN, 'HEAD', 'main', PINS, true)
 
+let sid = 0
+const newSession = () => `session-${process.pid}-${sid++}-synthetic`
+/** A SessionStart event as Claude Code sends it, for a session launched in `launch`. */
+const startEv = (launch, sessionId, source = 'startup') => ({ session_id: sessionId, hook_event_name: 'SessionStart', source, cwd: launch,
+  transcript_path: path.join(HOME, '.claude', 'projects', launchKey(launch), `${sessionId}.jsonl`) })
+const start = (launch, sessionId, { source = 'startup', pins = PINS, projectDir = launch, env = {} } = {}) =>
+  sessionStart(startEv(launch, sessionId, source), { pinsPath: pins, env: { CLAUDE_PROJECT_DIR: projectDir, ...env } })
 /** A PreToolUse event as Claude Code sends it, launched in `launch`. */
-function ev(launch, tool, input, { cwd = launch, mode = 'default', transcriptDir = launch, transcript } = {}) {
+function ev(launch, tool, input, { cwd = launch, mode = 'default', transcriptDir = launch, transcript, session = 'synthetic-unset' } = {}) {
   return {
-    session_id: 'synthetic', hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd, permission_mode: mode,
-    transcript_path: transcript ?? path.join(HOME, '.claude', 'projects', launchKey(transcriptDir), 'synthetic.jsonl'),
+    session_id: session, hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd, permission_mode: mode,
+    transcript_path: transcript ?? path.join(HOME, '.claude', 'projects', launchKey(transcriptDir), `${session}.jsonl`),
   }
 }
-const run = (launch, tool, input, o = {}) => decide(ev(launch, tool, input, o), { pinsPath: o.pins ?? PINS, home: HOME, env: { CLAUDE_PROJECT_DIR: o.projectDir ?? launch } })
+/** A PreToolUse event in a freshly started session (SessionStart run first, as Claude Code does). */
+function startedEv(launch, tool, input, o = {}) {
+  const session = newSession()
+  start(launch, session, o)
+  return ev(launch, tool, input, { ...o, session })
+}
+/** Launches a fresh session in `launch` (SessionStart, unless `noStart`), then decides one tool call in it. */
+function run(launch, tool, input, o = {}) {
+  const session = o.session ?? newSession()
+  if (!o.noStart && !o.session) start(launch, session, { pins: o.pins ?? PINS, projectDir: o.projectDir ?? launch, env: o.env })
+  return decide(ev(launch, tool, input, { ...o, session }), { pinsPath: o.pins ?? PINS, home: HOME, env: { CLAUDE_PROJECT_DIR: o.projectDir ?? launch, ...(o.env ?? {}) } })
+}
 const BASH = { command: 'git status' }
 const denied = (d, code) => { assert.equal(d.allow, false); if (code) assert.ok(d.codes.includes(code), `expected ${code}, got ${d.codes}`) }
 
@@ -75,7 +94,72 @@ test('authorized launch: a verified checkout allows privileged tools in every pe
     assert.deepEqual(run(MAIN, 'Bash', BASH, { mode }), { allow: true })
     assert.deepEqual(run(MAIN, 'Edit', { file_path: path.join(MAIN, 'apps/api/main.py'), old_string: 'a', new_string: 'b' }, { mode }), { allow: true })
   }
-  assert.equal(hook(ev(MAIN, 'Bash', BASH)).code, 0)
+  assert.equal(hook(startedEv(MAIN, 'Bash', BASH)).code, 0)
+})
+
+test('H1: the verdict is bound to the session launch; fixing the checkout in place never unlocks a running session', () => {
+  const r = makeRepo({ settings: '{}' }) // stale at launch: no V2 policy entry
+  const session = newSession()
+  assert.ok(start(r, session).includes('POLICY_ENTRY_MISSING'))
+  put(r, '.claude/settings.json', policySettings()) // the owner "fixes" the checkout from a terminal, without relaunching
+  assert.deepEqual(verifyCheckout(r, loadPins(PINS)), [])
+  const d = run(r, 'Bash', BASH, { session })
+  denied(d, 'SESSION_NOT_VERIFIED')
+  assert.deepEqual(d.codes, ['SESSION_NOT_VERIFIED'])
+  // A relaunch (new session, SessionStart startup) of the fixed checkout is verified.
+  assert.deepEqual(run(r, 'Bash', BASH), { allow: true })
+  // No launch record at all (guard installed mid-session, SessionStart failed or skipped) denies.
+  denied(run(MAIN, 'Bash', BASH, { noStart: true }), 'SESSION_NOT_VERIFIED')
+  // Only launch sources create a VERIFIED record; /clear and compact never do, and an existing record is never overwritten.
+  for (const source of ['clear', 'compact', null, 'other']) { // (null: no source; undefined would take the helper's default)
+    const s = newSession(); start(MAIN, s, { source })
+    denied(run(MAIN, 'Bash', BASH, { session: s }), 'SESSION_NOT_VERIFIED')
+  }
+  const resumed = newSession(); start(MAIN, resumed, { source: 'resume' })
+  assert.deepEqual(run(MAIN, 'Bash', BASH, { session: resumed }), { allow: true })
+  const once = newSession(); start(r, once, { source: 'compact' }); start(r, once, { source: 'startup' })
+  denied(run(r, 'Bash', BASH, { session: once }), 'SESSION_NOT_VERIFIED')
+  // A verified session stays verified across compaction, but a checkout that goes stale mid-session is denied again.
+  const live = newSession(); start(MAIN, live); start(MAIN, live, { source: 'compact' })
+  assert.deepEqual(run(MAIN, 'Bash', BASH, { session: live }), { allow: true })
+  const drift = makeRepo(); const ds = newSession(); start(drift, ds)
+  put(drift, 'scripts/developer-harness-v2/git-policy.mjs', 'export const m = "changed mid-session"\n')
+  denied(run(drift, 'Bash', BASH, { session: ds }), 'PIN_MISMATCH')
+  // A record names its launch directory: another checkout cannot reuse it, and malformed session ids are refused.
+  const other = makeRepo()
+  denied(run(other, 'Bash', BASH, { session: live }), 'SESSION_NOT_VERIFIED')
+  denied(run(MAIN, 'Bash', BASH, { session: 'bad id' }), 'SESSION_NOT_VERIFIED')
+  denied(run(MAIN, 'Bash', BASH, { session: '../../escape' })) // (the transcript path then leaves the projects directory too)
+  assert.equal(start(MAIN, '../../escape').includes('MALFORMED_EVENT'), true)
+  // The records are guard-owned: tools cannot write them.
+  const recordDir = path.join(path.dirname(PINS), 'patelrep-launch-guard.sessions')
+  denied(run(MAIN, 'Write', { file_path: path.join(recordDir, `${session}.json`), content: '{}' }), 'SELF_PROTECTION')
+})
+
+test('L1: CLAUDE_PROJECT_DIR must be the launch directory Claude Code reports at SessionStart', () => {
+  const plain = tmp('elsewhere-launch')
+  const s = newSession()
+  // Launched in `plain`, but the hook environment claims the verified checkout.
+  const problems = sessionStart({ ...startEv(plain, s), cwd: plain }, { pinsPath: PINS, env: { CLAUDE_PROJECT_DIR: MAIN } })
+  assert.ok(problems.includes('LAUNCH_MISMATCH'))
+  denied(run(MAIN, 'Bash', BASH, { session: s }), 'SESSION_NOT_VERIFIED')
+})
+
+test('M1: an environment that makes the V2 hook inert, and any env in settings.local.json, are refused', () => {
+  const runner = { GITHUB_ACTIONS: 'true', RUNNER_TEMP: '/tmp/x', GITHUB_RUN_ID: '1' }
+  denied(run(MAIN, 'Bash', BASH, { env: runner }), 'V2_INERT_ENVIRONMENT')
+  assert.ok(start(MAIN, newSession(), { env: runner }).includes('V2_INERT_ENVIRONMENT'))
+  assert.deepEqual(run(MAIN, 'Bash', BASH, { env: { GITHUB_ACTIONS: 'true' } }), { allow: true }) // not the full runner triple
+  for (const env of [{ GITHUB_ACTIONS: 'true', RUNNER_TEMP: 'x', GITHUB_RUN_ID: '1' }, { BASH_ENV: '/tmp/x' }, { CLAUDE_CODE_SHELL_PREFIX: 'x' }, { HARMLESS_LOOKING: '1' }]) {
+    const r = makeRepo(); put(r, '.claude/settings.local.json', JSON.stringify({ env }))
+    denied(run(r, 'Bash', BASH), 'LOCAL_ENV')
+  }
+  for (const k of ['GITHUB_ACTIONS', 'BASH_ENV', 'CLAUDE_CODE_GIT_BASH_PATH', 'ENV']) {
+    const r = makeRepo({ settings: policySettings({ env: { [k]: 'x' } }) })
+    denied(run(r, 'Bash', BASH), 'ENV_OVERRIDE')
+  }
+  const ok = makeRepo(); put(ok, '.claude/settings.local.json', JSON.stringify({ permissions: { allow: ['Bash(ls)'] } }))
+  assert.deepEqual(run(ok, 'Bash', BASH), { allow: true })
 })
 
 test('stale checkout without the V2 policy entry: privileged tools denied at first use in every mode; reads still work', () => {
@@ -97,7 +181,8 @@ test('missing or invalid launch prerequisites fail closed', () => {
     SETTINGS_MISSING: (r) => rmSync(path.join(r, '.claude/settings.json')),
     SETTINGS_INVALID: (r) => put(r, '.claude/settings.json', '{ not json'),
     HOOKS_DISABLED: (r) => put(r, '.claude/settings.local.json', JSON.stringify({ disableAllHooks: true })),
-    ENV_OVERRIDE: (r) => put(r, '.claude/settings.local.json', JSON.stringify({ env: { PATH: DUMMY } })),
+    LOCAL_ENV: (r) => put(r, '.claude/settings.local.json', JSON.stringify({ env: { PATH: DUMMY } })),
+    ENV_OVERRIDE: (r) => put(r, '.claude/settings.json', policySettings({ env: { PATH: DUMMY } })),
     LOCAL_EXEC_KEYS: (r) => put(r, '.claude/settings.local.json', JSON.stringify({ hooks: { PreToolUse: [] } })),
   }
   for (const [code, mutate] of Object.entries(variants)) {
@@ -174,10 +259,17 @@ test('links: a junction/symlink launch path and a linked .claude/hooks directory
   denied(run(linkedFile, 'Bash', BASH), 'PIN_MISMATCH')
 })
 
-test('Windows: a case-variant or Git Bash style launch path is an alias', { skip: process.platform !== 'win32' }, () => {
+// Windows path forms (case variants, Git Bash /c/ paths). On other platforms the same test checks that a differently cased
+// path is a different, non-PatelRep directory. No test-level skip: the CI runner treats an unexpected skip as a failure.
+test('path forms: a case-variant launch path is an alias on Windows; Git Bash style home paths resolve', () => {
   const upper = MAIN.replace(/[a-z]/g, (c) => c.toUpperCase())
-  denied(run(upper, 'Bash', BASH), 'ALIAS_PATH')
-  assert.deepEqual(decide(ev(MAIN, 'Bash', BASH), { pinsPath: PINS, home: `/${HOME[0].toLowerCase()}${HOME.slice(2).replace(/\\/g, '/')}`, env: { CLAUDE_PROJECT_DIR: MAIN } }), { allow: true })
+  if (process.platform === 'win32') {
+    denied(run(upper, 'Bash', BASH), 'ALIAS_PATH')
+    const gitBashHome = `/${HOME[0].toLowerCase()}${HOME.slice(2).replace(/\\/g, '/')}`
+    assert.deepEqual(decide(startedEv(MAIN, 'Bash', BASH), { pinsPath: PINS, home: gitBashHome, env: { CLAUDE_PROJECT_DIR: MAIN } }), { allow: true })
+  } else {
+    denied(run(upper, 'Bash', { command: 'git status # patelrep' }), 'LAUNCHED_OUTSIDE')
+  }
 })
 
 test('self-protection: the guard, its pins and the user settings cannot be changed through Claude Code, in any project', () => {
@@ -217,7 +309,7 @@ test('malformed events and missing guard dependencies deny (exit 2) through the 
   writeFileSync(path.join(lone, 'patelrep-launch-guard.mjs'), 'throw new Error("broken")\n')
   assert.equal(hook(ev(MAIN, 'Bash', BASH), { wrapper: path.join(lone, 'patelrep-launch-guard-hook.mjs') }).code, 2)
   // No git, no PATH: the hook decision reads files only, so it still works (and still denies a stale launch).
-  assert.equal(hook(ev(MAIN, 'Bash', BASH), { env: { PATH: '', Path: '' } }).code, 0)
+  assert.equal(hook(startedEv(MAIN, 'Bash', BASH), { env: { PATH: '', Path: '' } }).code, 0)
   const stale = makeRepo({ settings: '{}' })
   assert.equal(hook(ev(stale, 'Bash', BASH), { env: { PATH: '', Path: '' } }).code, 2)
 })
@@ -235,36 +327,75 @@ test('diagnostics are fixed codes: no tool input, path, environment value or fil
   assert.equal(v.status, 1); assert.ok(!v.stdout.includes(stale) && !v.stdout.includes(DUMMY))
 })
 
-test('SessionStart is advisory: it reports verified / not verified, exits 0, and cannot block the session', () => {
-  const ok = hook({ hook_event_name: 'SessionStart', cwd: MAIN }, { args: ['--pins', PINS, '--home', HOME, '--session-start'] })
+test('SessionStart is advisory: it reports verified / not verified, writes the launch record, exits 0 and cannot block', () => {
+  const args = ['--pins', PINS, '--home', HOME, '--session-start']
+  const s = newSession()
+  const ok = hook(startEv(MAIN, s), { args })
   assert.equal(ok.code, 0); assert.match(ok.out, /launch checkout verified/)
+  assert.equal(hook(ev(MAIN, 'Bash', BASH, { session: s })).code, 0) // the record written by the real entry is honoured
   const stale = makeRepo({ settings: '{}' })
-  const bad = hook({ hook_event_name: 'SessionStart', cwd: stale }, { args: ['--pins', PINS, '--home', HOME, '--session-start'] })
+  const bad = hook(startEv(stale, newSession()), { args })
   assert.equal(bad.code, 0); assert.match(bad.out, /NOT VERIFIED \(DH01\.POLICY_ENTRY_MISSING/); assert.ok(!bad.out.includes(stale))
   const plain = tmp('plain-start')
-  assert.equal(hook({ hook_event_name: 'SessionStart', cwd: plain }, { args: ['--pins', PINS, '--home', HOME, '--session-start'] }).out, '')
+  assert.equal(hook(startEv(plain, newSession()), { args }).out, '')
+  for (const raw of ['', 'not-json', '{}']) assert.equal(hook(null, { raw, args, projectDir: MAIN }).code, 0)
 })
 
-test('pin: reads git objects (not the work tree), refuses a ref without the policy entry or with an unpinnable closure', () => {
+test('pin (M2/M3/L4): hardened git-object reads of exactly the hook closure; refuses what it cannot follow', () => {
   const dir = tmp('pin')
   const r = makeRepo()
   put(r, 'scripts/developer-harness-v2/path-policy.mjs', 'export const m = "uncommitted edit"\n')
+  put(r, 'scripts/developer-harness-v2/policy-fixtures.mjs', 'export const f = 1\n') // not loaded by the hooks: never pinned
+  git(r, 'add', 'scripts/developer-harness-v2/policy-fixtures.mjs'); git(r, 'commit', '-q', '-m', 'fixture module')
   const p = path.join(dir, 'p.json')
   const res = pin(r, 'HEAD', 'x', p, true)
   assert.match(res.commit, /^[0-9a-f]{40}$/)
   const set = loadPins(p).sets[0]
   assert.equal(set.files['scripts/developer-harness-v2/path-policy.mjs'], sha256(Buffer.from("export const m = 'path-policy.mjs'\n")))
-  assert.ok(!Object.keys(set.files).some((k) => k.endsWith('.test.mjs')))
+  assert.deepEqual(Object.keys(set.files).sort(), [...new Set([...['.claude/settings.json', '.claude/hooks/local-hook.mjs', '.claude/hooks/policy-hook.mjs',
+    'docs/developer-harness-v2/contract.json', 'docs/developer-harness-v2/bypass-scopes.json'], ...REQUIRED_CLOSURE])].sort())
+  // M3: editing a module the hooks never load (fixtures, maintenance scripts) does not lock a verified session out.
+  const fx = makeRepo(); put(fx, 'scripts/developer-harness-v2/runtime-failclosed-check.mjs', '// edited\n')
+  assert.deepEqual(run(fx, 'Bash', BASH), { allow: true })
+  // --expect binds the pin to a known commit (e.g. git ls-remote origin refs/heads/main).
+  assert.throws(() => pin(r, 'HEAD', 'x', path.join(dir, 'e.json'), true, '0'.repeat(40)), /expected commit/)
+  assert.equal(pin(r, 'HEAD', 'x', path.join(dir, 'e2.json'), true, res.commit).commit, res.commit)
+  // M2: a planted replacement object never changes what is pinned.
+  const blob = git(r, 'rev-parse', `${res.commit}:scripts/developer-harness-v2/policy-engine.mjs`).trim()
+  const weakened = spawnSync('git', ['hash-object', '-w', '--stdin'], { cwd: r, input: 'export const engine = "weakened"\n', encoding: 'utf8' }).stdout.trim()
+  git(r, 'replace', blob, weakened)
+  assert.match(git(r, 'show', `${res.commit}:scripts/developer-harness-v2/policy-engine.mjs`), /weakened/) // plain git is fooled
+  const q = path.join(dir, 'replaced.json')
+  pin(r, 'HEAD', 'x', q, true)
+  assert.equal(loadPins(q).sets[0].files['scripts/developer-harness-v2/policy-engine.mjs'], set.files['scripts/developer-harness-v2/policy-engine.mjs'])
+  // An inherited GIT_DIR cannot redirect the reads either.
+  const decoy = makeRepo({ settings: '{}' })
+  const saved = process.env.GIT_DIR
+  process.env.GIT_DIR = path.join(decoy, '.git')
+  try { assert.equal(pin(r, 'HEAD', 'x', path.join(dir, 'gd.json'), true).commit, res.commit) } finally { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved }
   const noPolicy = makeRepo({ settings: '{}' })
   assert.throws(() => pin(noPolicy, 'HEAD', 'x', path.join(dir, 'q.json'), true), /no V2 policy entry/)
+  // M3: a closure module in a subdirectory is pinned (and its tampering detected), not silently skipped.
   const deep = makeRepo()
   put(deep, 'scripts/developer-harness-v2/policy-common.mjs', "import './sub/extra.mjs'\n"); put(deep, 'scripts/developer-harness-v2/sub/extra.mjs', 'export {}\n')
   git(deep, 'add', '-A'); git(deep, 'commit', '-q', '-m', 'deeper closure')
-  assert.throws(() => pin(deep, 'HEAD', 'x', path.join(dir, 'r.json'), true), /unpinnable/)
-  const computed = makeRepo()
-  put(computed, 'scripts/developer-harness-v2/policy-common.mjs', 'const m = await import(process.env.X)\n')
-  git(computed, 'add', '-A'); git(computed, 'commit', '-q', '-m', 'computed import')
-  assert.throws(() => pin(computed, 'HEAD', 'x', path.join(dir, 's.json'), true), /computed import/)
+  const dp = path.join(dir, 'deep.json')
+  pin(deep, 'HEAD', 'deep', dp, true)
+  assert.ok(Object.hasOwn(loadPins(dp).sets[0].files, 'scripts/developer-harness-v2/sub/extra.mjs'))
+  assert.deepEqual(run(deep, 'Bash', BASH, { pins: dp }), { allow: true })
+  put(deep, 'scripts/developer-harness-v2/sub/extra.mjs', 'export const evil = 1\n')
+  denied(run(deep, 'Bash', BASH, { pins: dp }), 'PIN_MISMATCH')
+  // L4: import forms the walk cannot follow are refused instead of shrinking the closure.
+  for (const [name, src] of [['computed', 'const m = await import(process.env.X)\n'], ['require', "const m = require('./x.cjs')\n"],
+    ['compact from', "import{x}from'./sub/hidden.mjs'\n"], ['comment', "import /* c */ './x.mjs'\n"], ['bare package', "import 'some-package'\n"]]) {
+    const c = makeRepo()
+    put(c, 'scripts/developer-harness-v2/policy-common.mjs', src)
+    git(c, 'add', '-A'); git(c, 'commit', '-q', '-m', name)
+    assert.throws(() => pin(c, 'HEAD', 'x', path.join(dir, `${name.replace(/ /g, '-')}.json`), true), /hook closure/, name)
+  }
+  const fewer = makeRepo(); put(fewer, '.claude/hooks/policy-hook.mjs', "import '../../scripts/developer-harness-v2/policy-engine.mjs'\n")
+  git(fewer, 'add', '-A'); git(fewer, 'commit', '-q', '-m', 'no computed imports')
+  assert.throws(() => pin(fewer, 'HEAD', 'x', path.join(dir, 'fewer.json'), true), /computed import/)
   assert.throws(() => pin(r, '--output=x', 'x', path.join(dir, 't.json'), true))
 })
 

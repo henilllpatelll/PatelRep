@@ -6,9 +6,9 @@
 //
 // It APPENDS one entry to the EXISTING hooks.PreToolUse array (creating the array only when the file has no PreToolUse key)
 // and one to hooks.SessionStart. Existing entries keep their order and content. It never adds a second key, refuses
-// ambiguous or malformed files, writes the backup first (never overwriting an existing backup), is idempotent, and prints
+// ambiguous, malformed or linked files, writes a fresh backup first (a new timestamped one when the backup path exists), is idempotent, and prints
 // only counts and key names, never values. Paths come only from argv: nothing personal is built in.
-import { copyFileSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { constants as fsConstants, copyFileSync, existsSync, lstatSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -95,8 +95,12 @@ export function main(argv = process.argv.slice(2)) {
     process.stderr.write(`${String(e?.message ?? '').startsWith('REFUSED:') ? e.message : 'REFUSED: could not read or update the settings file'}\n`); return 2
   }
   if (!result.changed) { process.stdout.write('Already registered; nothing changed.\n'); return 0 }
-  if (!existsSync(backup)) copyFileSync(settingsPath, backup)
-  else process.stdout.write('Backup already exists; keeping the original backup.\n')
+  // A linked settings file would be replaced by a plain file; refuse instead.
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  if (lstatSync(settingsPath).isSymbolicLink() || fold(realOf(settingsPath)) !== fold(path.resolve(settingsPath))) { process.stderr.write('REFUSED: the settings file is a link; register against the real file\n'); return 2 }
+  // Never reuse an older backup (rolling it back would also revert later, unrelated edits): each run writes its own.
+  const backupFile = existsSync(backup) ? `${backup}.${new Date().toISOString().replace(/[^0-9]/g, '')}` : backup
+  copyFileSync(settingsPath, backupFile, fsConstants.COPYFILE_EXCL)
   const tmp = `${settingsPath}.dh01.tmp`
   writeFileSync(tmp, result.out, 'utf8')
   renameSync(tmp, settingsPath)
