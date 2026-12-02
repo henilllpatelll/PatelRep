@@ -6,95 +6,15 @@
 // below proves the CLI can set neither.
 // Run: node --test scripts/developer-harness-v2/ci/trusted-provenance.test.mjs
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import os from 'node:os'
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
 import { contentDigest } from '../bypass-digest.mjs'
-import { PINS, ROOT_FILES } from '../context/enforcement-set.mjs'
-import { treeContentDigest } from './historical-provenance.mjs'
-import { AUTHORIZATION_FILE, WALK_LIMITS, authorize, outputLines, registerChanges, renderMarkdown, safeText, sanitize, sourceMainTip, validateAuthorizations, verifyCandidate } from './trusted-provenance.mjs'
-
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const ROOT = path.resolve(HERE, '..', '..', '..')
-const sha256 = (s) => createHash('sha256').update(s).digest('hex')
-const G = ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'init.defaultBranch=main',
-  '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-c', 'core.symlinks=false']
-const run = (dir, ...a) => execFileSync('git', [...G, '-C', dir, ...a], { stdio: 'pipe', maxBuffer: 1 << 28 }).toString('utf8').trim()
-const tmp = (p) => mkdtempSync(path.join(os.tmpdir(), p))
-const TODAY = '2026-12-02'
-const PR = 4242
-const SET_FILES = [...Object.keys(PINS), ...ROOT_FILES]
-
-/**
- * One synthetic repository: the reviewed lineage of the DH-03 evidence (base -> PR branch S -> T (approved Phase-3-like untracking of
- * .wolf/memory.md and .wolf/token-ledger.json) -> H; squash Q on main) and a valid candidate C on top of Q that carries an exact copy of
- * this tree's enforcement set and root files. Mutations are further commits on C.
- */
-let FIX = null
-function fixture() {
-  if (FIX) return FIX
-  const dir = tmp('dhv2-tprov-src-')
-  const w = (rel, data) => { mkdirSync(path.dirname(path.join(dir, ...rel.split('/'))), { recursive: true }); writeFileSync(path.join(dir, ...rel.split('/')), data) }
-  run(dir, 'init', '-q'); run(dir, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
-  for (const [rel, text] of [['a.txt', 'a\n'], ['.wolf/memory.md', 'm\n'], ['.wolf/token-ledger.json', '{}\n'], ['other.txt', 'o\n']]) w(rel, text)
-  run(dir, 'add', '-A'); run(dir, 'commit', '-qm', 'base')
-  run(dir, 'checkout', '-qb', 'pr')
-  w('a.txt', 'a2\n'); run(dir, 'commit', '-qam', 'S'); const S = run(dir, 'rev-parse', 'HEAD')
-  run(dir, 'rm', '-q', '--cached', '.wolf/memory.md', '.wolf/token-ledger.json'); run(dir, 'commit', '-qm', 'T')
-  w('other.txt', 'o2\n'); run(dir, 'commit', '-qam', 'H'); const H = run(dir, 'rev-parse', 'HEAD')
-  run(dir, 'checkout', '-qf', 'main'); run(dir, 'merge', '-q', '--squash', 'pr'); run(dir, 'commit', '-qm', 'squash (#247)'); const Q = run(dir, 'rev-parse', 'HEAD')
-  for (const rel of [...SET_FILES, AUTHORIZATION_FILE]) w(rel, readFileSync(path.join(ROOT, ...rel.split('/'))))
-  run(dir, 'add', '-A'); run(dir, 'commit', '-qm', 'candidate'); const C = run(dir, 'rev-parse', 'HEAD')
-  const tree = (c) => run(dir, 'rev-parse', `${c}^{tree}`)
-  const evidence = {
-    $comment: 'fixture', kind: 'developer-harness-v2/historical-provenance', version: 1, repository: 'henilllpatelll/PatelRep',
-    commits: {
-      phase2_source: { sha: S, tree: tree(S), tree_sha256: treeContentDigest(dir, S), role: 'fixture phase 2 source' },
-      reviewed_head: { sha: H, tree: tree(H), tree_sha256: treeContentDigest(dir, H), pull_request: 247, role: 'fixture reviewed head' },
-      landed: { sha: Q, tree: tree(Q), pull_request: 247, role: 'fixture squash commit' },
-    },
-    fetch_depth: { phase2_source: 1, reviewed_head: 3, landed: 1 }, max_deepen: 64,
-    transition: { from: 'phase2_source', to: 'landed', deleted_count: 2, deleted_paths_sha256: sha256('.wolf/memory.md\0.wolf/token-ledger.json\0') },
-  }
-  FIX = { dir, S, H, Q, C, evidence, source: { url: pathToFileURL(dir).href, protocol: 'file' }, w }
-  process.once('exit', () => rmSync(dir, { recursive: true, force: true }))
-  return FIX
-}
-/** A candidate commit on top of `base` (default C) after `mutate(f)` edits the work tree / index; the work tree is restored to C after. */
-function candidate(mutate, { base } = {}) {
-  const f = fixture()
-  run(f.dir, 'checkout', '-qf', '--detach', base ?? f.C); run(f.dir, 'reset', '-q', '--hard')
-  mutate(f)
-  run(f.dir, 'add', '-A'); run(f.dir, 'commit', '-q', '--allow-empty', '-m', 'mutation')
-  const sha = run(f.dir, 'rev-parse', 'HEAD')
-  back(f)
-  return sha
-}
-/** Back to the valid candidate C with a clean work tree (reset --hard restores a file a case-variant removal deleted on Windows). */
-const back = (f) => { run(f.dir, 'checkout', '-qf', '--detach', f.C); run(f.dir, 'reset', '-q', '--hard') }
-/** Replace an index entry by a non-regular one (no filesystem link needed: works on any platform). */
-const cacheinfo = (f, mode, oid, rel) => { run(f.dir, 'rm', '-rq', '--cached', '--ignore-unmatch', '--', rel); run(f.dir, 'update-index', '--add', '--cacheinfo', `${mode},${oid},${rel}`) }
-const blobOf = (f, text) => execFileSync('git', [...G, '-C', f.dir, 'hash-object', '-w', '--stdin'], { input: text }).toString().trim()
-
-let TRUSTED = null
-/** A disposable trusted base: this tree's enforcement set, root files and an (initially empty) authorization register. */
-function trusted() {
-  if (TRUSTED) return TRUSTED
-  const dir = tmp('dhv2-tprov-trusted-')
-  for (const rel of [...SET_FILES, AUTHORIZATION_FILE]) { const to = path.join(dir, ...rel.split('/')); mkdirSync(path.dirname(to), { recursive: true }); cpSync(path.join(ROOT, ...rel.split('/')), to) }
-  process.once('exit', () => rmSync(dir, { recursive: true, force: true }))
-  TRUSTED = dir
-  return dir
-}
-const register = (transitions) => writeFileSync(path.join(trusted(), ...AUTHORIZATION_FILE.split('/')), `${JSON.stringify({ $comment: 'test', kind: 'developer-harness-v2/protected-transitions', version: 1, transitions }, null, 2)}\n`)
-const verify = (sha, extra = {}) => { const f = fixture(); return verifyCandidate({ trustedRoot: trusted(), candidateSha: sha, pullRequest: PR, today: TODAY, source: f.source, evidence: f.evidence, ...extra }) }
-const digestAt = (sha, rel) => contentDigest(execFileSync('git', ['-C', fixture().dir, 'cat-file', 'blob', `${sha}:${rel}`]))
-const changed = (r) => r.protected.changes.map((c) => c.path)
-const withEmptyRegister = (fn) => { register([]); try { return fn() } finally { register([]) } }
+import { PINS } from '../context/enforcement-set.mjs'
+import { HERE, PR, ROOT, SET_FILES, TODAY, back, blobOf, cacheinfo, candidate, changed, digestAt, fixture, register, run, tmp, trusted, verify, withEmptyRegister } from './provenance-fixtures.mjs'
+import { AUTHORIZATION_FILE, WALK_LIMITS, authorize, entryDigest, outputLines, registerChanges, renderMarkdown, safeText, sanitize, sourceMainTip, validateAuthorizations, verifyCandidate } from './trusted-provenance.mjs'
 
 // ── Positive ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 test('an unmodified valid candidate passes: no protected change, historical provenance verified, nothing is executed', () => withEmptyRegister(() => {
@@ -188,19 +108,22 @@ test('missing or substituted historical objects, a rewritten history and untrust
 }))
 
 // ── Authorization (trusted main's register only) ──────────────────────────────────────────────────────────────────────────────────
-test('a legitimately authorized protected change passes; incorrect or incomplete authorization fails', () => {
+test('the pre-Option-A direct-head procedure never authorizes; entries must match the PR, window and change list exactly', () => {
   const f = fixture()
   const text = `${readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8')}- an owner-approved addition\n`
   const sha = candidate(() => { f.w('AGENTS.md', text); f.w('scripts/developer-harness-v2/ci/new-helper.mjs', 'export const x = 1\n') })
   const exact = [{ path: 'AGENTS.md', from: PINS['AGENTS.md'], to: digestAt(sha, 'AGENTS.md') }, { path: 'scripts/developer-harness-v2/ci/new-helper.mjs', from: null, to: digestAt(sha, 'scripts/developer-harness-v2/ci/new-helper.mjs') }]
   const entry = (o = {}) => ({ id: 'PT-0001', pull_request: PR, head_sha: sha, approved_by: 'henilllpatelll', approved_on: '2026-12-01', expires_on: '2026-12-15', reason: 'owner-approved test transition', changes: exact, ...o })
   try {
+    // An entry naming the candidate commit itself: that commit can never contain trusted main (which holds the entry), so it is never
+    // authorized (the full content-bound lifecycle is in carry-forward.test.mjs).
     register([entry()])
-    const ok = verify(sha)
-    assert.deepEqual([ok.result, ok.protected.authorization, ok.problems], ['PASS', 'PT-0001', []])
+    const direct = verify(sha, { trustedCommit: f.C })
+    assert.equal(direct.result, 'FAIL')
+    assert.ok(direct.protected.problems.includes('PROV.AUTHORIZED_CANDIDATE_REGISTER_NOT_INHERITED'), direct.protected.problems.join())
+    assert.ok(verify(sha).protected.problems.includes('PROV.CARRY_FORWARD_NO_TRUSTED_COMMIT'), 'without a trusted main commit nothing is carried forward')
     for (const [label, e, hint] of [
       ['another pull request', entry({ pull_request: PR + 1 }), null],
-      ['another head of the same pull request', entry({ head_sha: fixture().C }), 'PROV.AUTHORIZATION_OTHER_HEAD:PT-0001'],
       ['expired', entry({ approved_on: '2026-11-01', expires_on: '2026-11-30' }), 'PROV.AUTHORIZATION_NOT_VALID_TODAY:PT-0001'],
       ['not yet valid', entry({ approved_on: '2026-12-03', expires_on: '2026-12-20' }), 'PROV.AUTHORIZATION_NOT_VALID_TODAY:PT-0001'],
       ['incomplete (subset)', entry({ changes: exact.slice(0, 1) }), 'PROV.AUTHORIZATION_MISMATCH:PT-0001'],
@@ -209,10 +132,11 @@ test('a legitimately authorized protected change passes; incorrect or incomplete
       ['stale base (from)', entry({ changes: [{ ...exact[0], from: 'c'.repeat(64) }, exact[1]] }), 'PROV.AUTHORIZATION_MISMATCH:PT-0001'],
     ]) {
       register([e])
-      const r = verify(sha)
+      const r = verify(sha, { trustedCommit: f.C })
       assert.equal(r.result, 'FAIL', label)
       assert.deepEqual(r.protected.problems.filter((p) => p.startsWith('PROV.UNAUTHORIZED')), exact.map((c) => `PROV.UNAUTHORIZED_PROTECTED_CHANGE:${c.path}`), label)
       if (hint) assert.ok(r.protected.problems.includes(hint), `${label}: ${r.protected.problems.join()}`)
+      assert.ok(!r.protected.problems.some((p) => /CARRY_FORWARD|NOT_INHERITED/.test(p)), `${label}: no carry-forward is attempted without a matching entry`)
     }
     // A malformed or unreadable trusted register fails closed before anything is fetched.
     writeFileSync(path.join(trusted(), ...AUTHORIZATION_FILE.split('/')), '{"kind":"developer-harness-v2/protected-transitions"}\n')
@@ -233,11 +157,29 @@ test('authorization register validation and matching are exact', () => {
     bad_id: (d) => { d.transitions[0].id = 'PT-1' }, short_digest: (d) => { d.transitions[0].changes[0].to = 'abc' }, extra_entry_key: (d) => { d.transitions[0].any = true },
   }
   for (const [label, mut] of Object.entries(bad)) { const d = JSON.parse(JSON.stringify(good)); mut(d); assert.notDeepEqual(validateAuthorizations(d), [], label) }
-  const at = { pullRequest: 1, headSha: 'c'.repeat(40), today: '2026-12-02' }
+  const X = 'c'.repeat(40)
+  const proved = (heads) => (heads.includes(X) ? { ok: true, reviewed: X, merge_base: 'e'.repeat(40), tree: 'f'.repeat(40), problems: [] } : { ok: false, problems: ['PROV.CARRY_FORWARD_TREE_MISMATCH:x'] })
+  const at = { pullRequest: 1, today: '2026-12-02', prove: proved }
   assert.deepEqual(authorize([], good, at), { ok: true, authorization: 'none', problems: [] })
   assert.equal(authorize(ch, good, at).authorization, 'PT-0007')
+  assert.deepEqual(authorize(ch, good, at).carryForward, { reviewed: X, merge_base: 'e'.repeat(40), tree: 'f'.repeat(40) })
   assert.equal(authorize(ch, good, { ...at, pullRequest: 2 }).ok, false)
-  assert.equal(authorize(ch, good, { ...at, headSha: 'd'.repeat(40) }).ok, false, 'an authorization is bound to the exact head')
+  assert.deepEqual(authorize(ch, good, { ...at, prove: undefined }).problems, ['PROV.UNAUTHORIZED_PROTECTED_CHANGE:AGENTS.md', 'PROV.CARRY_FORWARD_NOT_RUN'], 'no proof, no authorization')
+  assert.equal(authorize(ch, good, { ...at, prove: () => ({ ok: false, problems: ['PROV.CARRY_FORWARD_TREE_MISMATCH:c'] }) }).ok, false, 'a failed carry-forward proof never authorizes')
+  let asked = null
+  authorize(ch, good, { ...at, prove: (h) => { asked = h; return { ok: false, problems: [] } } })
+  assert.deepEqual(asked, [X], 'the proof is asked only about the reviewed commits of matching entries')
+  // Consumption: once the change is on main, a revert (from/to swapped) or an unrelated PR never matches the entry.
+  assert.equal(authorize([{ path: 'AGENTS.md', from: 'b'.repeat(64), to: 'a'.repeat(64) }], good, at).ok, false, 'a later revert')
+  assert.equal(authorize(ch, good, { ...at, pullRequest: 9 }).ok, false, 'an unrelated PR')
+  // A protected file changed on main since approval (another authorized change landed): `from` no longer matches -> renewed authorization.
+  assert.equal(authorize([{ ...ch[0], from: 'd'.repeat(64) }], good, at).ok, false, 'main moved a protected file: renewed authorization required')
+  // The entry digest is canonical (key and change order never matter) and covers every field.
+  const e0 = good.transitions[0]
+  const shuffled = { changes: [...e0.changes].reverse(), reason: e0.reason, expires_on: e0.expires_on, approved_on: e0.approved_on, approved_by: e0.approved_by, head_sha: e0.head_sha, pull_request: e0.pull_request, id: e0.id }
+  assert.equal(entryDigest(shuffled), entryDigest(e0)); assert.match(entryDigest(e0), /^[0-9a-f]{64}$/)
+  for (const k of ['id', 'pull_request', 'head_sha', 'approved_by', 'approved_on', 'expires_on', 'reason']) assert.notEqual(entryDigest({ ...e0, [k]: k === 'pull_request' ? 2 : 'X' }), entryDigest(e0), k)
+  assert.notEqual(entryDigest({ ...e0, changes: [{ ...ch[0], to: 'c'.repeat(64) }] }), entryDigest(e0), 'changes')
   for (const [label, mut] of Object.entries({ no_head: (d) => { delete d.transitions[0].head_sha }, short_head: (d) => { d.transitions[0].head_sha = 'abc' }, too_many: (d) => { d.transitions = Array.from({ length: 33 }, (_, i) => ({ ...d.transitions[0], id: `PT-${String(i).padStart(4, '0')}` })) } })) {
     const d = JSON.parse(JSON.stringify(good)); mut(d); assert.notDeepEqual(validateAuthorizations(d), [], label)
   }
@@ -357,30 +299,32 @@ test('L-4 / L-5: oversized or unbounded changed modules, trees named like files,
   assert.match(verify(gl).protected.problems.join(), /enforcement-integrity\.test\.mjs: not a regular file/)
 }))
 
-test('L-3 / L-5: a real trusted git checkout verifies; a modified checkout fails; an authorization is used only while its commit is main\'s tip', () => {
+test('L-3 / L-5: a real trusted git checkout verifies; a modified checkout fails (authorization freshness: carry-forward.test.mjs)', () => {
   const f = fixture()
   const dir = tmp('dhv2-tprov-trusted-git-'); process.once('exit', () => rmSync(dir, { recursive: true, force: true }))
   for (const rel of [...SET_FILES, AUTHORIZATION_FILE]) { const to = path.join(dir, ...rel.split('/')); mkdirSync(path.dirname(to), { recursive: true }); cpSync(path.join(ROOT, ...rel.split('/')), to) }
-  const text = `${readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8')}- authorized addition\n`
-  const sha = candidate(() => f.w('AGENTS.md', text))
-  writeFileSync(path.join(dir, ...AUTHORIZATION_FILE.split('/')), `${JSON.stringify({ $comment: 't', kind: 'developer-harness-v2/protected-transitions', version: 1, transitions: [{ id: 'PT-0002', pull_request: PR, head_sha: sha, approved_by: 'owner', approved_on: TODAY, expires_on: TODAY, reason: 'owner-approved test transition', changes: [{ path: 'AGENTS.md', from: PINS['AGENTS.md'], to: digestAt(sha, 'AGENTS.md') }] }] }, null, 2)}\n`)
   run(dir, 'init', '-q'); run(dir, 'add', '-A'); run(dir, 'commit', '-qm', 'trusted main'); const T = run(dir, 'rev-parse', 'HEAD')
   const at = (o) => verifyCandidate({ trustedRoot: dir, candidateSha: f.C, pullRequest: PR, today: TODAY, source: f.source, evidence: f.evidence, trustedSha: T, ...o })
   assert.deepEqual([at({}).result, at({}).problems], ['PASS', []], 'the workflow commit, clean, with no protected change')
-  const live = at({ candidateSha: sha, mainTip: () => T })
-  assert.deepEqual([live.result, live.protected.authorization], ['PASS', 'PT-0002'], 'authorized while the trusted commit is main\'s tip')
-  assert.ok(at({ candidateSha: sha, mainTip: () => 'e'.repeat(40) }).problems.includes('PROV.AUTHORIZATION_REGISTER_STALE'), 'main moved on: the old run cannot use the entry')
-  assert.ok(at({ candidateSha: sha, mainTip: () => null }).problems.includes('PROV.AUTHORIZATION_REGISTER_STALE'), 'main tip unknown: fail closed')
-  writeFileSync(path.join(dir, 'AGENTS.md'), text)
+  writeFileSync(path.join(dir, 'AGENTS.md'), `${readFileSync(path.join(ROOT, 'AGENTS.md'), 'utf8')}- edited\n`)
   assert.ok(at({}).problems.includes('PROV.TRUSTED_TREE_MODIFIED'), 'a modified trusted checkout')
 })
 
 test('workflow outputs carry only fixed forms', () => {
-  const base = { result: 'PASS', protected: { authorization: 'none' }, register: { status: 'PASS', parsed: true, changes: [] } }
-  assert.equal(outputLines(base), 'result=PASS\nauthorization=none\nregister_changes=none\n')
-  assert.equal(outputLines({ ...base, result: 'FAIL', protected: { authorization: 'PT-0001' } }), 'result=FAIL\nauthorization=invalid\nregister_changes=none\n', 'a failed run never advertises an authorization')
-  assert.equal(outputLines({ ...base, register: { status: 'NOT_RUN', parsed: false, changes: [] } }), 'result=PASS\nauthorization=none\nregister_changes=unknown\n')
-  assert.equal(outputLines({ ...base, result: 'FAIL', register: { status: 'FAIL', parsed: false, changes: [] } }), 'result=FAIL\nauthorization=invalid\nregister_changes=unknown\n', 'a missing or invalid register is never reported as "none"')
+  const C = 'a'.repeat(40); const T = 'b'.repeat(40); const X = 'c'.repeat(40); const D = 'd'.repeat(64)
+  const ids = `candidate=${C}\ncandidate_pr=7\ntrusted_commit=${T}\n`
+  const none = 'authorized_head=none\nauthorization_window=none\nauthorization_digest=none\n'
+  const base = { result: 'PASS', candidate: C, pull_request: 7, trusted_commit: T, protected: { authorization: 'none', entry: null }, register: { status: 'PASS', parsed: true, changes: [] } }
+  assert.equal(outputLines(base), `result=PASS\nauthorization=none\nregister_changes=none\nregister_pull_requests=none\n${none}${ids}`)
+  const entry = { id: 'PT-0001', head_sha: X, approved_on: '2026-12-01', expires_on: '2026-12-15', digest: D }
+  assert.equal(outputLines({ ...base, protected: { authorization: 'PT-0001', entry } }),
+    `result=PASS\nauthorization=PT-0001\nregister_changes=none\nregister_pull_requests=none\nauthorized_head=${X}\nauthorization_window=2026-12-01..2026-12-15\nauthorization_digest=${D}\n${ids}`)
+  assert.equal(outputLines({ ...base, result: 'FAIL', protected: { authorization: 'PT-0001', entry } }), `result=FAIL\nauthorization=invalid\nregister_changes=none\nregister_pull_requests=none\n${none}${ids}`, 'a failed run never advertises an authorization')
+  assert.equal(outputLines({ ...base, register: { status: 'NOT_RUN', parsed: false, changes: [] } }), `result=PASS\nauthorization=none\nregister_changes=unknown\nregister_pull_requests=unknown\n${none}${ids}`)
+  assert.equal(outputLines({ ...base, result: 'FAIL', register: { status: 'FAIL', parsed: false, changes: [] } }), `result=FAIL\nauthorization=invalid\nregister_changes=unknown\nregister_pull_requests=unknown\n${none}${ids}`, 'a missing or invalid register is never reported as "none"')
+  const reg = { status: 'PASS', parsed: true, changes: [{ id: 'PT-0003', change: 'added', pull_request: 12 }, { id: 'PT-0001', change: 'removed', pull_request: 3 }, { id: 'PT-0002', change: 'changed', pull_request: 9 }] }
+  assert.match(outputLines({ ...base, register: reg }), /\nregister_pull_requests=9,12\n/, 'added and changed entries name pull requests whose existence the publication job verifies; removals do not')
+  assert.match(outputLines({ ...base, trusted_commit: null }), /\ntrusted_commit=invalid\n/)
 })
 
 // ── Re-review follow-ups (N-1 .. N-4) ────────────────────────────────────────────────────────────────────────────────────────────────

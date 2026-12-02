@@ -60,7 +60,8 @@ function gitEnv(isolated) {
   const env = {}
   for (const [k, v] of Object.entries(process.env)) if (!/^GIT_/i.test(k) && v !== undefined) env[k] = v
   return { ...env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: path.join(privateDir(), 'no-grafts'), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
-    ...(isolated ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(privateDir(), 'empty.gitconfig') } : {}) }
+    // isolated also ignores the system attributes file (carry-forward merges must see no attributes from anywhere).
+    ...(isolated ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(privateDir(), 'empty.gitconfig'), GIT_ATTR_NOSYSTEM: '1' } : {}) }
 }
 export function git(root, args, { buffer = false, input, timeout = 120_000, isolated = false } = {}) {
   return spawnSync(gitExecutable(root), ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false',

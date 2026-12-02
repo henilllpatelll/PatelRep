@@ -238,9 +238,9 @@ trusted main at the workflow commit and runs `scripts/developer-harness-v2/ci/tr
 exactly the candidate commit by id from the fixed public repository URL (https only, fsck, system/global git config ignored), and
 reads it as git objects. No candidate file, hook, script, test, pin or dependency is executed or trusted. The job has no environment,
 no secret, a read-only token and a 15-minute timeout. `prepare-staging-database` needs it, and `Report Staging Gate` fails unless its
-result is exactly `success` (failure, cancellation, timeout, skip or a missing result all fail the gate). The result is reported in
-the check text and the PR comment, outside the four-row stage table that release evidence parses. The trusted secret scan keeps its
-own, independent gate.
+result is exactly `success` (failure, cancellation, timeout, skip or a missing result all fail the gate) and its fixed-form evidence
+passes the publication-time revalidation described below. The result is reported in the check text and the PR comment, outside the
+four-row stage table that release evidence parses. The trusted secret scan keeps its own, independent gate.
 
 **What it checks** (each failure has its own code; nothing is skipped):
 
@@ -257,32 +257,104 @@ own, independent gate.
    volume with short names can resolve to a member's long path. Every other difference is a protected change.
 3. The candidate's own register, its future main copy: it must be present and valid (a malformed register merged to main would block
    every candidate). Every entry it adds, changes or removes is reported in the summary, the check and the PR comment
-   (`PT-0003+`, `~`, `-`). An entry it adds or changes must name an existing pull request, numbered lower than the candidate's own
-   (`PROV.REGISTER_ENTRY_FOR_FUTURE_PR`), so no PR can pre-authorize a future PR number.
+   (`PT-0003+`, `~`, `-`). An entry it adds or changes must name a pull request numbered lower than the candidate's own
+   (`PROV.REGISTER_ENTRY_FOR_FUTURE_PR`), so no PR can pre-authorize a future PR number. A lower number is not proof that the pull
+   request exists: the verifier reports the named numbers (`register_pull_requests`) and the publication job looks each one up through
+   the GitHub API, failing the gate unless it is an existing pull request of this repository, older than the candidate.
 4. Required historical provenance (main's evidence record) along the candidate's own history (`HIST.*`).
 
-**Authorized protected changes.** A protected change passes only when trusted main's `docs/developer-harness-v2/protected-transitions.json`
-already holds an entry that names the candidate's pull request AND its exact head commit (`head_sha`), is valid on the run's UTC date
-(`approved_on <= date <= expires_on`, window at most 31 days) and lists exactly the observed changes (path, `from` = main's
-LF-normalized SHA-256 or null, `to` = the candidate's or null). A subset, a superset, other content, a stale `from`, another pull
-request, another head or an expired entry never authorizes. A run that uses an authorization also requires its trusted commit to still
-be main's tip (`git ls-remote` of the fixed URL; `PROV.AUTHORIZATION_REGISTER_STALE` otherwise), so an entry removed from main stops
-working even through an older run or a re-run; re-dispatch after main moves. `approved_by` is a label for the reader: the authority is
-the human merge of the entry to main.
-The candidate's own register, pins, tests and verifier are data and approve nothing. The register is deliberately unpinned: adding an
-authorization must not itself need one, and it only takes effect once a human has merged it to main.
+**Authorized protected changes: content-bound carry-forward (Option A).** Main's ruleset requires a branch to be up to date before it
+merges (`strict_required_status_checks_policy: true`, no bypass actors). So an authorization can never name the head that merges: that
+head must contain main, and main contains the authorization (a hash cycle; binding to the exact head looped forever). Instead an entry in
+trusted main's `docs/developer-harness-v2/protected-transitions.json` names the pull request and its ORIGINALLY REVIEWED commit X
+(`head_sha`), is valid on the run's UTC date (`approved_on <= date <= expires_on`, window at most 31 days) and lists exactly the observed
+protected changes (path, `from` = main's LF-normalized SHA-256 or null, `to` = the candidate's or null). A protected change in candidate
+H passes only when all of these hold (`ci/carry-forward.mjs`):
+
+1. the entry names H's pull request, is valid today and its change list equals the observed changes exactly (a subset, a superset,
+   other content or a stale `from` never matches; a protected file changed on main since the approval changes `from`, so it needs a
+   renewed entry) (`PROV.AUTHORIZATION_NOT_VALID_TODAY`, `PROV.AUTHORIZATION_MISMATCH`);
+2. H's register equals trusted main's register, so an authorized change never carries register edits
+   (`PROV.AUTHORIZED_CANDIDATE_REGISTER_NOT_INHERITED`);
+3. trusted main T and X are both ancestors of H: the update is a merge of main INTO the branch. X itself, a rebase or a branch that no
+   longer contains X is refused (`PROV.CARRY_FORWARD_NOT_CURRENT_WITH_MAIN`, `PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR`);
+4. X and T have exactly one merge base B, proved exact under a bounded history. Candidate and main are fetched by id from the fixed URL
+   with `--depth` 64, then 256, then 1024, and every shallow boundary commit must be an ancestor of B, so no hidden commit can be a
+   better or second base. Otherwise the proof deepens, and at the last depth it refuses (`PROV.CARRY_FORWARD_MERGE_BASE_UNPROVEN`,
+   `..._AMBIGUOUS_MERGE_BASE` for a criss-cross history, `..._NO_MERGE_BASE`);
+5. H's COMPLETE tree (every path, mode and byte) equals `git merge-tree --write-tree --merge-base=B X T`. It is computed in a fresh
+   private bare repository with an empty attribute source (`--attr-source` and `attr.tree` set to the empty tree, the system attributes
+   file and the system/global configuration ignored), so no merge driver, `merge=union`, text or other attribute from the candidate, X,
+   main or the runner can shape the expected result (git 2.42 or newer, otherwise `..._GIT_UNSUPPORTED`). A conflict refuses
+   (`..._CONFLICT`), even one a developer checkout resolved silently through an attribute. Any extra change, evil merge or later push
+   refuses (`..._TREE_MISMATCH`);
+6. the trusted commit is still main's tip when the job runs (`PROV.AUTHORIZATION_REGISTER_STALE`).
+
+Nothing is checked out and no candidate code runs; any git failure or missing object refuses. The candidate's own register, pins, tests
+and verifier approve nothing. The register is deliberately unpinned (adding an authorization must not itself need one). It takes effect
+only once merged to main, and only a human may merge a change to it (see "Automated merges and self-authorization" below).
+`approved_by` is a label for the reader: the authority is the owner's human merge of the entry.
 
 Procedure for an owner-approved protected change:
 
-1. Open the implementation PR (implementation commit plus a separate re-pin commit, as before). Its Staging Gate fails with
-   `PROV.UNAUTHORIZED_PROTECTED_CHANGE:<path>` for each changed path; the job summary lists every change with both digests.
-2. The owner reviews the change and the digests. A separate, human-reviewed PR adds one register entry with exactly those changes for
-   that pull request, and the owner merges it (human merge; agents never merge, and write an entry only on the owner's explicit request).
-3. Re-run Staging Candidate for exactly that head (owner `workflow_dispatch` with `pr_number` and `head_sha`). The entry is bound to
-   that head: any new push, even one that leaves protected files alone, needs a new entry.
-4. After the implementation PR merges, main's PINS equal the authorized `to` digests and the entry no longer matches anything (its
-   `from` no longer equals main). Prune expired entries in a later reviewed change: the register holds at most 32 entries, and a full
-   or malformed register fails every candidate (fail closed).
+1. Open the implementation PR (implementation commit plus a separate re-pin commit). Its Staging Gate fails with
+   `PROV.UNAUTHORIZED_PROTECTED_CHANGE:<path>` for each changed path, and the job summary lists every change with both digests. The
+   owner reviews the exact commit X (the PR head at review time) and the digests.
+2. A separate register-only PR adds one entry for that pull request and X with exactly those changes (written only on the owner's
+   explicit request). Its own Staging Gate validates the register, reports `PT-NNNN+`, and fails unless the named pull request exists and
+   is older. The owner merges it by hand.
+3. Update the implementation PR by merging `origin/main` into its branch (a plain merge commit, with git's default merge settings) and
+   push nothing else. CI and Staging Candidate run for the new head H, or the owner dispatches Staging Candidate with `pr_number` and
+   `head_sha` = H.
+4. The trusted job proves H = merge(X, main) and passes with `PT-NNNN`, and the publication job revalidates it (below). H's Staging Gate
+   is then green while H is up to date with main, so the strict rule allows a normal human merge.
+5. If main moves before the merge, merge `origin/main` again and let Staging Candidate verify the new head: the same entry applies while
+   it is valid and the observed transition is unchanged. If main changed a protected file meanwhile, `from` no longer matches and a
+   renewed entry is required. Any other push, even outside protected files, makes the tree differ from merge(X, main) and needs a new
+   review and a new entry for the new reviewed commit.
+6. Immediately before the manual merge, the owner performs the merge-time freshness check below.
+7. Consumption: after the merge, main's PINS equal the entry's `to` digests, so its `from` matches nothing again. A revert or any other
+   PR does not match it (other pull request, other transition). Prune expired entries in a later reviewed register-only change: the
+   register holds at most 32 entries, and a full or malformed register fails every candidate (fail closed).
+
+**Freshness, revocation and expiry: what is enforced where.**
+
+| Stage | What is checked | Enforced by |
+| --- | --- | --- |
+| Trusted verification (`trusted-provenance`) | entry on trusted main, valid on the run's date, exact transition, content-bound carry-forward, register inherited, trusted commit = main's tip | the verifier |
+| Staging preparation and deployment | nothing further: they run after the trusted job succeeded. "Re-run failed jobs" of a preparation or deploy job reuses that success | (none; see below) |
+| Gate publication (`finalize-staging-gate`, re-run whenever any job it needs re-runs) | evidence bound to this candidate, PR and trusted commit; register-named PRs exist and are older; for a used authorization: main's tip still equals the trusted commit, the PR is open with this exact head, the entry is still on trusted main with the same canonical digest (PR, reviewed commit, window, transition), and today is inside the window | the publication job, through the GitHub API (read-only `contents` for main's ref and register) |
+| Human merge | main must be contained in the head: any main commit after the gate, including a revocation, makes the PR BEHIND and forces a new head and a new Staging Gate | the GitHub ruleset |
+| Expiry after publication | NOT enforced: a successful check persists after `expires_on` while main does not move | the owner (manual check below) |
+
+No additional freshness check was added before privileged staging preparation. The protected files are developer tooling, not staging
+runtime, so staging a candidate whose authorization lapsed after verification grants nothing that any other candidate's staging run does
+not. The verdict is gated at publication, which always re-runs. Revocation means removing the entry in a reviewed register change merged
+to main. It takes effect at the next verification and at publication (main moved), and the strict rule forces a new head and gate
+before any merge. It does not stop a deployment already in progress.
+
+**Manual merge-time freshness check (owner; required until a separately verified merge-time mechanism exists).** Immediately before
+merging a PR whose Staging Gate names a protected-change authorization `PT-NNNN`, confirm that:
+
+1. the PR is not BEHIND main and its head is the commit the gate reports;
+2. the gate text says `Publication-time revalidation: ✅ PT-NNNN still on trusted main…`;
+3. the entry is still on current main, unchanged;
+4. today's UTC date is inside its window.
+
+If any check fails, re-dispatch Staging Candidate or renew the entry. Machine-enforced merge-time freshness is mandatory before any V3
+automated merge authority that could apply to protected changes is activated.
+
+**Automated merges and self-authorization.** The register and the V2 enforcement files are human-only in every enabled automated merge
+path:
+
+- **Release Engineer auto-merge:** its risk classifier treats `docs/developer-harness-v2/**` (the register included),
+  `docs/developer-harness-v3/**`, any `AGENTS.md`, `graphify-out/**` and `.wolf/**` as `developer-harness-enforcement`, in every path
+  alias and in both rename directions, beside the existing `scripts/**` and `.claude/**` rules.
+- **Dependency orchestrator:** merges only exact manifest paths, and now checks a rename's previous name too.
+
+No other enabled workflow merges. Before V3 activation, the V3 publisher must be unable to write the register or any enforcement file
+and must never create, approve or merge a protected-transition authorization, and every automated merge path must keep the register
+human-only, asserted by tests.
 
 Removing a FIXED member or an entry point cannot be authorized in one step: main's definition treats a missing member as
 unverifiable. First change the definition in `context/enforcement-set.mjs` (an authorized root-file change), then remove the file.
@@ -300,8 +372,15 @@ without a quote or semicolon, or a register over 256 KiB); such a change cannot 
 reviewed root-file change. Any file anywhere in the tree with a Windows 8.3-shaped name component (for example `notes~1.txt`) fails
 every candidate; main has none today. Paths whose Unicode case folding expands (`ß`, ligatures) can be refused as collisions.
 
-**Re-run behaviour.** A re-run of a Staging Candidate run uses that run's trusted commit (`github.sha`), and "re-run failed jobs" does not
-re-run a `trusted-provenance` job that already succeeded; the freshness rule above covers authorizations.
+**Re-run behaviour.** A re-run uses the run's original trusted commit (`github.sha`).
+
+- **"Re-run all jobs"** re-runs the verifier. If main moved (a revocation or anything else), it fails with
+  `PROV.AUTHORIZATION_REGISTER_STALE`; if the entry has expired, with `PROV.AUTHORIZATION_NOT_VALID_TODAY`.
+- **"Re-run failed jobs"** does NOT re-run a `trusted-provenance` job that already succeeded: its success and outputs are reused.
+  The publication job, which re-runs with any failed job, then revalidates the authorization. The gate fails if main moved, if the entry
+  changed or disappeared, if the window has passed, or if the PR head changed.
+
+A gate already published stays as it is until the next run (see the manual merge-time check).
 
 **Git versions.** The R1 regression test observes automatic maintenance through `maintenance.incremental-repack` (git 2.29 or newer;
 CI runs 2.56.1). On an older git its control assertion fails, never passes falsely.
@@ -310,3 +389,18 @@ CI runs 2.56.1). On an older git its control assertion fails, never passes false
 commit objects along the reviewed lineage is required before V3 activation). Retrieval still depends on GitHub retaining the historical
 PR objects (a durable, verified retrieval strategy is required before V3 activation; loss stays fail-closed). The checked set is the V2
 enforcement set; workflow files are protected by being taken from main, not by this check.
+
+**Carry-forward limitations and added pre-activation requirements (Option A).**
+
+- A pull request whose merge base with main lies deeper than the last proof depth (1,024 commits from either tip, counting side
+  branches) cannot be carried forward. It fails closed until it merges main or the depth is changed in a reviewed root-file change.
+- The expected tree comes from the runner's git (merge-ort, git 2.42 or newer). An update merge produced by another git version or
+  non-default merge settings that yields a different tree is refused, and is never accepted silently. GitHub's "Update branch" uses
+  GitHub's own git: its result is accepted only when it is byte-identical.
+- The provenance job's live acceptance on main is still pending. Staging Candidate runs main's definition, so the first live exercise
+  happens on the next candidate after this PR merges.
+- Before V3 activation:
+  - machine-enforced merge-time authorization freshness for any automated merge authority;
+  - a V3 publisher that cannot create, approve or merge protected-transition authorizations or write the register or the enforcement
+    set;
+  - tests proving every automated merge path keeps the register human-only.

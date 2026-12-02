@@ -16,16 +16,20 @@
 //      working-tree-encoding change the bytes a checkout writes) equal main's PINS and main's copies. A path that differs from a member
 //      only by case or by ignorable code points (it would replace the member on a case-insensitive checkout) is unverifiable. Any
 //      difference is a protected change; it passes only when trusted MAIN's register (docs/developer-harness-v2/protected-transitions.json)
-//      holds an unexpired authorization for this pull request AND this exact head whose change list equals the observed differences
-//      exactly; a run that uses an authorization also requires the trusted commit to still be main's tip (a revoked entry stops working).
-//      The candidate's own register, pins, tests and verifier are data and never approve anything.   PROV.UNAUTHORIZED_PROTECTED_CHANGE:<path>
-//   3. the candidate's register (it becomes main's on merge): valid, and every entry it adds or changes names an EXISTING pull request
-//      (number lower than the candidate's own); each added/changed/removed entry is reported.       PROV.CANDIDATE_REGISTER_* / PROV.REGISTER_*
+//      holds an entry for this pull request, valid on the run's date, whose change list equals the observed differences exactly, AND
+//      the candidate is the content-bound carry-forward of that entry's originally reviewed commit X (ci/carry-forward.mjs): trusted main
+//      and X are ancestors of the candidate and its complete tree equals the clean merge of X with trusted main. The candidate must carry
+//      trusted main's register unchanged, and the trusted commit must still be main's tip. The candidate's own register, pins, tests and
+//      verifier are data and never approve anything.    PROV.UNAUTHORIZED_PROTECTED_CHANGE:<path> / PROV.CARRY_FORWARD_*:<reviewed commit>
+//   3. the candidate's register (it becomes main's on merge): valid, and every entry it adds or changes names a pull request numbered
+//      lower than the candidate's own (the publication job verifies through the GitHub API that each such pull request EXISTS, using
+//      the `register_pull_requests` output); each added/changed/removed entry is reported.        PROV.CANDIDATE_REGISTER_* / PROV.REGISTER_*
 //   4. required historical provenance: main's evidence record, verified against the candidate's history (objects, trees, SHA-256
 //      content digests, reviewed lineage, landed -> candidate ancestry, Phase 3 transition).    HIST.*
 // Output: one sanitized JSON evidence line on stdout (identifiers, codes, repository paths, digests; never file contents), a Markdown
-// step summary when GITHUB_STEP_SUMMARY is set, and `result` / `authorization` / `register_changes` in GITHUB_OUTPUT when set.
-// Exit 0 only on PASS.
+// step summary when GITHUB_STEP_SUMMARY is set, and fixed-form outputs in GITHUB_OUTPUT when set (outputLines: the publication job
+// revalidates an authorization from them before it publishes a successful Staging Gate). Exit 0 only on PASS.
+import { createHash } from 'node:crypto'
 import { appendFileSync, lstatSync, mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -33,6 +37,7 @@ import { fileURLToPath } from 'node:url'
 import { LIMITS, contentDigest } from '../bypass-digest.mjs'
 import { APPROVED_UNTRACK, isMangledRootPath } from '../context/archive-artifacts.mjs'
 import { DIRS, PINS, ROOT_FILES, digestSet, enforcementSet, readRegular, rootDigests } from '../context/enforcement-set.mjs'
+import { CARRY_FORWARD_DEPTHS, proveCarryForward } from './carry-forward.mjs'
 import { FETCH_URL, git, loadEvidence, prepareHistoricalEvidence, readBlobs } from './historical-provenance.mjs'
 
 export const AUTHORIZATION_FILE = 'docs/developer-harness-v2/protected-transitions.json'
@@ -119,24 +124,39 @@ export function protectedChanges(expected, actual) {
   return [...new Set([...Object.keys(expected), ...Object.keys(actual)])].sort()
     .filter((k) => (expected[k] ?? null) !== (actual[k] ?? null)).map((k) => ({ path: k, from: expected[k] ?? null, to: actual[k] ?? null }))
 }
-const canon = (changes) => JSON.stringify([...changes].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)).map((c) => [c.path, c.from, c.to]))
+const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+const canon = (changes) => JSON.stringify([...changes].sort(byPath).map((c) => [c.path, c.from, c.to]))
 /**
- * { ok, authorization, problems }. No change: ok, authorization 'none'. Otherwise ok only when the register holds a transition for exactly
- * this pull request and this head, valid on `today` (UTC date), whose change list equals the observed changes exactly — no subset, no
- * superset, no other digest. Another pull request or head, an expired or not-yet-valid record, or another change list never authorizes.
+ * SHA-256 of an entry's canonical form (fixed key order, changes sorted by path). The publication job recomputes it from trusted main's
+ * register through the GitHub API (staging-candidate.yml finalize-staging-gate, same expression), so the published verdict is bound to
+ * the exact entry — PR, reviewed commit, window and content transition — that the verifier used.
  */
-export function authorize(changes, register, { pullRequest, headSha, today }) {
+export const entryDigest = (t) => createHash('sha256').update(JSON.stringify({ id: t.id, pull_request: t.pull_request, head_sha: t.head_sha, approved_by: t.approved_by,
+  approved_on: t.approved_on, expires_on: t.expires_on, reason: t.reason, changes: [...t.changes].sort(byPath).map((c) => ({ path: c.path, from: c.from, to: c.to })) })).digest('hex')
+/**
+ * { ok, authorization, entry?, carryForward?, problems }. No change: ok, authorization 'none'. Otherwise the register must hold entries for
+ * exactly this pull request, valid on `today` (UTC date), whose change list equals the observed changes exactly (no subset, superset or
+ * other digest), AND `prove(reviewedHeads)` must show that the candidate is the content-bound carry-forward of one entry's reviewed
+ * commit (ci/carry-forward.mjs). Another pull request, an expired or not-yet-valid entry, another change list, or a failed proof never
+ * authorizes; without a `prove` function nothing is authorized.
+ */
+export function authorize(changes, register, { pullRequest, today, prove }) {
   if (changes.length === 0) return { ok: true, authorization: 'none', problems: [] }
   const want = canon(changes)
-  const hints = []
+  const hints = []; const matching = []
   for (const t of register.transitions) {
     if (t.pull_request !== pullRequest) continue
-    if (t.head_sha !== headSha) { hints.push(`PROV.AUTHORIZATION_OTHER_HEAD:${t.id}`); continue }
     if (!(t.approved_on <= today && today <= t.expires_on)) { hints.push(`PROV.AUTHORIZATION_NOT_VALID_TODAY:${t.id}`); continue }
-    if (canon(t.changes) === want) return { ok: true, authorization: t.id, problems: [] }
-    hints.push(`PROV.AUTHORIZATION_MISMATCH:${t.id}`)
+    if (canon(t.changes) !== want) { hints.push(`PROV.AUTHORIZATION_MISMATCH:${t.id}`); continue }
+    matching.push(t)
   }
-  return { ok: false, authorization: null, problems: [...changes.map((c) => `PROV.UNAUTHORIZED_PROTECTED_CHANGE:${c.path}`), ...hints] }
+  const refused = (more) => ({ ok: false, authorization: null, problems: [...changes.map((c) => `PROV.UNAUTHORIZED_PROTECTED_CHANGE:${c.path}`), ...hints, ...more] })
+  if (matching.length === 0) return refused([])
+  if (typeof prove !== 'function') return refused(['PROV.CARRY_FORWARD_NOT_RUN'])
+  const proof = prove([...new Set(matching.map((t) => t.head_sha))])
+  if (!proof.ok) return refused(proof.problems)
+  const entry = matching.find((t) => t.head_sha === proof.reviewed)
+  return { ok: true, authorization: entry.id, entry, carryForward: { reviewed: proof.reviewed, merge_base: proof.merge_base, tree: proof.tree }, problems: [] }
 }
 
 // ── Candidate as git objects ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -242,6 +262,19 @@ export function fetchCandidate(repo, sha, source) {
   if (String(git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]).stdout).trim() !== sha) return ['PROV.CANDIDATE_NOT_BOUND']
   return []
 }
+/**
+ * A fresh private bare repository at `repo` for the carry-forward proof: { problems, fetchAt(depth) } where fetchAt fetches exactly the
+ * given commits by id from the fixed source with that --depth (same hardening as fetchCandidate; returns problems).
+ */
+export function carryForwardRepository(repo, source, shas) {
+  const bad = sourceProblem(source)
+  if (bad) return { problems: [bad] }
+  if (!shas.every((s) => SHA1.test(String(s)))) return { problems: ['PROV.CARRY_FORWARD_INPUT_INVALID'] }
+  if (git(repo, ['init', '-q', '--bare', '--template='], { isolated: true }).status !== 0) return { problems: ['PROV.CARRY_FORWARD_REPOSITORY_INIT_FAILED'] }
+  const fetchAt = (depth) => (Number.isInteger(depth) && depth > 0 && git(repo, [...fetchConfig(source), '-c', 'fetch.fsckObjects=true', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules',
+    '--no-write-fetch-head', `--depth=${depth}`, source.url, ...shas], { timeout: 240_000, isolated: true }).status === 0 ? [] : ['PROV.CARRY_FORWARD_FETCH_FAILED'])
+  return { problems: [], fetchAt }
+}
 /** main's current tip at the fixed source (no remote configuration involved), or null when it cannot be determined. */
 export function sourceMainTip(repo, source) {
   if (sourceProblem(source)) return null
@@ -278,12 +311,14 @@ export function trustedBase(root, { trustedSha } = {}) {
 export const utcToday = () => new Date().toISOString().slice(0, 10)
 /**
  * Verify one candidate (fail closed). The CLI passes only trustedRoot, candidateSha, pullRequest, trustedSha and today; `source`,
- * `evidence` and `mainTip` exist for disposable offline fixtures and are never set by the CLI. Returns the sanitized evidence report.
+ * `evidence`, `mainTip`, `trustedCommit` (the trusted main commit when the fixture's trusted root is not a git checkout) and
+ * `carryForwardDepths` exist for disposable offline fixtures and are never set by the CLI. Returns the sanitized evidence report.
  */
-export function verifyCandidate({ trustedRoot, candidateSha, pullRequest, trustedSha, today = utcToday(), source = { url: FETCH_URL, protocol: 'https' }, evidence: evidenceOverride, mainTip }) {
+export function verifyCandidate({ trustedRoot, candidateSha, pullRequest, trustedSha, today = utcToday(), source = { url: FETCH_URL, protocol: 'https' }, evidence: evidenceOverride, mainTip,
+  trustedCommit, carryForwardDepths = CARRY_FORWARD_DEPTHS }) {
   const report = { kind: REPORT_KIND, version: 1, result: 'FAIL', candidate: SHA1.test(String(candidateSha)) ? candidateSha : null, pull_request: Number.isInteger(pullRequest) ? pullRequest : null,
     trusted_commit: trustedSha ?? null, checked_on: today, problems: [],
-    protected: { status: 'NOT_RUN', changes: [], authorization: null, problems: [] }, register: { status: 'NOT_RUN', parsed: false, changes: [], problems: [] },
+    protected: { status: 'NOT_RUN', changes: [], authorization: null, entry: null, carry_forward: null, problems: [] }, register: { status: 'NOT_RUN', parsed: false, changes: [], problems: [] },
     historical: { status: 'NOT_RUN', fetched: [], problems: [] } }
   if (!report.candidate || !report.pull_request || report.pull_request < 1 || !validDay(today)) { report.problems.push('PROV.INPUT_INVALID'); return report }
   const base = trustedBase(trustedRoot, trustedSha === undefined ? {} : { trustedSha })
@@ -300,9 +335,27 @@ export function verifyCandidate({ trustedRoot, candidateSha, pullRequest, truste
       c.collisions([...members, ...attrs])
       const expectedAll = { ...base.expected, ...Object.fromEntries(attrs.map((a) => [a, trustedOptional(trustedRoot, a)])) }
       report.protected.changes = protectedChanges(expectedAll, { ...c.set, ...c.roots, ...c.attributes(attrs) })
-      const auth = authorize(report.protected.changes, base.register, { pullRequest, headSha: candidateSha, today })
+      // Content-bound carry-forward (only when a register entry matches this PR, window and change list): the candidate must carry
+      // trusted main's register unchanged, then its complete tree must be the clean merge of the reviewed commit with trusted main.
+      const trustedId = trustedSha ?? trustedCommit
+      const prove = (heads) => {
+        if (!SHA1.test(String(trustedId))) return { ok: false, problems: ['PROV.CARRY_FORWARD_NO_TRUSTED_COMMIT'] }
+        const own = c.registerBlob()
+        if (own === null || contentDigest(own) !== contentDigest(readRegular(trustedRoot, AUTHORIZATION_FILE))) return { ok: false, problems: ['PROV.AUTHORIZED_CANDIDATE_REGISTER_NOT_INHERITED'] }
+        const cf = mkdtempSync(path.join(os.tmpdir(), 'dhv2-cf-'))
+        try {
+          const r = carryForwardRepository(cf, source, [candidateSha, trustedId])
+          return r.problems.length ? { ok: false, problems: r.problems } : proveCarryForward(cf, { candidate: candidateSha, trusted: trustedId, reviewed: heads }, r.fetchAt, carryForwardDepths)
+        } finally { rmSync(cf, { recursive: true, force: true }) }
+      }
+      const auth = authorize(report.protected.changes, base.register, { pullRequest, today, prove })
       report.protected.authorization = auth.authorization
       report.protected.problems = auth.problems
+      if (auth.ok && auth.entry) {
+        const e = auth.entry
+        report.protected.entry = { id: e.id, head_sha: e.head_sha, approved_on: e.approved_on, expires_on: e.expires_on, digest: entryDigest(e) }
+        report.protected.carry_forward = auth.carryForward
+      }
       // A run that relies on an authorization uses main's register as of the trusted commit: it must still be main's tip, so a
       // revoked entry cannot be used through an older or re-run workflow run (re-dispatch after main moves).
       if (auth.ok && auth.authorization !== 'none' && trustedSha !== undefined) {
@@ -342,12 +395,24 @@ export function renderMarkdown(r) {
     `| Authorization register (future main copy) | ${icon(s.register.status)} ${s.register.status} (changes: ${s.register.parsed === true ? registerSummary(s) : 'unknown'}) |`,
     `| Required historical provenance | ${icon(s.historical.status)} ${s.historical.status} |`, '']
   for (const c of s.protected.changes) lines.push(`- protected change \`${c.path}\`: ${c.from ?? 'absent'} -> ${c.to ?? 'absent'}`)
+  if (s.protected.entry && s.protected.carry_forward) lines.push(`- authorization ${s.protected.entry.id} (valid ${s.protected.entry.approved_on}..${s.protected.entry.expires_on}): reviewed commit \`${s.protected.carry_forward.reviewed}\` merged with trusted main over base \`${s.protected.carry_forward.merge_base}\`; candidate tree \`${s.protected.carry_forward.tree}\` is exactly that merge`)
   for (const c of s.register.changes) lines.push(`- authorization register: this PR ${c.change} ${c.id} (for PR #${c.pull_request})`)
   for (const p of s.problems) lines.push(`- problem: \`${p}\``)
   return `${lines.join('\n')}\n`
 }
-/** Workflow outputs: only fixed-form values (result, authorization id, register summary). */
-export const outputLines = (r) => `result=${r.result}\nauthorization=${r.result === 'PASS' ? r.protected.authorization : 'invalid'}\nregister_changes=${r.register.parsed === true ? registerSummary(r) : 'unknown'}\n`
+/**
+ * Workflow outputs: only fixed-form values. The publication job (finalize-staging-gate) checks every one of them and, when an
+ * authorization was used, revalidates it against trusted main through the GitHub API before it publishes a successful gate.
+ */
+export function outputLines(r) {
+  const pass = r.result === 'PASS'
+  const e = pass ? r.protected.entry : null
+  const prs = r.register.parsed === true ? [...new Set(r.register.changes.filter((c) => c.change !== 'removed').map((c) => c.pull_request))].sort((a, b) => a - b) : null
+  return [`result=${r.result}`, `authorization=${pass ? r.protected.authorization : 'invalid'}`, `register_changes=${r.register.parsed === true ? registerSummary(r) : 'unknown'}`,
+    `register_pull_requests=${prs === null ? 'unknown' : prs.length ? prs.join(',') : 'none'}`, `authorized_head=${e ? e.head_sha : 'none'}`,
+    `authorization_window=${e ? `${e.approved_on}..${e.expires_on}` : 'none'}`, `authorization_digest=${e ? e.digest : 'none'}`, `candidate=${r.candidate ?? 'invalid'}`,
+    `candidate_pr=${r.pull_request ?? 'invalid'}`, `trusted_commit=${SHA1.test(String(r.trusted_commit)) ? r.trusted_commit : 'invalid'}`, ''].join('\n')
+}
 
 function main(argv, env) {
   const FLAGS = ['--candidate', '--pull-request', '--trusted-sha']

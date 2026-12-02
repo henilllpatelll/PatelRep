@@ -325,12 +325,15 @@ test('staging API identity check retries inside the polling loop instead of abor
 // WORKFLOW does not reference), so these rules are about jobs and environments, not steps. Each rule is proven by an in-memory
 // mutation of the real workflow below; the behaviour of the trusted steps is executed in staging-trusted-execution.test.mjs.
 const APPROVED_PERMISSIONS = { 'resolve-candidate': 'actions: read|checks: write|pull-requests: read', 'trusted-secret-scan': 'contents: read', 'trusted-provenance': 'contents: read', 'prepare-staging-database': 'contents: read', 'deploy-api': 'contents: read',
-  'deploy-web': 'contents: read', 'verify-staging': 'contents: read', 'finalize-staging-gate': 'checks: write|pull-requests: write' }
+  'deploy-web': 'contents: read', 'verify-staging': 'contents: read', 'finalize-staging-gate': 'checks: write|contents: read|pull-requests: write' }
+/** Fixed-form provenance outputs (beyond authorization and register_changes) the publication job revalidates before it publishes success. */
+const PROVENANCE_EVIDENCE = ['result', 'register_pull_requests', 'authorized_head', 'authorization_window', 'authorization_digest', 'candidate', 'candidate_pr', 'trusted_commit']
 const CANDIDATE_REF = 'ref: ${{ needs.resolve-candidate.outputs.sha }}'
 const TRUSTED_DIR = (wd) => !String(wd).split('/').includes('..') && (wd === '.trusted-control-plane' || String(wd).startsWith('.trusted-control-plane/'))
 const FINALIZE_WIRING = { CHECK_ID: '${{ needs.resolve-candidate.outputs.check_id }}', PR_NUMBER: '${{ needs.resolve-candidate.outputs.pr_number }}', SHA: '${{ needs.resolve-candidate.outputs.sha }}',
   SHORT_SHA: '${{ needs.resolve-candidate.outputs.short_sha }}', SECRET_SCAN: '${{ needs.trusted-secret-scan.result }}', PROVENANCE: '${{ needs.trusted-provenance.result }}',
-  PROVENANCE_AUTHORIZATION: '${{ needs.trusted-provenance.outputs.authorization }}', PROVENANCE_REGISTER_CHANGES: '${{ needs.trusted-provenance.outputs.register_changes }}', DATABASE: '${{ needs.prepare-staging-database.result }}', API: '${{ needs.deploy-api.result }}', WEB: '${{ needs.deploy-web.result }}',
+  PROVENANCE_AUTHORIZATION: '${{ needs.trusted-provenance.outputs.authorization }}', PROVENANCE_REGISTER_CHANGES: '${{ needs.trusted-provenance.outputs.register_changes }}',
+  ...Object.fromEntries(PROVENANCE_EVIDENCE.map((o) => [`PROVENANCE_${o.toUpperCase()}`, `\${{ needs.trusted-provenance.outputs.${o} }}`])), DATABASE: '${{ needs.prepare-staging-database.result }}', API: '${{ needs.deploy-api.result }}', WEB: '${{ needs.deploy-web.result }}',
   VERIFY: '${{ needs.verify-staging.result }}', STAGING_WEB_URL: '${{ needs.deploy-web.outputs.web_url }}' }
 const jobsIn = (text) => { const body = text.slice(text.indexOf('\njobs:\n') + 7); const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\n/gm)]; return Object.fromEntries(heads.map((m, i) => [m[1], body.slice(m.index, heads[i + 1]?.index ?? body.length)])) }
 const permissionsOf = (block) => { const m = /^ {4}permissions:[ \t]*(.*)\n((?: {6}.+\n)*)/m.exec(block); return m ? (m[1].trim() || m[2].trim().split('\n').map((l) => l.trim()).sort().join('|')) : null }
@@ -405,7 +408,13 @@ function isolationProblems(raw) {
   const finalize = jobs['finalize-staging-gate'] ?? ''; const publish = stepsIn(finalize)
   if (!/\n {4}needs: \[resolve-candidate, trusted-secret-scan, trusted-provenance, prepare-staging-database, deploy-api, deploy-web, verify-staging\]\n/.test(finalize) || publish.length !== 1 || JSON.stringify(publish[0]?.env) !== JSON.stringify(FINALIZE_WIRING)) p.push('FINALIZE_WIRING')
   const verdict = /\n {12}const passed = (.*)\n/.exec(finalize)?.[1] ?? ''
-  if (!/^secretScan === 'success' && provenance === 'success' && Object\.values\(stages\)\.every\(\(stage\) => stage === 'success'\)$/.test(verdict)) p.push('FINALIZE_VERDICT')
+  if (!/^secretScan === 'success' && provenance === 'success' && Object\.values\(stages\)\.every\(\(stage\) => stage === 'success'\) && freshness\.length === 0$/.test(verdict)) p.push('FINALIZE_VERDICT')
+  // Publication-time revalidation (DH-03 Option A): bound evidence, existing named PRs, and a used authorization re-checked against main.
+  if (!/ && freshness\.length === 0$/.test(verdict) || !/\n {12}const freshness = \[\]\n {12}if \(provenance === 'success'\) \{\n/.test(finalize) ||
+    !/github\.rest\.git\.getRef\(\{ \.\.\.context\.repo, ref: 'heads\/main' \}\)/.test(finalize) || !/main\?\.object\?\.sha !== context\.sha\) freshness\.push\(/.test(finalize) ||
+    !/github\.rest\.repos\.getContent\(\{ \.\.\.context\.repo, path: 'docs\/developer-harness-v2\/protected-transitions\.json', ref: context\.sha \}\)/.test(finalize) ||
+    !/if \(!\(validFrom <= today && today <= validTo\)\) freshness\.push\(/.test(finalize) || !/ev\.PROVENANCE_TRUSTED_COMMIT !== context\.sha\)/.test(finalize) ||
+    !/if \(!exists \|\| n >= Number\(PR_NUMBER\)\) freshness\.push\(/.test(finalize)) p.push('FINALIZE_IGNORES_FRESHNESS')
   if (!/^secretScan === 'success' && /.test(verdict) || !/\n {12}const secretScan = process\.env\.SECRET_SCAN\n/.test(finalize)) p.push('FINALIZE_IGNORES_SECRET_SCAN')
   if (!/ && provenance === 'success' && /.test(verdict) || !/\n {12}const provenance = process\.env\.PROVENANCE\n/.test(finalize)) p.push('FINALIZE_IGNORES_PROVENANCE')
   // Trusted provenance (DH-03): main's verifier over the exact candidate fetched as git objects; no candidate checkout at all.
@@ -425,7 +434,8 @@ function isolationProblems(raw) {
   if (pRef < 0 || (pSteps.length && pRef > pSteps[0][1])) p.push('PROVENANCE_TRUSTED_REF')
   if (pSteps.length !== 1 || pSteps[0][0].run.trim() !== PROVENANCE_COMMAND || pSteps[0][0].wd !== '.trusted-control-plane' || pSteps[0][0].keys.id !== 'provenance' ||
     JSON.stringify(pSteps[0][0].env) !== JSON.stringify(PROVENANCE_ENV)) p.push('PROVENANCE_COMMAND')
-  if (!/\n {4}outputs:\n {6}authorization: \$\{\{ steps\.provenance\.outputs\.authorization \}\}\n {6}register_changes: \$\{\{ steps\.provenance\.outputs\.register_changes \}\}\n {4}steps:\n/.test(prov)) p.push('PROVENANCE_OUTPUTS')
+  const outputsBlock = `\n    outputs:\n${['authorization', 'register_changes', ...PROVENANCE_EVIDENCE].map((o) => `      ${o}: \${{ steps.provenance.outputs.${o} }}\n`).join('')}    steps:\n`
+  if (!prov.includes(outputsBlock)) p.push('PROVENANCE_OUTPUTS')
   if (!/\n {4}needs: \[resolve-candidate, trusted-secret-scan, trusted-provenance\]\n/.test(jobs['prepare-staging-database'] ?? '')) p.push('PROVENANCE_NOT_GATING_STAGING')
   // Trusted secret scan: main's scanner and exceptions over the exact candidate (data only); it gates staging and the verdict.
   const scan = jobs['trusted-secret-scan'] ?? ''; const ssteps = stepsIn(scan)
@@ -530,6 +540,16 @@ const ISOLATION_MUTATIONS = [
   ['provenance job output re-pointed', () => mutateJob('trusted-provenance', '      authorization: ${{ steps.provenance.outputs.authorization }}\n', "      authorization: 'PT-0001'\n"), ['PROVENANCE_OUTPUTS']],
   ['register changes hidden from the gate', () => mutateJob('trusted-provenance', '      register_changes: ${{ steps.provenance.outputs.register_changes }}\n', "      register_changes: 'none'\n"), ['PROVENANCE_OUTPUTS']],
   ['finalize fed a hard-coded register summary', () => mutateJob('finalize-staging-gate', '          PROVENANCE_REGISTER_CHANGES: ${{ needs.trusted-provenance.outputs.register_changes }}\n', '          PROVENANCE_REGISTER_CHANGES: none\n'), ['FINALIZE_WIRING']],
+  // Publication-time revalidation (DH-03 Option A).
+  ['finalize verdict ignores revalidation', () => mutateJob('finalize-staging-gate', ' && freshness.length === 0\n', '\n'), ['FINALIZE_VERDICT', 'FINALIZE_IGNORES_FRESHNESS']],
+  ['finalize no longer checks that main is unchanged', () => mutateJob('finalize-staging-gate', 'if (main?.object?.sha !== context.sha) freshness.push(', 'if (false) freshness.push('), ['FINALIZE_IGNORES_FRESHNESS']],
+  ['finalize no longer checks the validity window', () => mutateJob('finalize-staging-gate', 'if (!(validFrom <= today && today <= validTo)) freshness.push(', 'if (false) freshness.push('), ['FINALIZE_IGNORES_FRESHNESS']],
+  ['finalize reads the register from the candidate', () => mutateJob('finalize-staging-gate', "path: 'docs/developer-harness-v2/protected-transitions.json', ref: context.sha })", "path: 'docs/developer-harness-v2/protected-transitions.json', ref: SHA })"), ['FINALIZE_IGNORES_FRESHNESS']],
+  ['finalize stops binding evidence to the trusted commit', () => mutateJob('finalize-staging-gate', 'ev.PROVENANCE_TRUSTED_COMMIT !== context.sha)', 'false)'), ['FINALIZE_IGNORES_FRESHNESS']],
+  ['finalize trusts register PR numbers without looking them up', () => mutateJob('finalize-staging-gate', 'if (!exists || n >= Number(PR_NUMBER)) freshness.push(', 'if (n >= Number(PR_NUMBER)) freshness.push('), ['FINALIZE_IGNORES_FRESHNESS']],
+  ['finalize fed a hard-coded authorization window', () => mutateJob('finalize-staging-gate', '          PROVENANCE_AUTHORIZATION_WINDOW: ${{ needs.trusted-provenance.outputs.authorization_window }}\n', '          PROVENANCE_AUTHORIZATION_WINDOW: 2000-01-01..2999-12-31\n'), ['FINALIZE_WIRING']],
+  ['provenance evidence output re-pointed', () => mutateJob('trusted-provenance', '      trusted_commit: ${{ steps.provenance.outputs.trusted_commit }}\n', '      trusted_commit: ${{ github.sha }}\n'), ['PROVENANCE_OUTPUTS']],
+  ['publisher gains contents: write', () => mutateJob('finalize-staging-gate', '      contents: read\n      pull-requests: write\n', '      contents: write\n      pull-requests: write\n'), ['JOB_PERMISSIONS:finalize-staging-gate']],
 ]
 
 test('least privilege: the shipped workflow separates candidate execution, trusted orchestration and evidence publication', () => {
