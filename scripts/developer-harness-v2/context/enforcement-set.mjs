@@ -30,6 +30,8 @@ export const DIRS = Object.freeze([
   Object.freeze({ dir: '.wolf/hooks', match: /^(?:[^/]+\.js|package\.json)$/ }),
   Object.freeze({ dir: 'scripts/developer-harness-v2', match: /^[^/]+\.(?:mjs|json)$/ }),
   Object.freeze({ dir: 'scripts/developer-harness-v2/ci', match: /^[^/]+\.mjs$/ }),
+  // DH-01 (Phase D): reviewed source of the user-level launch guard; the owner installs it from trusted main.
+  Object.freeze({ dir: 'scripts/developer-harness-v2/launch-guard', match: /^[^/]+\.mjs$/ }),
 ])
 /** Files that define or check the pins (cannot pin themselves); verified against trusted main's copies by the Staging Candidate. */
 export const ROOT_FILES = Object.freeze(['scripts/developer-harness-v2/context/enforcement-integrity.test.mjs', 'scripts/developer-harness-v2/context/enforcement-set.mjs'])
@@ -189,7 +191,7 @@ export const PINS = Object.freeze({
   'scripts/developer-harness-v2/coordination/resume.mjs': '2dc44ff1ec29c8b4b8a4440ce9e0c7e724309d466a1829154286bffe53a4c3e9',
   'scripts/developer-harness-v2/coordination/states.mjs': 'a88d510f547f5292a4402acaaa8e74b3960979ef14f5fe2c50c5d4a5408d5a54',
   'scripts/developer-harness-v2/routing/router.mjs': '6460ff3a2640d554a5af6dc54bbc8f21060df3ae1d37113bc3b59157575a8276',
-  'scripts/developer-harness-v2/testing/catalog.mjs': 'd6caca399a647f5fcde8ca3126c5bd5ea419bee3be9a75368c2149f47c2b8c8f',
+  'scripts/developer-harness-v2/testing/catalog.mjs': '2c4e8fe0f5e8a170567c2551568028af6ef74975038c74d6a0115585a2731408',
   'scripts/developer-harness-v2/testing/rules.mjs': '82689b684734735a014257f68e43922c437ec27216716cb17de7541157cd682c',
   'scripts/developer-harness-v2/testing/runner.mjs': 'cbad8eabc567f74321758d667564b13f1b7713cac19b363cf0b7bc52c5a32f73',
   'scripts/developer-harness-v2/context/memory-curate.test.mjs': '193f2a0692c8d97f1d59be8a4ff3bee01a3dd839831755ce17483a777d5b3fb4',
@@ -226,4 +228,9 @@ export const PINS = Object.freeze({
   'scripts/developer-harness-v2/ci/carry-forward.mjs': '914f531f67d216eae1eb624e3b7468edc256ba40f88a7b2ff16971e6f99d48dc',
   'scripts/developer-harness-v2/ci/carry-forward.test.mjs': 'b83d828cc8c3d52fb3c36fcc702506f6bf7917f06c54bd09b24643b82cb35714',
   'scripts/developer-harness-v2/ci/provenance-fixtures.mjs': '5aecb61ad6e7cc727cb283162ebe528162f5baa177bfde3f67d6236ce13226d5',
+  'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard.mjs': 'f1eb02184f0a4dfe0b2b4830b3ac1e1bb15676ef4aefca8e924c6687d97c3ccd',
+  'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard-hook.mjs': '8c4ed3524aa8f94ab23c5f50d7db0d0cadfff555855e075451917b8bfcf2fa18',
+  'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard.test.mjs': '21a7144697205ed33ebf11a52654165b355d0ee519f02e8d0c7849700ef49581',
+  'scripts/developer-harness-v2/launch-guard/register-hooks.mjs': '8fdb873a16c84aa3a3b332ec1d35b0421b70aa9befb237843107ea80cd0ef4a2',
+  'scripts/developer-harness-v2/launch-guard/register-hooks.test.mjs': '0f28652f260626735b5f658011756795f393bf774a09a2b4e7cdbbdb96531dbd',
 })
