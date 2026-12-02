@@ -204,9 +204,10 @@ evidence of production reliability.
 * Since DH-03 the provenance checks and the openwolf comparison execute in CI on the evidence the trusted preparation fetched.
   That step runs after this job's `Verify release workflow contracts` step, and in a pull_request run the whole job is the
   candidate's code. These CI checks therefore make weakening a visible, reviewed diff to pinned, protected files; they are not a
-  boundary against a change authorized to edit them. A check the candidate cannot alter would need a trusted Staging Candidate
-  job (an owner decision, not part of DH-03). The evidence relies on GitHub keeping `refs/pull/247/head`. If it is ever gone, the
-  preparation fails closed, and `enforcement-integrity.test.mjs` still pins the current enforcement set without history.
+  boundary against a change authorized to edit them. The check the candidate cannot alter is the trusted Staging Candidate job
+  `trusted-provenance` added by the Phase C follow-up (section 9). The evidence relies on GitHub keeping `refs/pull/247/head`. If it
+  is ever gone, both the CI preparation and the trusted job fail closed, and `enforcement-integrity.test.mjs` still pins the current
+  enforcement set without history.
 * Results come from node:test reporter events (verified on Node 22.23 and 24.19). A future Node change to the event schema
   fails the run closed instead of passing.
 * Opening the PR deploys its head to the shared staging environment through the existing Staging Candidate workflow.
@@ -296,8 +297,8 @@ added and fails with `PROV.REGISTER_ENTRY_FOR_FUTURE_PR` when that entry's PR is
 authorization. A legitimately changed member over 256 KiB is unverifiable (the largest pinned file today is 86 KB). The walk bounds
 apply to every changed file, including ones the walk never scans (for example an AGENTS.md edit with more than 8,192 characters
 without a quote or semicolon, or a register over 256 KiB); such a change cannot be authorized until the bound is changed in a
-reviewed root-file change. Any file anywhere in the tree with a Windows 8.3-shaped name component (for example \`notes~1.txt\`) fails
-every candidate; main has none today. Paths whose Unicode case folding expands (\`ß\`, ligatures) can be refused as collisions.
+reviewed root-file change. Any file anywhere in the tree with a Windows 8.3-shaped name component (for example `notes~1.txt`) fails
+every candidate; main has none today. Paths whose Unicode case folding expands (`ß`, ligatures) can be refused as collisions.
 
 **Re-run behaviour.** A re-run of a Staging Candidate run uses that run's trusted commit (`github.sha`), and "re-run failed jobs" does not
 re-run a `trusted-provenance` job that already succeeded; the freshness rule above covers authorizations.
