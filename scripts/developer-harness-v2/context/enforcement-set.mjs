@@ -228,9 +228,9 @@ export const PINS = Object.freeze({
   'scripts/developer-harness-v2/ci/carry-forward.mjs': '914f531f67d216eae1eb624e3b7468edc256ba40f88a7b2ff16971e6f99d48dc',
   'scripts/developer-harness-v2/ci/carry-forward.test.mjs': 'b83d828cc8c3d52fb3c36fcc702506f6bf7917f06c54bd09b24643b82cb35714',
   'scripts/developer-harness-v2/ci/provenance-fixtures.mjs': '5aecb61ad6e7cc727cb283162ebe528162f5baa177bfde3f67d6236ce13226d5',
-  'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard.mjs': 'f1eb02184f0a4dfe0b2b4830b3ac1e1bb15676ef4aefca8e924c6687d97c3ccd',
+  'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard.mjs': '109237c30659a041db28dc88956e29cc79f7f47f76e70ba08ec155c12b14c6f4',
   'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard-hook.mjs': '8c4ed3524aa8f94ab23c5f50d7db0d0cadfff555855e075451917b8bfcf2fa18',
-  'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard.test.mjs': '21a7144697205ed33ebf11a52654165b355d0ee519f02e8d0c7849700ef49581',
-  'scripts/developer-harness-v2/launch-guard/register-hooks.mjs': '8fdb873a16c84aa3a3b332ec1d35b0421b70aa9befb237843107ea80cd0ef4a2',
-  'scripts/developer-harness-v2/launch-guard/register-hooks.test.mjs': '0f28652f260626735b5f658011756795f393bf774a09a2b4e7cdbbdb96531dbd',
+  'scripts/developer-harness-v2/launch-guard/patelrep-launch-guard.test.mjs': 'cec4254e0677c69b6480fbd15ab67888e4dd98bb68fca667250245478f1d7340',
+  'scripts/developer-harness-v2/launch-guard/register-hooks.mjs': '2f9861ff09f832ce8b6481e094552a99f02bb91550eb4c097b09e903f2979329',
+  'scripts/developer-harness-v2/launch-guard/register-hooks.test.mjs': '3bb0238ab4972bd38146550a7fb08d1a69b01e52a6e035a1649cfd3242500905',
 })
