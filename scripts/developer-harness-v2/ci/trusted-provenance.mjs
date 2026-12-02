@@ -18,7 +18,8 @@
 //      difference is a protected change; it passes only when trusted MAIN's register (docs/developer-harness-v2/protected-transitions.json)
 //      holds an entry for this pull request, valid on the run's date, whose change list equals the observed differences exactly, AND
 //      the candidate is the content-bound carry-forward of that entry's originally reviewed commit X (ci/carry-forward.mjs): trusted main
-//      and X are ancestors of the candidate and its complete tree equals the clean merge of X with trusted main. The candidate must carry
+//      and X are ancestors of the candidate, only merges of main lie between X and it, and its complete tree equals the clean merge of X
+//      with trusted main. The candidate must carry
 //      trusted main's register unchanged, and the trusted commit must still be main's tip. The candidate's own register, pins, tests and
 //      verifier are data and never approve anything.    PROV.UNAUTHORIZED_PROTECTED_CHANGE:<path> / PROV.CARRY_FORWARD_*:<reviewed commit>
 //   3. the candidate's register (it becomes main's on merge): valid, and every entry it adds or changes names a pull request numbered
@@ -176,7 +177,6 @@ const PREFETCH = ['AGENTS.md', '.claude/', '.wolf/hooks/', 'docs/developer-harne
 const ancestors = (rel) => { const parts = rel.split('/'); return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join('/')) }
 /** Every .gitattributes that can apply to the given paths: the repository root's and each ancestor directory's. */
 export const attributePaths = (rels) => [...new Set(['.gitattributes', ...rels.flatMap((r) => ancestors(r).map((d) => `${d}/.gitattributes`))])].sort()
-/** Case- and ignorable-code-point-folded path (NTFS/APFS/HFS+ would treat both spellings as one file). */
 /** Case- and ignorable-code-point-folded path (NTFS/APFS/HFS+ would treat both spellings as one file; ſ and ı fold through upper case). */
 const fold = (p) => p.normalize('NFC').toUpperCase().toLowerCase().replace(/[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u206a-\u206f\ufeff]/g, '')
 /** A Windows 8.3 short-name alias (CLAUDE~1, develo~1.mjs): on an NTFS volume with short names it can resolve to a long-named member path. */

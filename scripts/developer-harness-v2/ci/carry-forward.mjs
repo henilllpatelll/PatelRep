@@ -4,12 +4,15 @@
 // branch to be up to date before it merges, so the pull request can only merge after main (which by then holds the authorization) is
 // merged into it, and that changes its head. This module proves, from git objects alone, that an updated head H is exactly "X merged
 // with the trusted main commit T" and nothing else:
-//   * T and X are ancestors of H (merge main into the branch; a rebase is not accepted: X must stay in H's history);
+//   * T and X are ancestors of H, and the first-parent path from H back to X consists ONLY of two-parent merges whose second parent is
+//     main history (an ancestor of T): "merge main into the branch", nothing else. A rebase, an extra commit (even an empty one or a
+//     commit and its revert, which leave the tree unchanged) or an octopus merge is refused, so no unreviewed commit reaches main's history;
 //   * X and T have exactly one merge base B, and B is proved exact although the history is fetched with a bounded depth: every shallow
 //     boundary commit must be an ancestor of B, so no hidden commit can be a better (or a second) merge base;
 //   * H's COMPLETE tree (every path, mode and byte) equals `git merge-tree --write-tree --merge-base=B X T`, computed in a private bare
-//     repository with an empty attribute source (no merge drivers, no union/binary/text attributes from any tree, no system or global
-//     attributes) and no system, global or repository merge configuration. Nothing is checked out and no candidate code runs.
+//     repository with an empty attribute source (no merge drivers, no union/binary/text attributes from any tree, and neither the system
+//     attributes file nor the user's global one: core.attributesFile points at a path that never exists) and no system, global or
+//     repository merge configuration. Nothing is checked out and no candidate code runs.
 // A conflict, an extra change, a missing object, an ambiguous or unavailable ancestry, a git failure or an unsupported git refuses.
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
@@ -20,8 +23,10 @@ export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 /** Bounded history: each step fetches the candidate and trusted main with this --depth; beyond the last, ancestry is unavailable. */
 export const CARRY_FORWARD_DEPTHS = Object.freeze([64, 256, 1024])
 const SHA1 = /^[0-9a-f]{40}$/
-/** --attr-source and merge-tree --merge-base need git 2.40; attr.tree needs 2.42. */
+/** --attr-source and merge-tree --merge-base need git 2.40; 2.42 is required so attr.tree is honoured too (belt and braces). */
 const MIN_GIT = [2, 42]
+/** At most this many "merge main into the branch" updates between the reviewed commit and the candidate. */
+export const MAX_UPDATE_MERGES = 32
 const out = (r) => String(r.stdout ?? '').trim()
 const run = (repo, args) => git(repo, args, { isolated: true })
 const hasCommit = (repo, sha) => run(repo, ['cat-file', '-e', `${sha}^{commit}`]).status === 0
@@ -43,10 +48,35 @@ function shallowCommits(repo) {
 }
 /** The merge tree of X and T over base B, computed with no attributes, drivers or configuration from anywhere; { tree } or { problem }. */
 export function cleanMergeTree(repo, base, reviewed, trusted) {
-  const r = run(repo, ['-c', `attr.tree=${EMPTY_TREE}`, `--attr-source=${EMPTY_TREE}`, 'merge-tree', '--write-tree', '-z', '--no-messages', `--merge-base=${base}`, reviewed, trusted])
+  // The user's global attributes file ($XDG_CONFIG_HOME/git/attributes) is read unless core.attributesFile is set: point it at a path
+  // inside this private repository that is never created.
+  const r = run(repo, ['-c', `attr.tree=${EMPTY_TREE}`, '-c', `core.attributesFile=${path.join(repo, 'no-attributes-here')}`, `--attr-source=${EMPTY_TREE}`, 'merge-tree', '--write-tree', '-z', '--no-messages', `--merge-base=${base}`, reviewed, trusted])
   if (r.status === 1) return { problem: 'PROV.CARRY_FORWARD_CONFLICT' }
   const tree = String(r.stdout ?? '').split(/[\0\n]/)[0]
   return r.status === 0 && SHA1.test(tree) ? { tree } : { problem: 'PROV.CARRY_FORWARD_GIT_ERROR' }
+}
+
+/**
+ * The first-parent path from the candidate back to the reviewed commit: every commit on it must be a merge with exactly two parents whose
+ * second parent is an ancestor of trusted main. null when it holds, otherwise { code, final } (final: false = may be hidden by the bounded
+ * history, so the caller deepens).
+ */
+function updateMergesOnly(repo, { candidate, trusted, reviewed }, shallow) {
+  const no = (code, final = true) => ({ code, final })
+  let c = candidate
+  for (let i = 0; i < MAX_UPDATE_MERGES; i++) {
+    const r = run(repo, ['rev-list', '--parents', '-n', '1', c])
+    const ids = out(r).split(' ')
+    if (r.status !== 0 || ids[0] !== c || !ids.every((s) => SHA1.test(s))) return no('PROV.CARRY_FORWARD_GIT_ERROR')
+    if (ids.length === 1 && shallow.has(c)) return no('PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE', false)
+    if (ids.length !== 3) return no('PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE')
+    const fromMain = isAncestor(repo, ids[2], trusted)
+    if (fromMain === null) return no('PROV.CARRY_FORWARD_GIT_ERROR')
+    if (!fromMain) return no('PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE', false)
+    c = ids[1]
+    if (c === reviewed) return null
+  }
+  return no('PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE')
 }
 
 /**
@@ -65,6 +95,9 @@ export function evaluateCarryForward(repo, { candidate, trusted, reviewed }) {
   const contains = isAncestor(repo, reviewed, candidate)
   if (contains === null) return no('PROV.CARRY_FORWARD_GIT_ERROR')
   if (!contains) return no('PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR', false)
+  const shallow = new Set(shallowCommits(repo))
+  const history = updateMergesOnly(repo, { candidate, trusted, reviewed }, shallow)
+  if (history) return no(history.code, history.final)
   const mb = run(repo, ['merge-base', '--all', reviewed, trusted])
   if (mb.status !== 0 && mb.status !== 1) return no('PROV.CARRY_FORWARD_GIT_ERROR')
   const bases = out(mb).split('\n').filter(Boolean)
@@ -75,7 +108,7 @@ export function evaluateCarryForward(repo, { candidate, trusted, reviewed }) {
   const anc = run(repo, ['rev-list', base])
   if (anc.status !== 0) return no('PROV.CARRY_FORWARD_GIT_ERROR')
   const ancestors = new Set(out(anc).split('\n'))
-  if (shallowCommits(repo).some((s) => !ancestors.has(s))) return no('PROV.CARRY_FORWARD_MERGE_BASE_UNPROVEN', false)
+  if ([...shallow].some((s) => !ancestors.has(s))) return no('PROV.CARRY_FORWARD_MERGE_BASE_UNPROVEN', false)
   const merged = cleanMergeTree(repo, base, reviewed, trusted)
   if (merged.problem) return no(merged.problem)
   const actual = out(run(repo, ['rev-parse', '--verify', `${candidate}^{tree}`]))

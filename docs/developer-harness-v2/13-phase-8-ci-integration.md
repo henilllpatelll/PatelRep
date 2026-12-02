@@ -277,17 +277,22 @@ H passes only when all of these hold (`ci/carry-forward.mjs`):
 2. H's register equals trusted main's register, so an authorized change never carries register edits
    (`PROV.AUTHORIZED_CANDIDATE_REGISTER_NOT_INHERITED`);
 3. trusted main T and X are both ancestors of H: the update is a merge of main INTO the branch. X itself, a rebase or a branch that no
-   longer contains X is refused (`PROV.CARRY_FORWARD_NOT_CURRENT_WITH_MAIN`, `PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR`);
+   longer contains X is refused (`PROV.CARRY_FORWARD_NOT_CURRENT_WITH_MAIN`, `PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR`). The history is
+   bound as well as the content: the first-parent path from H back to X must consist only of two-parent merges whose second parent is
+   main history (at most 32 updates). An extra commit is refused even when it leaves the tree unchanged (an empty commit, a commit and
+   its revert, an octopus merge with a discarded parent, a non-main branch merged with `-s ours`), so no unreviewed commit reaches main's
+   history (`PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE`);
 4. X and T have exactly one merge base B, proved exact under a bounded history. Candidate and main are fetched by id from the fixed URL
    with `--depth` 64, then 256, then 1024, and every shallow boundary commit must be an ancestor of B, so no hidden commit can be a
    better or second base. Otherwise the proof deepens, and at the last depth it refuses (`PROV.CARRY_FORWARD_MERGE_BASE_UNPROVEN`,
    `..._AMBIGUOUS_MERGE_BASE` for a criss-cross history, `..._NO_MERGE_BASE`);
 5. H's COMPLETE tree (every path, mode and byte) equals `git merge-tree --write-tree --merge-base=B X T`. It is computed in a fresh
-   private bare repository with an empty attribute source (`--attr-source` and `attr.tree` set to the empty tree, the system attributes
-   file and the system/global configuration ignored), so no merge driver, `merge=union`, text or other attribute from the candidate, X,
-   main or the runner can shape the expected result (git 2.42 or newer, otherwise `..._GIT_UNSUPPORTED`). A conflict refuses
-   (`..._CONFLICT`), even one a developer checkout resolved silently through an attribute. Any extra change, evil merge or later push
-   refuses (`..._TREE_MISMATCH`);
+   private bare repository with an empty attribute source (`--attr-source` and `attr.tree` set to the empty tree; the system
+   attributes file ignored; `core.attributesFile` pointed at a path that never exists, so the user's global
+   `$XDG_CONFIG_HOME/git/attributes` is ignored too; system/global configuration ignored). So no merge driver, `merge=union`, text or
+   other attribute from the candidate, X, main or the runner's configuration can shape the expected result (git 2.42 or newer, otherwise
+   `..._GIT_UNSUPPORTED`). A conflict refuses (`..._CONFLICT`), even one a developer checkout resolved silently through an attribute. Any
+   content change beyond merge(X, T), including an evil merge, refuses (`..._TREE_MISMATCH`);
 6. the trusted commit is still main's tip when the job runs (`PROV.AUTHORIZATION_REGISTER_STALE`).
 
 Nothing is checked out and no candidate code runs; any git failure or missing object refuses. The candidate's own register, pins, tests
@@ -310,8 +315,8 @@ Procedure for an owner-approved protected change:
    is then green while H is up to date with main, so the strict rule allows a normal human merge.
 5. If main moves before the merge, merge `origin/main` again and let Staging Candidate verify the new head: the same entry applies while
    it is valid and the observed transition is unchanged. If main changed a protected file meanwhile, `from` no longer matches and a
-   renewed entry is required. Any other push, even outside protected files, makes the tree differ from merge(X, main) and needs a new
-   review and a new entry for the new reviewed commit.
+   renewed entry is required. Any other push, even one outside protected files or one that leaves the tree unchanged, is refused (rule 3
+   or 5) and needs a new review and a new entry for the new reviewed commit.
 6. Immediately before the manual merge, the owner performs the merge-time freshness check below.
 7. Consumption: after the merge, main's PINS equal the entry's `to` digests, so its `from` matches nothing again. A revert or any other
    PR does not match it (other pull request, other transition). Prune expired entries in a later reviewed register-only change: the
@@ -323,9 +328,14 @@ Procedure for an owner-approved protected change:
 | --- | --- | --- |
 | Trusted verification (`trusted-provenance`) | entry on trusted main, valid on the run's date, exact transition, content-bound carry-forward, register inherited, trusted commit = main's tip | the verifier |
 | Staging preparation and deployment | nothing further: they run after the trusted job succeeded. "Re-run failed jobs" of a preparation or deploy job reuses that success | (none; see below) |
-| Gate publication (`finalize-staging-gate`, re-run whenever any job it needs re-runs) | evidence bound to this candidate, PR and trusted commit; register-named PRs exist and are older; for a used authorization: main's tip still equals the trusted commit, the PR is open with this exact head, the entry is still on trusted main with the same canonical digest (PR, reviewed commit, window, transition), and today is inside the window | the publication job, through the GitHub API (read-only `contents` for main's ref and register) |
+| Gate publication (`finalize-staging-gate`, re-run whenever any job it needs re-runs) | evidence bound to this candidate, PR and trusted commit; register-named PRs exist and are older; for a used authorization: main's tip still equals the trusted commit, the PR is open with this exact head, and today is inside the window | the publication job, through the GitHub API (read-only `contents` for main's ref and register) |
 | Human merge | main must be contained in the head: any main commit after the gate, including a revocation, makes the PR BEHIND and forces a new head and a new Staging Gate | the GitHub ruleset |
 | Expiry after publication | NOT enforced: a successful check persists after `expires_on` while main does not move | the owner (manual check below) |
+
+What catches a removed or altered entry at publication is the main-tip check: any register change is a new main commit. The publication
+job also reads the register at the trusted commit (`ref` = the workflow commit, which never changes for a run) and compares the entry's
+canonical digest (PR, reviewed commit, window, transition) with the verifier's outputs. That comparison binds the published verdict to
+the exact entry the verifier used, but it is not a second revocation check.
 
 No additional freshness check was added before privileged staging preparation. The protected files are developer tooling, not staging
 runtime, so staging a candidate whose authorization lapsed after verification grants nothing that any other candidate's staging run does
@@ -377,8 +387,8 @@ every candidate; main has none today. Paths whose Unicode case folding expands (
 - **"Re-run all jobs"** re-runs the verifier. If main moved (a revocation or anything else), it fails with
   `PROV.AUTHORIZATION_REGISTER_STALE`; if the entry has expired, with `PROV.AUTHORIZATION_NOT_VALID_TODAY`.
 - **"Re-run failed jobs"** does NOT re-run a `trusted-provenance` job that already succeeded: its success and outputs are reused.
-  The publication job, which re-runs with any failed job, then revalidates the authorization. The gate fails if main moved, if the entry
-  changed or disappeared, if the window has passed, or if the PR head changed.
+  The publication job, which re-runs with any failed job, then revalidates the authorization. The gate fails if main moved (which is
+  how a removed or changed entry shows), if the window has passed, or if the PR head changed.
 
 A gate already published stays as it is until the next run (see the manual merge-time check).
 

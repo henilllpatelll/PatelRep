@@ -57,7 +57,18 @@ test('a clean update merge is proved exactly; extra edits, evil merges, rebases 
   run(r.dir, 'checkout', '-qf', '--detach', H); r.write('extra.txt', 'unreviewed\n'); const extra = r.commit('extra push after the update')
   run(r.dir, 'checkout', '-qf', '--detach', X); spawnSync('git', [...G, '-C', r.dir, 'merge', '-q', '--no-commit', '--no-ff', T]); r.write('protected.mjs', 'export const v = 3\n'); const evil = r.commit('evil merge')
   run(r.dir, 'checkout', '-qf', '--detach', T); run(r.dir, 'cherry-pick', X); const rebased = run(r.dir, 'rev-parse', 'HEAD')
-  for (const [label, h, code] of [['extra commit', extra, 'PROV.CARRY_FORWARD_TREE_MISMATCH'], ['evil merge', evil, 'PROV.CARRY_FORWARD_TREE_MISMATCH'],
+  // Pushes that leave the tree EXACTLY merge(X, T) but add unreviewed commits to the history (L2): an empty commit, a commit and its
+  // revert, an octopus merge with a discarded parent, a merge of a non-main branch with its content discarded.
+  run(r.dir, 'checkout', '-qf', '--detach', H); const empty = r.commit('empty commit after the update')
+  run(r.dir, 'checkout', '-qf', '--detach', H); r.write('x.txt', 'x\n'); r.commit('add'); run(r.dir, 'revert', '--no-edit', 'HEAD'); const reverted = run(r.dir, 'rev-parse', 'HEAD')
+  run(r.dir, 'checkout', '-qb', 'side-feature', B); r.write('side.txt', 'unreviewed\n'); const S = r.commit('unreviewed side commit')
+  const octopus = run(r.dir, 'commit-tree', `${H}^{tree}`, '-p', X, '-p', T, '-p', S, '-m', 'octopus')
+  run(r.dir, 'checkout', '-qf', '--detach', H); run(r.dir, 'merge', '-q', '--no-ff', '-s', 'ours', '--no-edit', S); const oursMerge = run(r.dir, 'rev-parse', 'HEAD')
+  for (const [label, h] of [['empty commit', empty], ['commit and revert', reverted], ['octopus merge', octopus], ['non-main branch merged with -s ours', oursMerge]]) {
+    assert.equal(run(r.dir, 'rev-parse', `${h}^{tree}`), run(r.dir, 'rev-parse', `${H}^{tree}`), `${label}: the tree is unchanged`)
+    assert.deepEqual(prove(r, { candidate: h, trusted: T, reviewed: [X] }).result.problems, [`PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE:${X}`], label)
+  }
+  for (const [label, h, code] of [['extra commit', extra, 'PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE'], ['evil merge', evil, 'PROV.CARRY_FORWARD_TREE_MISMATCH'],
     ['rebase (X not in history)', rebased, 'PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR'], ['the reviewed commit itself (behind main)', X, 'PROV.CARRY_FORWARD_NOT_CURRENT_WITH_MAIN']]) {
     const p = prove(r, { candidate: h, trusted: T, reviewed: [X] }).result
     assert.deepEqual([p.ok, p.problems], [false, [`${code}:${X}`]], label)
@@ -66,7 +77,7 @@ test('a clean update merge is proved exactly; extra edits, evil merges, rebases 
   run(r.dir, 'checkout', '-qf', '--detach', B); r.write('protected.mjs', 'export const v = 2\n'); r.write('other.txt', 'x\n'); const other = r.commit('another commit')
   assert.deepEqual(prove(r, { candidate: H, trusted: T, reviewed: [other] }).result.problems, [`PROV.CARRY_FORWARD_REVIEWED_NOT_ANCESTOR:${other}`])
   run(r.dir, 'checkout', '-qf', '--detach', X); r.write('more.txt', 'more\n'); const X1 = r.commit('pushed after review')
-  assert.deepEqual(prove(r, { candidate: mergeInto(r, X1, T), trusted: T, reviewed: [X] }).result.problems, [`PROV.CARRY_FORWARD_TREE_MISMATCH:${X}`])
+  assert.deepEqual(prove(r, { candidate: mergeInto(r, X1, T), trusted: T, reviewed: [X] }).result.problems, [`PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE:${X}`])
   // A further main update: merge main again; the tree must equal merge(X, T2).
   run(r.dir, 'checkout', '-qf', 'main'); r.write('main2.txt', 'second main change\n'); const T2 = r.commit('T2')
   const H2 = mergeInto(r, H, T2)
@@ -89,6 +100,18 @@ test('conflicts refuse, including ones a candidate-controlled merge=union attrib
     const st = carryForwardRepository(cf, r.src, [H, T]); assert.deepEqual(st.fetchAt(64), [])
     execFileSync('git', ['-C', cf, 'update-ref', 'refs/heads/x', X]); execFileSync('git', ['-C', cf, 'symbolic-ref', 'HEAD', 'refs/heads/x'])
     assert.deepEqual(cleanMergeTree(cf, B, X, T), { problem: 'PROV.CARRY_FORWARD_CONFLICT' })
+    // L1: the runner's global attributes file ($XDG_CONFIG_HOME/git/attributes, read unless core.attributesFile is set) is ignored too.
+    const xdg = tmp('dhv2-cf-xdg-'); mkdirSync(path.join(xdg, 'git')); writeFileSync(path.join(xdg, 'git', 'attributes'), '* merge=union\n')
+    const saved = { XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, HOME: process.env.HOME }
+    try {
+      process.env.XDG_CONFIG_HOME = xdg; process.env.HOME = xdg
+      const control = spawnSync('git', ['-C', cf, '-c', `attr.tree=${EMPTY_TREE}`, 'merge-tree', '--write-tree', `--merge-base=${B}`, X, T], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(xdg, 'none') } })
+      assert.equal(control.status, 0, 'control: without core.attributesFile the global union attribute resolves the conflict')
+      assert.deepEqual(cleanMergeTree(cf, B, X, T), { problem: 'PROV.CARRY_FORWARD_CONFLICT' })
+    } finally {
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
+      rmSync(xdg, { recursive: true, force: true })
+    }
   } finally { rmSync(cf, { recursive: true, force: true }) }
   // An ordinary textual conflict resolved by hand is refused as well.
   const r2 = repo()
@@ -200,7 +223,7 @@ test('additional unreviewed edits, wrong reviewed commits, other PRs, wrong dige
   const H = mergeMain(X, T)
   const extra = candidate((x) => x.w('apps/web/extra.txt', 'not reviewed\n'), { base: H })
   const r1 = check(extra, T)
-  assert.ok(unauthorized(r1) && r1.protected.problems.includes(`PROV.CARRY_FORWARD_TREE_MISMATCH:${X}`), r1.protected.problems.join())
+  assert.ok(unauthorized(r1) && r1.protected.problems.includes(`PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE:${X}`), r1.protected.problems.join())
   const moreProtected = candidate((x) => x.w('AGENTS.md', `${AGENTS()}- an owner-approved addition\n- and an unreviewed one\n`), { base: H })
   assert.ok(check(moreProtected, T).protected.problems.includes('PROV.AUTHORIZATION_MISMATCH:PT-0001'), 'a different protected transition never reaches the proof')
   // The entry names another commit with the same protected change (not in H's history).
@@ -210,7 +233,7 @@ test('additional unreviewed edits, wrong reviewed commits, other PRs, wrong dige
   // The entry names an earlier commit; more was pushed after the review.
   register([entryFor(X)])
   const X1 = candidate((x) => x.w('apps/web/later.txt', 'pushed after review\n'), { base: X })
-  assert.ok(check(mergeMain(X1, T), T).protected.problems.includes(`PROV.CARRY_FORWARD_TREE_MISMATCH:${X}`))
+  assert.ok(check(mergeMain(X1, T), T).protected.problems.includes(`PROV.CARRY_FORWARD_NOT_AN_UPDATE_MERGE:${X}`))
   const otherPr = check(H, T, { pullRequest: PR + 1 })
   assert.ok(unauthorized(otherPr) && !otherPr.protected.problems.some((p) => p.includes('CARRY_FORWARD')), 'another PR cannot reuse the authorization')
   const Tbad = mainWith([entryFor(X, { changes: [{ ...changesFor(X)[0], to: 'd'.repeat(64) }] })])
