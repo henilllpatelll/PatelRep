@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -17,7 +17,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(HERE, '..', '..', '..')
 const sha256 = (s) => createHash('sha256').update(s).digest('hex')
 const clone = (o) => JSON.parse(JSON.stringify(o))
-const G = ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'init.defaultBranch=main']
+// No automatic maintenance in fixture setup either: a detached background repack started by a fixture commit or fetch (git >= 2.47)
+// would race the code under test in the same repository (see the hardened git in historical-provenance.mjs).
+const G = ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'init.defaultBranch=main',
+  '-c', 'gc.auto=0', '-c', 'maintenance.auto=false']
 const run = (dir, ...a) => execFileSync('git', [...G, '-C', dir, ...a], { stdio: 'pipe' }).toString('utf8').trim()
 const tmp = (p) => mkdtempSync(path.join(os.tmpdir(), p))
 
@@ -238,6 +241,33 @@ test('retrieval failures and untrusted sources fail closed and fetch nothing', (
     const unchecked = prepareHistoricalEvidence(f.dir, f.doc, { source: f.source })
     assert.ok(unchecked.problems.includes('HIST.TRANSITION_NOT_CHECKED'), 'the transition can never be silently omitted')
   } finally { rmSync(empty, { recursive: true, force: true }); rmSync(dir, { recursive: true, force: true }) }
+}))
+
+// Regression (PR #271 CI runs 46744949161 / 46747429826): with git >= 2.47 every fetch started `git maintenance run --auto --detach`; in a
+// fresh clone the background `git repack -d` then deleted packs under the next fetch ("fatal: bad object", HIST.DEEPEN_FAILED) or blob
+// read (HIST.CONTENT_DIGEST_MISMATCH), so "a plain clone prepares" failed intermittently. The race itself is timing-dependent; its
+// precondition is not: here auto-maintenance is made deterministic (foreground) and observable (the incremental-repack task always runs
+// and, like the geometric repack, writes objects/pack/multi-pack-index), a control proves this git really runs it after a fetch, and the
+// verifier must never trigger it.
+test('the verifier starts no repository maintenance, so no background repack can race its fetches and object reads', () => withFixture((f) => {
+  const OBSERVE = [['maintenance.autoDetach', 'false'], ['gc.autoDetach', 'false'], ['maintenance.incremental-repack.enabled', 'true'], ['maintenance.incremental-repack.auto', '-1']]
+  const maintained = (dir) => readdirSync(path.join(dir, '.git', 'objects', 'pack')).includes('multi-pack-index')
+  const dirs = []
+  const observedClone = (label) => {
+    const dir = tmp(`dhv2-hist-maint-${label}-`); dirs.push(dir)
+    execFileSync('git', [...G, 'clone', '-q', '--depth=1', '--branch', 'main', f.source.url, dir], { stdio: 'pipe' })
+    for (const [k, v] of OBSERVE) run(dir, 'config', k, v)
+    return dir
+  }
+  try {
+    const control = observedClone('control'); const dir = observedClone('verifier')
+    assert.equal(maintained(control) || maintained(dir), false, 'no maintenance before any fetch')
+    execFileSync('git', ['-C', control, '-c', 'maintenance.auto=true', '-c', 'protocol.file.allow=always', 'fetch', '-q', '--depth=3', f.source.url, f.H], { stdio: 'pipe' })
+    assert.equal(maintained(control), true, 'control: this git runs auto-maintenance after a plain fetch, so the observation is real')
+    const r = prepareHistoricalEvidence(dir, f.doc, { source: f.source, isApproved: approved })
+    assert.deepEqual([r.ok, r.problems], [true, []]); assert.ok(r.fetched.includes('reviewed_head') && r.fetched.some((x) => x.startsWith('HEAD~')), r.fetched.join())
+    assert.equal(maintained(dir), false, 'the verifier\'s fetches started no repository maintenance (repository config cannot re-enable it)')
+  } finally { for (const d of dirs) rmSync(d, { recursive: true, force: true }) }
 }))
 
 test('the evidence file path is fixed and inside the protected V2 docs directory', () => {

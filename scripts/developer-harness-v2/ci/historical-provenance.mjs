@@ -42,6 +42,10 @@ const MAX_DEEPEN_LIMIT = 8192
 
 // ── Hardened git (same rules as bypass-pins.mjs): absolute executable, no inherited GIT_* environment, no replace objects, no grafts,
 // no commit-graph, no hooks. `isolated` (the fetch) additionally ignores the system and global configuration.
+// No automatic repository maintenance either (gc.auto=0, maintenance.auto=false, as scripts/developer-harness-v3/authority/trusted-git.mjs):
+// since git 2.47 a fetch or commit starts `git maintenance run --auto --detach` in the BACKGROUND, and in a small clone that has just
+// received a second pack it runs `git repack -d`, deleting packs while the next fetch or object read of this module is using them
+// ("fatal: bad object" / "remote did not send all necessary objects"). That made the required evidence fail intermittently in CI.
 let PRIVATE_DIR = null
 /** A fresh private directory (mkdtemp: unpredictable, created by this process), holding an empty global config; grafts never exist there. */
 function privateDir() {
@@ -59,7 +63,8 @@ function gitEnv(isolated) {
     ...(isolated ? { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(privateDir(), 'empty.gitconfig') } : {}) }
 }
 export function git(root, args, { buffer = false, input, timeout = 120_000, isolated = false } = {}) {
-  return spawnSync(gitExecutable(root), ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false', ...args],
+  return spawnSync(gitExecutable(root), ['--no-replace-objects', '--literal-pathspecs', '-C', root, '-c', 'core.hooksPath=', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false',
+    '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args],
     { cwd: root, env: gitEnv(isolated), encoding: buffer ? 'buffer' : 'utf8', input: input === undefined ? undefined : Buffer.from(input, 'utf8'), maxBuffer: 1 << 30, timeout, windowsHide: true })
 }
 /** Ways to make one object read as another or to borrow objects from elsewhere; any one of them present => refuse (fail closed). */
