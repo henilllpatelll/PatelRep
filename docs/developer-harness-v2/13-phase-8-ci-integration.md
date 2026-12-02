@@ -44,37 +44,69 @@ gate test fixtures, with no safety benefit.
 ## 3. Expected-skip allowlist (exact; human-approved)
 
 PR #247 was **squash-merged** into main as `eb597d55`. Its Phase 2 / Phase 3 source commit,
-`8cccb11b944ef77b1f29897d0d7575f519f54e90`, is therefore not an ancestor of main. It is reachable only from the old PR branch,
-and it is absent from the CI checkout. The provenance tests below compare current files against that commit and skip themselves
-when it is missing. `fetch-depth: 0` was rejected because it would make CI depend on a mutable branch that may be deleted.
+`8cccb11b944ef77b1f29897d0d7575f519f54e90`, is therefore not an ancestor of main and is absent from the CI checkout.
+`fetch-depth: 0` was rejected because it would make CI depend on a mutable branch that may be deleted.
 
-| File | Test name | Skip reason |
-|---|---|---|
-| `context/archive.test.mjs` | manifest entries match the source commit blobs (when history is available) | `source commit not in local history` |
-| `context/archive.test.mjs` | only approved paths were untracked relative to the source commit | `source commit not in local history` |
-| `context/memory-curate.test.mjs` | old-to-new mapping re-derived from the source blob (when available in local history) | `source blob 8cccb11b944e not in local history (shallow clone)` |
-| `context/openwolf-hooks.test.mjs` | simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the Phase 3 hooks write nothing | `Phase 2 settings not in local history` |
-| `context/openwolf-hooks.test.mjs` | enforcement and hook source files are byte-identical to Phase 2; graphify auto_update untouched | `Phase 2 commit not in local history` |
+**DH-03 (Phase 0.2, Phase C): that history is now REQUIRED evidence.** Until DH-03 the five provenance tests that compare against
+it were allowlisted skips, so CI never executed the Phase 2 byte-identity pins. Now:
 
-One sixth entry has a **different cause** (added after the first Linux CI run of PR #250). It is not a squash-merge skip: the
-external Phase 3 archive is optional, local-only evidence kept outside the repository on a developer machine, so it is never
-available in CI. When the archive is present locally, the test runs and verifies it byte for byte exactly as before, and the
-runner reports it as an allowed skip that now passes. The skip reason is a fixed string; before the fix it contained the
-Windows archive path, so the CI skip could never match an exact allowlist entry.
+* `docs/developer-harness-v2/historical-provenance.json` records the reviewed lineage: `8cccb11b` → PR #247 head `509197b2` (tree
+  `43776a13`) == squash commit `eb597d55` (the same tree) → main. It also holds SHA-256 digests of the content of both trees and
+  the Phase 3 transition (205 deleted paths, with a path-list digest).
+* The trusted preparation step (`ci/fetch-pinned-provenance.mjs` → `ci/historical-provenance.mjs`) fetches exactly those commit ids
+  from the fixed public repository URL, never from a configured remote:
+  * https only, with fsck of the received objects;
+  * system and global git configuration ignored;
+  * refused when an `insteadOf` rewrite applies to that URL, or when the repository config (including included files and
+    `config.worktree`) names the URL as a remote or sets a proxy, an askpass program or a credential helper.
+
+  In a shallow clone it deepens HEAD, within a bound, until HEAD reaches the landed commit; a full clone is never made shallow.
+  It then verifies availability, byte identity (tree id and content SHA-256), ancestry and approval (landed tree == reviewed tree),
+  each reported separately. Any failure fails the step.
+* Object redirection is refused before anything is read: any `refs/replace/*`, an `info/grafts` file or an `objects/info/alternates`
+  file fails closed (`HIST.OBJECT_REDIRECTION`). Grafts are also disabled through a private `GIT_GRAFT_FILE`, and commit-graph
+  files are ignored, so ancestry is computed from the commit objects.
+* That 509197b2 was the head the owner reviewed is a fact of the owner-reviewed record. Git cannot prove it offline; the checks
+  prove that what landed is byte-identical to it.
+* Residual: ancestry trusts the local object store. Git does not re-hash objects on read, so a forged loose or packed commit
+  object with the right name could claim other parents. Tree and blob contents are covered by the SHA-256 digests, and fetched
+  objects are fsck-checked. Re-hashing the commit objects on the lineage path is a follow-up.
+* The five historical skips were **removed** from the allowlist. A historical skip is now an unexpected skip and fails the run,
+  and so does the known partial diagnostic below. `context/archive.test.mjs` fails, rather than skips, without the evidence.
+* `context/enforcement-integrity.test.mjs` pins the LF-normalized SHA-256 of the V2 policy enforcement set, without history. The set
+  covers:
+  * hooks, contract, scopes and every top-level V2 module;
+  * `AGENTS.md` and `.claude/settings.json`;
+  * the provenance record, module and tests;
+  * the full relative-import closure of the CI runner, the trusted preparation and both hooks (`testing/*`, `coordination/*`,
+    `routing/router.mjs`, context helpers).
+
+  Import forms the closure walk cannot follow fail closed: a computed dynamic import (other than the three reviewed ones in
+  `policy-hook.mjs`, which load pinned top-level modules), `require`, `createRequire`, and package or URL specifiers. The test
+  requires exact set equality and reads every file once, refusing links, junctions on any path component and a file swapped
+  between check and read. Not pinned, because they are owner-maintained and change often: `CLAUDE.md`, `.claude/rules/*`,
+  `.wolf/OPENWOLF.md` and `.mcp.json`.
+* Follow-up, not in DH-03: `context/openwolf-hooks.test.mjs` and `context/memory-curate.test.mjs` (pinned and protected) still read
+  history with plain `git show`. A replace ref planted between the archive test's redirection check and those tests could change
+  what they read. Harden them to the module's git in a reviewed re-pin.
+
+The only remaining entry has a **different cause** (added after the first Linux CI run of PR #250). It is not a squash-merge
+skip: the external Phase 3 archive is optional, local-only evidence kept outside the repository on a developer machine, so it is
+never available in CI. When the archive is present locally, the test runs and verifies it byte for byte, and the runner reports it
+as an allowed skip that now passes. The skip reason is a fixed string.
 
 | File | Test name | Skip reason |
 |---|---|---|
 | `context/archive.test.mjs` | external archive verifies byte-for-byte against the manifest (when the archive is present locally) | `external Phase 3 archive not available in this environment (optional local-only evidence)` |
 
-Matching is exact on file, full name, nesting level 0 and full reason (`===`, with no patterns). The list has at most six entries
-(`MAX_ALLOWED_SKIPS = 6`) and is pinned by `scripts/developer-harness-v2-ci-workflow.test.mjs`. Every allowed skip is listed as
-**NOT EXECUTED** and never counted as passed. Each entry must be observed exactly once per run (as a
-skip or a pass), so a renamed or deleted test fails the run. An entry that now passes is reported as such. Any change to the list
-needs human approval. The historical tests themselves are unchanged.
+Matching is exact on file, full name, nesting level 0 and full reason (`===`, with no patterns). The list has at most one entry
+(`MAX_ALLOWED_SKIPS = 1`) and is pinned by `scripts/developer-harness-v2-ci-workflow.test.mjs`. An allowed skip is listed as
+**NOT EXECUTED** and never counted as passed. The entry must be observed exactly once per run (as a skip or a pass), so a renamed
+or deleted test fails the run. Any change to the list needs human approval.
 
-One more partial case is reported but not allowlisted: `context/openwolf-hooks.test.mjs`, test 1, emits the diagnostic
-`SKIPPED deep-equal vs Phase 2: commit not in local history (shallow clone)`. Its historical comparison does not execute, while
-the test's other assertions do and pass. The runner lists it as *historical assertion skipped inside a passing test*.
+`context/openwolf-hooks.test.mjs`, test 1, emits the diagnostic `SKIPPED deep-equal vs Phase 2: commit not in local history
+(shallow clone)` when its historical comparison cannot execute. Since DH-03 the runner treats that diagnostic as a **failure**
+(`RESULT.REQUIRED_ASSERTION_SKIPPED`), because the evidence is required.
 
 ## 4. Workflow-contract guard (`scripts/developer-harness-v2-ci-workflow.test.mjs`)
 
@@ -83,8 +115,8 @@ weakening, not a security boundary**: under `pull_request` a PR's own `ci.yml` a
 Human review of `.github/**` and `scripts/**` remains the backstop.
 
 It compares `ci.yml` against baselines from `eb597d55`:
-* the preamble and top-level keys (exactly `name, on, concurrency, jobs`, so no workflow-wide `defaults:`, `env:` or
-  `permissions:`), and the triggers and concurrency;
+* the preamble and top-level keys (no workflow-wide `defaults:` or `env:`; since #267 the only workflow-wide `permissions:` allowed
+  is the read-only `permissions: contents: read` default between `concurrency:` and `jobs:`), and the triggers and concurrency;
 * the 20 jobs and their names;
 * the 67-file release list, pinned by sha256 as an **ordered prefix**, so nothing can be removed or reordered;
 * the **entire CI Gate job, byte for byte** (sha256), together with its 18 `needs` and 17 always-required checks and the
@@ -147,26 +179,29 @@ evidence of production reliability.
 
 * A single PR that deletes the step, the guard test and its catalog entry together would pass every test. Only human review of
   `.github/**` catches that, and the repository has no CODEOWNERS file.
-* **Pre-existing, not caused by Phase 8:** in a *full local clone* that still has the old PR branch,
-  `context/archive.test.mjs` › *manifest entries match the source commit blobs* **fails** at its "source commit is an ancestor of
-  HEAD" assertion, because the squash merge made `8cccb11b` a non-ancestor. In CI the commit is absent and the test takes the
-  allowlisted skip. If CI ever had the commit, the runner would report a failure, never a pass. Fixing that test is outside the
-  Phase 8 file scope.
+* **Resolved by DH-03:** with full history, two `context/archive.test.mjs` tests used to fail. One asserted that `8cccb11b` is
+  an ancestor of HEAD, which the squash merge made false. The other compared deletions against the current index, so the later,
+  reviewed #260 cleanup looked like an unapproved untracking. "No history rewrite" is now proven along the reviewed lineage, and
+  the untracking is judged on the reviewed transition `8cccb11b` → `eb597d55`, pinned by count and digest. Neither assertion was
+  removed.
 * Coverage is pinned per file and per suite, not per test. Deleting single tests inside a registered file, or a test that returns
   early without `t.skip()`, is not detected.
-* The `Release Workflow Contract` job keeps the baseline token posture: no job `permissions:` block, so the repository default
-  applies. That default was `read` when read live on 2026-11-23 through `gh api repos/{owner}/{repo}/actions/permissions/workflow`,
-  a read-only call from the repository owner's account; it is a repository setting and can change. Checkout also persists
-  credentials into `.git/config`, readable by every test in the job. That exposure is unchanged
-  from baseline. Hardening it (`permissions: contents: read`, `persist-credentials: false`) is a recommended follow-up
-  control-plane change and would need a matching guard update.
+* The `Release Workflow Contract` job has no job `permissions:` block. Since the CI/Staging least-privilege change (#267), ci.yml
+  declares a workflow-wide read-only default (`permissions: contents: read`). Checkout still persists credentials into the
+  repository's git configuration, readable by every test in the job. Adding `persist-credentials: false` is a recommended
+  follow-up control-plane change and would need a matching guard update. The DH-03 preparation does not depend on that credential:
+  the repository is public.
 * `ci/ci-integration.test.mjs` runs twice per CI run: once in `harness.contract`, and again inside the Phase 6
   `runner.test.mjs` end-to-end test, which executes `harness.contract` for real. It spawns many short `node --test` children.
   That is slow on Windows (minutes) and fast on Linux, and it stays within the catalog timeouts and the 30-minute step timeout.
 * Locally on Windows the runner reports a FAIL because of one platform skip (`path-resolution.test.mjs` directory-symlink
   privilege). That is correct fail-closed behaviour: the skip is not allowlisted, and Linux runners allow symlinks.
-* The allowlisted provenance checks and the partial openwolf comparison never execute in CI. They verify only locally, where
-  the old PR branch is present.
+* Since DH-03 the provenance checks and the openwolf comparison execute in CI on the evidence the trusted preparation fetched.
+  That step runs after this job's `Verify release workflow contracts` step, and in a pull_request run the whole job is the
+  candidate's code. These CI checks therefore make weakening a visible, reviewed diff to pinned, protected files; they are not a
+  boundary against a change authorized to edit them. A check the candidate cannot alter would need a trusted Staging Candidate
+  job (an owner decision, not part of DH-03). The evidence relies on GitHub keeping `refs/pull/247/head`. If it is ever gone, the
+  preparation fails closed, and `enforcement-integrity.test.mjs` still pins the current enforcement set without history.
 * Results come from node:test reporter events (verified on Node 22.23 and 24.19). A future Node change to the event schema
   fails the run closed instead of passing.
 * Opening the PR deploys its head to the shared staging environment through the existing Staging Candidate workflow.

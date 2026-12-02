@@ -56,17 +56,26 @@ test('the real registry is complete: every harness test file is run by exactly o
   for (const id of BASELINE_SUITE_IDS) assert.ok(HARNESS_ALL.includes(id))
 })
 
-test('the real allowlist is exactly six plain entries inside registered files, and each named test exists verbatim', () => {
-  assert.equal(ALLOWED_SKIPS.length, 6); assert.equal(MAX_ALLOWED_SKIPS, 6)
+/** The five historical-provenance skips that DH-03 removed: their evidence is required now, so these exact skips must FAIL the run. */
+const FORMER_HISTORICAL_SKIPS = [
+  ['context/archive.test.mjs', 'manifest entries match the source commit blobs (when history is available)', 'source commit not in local history'],
+  ['context/archive.test.mjs', 'only approved paths were untracked relative to the source commit', 'source commit not in local history'],
+  ['context/memory-curate.test.mjs', 'old-to-new mapping re-derived from the source blob (when available in local history)', 'source blob 8cccb11b944e not in local history (shallow clone)'],
+  ['context/openwolf-hooks.test.mjs', 'simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the Phase 3 hooks write nothing', 'Phase 2 settings not in local history'],
+  ['context/openwolf-hooks.test.mjs', 'enforcement and hook source files are byte-identical to Phase 2; graphify auto_update untouched', 'Phase 2 commit not in local history'],
+]
+
+test('the real allowlist is exactly one plain entry (optional local-only evidence) inside a registered file, and the named test exists verbatim', () => {
+  assert.equal(ALLOWED_SKIPS.length, 1); assert.equal(MAX_ALLOWED_SKIPS, 1)
   assert.deepEqual(validateAllowlist(ALLOWED_SKIPS, registeredFiles), [])
   assert.ok(Object.isFrozen(ALLOWED_SKIPS) && ALLOWED_SKIPS.every(Object.isFrozen))
   for (const a of ALLOWED_SKIPS) {
     const src = readFileSync(path.join(ROOT, a.file), 'utf8')
     assert.ok(src.includes(`test('${a.name}'`), `${a.file} declares "${a.name}"`)
   }
-  // Five historical-provenance skips (squash merge), and ONE local-only-evidence skip with its own, distinct explanation.
-  for (const a of ALLOWED_SKIPS.slice(0, 5)) assert.match(a.why, /squash-merged/)
-  const archive = ALLOWED_SKIPS[5]
+  // No historical-provenance (squash-merge) skip is allowed any more: that evidence is required (DH-03).
+  for (const a of ALLOWED_SKIPS) assert.doesNotMatch(a.why, /squash-merged into/)
+  const archive = ALLOWED_SKIPS[0]
   assert.equal(archive.file, `${HARNESS_DIR}/context/archive.test.mjs`)
   assert.equal(archive.name, 'external archive verifies byte-for-byte against the manifest (when the archive is present locally)')
   assert.equal(archive.reason, 'external Phase 3 archive not available in this environment (optional local-only evidence)')
@@ -75,6 +84,20 @@ test('the real allowlist is exactly six plain entries inside registered files, a
   assert.equal(archiveSrc.split(`t.skip('${archive.reason}')`).length, 2, 'the archive test skips with exactly this literal reason, once')
   assert.ok(!/t\.skip\(`[^`]*\$\{/.test(archiveSrc), 'no interpolated (path- or platform-dependent) skip reason remains in the archive test')
   for (const d of KNOWN_PARTIAL_DIAGNOSTICS) assert.ok(readFileSync(path.join(ROOT, d.file), 'utf8').includes(`t.diagnostic('${d.message}')`))
+})
+
+test('DH-03: each former historical-provenance skip, emitted exactly as before, now fails the run as an unexpected skip', () => {
+  const exec = { status: RESULT.PASSED, exit_code: 0, signal: null }
+  for (const [file, name, reason] of FORMER_HISTORICAL_SKIPS) {
+    const rel = `${HARNESS_DIR}/${file}`; const abs = path.join(ROOT, rel)
+    assert.ok(readFileSync(abs, 'utf8').includes(`test('`), `${rel} still exists`)
+    const counts = { tests: 2, passed: 2, failed: 0, cancelled: 0, skipped: 1, todo: 0 }
+    const events = [{ event: 'test:pass', name: 'other', nesting: 0, file: abs, skip: null, todo: null }, { event: 'test:pass', name, nesting: 0, file: abs, skip: reason, todo: null },
+      { event: 'test:summary', file: abs, counts, success: true }, { event: 'test:summary', file: null, counts, success: true }, { event: 'reporter:end' }]
+    const r = evaluateRun({ suiteId: 'harness.context', files: [rel], root: ROOT, exec, parsed: { events, problems: [] } })
+    assert.equal(r.status, 'FAILED', name); assert.ok(r.problems.includes('SKIP.UNEXPECTED'), `${name}: ${r.problems.join()}`)
+    assert.deepEqual(r.allowed_skips, [], 'never reported as an allowed skip')
+  }
 })
 
 test('a tampered or broadened allowlist is rejected before anything runs', () => {
@@ -197,7 +220,7 @@ test('skips: unexpected ones fail; exact allowlisted ones pass but are reported 
 })
 
 test('PR #250 Linux CI: the local-only archive skip is allowed only by its exact name and stable reason, and only once', async () => {
-  const a = ALLOWED_SKIPS[5]
+  const a = ALLOWED_SKIPS[0]
   const name = a.name; const reason = a.reason
   const allowlist = [allowEntry('arch.test.mjs', name, reason)]
   const src = (skipReason) => `import test from 'node:test'\ntest('real', () => {})\ntest(${JSON.stringify(name)}, (t) => { t.skip(${JSON.stringify(skipReason)}) })\n`
@@ -222,7 +245,7 @@ test('PR #250 Linux CI: the local-only archive skip is allowed only by its exact
   // The reason does not widen to other archive tests: another test in the same file skipping with the same reason is unexpected.
   const sibling = await runFixture({ 'arch.test.mjs': `${src(reason)}test('archive sibling', (t) => { t.skip(${JSON.stringify(reason)}) })\n` }, { allowlist })
   assert.equal(sibling.summary.ok, false); assert.ok(hasProblem(sibling, 'SKIP.UNEXPECTED'))
-  // Seven entries can never validate.
+  // Two entries can never validate.
   assert.ok(validateAllowlist([...ALLOWED_SKIPS, { ...a, name: `${a.name} (copy)` }], registeredFiles).includes('ALLOWLIST.TOO_MANY'))
 })
 
@@ -238,13 +261,15 @@ test('an allowlisted test that now passes is reported; one that disappears or fa
   assert.equal(fails.summary.ok, false)
 })
 
-test('the known partial-execution diagnostic is reported by exact file and message only', () => {
+test('the known partial-execution diagnostic (a required historical assertion skipped) fails the run, matched by exact file and message only', () => {
   const d = KNOWN_PARTIAL_DIAGNOSTICS[0]
   const abs = path.join(ROOT, d.file)
   const ev = (message, file = abs) => ({ event: 'test:diagnostic', file, nesting: 1, message })
   const summary = { event: 'test:summary', file: abs, counts: { tests: 1, passed: 1, failed: 0, cancelled: 0, skipped: 0, todo: 0 }, success: true }
   const run = (events) => evaluateRun({ suiteId: 's', files: [d.file], root: ROOT, exec: { status: RESULT.PASSED, exit_code: 0, signal: null }, parsed: { events: [{ event: 'test:pass', name: 't', nesting: 0, file: abs, skip: null, todo: null }, ...events, summary, { event: 'test:summary', file: null, counts: summary.counts, success: true }, { event: 'reporter:end' }], problems: [] } })
   assert.equal(run([ev(d.message)]).partial.length, 1)
+  assert.equal(run([ev(d.message)]).status, 'FAILED'); assert.ok(run([ev(d.message)]).problems.includes('RESULT.REQUIRED_ASSERTION_SKIPPED'))
+  assert.deepEqual(run([]).problems, [], 'the same passing run without the diagnostic passes')
   assert.equal(run([ev(`${d.message} (extra)`)]).partial.length, 0)
   assert.equal(run([ev(d.message.slice(0, 20))]).partial.length, 0)
 })
