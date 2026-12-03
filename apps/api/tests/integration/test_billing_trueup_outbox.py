@@ -28,6 +28,7 @@ from billing_trueup_support import (
 )
 from services.agent_billing.pricing import legacy_overage_cents
 from services.billing_trueup import METADATA_KEY, apply_invoice_event
+from tests.billing_support import online_billing_enabled  # noqa: F401  (explicit opt-in fixture)
 
 pytestmark = requires_db
 
@@ -335,6 +336,7 @@ def test_known_items_are_tenant_scoped():
 
 # ---- the exact reported sequence, through the router entry point the cron uses -----------------------------------------
 
+@pytest.mark.usefixtures("online_billing_enabled")  # the router entry points honor the kill switch
 def test_reported_sequence_stamp_failure_then_retry_after_key_expiry_bills_once():
     from routers.billing import true_up_tenant
 

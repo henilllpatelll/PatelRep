@@ -17,6 +17,10 @@ import stripe
 from middleware.auth import CurrentUser
 from routers import billing as billing_router
 from tests.smoke.fake_supabase import FakeDB
+from tests.billing_support import online_billing_enabled  # noqa: F401  (explicit opt-in fixture)
+
+# Every test here pins ENABLED-mode Stripe calls; the default-off behavior is tested in test_billing_not_configured.py.
+pytestmark = pytest.mark.usefixtures("online_billing_enabled")
 
 GM = CurrentUser(
     user_id="11111111-1111-4111-8111-111111111111",

@@ -7,6 +7,7 @@ from middleware.auth import CurrentUser
 from models.requests import ManualCheckoutRequest, UpdateRoomStatusRequest
 from routers import rooms as rooms_router
 from routers import webhooks as webhooks_router
+from tests.billing_support import online_billing_enabled  # noqa: F401  (explicit opt-in fixture)
 
 
 HOUSEKEEPER = CurrentUser(
@@ -612,6 +613,7 @@ async def test_room_transition_allows_supervisor_inspection(monkeypatch):
     assert db.inserts[0][1]["to_status"] == "INSPECTED"
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_stripe_subscription_updated_scopes_update_to_tenant(monkeypatch):
     db = FakeDB({
@@ -645,6 +647,7 @@ async def test_stripe_subscription_updated_scopes_update_to_tenant(monkeypatch):
     assert db.updates[0][2] == {"tenant_id": "hotel-a"}
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_stripe_invoice_paid_stamps_the_ledger_whose_invoice_item_is_on_the_invoice(monkeypatch):
     """H4 audit F1: the overage item for April is on the renewal invoice paid in May. The invoice id must land on
@@ -682,6 +685,7 @@ async def test_stripe_invoice_paid_stamps_the_ledger_whose_invoice_item_is_on_th
     assert by_id["ledger-may"]["stripe_invoice_id"] is None
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_stripe_invoice_paid_without_a_true_up_item_stamps_no_ledger(monkeypatch):
     """A plain renewal invoice (old top-level ``subscription`` shape, no legacy true-up item) touches no ledger."""
@@ -702,6 +706,7 @@ async def test_stripe_invoice_paid_without_a_true_up_item_stamps_no_ledger(monke
     assert db.rows["credit_ledger"][0]["stripe_invoice_id"] is None
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_stripe_payment_failed_reads_the_current_invoice_shape(monkeypatch):
     """Current API versions moved the subscription to parent.subscription_details; the handler must not crash."""
@@ -724,6 +729,7 @@ async def test_stripe_payment_failed_reads_the_current_invoice_shape(monkeypatch
     assert db.rows["subscriptions"][0]["plan_status"] == "past_due"
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_stripe_webhook_duplicate_event_id_is_ignored_without_reprocessing(monkeypatch):
     db = FakeDB({
@@ -758,6 +764,7 @@ async def test_stripe_webhook_duplicate_event_id_is_ignored_without_reprocessing
     assert db.rows["subscriptions"][0]["plan_status"] == "trialing"
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_stripe_webhook_new_event_id_is_recorded_and_processed(monkeypatch):
     db = FakeDB({

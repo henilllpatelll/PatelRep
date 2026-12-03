@@ -295,8 +295,15 @@ async def run_failure_predictions(x_cron_secret: str = Header(None)):
 
 
 def run_monthly_trueup(*, today: date | None = None, processor=None) -> dict:
-    from routers.billing import true_up_tenant
+    from routers.billing import ONLINE_BILLING_DISABLED, true_up_tenant
     from services.billing_trueup import default_processor
+    if not settings.stripe_api_configured:
+        # Online billing is disabled (ONLINE_BILLING_ENABLED is not true, or no Stripe key), whatever processor is
+        # passed: read, prepare, finalize and submit nothing, and send no Stripe request. No period is consumed, so every
+        # ended period is picked up once billing is enabled (the query below is self-healing) -- which is why enabling
+        # needs a recorded back-billing decision first (apps/api/LAUNCH_CHECKLIST.md, Stripe Setup).
+        return {"status": "skipped", "reason": ONLINE_BILLING_DISABLED,
+                "invoiced": 0, "errors": 0, "skipped": 0, "reconciled": {}}
     current_day = today or date.today()
     worker = processor or default_processor()
 
@@ -338,7 +345,15 @@ def run_monthly_trueup(*, today: date | None = None, processor=None) -> dict:
 @router.post("/billing/monthly-trueup")
 async def monthly_trueup(x_cron_secret: str = Header(None)):
     verify_cron(x_cron_secret)
+    from routers.billing import ONLINE_BILLING_DISABLED
+
     result = run_monthly_trueup()
+    if result.get("reason") == ONLINE_BILLING_DISABLED:
+        # Intentional skip, same visible-skip convention as the shift-summary cron: never recorded as a success.
+        logger.warning("Monthly true-up skipped: online billing is disabled")
+        _record_cron_run("billing.monthly-trueup",
+                         error="skipped: online billing is disabled (intentional; ONLINE_BILLING_ENABLED is not true)")
+        return result
     _record_cron_run("billing.monthly-trueup")
     return {"status": "ok", **result}
 
