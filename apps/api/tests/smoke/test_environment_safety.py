@@ -58,9 +58,14 @@ def test_staging_without_any_opera_key_source_is_refused():
         settings_for(supabase_jwt_secret="", opera_credential_encryption_key="")
 
 
-def test_development_without_any_opera_key_source_is_refused():
+@pytest.mark.parametrize("app_env", ["development", "test"])
+def test_non_staging_non_production_without_any_opera_key_source_is_refused(app_env):
+    """No constant-derived OPERA key: services.opera.crypto would otherwise hash an empty secret."""
     with pytest.raises(ValidationError, match="OPERA credential encryption key"):
-        settings_for(app_env="development", staging_expected_supabase_host="", supabase_jwt_secret="",
+        settings_for(app_env=app_env, staging_expected_supabase_host="", supabase_jwt_secret="",
+                     opera_credential_encryption_key="")
+    with pytest.raises(ValidationError, match="OPERA credential encryption key"):
+        settings_for(app_env=app_env, staging_expected_supabase_host="", supabase_jwt_secret="   ",
                      opera_credential_encryption_key="")
 
 

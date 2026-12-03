@@ -2,8 +2,10 @@ import asyncio
 import logging
 import time
 import httpx
+from collections import Counter
 from dataclasses import dataclass
 from typing import Optional
+from urllib.parse import urlparse
 from fastapi import Depends, HTTPException, Security
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
@@ -19,6 +21,10 @@ _APPLICATION_ROLES = frozenset(ALL_ROLES)
 _AUDIENCE = "authenticated"
 # Supabase database roles that must never authenticate a PatelRep API request.
 _FORBIDDEN_DATABASE_ROLES = frozenset({"anon", "service_role", "supabase_admin", "postgres", "agent_worker"})
+# The only database role a Supabase-issued (ES256) user access token may carry. Supabase Auth signs signed-in
+# users' tokens with role "authenticated", and the custom access-token hook leaves that claim alone (migration
+# 053 moved the app role to "user_role"). Non-production HS256 fixtures keep the denylist above.
+_ES256_DATABASE_ROLES = frozenset({"authenticated"})
 
 # JWKS cache. Keys are trusted for at most _JWKS_TTL_SECONDS after a successful fetch; an unknown
 # ``kid`` (key rotation) triggers an early refetch. Failed or empty fetches are never cached. When a
@@ -27,8 +33,11 @@ _FORBIDDEN_DATABASE_ROLES = frozenset({"anon", "service_role", "supabase_admin",
 # being served from the cache while the refresh runs in the background. Network attempts are spaced by
 # _JWKS_MIN_REFETCH_SECONDS while a usable key set exists (random ``kid`` values cannot amplify
 # requests to Supabase), and by _JWKS_EMPTY_RETRY_SECONDS while none does (fast cold-start recovery).
-# A key removed from the JWKS therefore keeps verifying for at most TTL + throttle seconds, or up to
-# the stale limit while the JWKS endpoint is unreachable.
+# A key removed from the JWKS therefore keeps verifying for at most TTL + throttle seconds while the
+# endpoint keeps publishing at least one usable ES256 key. If the endpoint is unreachable, or answers
+# with no usable key (none at all, only other key types, or only ambiguous duplicate kids), the last
+# good set stays usable up to the stale limit: an empty answer is treated as a failure, not as an
+# instruction to refuse every token.
 _JWKS_TTL_SECONDS = 600
 _JWKS_MAX_STALE_SECONDS = 3600
 _JWKS_MIN_REFETCH_SECONDS = 10
@@ -50,10 +59,37 @@ def _reset_jwks_cache() -> None:
     _jwks_inflight = None
 
 
+def _jwks_requires_https() -> bool:
+    """Plain-HTTP JWKS access is a local-fixture convenience only.
+
+    HTTPS is required in production and staging, whenever APP_ENV was not set explicitly (it then defaults to
+    "development", so a production process missing it must not relax transport security), and whenever
+    SUPABASE_URL is the configured production Supabase host, whatever APP_ENV says.
+    """
+    return (
+        settings.app_env in ("production", "staging")
+        or not settings.app_env_explicit
+        or settings.targets_production_supabase
+    )
+
+
+def _jwks_url() -> str:
+    """The JWKS URL, refused (before any network access) unless its transport is allowed here."""
+    url = f"{settings.supabase_project_url}/auth/v1/.well-known/jwks.json"
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if not parsed.hostname or scheme not in ("https", "http"):
+        raise ValueError("JWKS URL is not an http(s) URL")
+    if scheme != "https" and _jwks_requires_https():
+        raise ValueError("JWKS must be fetched over HTTPS in this environment")
+    return url
+
+
 async def _fetch_jwks() -> dict:
     """Fetch the Supabase JWKS document. Raises on any transport, status or format error."""
+    url = _jwks_url()
     async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
-        r = await client.get(f"{settings.supabase_project_url}/auth/v1/.well-known/jwks.json")
+        r = await client.get(url)
     r.raise_for_status()
     document = r.json()
     if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
@@ -62,12 +98,23 @@ async def _fetch_jwks() -> dict:
 
 
 def _parse_jwks(document: dict) -> dict[str, jwt.PyJWK]:
-    """Keep only ES256 signing keys (EC P-256, with a ``kid``); ignore every other key type."""
+    """Keep only ES256 signing keys (EC P-256, with a ``kid``); ignore every other key type.
+
+    A ``kid`` published by more than one entry (of any key type) is ambiguous and none of its entries is used,
+    so a token can never be checked against an arbitrarily chosen one of several keys.
+    """
+    entries = document.get("keys") or []
+    kid_counts = Counter(
+        entry.get("kid") for entry in entries if isinstance(entry, dict) and isinstance(entry.get("kid"), str)
+    )
     keys: dict[str, jwt.PyJWK] = {}
-    for entry in document.get("keys") or []:
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         kid = entry.get("kid")
+        if isinstance(kid, str) and kid_counts[kid] > 1:
+            logger.warning("Ignoring an ambiguous JWKS key identifier")
+            continue
         if (
             entry.get("kty") != "EC"
             or entry.get("crv") != "P-256"
@@ -213,6 +260,14 @@ def _check_identity_claims(payload: dict) -> dict:
     return payload
 
 
+def _check_es256_database_role(payload: dict) -> dict:
+    """Supabase user access tokens must carry exactly role "authenticated" (allowlist, not denylist)."""
+    role = payload.get("role")
+    if not isinstance(role, str) or role not in _ES256_DATABASE_ROLES:
+        raise PyJWTError("ES256 token does not carry the authenticated database role")
+    return payload
+
+
 async def _decode_token(token: str) -> dict:
     """Verify a bearer token. The header's ``alg`` selects exactly one verifier, and each verifier
     pins its own algorithm and key source, so no key can be used with another algorithm."""
@@ -223,7 +278,7 @@ async def _decode_token(token: str) -> dict:
             kid = header.get("kid")
             if not isinstance(kid, str) or not kid:
                 raise PyJWTError("ES256 token has no kid")
-            payload = await _decode_es256(token, kid)
+            payload = _check_es256_database_role(await _decode_es256(token, kid))
         elif alg == "HS256" and _legacy_hs256_enabled():
             payload = _decode_legacy_hs256(token)
         else:

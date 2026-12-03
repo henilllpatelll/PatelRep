@@ -150,9 +150,9 @@ class Settings(BaseSettings):
         self.release_version = packaged_identity.get("release_version", self.release_version)
 
         if (
-            self.app_env in ("development", "staging")
+            self.app_env in ("development", "test", "staging")
             and not self.opera_credential_encryption_key.strip()
-            and not self.supabase_jwt_secret
+            and not self.supabase_jwt_secret.strip()
         ):
             # services.opera.crypto would otherwise derive its non-production key from an empty value.
             raise ValueError(f"APP_ENV={self.app_env} requires an OPERA credential encryption key")
