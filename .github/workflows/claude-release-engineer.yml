@@ -204,27 +204,33 @@ jobs:
     if: needs.repair.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Phase 0.2 Phase E (PR-B): the App key exists only in the main-only `trusted-app-automation` environment
+    # (no repository-level key, no fallback name).
+    environment: trusted-app-automation
     concurrency:
       group: claude-recovery-root-${{ needs.resolve.outputs.root_failed_run_id }}
       cancel-in-progress: false
     steps:
-      # The only job holding the write-capable PatelRep GitHub App token.
-      - name: Create PatelRep GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+      # Trusted execution is proven before any credential is touched: this exact workflow file on main.
+      - name: Prove trusted main workflow before credential use
+        env:
+          EXPECTED_WORKFLOW_REF: henilllpatelll/PatelRep/.github/workflows/claude-release-engineer.yml@refs/heads/main
+        run: |
+          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
+          case "$GITHUB_EVENT_NAME" in workflow_run|workflow_dispatch) ;; *) echo "::error::unexpected event $GITHUB_EVENT_NAME"; exit 1 ;; esac
 
       # Two SIBLING checkouts under the workspace: the repair worktree (exact failing candidate, the only
-      # place a Claude patch is ever applied) and the trusted publisher code (exact frozen control-plane
-      # SHA, no persisted credentials). Candidate or patched files can never replace publisher code.
+      # place a Claude patch is ever applied; candidate content is DATA, never executed, and no credential is
+      # persisted next to it) and the trusted publisher code (exact frozen control-plane SHA, no persisted
+      # credentials). Candidate or patched files can never replace publisher code.
       - uses: actions/checkout@v7
         with:
-          token: ${{ steps.app-token.outputs.token }}
           ref: ${{ needs.resolve.outputs.repair_sha }}
           fetch-depth: 0
           path: repair-worktree
+          persist-credentials: false
 
       - uses: actions/checkout@v7
         with:
@@ -237,6 +243,19 @@ jobs:
         with:
           name: repair-output
           path: ${{ runner.temp }}/repair-out
+
+      # The only job holding the write-capable PatelRep GitHub App token, minted last and narrowed to what the
+      # publisher needs (one push, one PR create/update). `workflows: write` keeps the documented ability to push a
+      # repair of .github/workflows/** to the recovery branch (always a human merge). Handed to the trusted publisher only.
+      - name: Create PatelRep GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
 
       - name: Publish repair commit and PR
         env:

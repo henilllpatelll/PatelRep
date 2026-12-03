@@ -162,20 +162,27 @@ jobs:
     if: needs.build.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Phase 0.2 Phase E (PR-B): the App key exists only in the main-only `trusted-app-automation` environment
+    # (no repository-level key, no fallback name).
+    environment: trusted-app-automation
     steps:
-      - name: Create PatelRep GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+      # Trusted execution is proven before any credential is touched: this exact workflow file on main.
+      - name: Prove trusted main workflow before credential use
+        env:
+          EXPECTED_WORKFLOW_REF: henilllpatelll/PatelRep/.github/workflows/autonomous-feature-builder.yml@refs/heads/main
+        run: |
+          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
 
+      # The feature worktree only receives the candidate patch as DATA; no credential is persisted next to it.
       - uses: actions/checkout@v7
         with:
-          token: ${{ steps.app-token.outputs.token }}
           ref: ${{ needs.resolve.outputs.base_sha }}
           fetch-depth: 0
           path: feature-worktree
+          persist-credentials: false
 
       - uses: actions/checkout@v7
         with:
@@ -188,6 +195,16 @@ jobs:
         with:
           name: feature-builder-output
           path: ${{ runner.temp }}/feature-builder-out
+
+      # Minted last and narrowed to one push plus one PR; handed to the trusted publisher only.
+      - name: Create PatelRep GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Publish exact feature patch and PR
         env:

@@ -17,6 +17,8 @@ import {
   parseTrailers,
   recoveryBranchFor,
 } from './recovery-lineage.mjs'
+import { findHumanOnlyPath } from './automation-path-policy.mjs'
+import { gitHubPushEnv } from './publisher-git-auth.mjs'
 
 const SHA = /^[0-9a-f]{40}$/
 const BRANCH = /^[A-Za-z0-9._/-]{1,200}$/
@@ -75,6 +77,25 @@ export function renderPrBody({ existingBody, root, attempt, failedRunId, upstrea
   return outside ? `${outside}\n\n${section}\n` : `${section}\n`
 }
 
+/**
+ * Phase 0.2 Phase E (PR-B): the publisher never writes a record that authorizes automation itself (production migration
+ * registry, recovery floor and evidence, staging approval records, the V2/V3 enforcement set and its protected-transition
+ * register, agent configuration), in any alias or rename direction, and never appends a commit to a pull request that
+ * already changes one (that would move a reviewed authorization head). The shared definition is automation-path-policy.mjs.
+ */
+export function requireNoAuthorizationPaths(paths, what) {
+  const hit = findHumanOnlyPath(paths)
+  if (hit) fail(`${what} ${hit.path} is a human-only ${hit.category} path; the release engineer never publishes it`)
+}
+
+async function requireTargetPrHasNoAuthorizationPaths(deps, pr) {
+  const files = await deps.listPrFiles(pr.number)
+  if (!Array.isArray(files) || !Number.isInteger(pr.changed_files) || files.length !== pr.changed_files) {
+    fail(`PR #${pr.number} changed-file list could not be proven complete`)
+  }
+  requireNoAuthorizationPaths(files.flatMap((f) => [f.filename, f.previous_filename || null]), `PR #${pr.number} already changes`)
+}
+
 function requireOpenSameRepoPr(pr, repo, expectedBranch, expectedSha) {
   if (pr.state !== 'open') fail(`PR #${pr.number} is no longer open`)
   if (pr.base?.ref !== 'main') fail(`PR #${pr.number} does not target main`)
@@ -86,8 +107,8 @@ function requireOpenSameRepoPr(pr, repo, expectedBranch, expectedSha) {
 /**
  * @param {object} input repo, repairSha, repairBranch, repairPrNumber ('' for none), root, attempt, failedRunId,
  *   upstreamWorkflow, manual, summary
- * @param {object} deps headSha, applyPatch, hasStagedChanges, commit(message), commitsAhead(sha), push(branch),
- *   getPr(n), findOpenPrs(branch), remoteBranchSha(branch), createPr({title, body, head}), updatePrBody(n, body)
+ * @param {object} deps headSha, applyPatch, hasStagedChanges, stagedPaths(sha), commit(message), commitsAhead(sha), push(branch),
+ *   getPr(n), listPrFiles(n), findOpenPrs(branch), remoteBranchSha(branch), createPr({title, body, head}), updatePrBody(n, body)
  */
 export async function publishRepair(input, deps) {
   const { repo, repairSha, repairBranch, repairPrNumber, root, attempt, failedRunId, upstreamWorkflow, manual = false, summary = '' } = input
@@ -101,7 +122,9 @@ export async function publishRepair(input, deps) {
   if ((await deps.headSha()) !== repairSha) fail('checkout HEAD is not the exact repair SHA; Claude must not change history')
 
   if (repairPrNumber) {
-    requireOpenSameRepoPr(await deps.getPr(Number(repairPrNumber)), repo, repairBranch, repairSha)
+    const target = await deps.getPr(Number(repairPrNumber))
+    requireOpenSameRepoPr(target, repo, repairBranch, repairSha)
+    await requireTargetPrHasNoAuthorizationPaths(deps, target)
   } else {
     if (repairBranch !== recoveryBranchFor(root)) fail('new recovery branch must be claude/recovery-<root>')
     if (await deps.remoteBranchSha(repairBranch)) fail(`recovery branch ${repairBranch} already exists; refusing to overwrite or reuse it`)
@@ -110,6 +133,7 @@ export async function publishRepair(input, deps) {
 
   await deps.applyPatch()
   if (!(await deps.hasStagedChanges())) fail('the repair produced no changes')
+  requireNoAuthorizationPaths(await deps.stagedPaths(repairSha), 'the repair changes')
 
   const commitSha = await deps.commit(buildCommitMessage({ upstreamWorkflow, failedRunId, root, attempt }))
   if ((await deps.commitsAhead(repairSha)) !== 1) fail('expected exactly one repair commit')
@@ -171,8 +195,17 @@ export function realDeps({ repo, patchFile }) {
     },
     commitMessage: async (sha) => run('git', ['log', '-1', '--format=%B', sha]),
     commitsAhead: async (sha) => Number(run('git', ['rev-list', '--count', `${sha}..HEAD`]).trim()),
-    push: async (branch) => { run('git', ['push', 'origin', `HEAD:refs/heads/${branch}`]) },
+    // NUL-separated, never quoted/escaped; --no-renames lists both sides of a rename. A control character fails closed.
+    stagedPaths: async (sha) => {
+      const paths = run('git', ['diff', '--cached', '--name-only', '--no-renames', '-z', sha]).split('\0').filter((p) => p !== '')
+      if (paths.some((p) => /[\u0000-\u001f\u007f]/.test(p))) fail('a staged path contains a control character')
+      return paths
+    },
+    // The checkout persists no credential; only this push receives the App token (scoped header, this child process only).
+    push: async (branch) => { run('git', ['push', 'origin', `HEAD:refs/heads/${branch}`], { env: gitHubPushEnv(process.env.GH_TOKEN) }) },
     getPr: async (number) => JSON.parse(gh(['api', `repos/${repo}/pulls/${number}`])),
+    listPrFiles: async (number) => gh(['api', '--paginate', `repos/${repo}/pulls/${number}/files?per_page=100`, '--jq', '.[] | [.filename, (.previous_filename // "")] | @json'])
+      .split('\n').filter((line) => line !== '').map((line) => { const [filename, previous] = JSON.parse(line); return { filename, previous_filename: previous || null } }),
     findOpenPrs: async (branch) =>
       JSON.parse(gh(['api', `repos/${repo}/pulls?state=open&per_page=100&head=${encodeURIComponent(`${repo.split('/')[0]}:${branch}`)}`])),
     remoteBranchSha: async (branch) => run('git', ['ls-remote', '--heads', 'origin', `refs/heads/${branch}`]).split(/\s/)[0] || null,

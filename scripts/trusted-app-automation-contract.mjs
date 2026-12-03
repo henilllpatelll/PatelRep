@@ -1,0 +1,192 @@
+// Phase 0.2 Phase E (PR-B): repository-wide contract for the PatelRep Release Engineer GitHub App credential.
+// Pure and offline: it reads workflow TEXT and returns stable problem codes (empty = the contract holds). The tests feed it the
+// real .github/workflows/* and mutated copies, so every boundary below has a mutation that must be detected.
+//
+// Boundaries:
+//   * the App key lives only in the main-only `trusted-app-automation` environment, under ONE name (RELEASE_ENGINEER_APP_PRIVATE_KEY);
+//     the retired repository-level name is never referenced again (no fallback);
+//   * the consumer inventory is exact (file -> job -> number of token steps);
+//   * every consumer job binds exactly that environment and its FIRST step proves the exact repository, refs/heads/main, the exact
+//     workflow file ref on main and the expected event, before any checkout or credential;
+//   * the key is used only as the private-key input of actions/create-github-app-token@v3, never with continue-on-error, and each
+//     token is narrowed to the exact expected permissions;
+//   * no checkout in a consumer job persists credentials or receives a token; non-candidate checkouts use a trusted ref; candidate
+//     worktrees are data only (only the trusted publisher runs there) and no package manager runs in a consumer job;
+//   * nothing else binds `trusted-app-automation`; the Release Recorder credential stays exactly where it is (untouched);
+//   * a manual production release/rollback requires the repository owner in the first, unprivileged job.
+
+export const TRUSTED_APP_ENVIRONMENT = 'trusted-app-automation'
+export const APP_KEY_SECRET = 'RELEASE_ENGINEER_APP_PRIVATE_KEY'
+export const RETIRED_SECRETS = Object.freeze(['PATELREP_APP_PRIVATE_KEY'])
+export const RECORDER_SECRET = 'RELEASE_RECORDER_APP_PRIVATE_KEY'
+const REPOSITORY = 'henilllpatelll/PatelRep'
+
+const CW = ['contents', 'pull-requests']
+/** file -> job -> the exact permission set of each token step, in order. */
+export const EXPECTED_CONSUMERS = Object.freeze({
+  'autonomous-feature-builder.yml': { publish: [CW] },
+  // workflows: preserves the documented Release Engineer ability to push a .github/workflows/** repair (human merge only).
+  'claude-release-engineer.yml': { publish: [[...CW, 'workflows']] },
+  'claude-release-engineer-auto-merge.yml': { merge: [CW] },
+  'claude-release-engineer-production-request.yml': { 'request-release': [['actions']] },
+  'dependency-orchestrator.yml': { execute: [CW, ['actions']], merge: [CW] },
+  'production-auto-rollback-request.yml': { 'request-rollback': [['actions']] },
+})
+/** file -> the exact event check line of the proof step. */
+export const EXPECTED_EVENT_CHECK = Object.freeze({
+  'autonomous-feature-builder.yml': 'test "$GITHUB_EVENT_NAME" = workflow_dispatch',
+  'claude-release-engineer.yml': 'case "$GITHUB_EVENT_NAME" in workflow_run|workflow_dispatch) ;; *)',
+  'claude-release-engineer-auto-merge.yml': 'test "$GITHUB_EVENT_NAME" = workflow_run',
+  'claude-release-engineer-production-request.yml': 'test "$GITHUB_EVENT_NAME" = workflow_run',
+  'dependency-orchestrator.yml': 'case "$GITHUB_EVENT_NAME" in workflow_dispatch|workflow_run|schedule) ;; *)',
+  'production-auto-rollback-request.yml': 'test "$GITHUB_EVENT_NAME" = workflow_run',
+})
+const TRUSTED_REFS = new Set(['${{ needs.resolve.outputs.trusted_control_plane_sha }}', '${{ needs.resolve.outputs.trusted_sha }}', '${{ needs.resolve.outputs.base_sha }}'])
+const CANDIDATE_WORKTREES = Object.freeze({ 'repair-worktree': '${{ needs.resolve.outputs.repair_sha }}', 'feature-worktree': '${{ needs.resolve.outputs.base_sha }}' })
+/** Release Recorder: file -> number of references (all inside `environment: release-recording` jobs). Never changed by PR-B. */
+const RECORDER_REFERENCES = Object.freeze({ 'production-release.yml': 2, 'production-release-record.yml': 1 })
+/** Manual production dispatch guard: file -> the first, unprivileged job every production-environment job depends on. */
+export const OWNER_GUARDED = Object.freeze({ 'production-release.yml': 'verify-production-reentry', 'production-rollback.yml': 'verify-automation-provenance' })
+const PROOF_STEP = '- name: Prove trusted main workflow before credential use'
+const OWNER_GUARD_STEP = '- name: Require the repository owner for a manual production dispatch'
+
+/** Executable lines only (full-line comments removed), LF line endings. */
+export const codeOf = (text) => String(text).replace(/\r\n/g, '\n').split('\n').filter((line) => !/^\s*#/.test(line)).join('\n')
+
+/** Top-level jobs of a workflow: [{name, body}] (body includes the header line). */
+export function splitJobs(text) {
+  const lines = codeOf(text).split('\n')
+  const start = lines.findIndex((line) => line === 'jobs:')
+  if (start < 0) return []
+  const jobs = []
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const header = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(lines[i])
+    if (header) jobs.push({ name: header[1], lines: [lines[i]] })
+    else if (/^\S/.test(lines[i])) break
+    else if (jobs.length) jobs.at(-1).lines.push(lines[i])
+  }
+  return jobs.map((job) => ({ name: job.name, body: job.lines.join('\n') }))
+}
+
+/** Steps of a job body: array of step texts (each starts with `      - `). */
+export function splitSteps(jobBody) {
+  const lines = jobBody.split('\n')
+  const at = lines.findIndex((line) => line === '    steps:')
+  if (at < 0) return []
+  const steps = []
+  for (const line of lines.slice(at + 1)) {
+    if (/^ {6}- /.test(line)) steps.push([line])
+    else if (/^ {0,4}\S/.test(line)) break
+    else if (steps.length) steps.at(-1).push(line)
+  }
+  return steps.map((s) => s.join('\n'))
+}
+
+const field = (step, key) => {
+  const m = new RegExp(`^ {6}(?:- | {2})${key}: (.*)$`, 'm').exec(step) ?? new RegExp(`^ {10}${key}: (.*)$`, 'm').exec(step)
+  return m ? m[1].trim() : null
+}
+const jobField = (body, key) => {
+  const m = new RegExp(`^ {4}${key}:(.*)$`, 'm').exec(body)
+  return m ? m[1].trim() : null
+}
+const secretRefs = (text, name) => (codeOf(text).match(new RegExp(`secrets\\.${name}\\b`, 'g')) ?? []).length
+
+/**
+ * @param {Record<string, string>} workflows  file name -> workflow text, for EVERY file in .github/workflows
+ * @returns {string[]} problem codes (sorted, unique); empty means the contract holds
+ */
+export function checkTrustedAppAutomation(workflows) {
+  const problems = new Set()
+  const add = (code) => problems.add(code)
+  const consumers = {}
+
+  for (const [file, text] of Object.entries(workflows)) {
+    for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`).test(codeOf(text))) add(`RETIRED_SECRET:${file}`)
+    if (/^\s*pull_request_target\s*:/m.test(codeOf(text)) && secretRefs(text, APP_KEY_SECRET) > 0) add(`TRIGGER:${file}`)
+    for (const job of splitJobs(text)) {
+      const refs = secretRefs(job.body, APP_KEY_SECRET)
+      const binds = job.body.includes(TRUSTED_APP_ENVIRONMENT)
+      if (refs > 0) (consumers[file] ??= {})[job.name] = refs
+      if (binds && !EXPECTED_CONSUMERS[file]?.[job.name]) add(`ENVIRONMENT_SPREAD:${file}/${job.name}`)
+    }
+    // Any reference outside a job (workflow-level env, for example) is outside the inventory.
+    const inJobs = splitJobs(text).reduce((n, job) => n + secretRefs(job.body, APP_KEY_SECRET), 0)
+    if (secretRefs(text, APP_KEY_SECRET) !== inJobs) add(`CONSUMER_INVENTORY:${file}`)
+  }
+
+  const expectedShape = Object.fromEntries(Object.entries(EXPECTED_CONSUMERS).map(([f, jobs]) => [f, Object.fromEntries(Object.entries(jobs).map(([j, sets]) => [j, sets.length]))]))
+  const sortDeep = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, Object.keys(o[k]).sort().map((j) => [j, o[k][j]])]))
+  if (sortDeep(consumers) !== sortDeep(expectedShape)) add('CONSUMER_INVENTORY')
+
+  for (const [file, jobs] of Object.entries(EXPECTED_CONSUMERS)) {
+    const text = workflows[file]
+    if (text == null) { add(`MISSING_WORKFLOW:${file}`); continue }
+    const byName = Object.fromEntries(splitJobs(text).map((job) => [job.name, job.body]))
+    for (const [jobName, permissionSets] of Object.entries(jobs)) {
+      const body = byName[jobName]
+      const where = `${file}/${jobName}`
+      if (body == null) { add(`MISSING_JOB:${where}`); continue }
+      if (jobField(body, 'environment') !== TRUSTED_APP_ENVIRONMENT) add(`ENVIRONMENT:${where}`)
+
+      const steps = splitSteps(body)
+      const proof = steps[0] ?? ''
+      const proofOk = proof.startsWith(`      ${PROOF_STEP}`) &&
+        proof.includes(`EXPECTED_WORKFLOW_REF: ${REPOSITORY}/.github/workflows/${file}@refs/heads/main\n`) &&
+        proof.includes(`test "$GITHUB_REPOSITORY" = ${REPOSITORY}\n`) &&
+        proof.includes('test "$GITHUB_REF" = refs/heads/main\n') &&
+        proof.includes('test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"\n') &&
+        proof.includes(EXPECTED_EVENT_CHECK[file]) &&
+        !/\$\{\{|continue-on-error|\|\| true|set \+e/.test(proof.replace(/^ {10}EXPECTED_WORKFLOW_REF: .*$/m, ''))
+      if (!proofOk) add(`TRUSTED_PROOF_FIRST:${where}`)
+
+      const tokenSteps = steps.filter((step) => secretRefs(step, APP_KEY_SECRET) > 0)
+      tokenSteps.forEach((step, index) => {
+        if (field(step, 'uses') !== 'actions/create-github-app-token@v3' || field(step, 'private-key') !== `\${{ secrets.${APP_KEY_SECRET} }}` ||
+            /continue-on-error/.test(step) || secretRefs(step, APP_KEY_SECRET) !== 1) add(`KEY_USE:${where}`)
+        const granted = [...step.matchAll(/^ {10}permission-([a-z-]+): (\S+)$/gm)].map((m) => `${m[1]}=${m[2]}`).sort()
+        const expected = (permissionSets[index] ?? []).map((p) => `${p}=write`).sort()
+        if (JSON.stringify(granted) !== JSON.stringify(expected)) add(`TOKEN_PERMISSIONS:${where}`)
+      })
+      if (tokenSteps.length !== permissionSets.length) add(`KEY_USE:${where}`)
+
+      for (const step of steps) {
+        if (/^ {6}- uses: \.\/|^ {8}uses: \.\//m.test(step)) add(`CANDIDATE_EXECUTION:${where}`)
+        if (/\b(npm (ci|install|i|run|exec)|npx|yarn|pnpm|pip3? install|setup-python)\b/.test(step)) add(`TOOLCHAIN:${where}`)
+        if (field(step, 'uses')?.startsWith('actions/checkout@')) {
+          if (field(step, 'persist-credentials') !== 'false' || field(step, 'token') !== null) add(`PERSISTED_CREDENTIALS:${where}`)
+          const path = field(step, 'path')
+          const ref = field(step, 'ref')
+          if (path && path in CANDIDATE_WORKTREES) { if (ref !== CANDIDATE_WORKTREES[path]) add(`UNTRUSTED_CHECKOUT:${where}`) } else if (!TRUSTED_REFS.has(ref)) add(`UNTRUSTED_CHECKOUT:${where}`)
+        }
+        const wd = field(step, 'working-directory')
+        const run = field(step, 'run')
+        if (wd !== null && (!(wd in CANDIDATE_WORKTREES) || !/^node "\$GITHUB_WORKSPACE\/trusted-publisher\/scripts\/[a-z0-9-]+\.mjs"$/.test(run ?? ''))) add(`CANDIDATE_EXECUTION:${where}`)
+        if (wd === null && /(repair|feature)-worktree\//.test(step.replace(/^ {6}- uses: actions\/checkout@.*$/m, ''))) add(`CANDIDATE_EXECUTION:${where}`)
+      }
+    }
+  }
+
+  // The Release Recorder credential is out of scope and must stay exactly where it is.
+  for (const [file, text] of Object.entries(workflows)) {
+    const total = secretRefs(text, RECORDER_SECRET)
+    if (total !== (RECORDER_REFERENCES[file] ?? 0)) add(`RECORDER_UNTOUCHED:${file}`)
+    for (const job of splitJobs(text)) {
+      if (secretRefs(job.body, RECORDER_SECRET) > 0 && jobField(job.body, 'environment') !== 'release-recording') add(`RECORDER_UNTOUCHED:${file}/${job.name}`)
+    }
+  }
+
+  for (const [file, jobName] of Object.entries(OWNER_GUARDED)) {
+    const job = splitJobs(workflows[file] ?? '').find((j) => j.name === jobName)
+    const guard = job && splitSteps(job.body).find((step) => step.startsWith(`      ${OWNER_GUARD_STEP}`))
+    const ok = guard && jobField(job.body, 'environment') === null &&
+      /^ {8}if: inputs\.automation_source_run_id == ''$/m.test(guard) &&
+      guard.includes('ACTOR: ${{ github.actor }}\n') && guard.includes('TRIGGERING_ACTOR: ${{ github.triggering_actor }}\n') &&
+      guard.includes('OWNER: ${{ github.repository_owner }}\n') && guard.includes('test -n "$OWNER"\n') &&
+      guard.includes('if [ "$ACTOR" != "$OWNER" ] || [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then\n') && /\n {12}exit 1\n/.test(`${guard}\n`) &&
+      !/continue-on-error/.test(guard)
+    if (!ok) add(`MANUAL_DISPATCH_OWNER_GUARD:${file}`)
+  }
+
+  return [...problems].sort()
+}

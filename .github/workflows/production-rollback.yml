@@ -65,6 +65,21 @@ jobs:
       - name: Preserve manual rollback semantics
         if: inputs.automation_source_run_id == ''
         run: echo "Manual rollback dispatch; automated provenance validation is not applicable."
+      # Phase 0.2 Phase E (PR-B): a MANUAL production rollback is a human decision. An automation credential (any App token with
+      # actions: write) cannot start one by leaving automation_source_run_id blank: only the repository owner's account may
+      # dispatch or re-run a manual rollback. Every production-environment job depends on this job.
+      - name: Require the repository owner for a manual production dispatch
+        if: inputs.automation_source_run_id == ''
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$ACTOR" != "$OWNER" ] || [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::A manual production rollback may be dispatched or re-run only by the repository owner."
+            exit 1
+          fi
       - name: Independently revalidate automated rollback before production access
         if: inputs.automation_source_run_id != ''
         run: |

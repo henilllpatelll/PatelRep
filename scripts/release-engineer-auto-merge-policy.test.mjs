@@ -380,6 +380,29 @@ test('DH-03: the authorization register and the V2 enforcement files are human-o
   for (const file of ['README.md', 'docs/USER_GUIDE.md', 'apps/web/components/housekeeping/RoomCard.tsx']) assert.equal(classifyChangedFile(file), null, file)
 })
 
+test('Phase 0.2 Phase E (PR-B): authorization records are classified first by the shared policy, with their exact category', async () => {
+  for (const [file, risk] of [['supabase/production-reviewed-migrations.json', 'production-authorization'], ['supabase/production-recovery-floor.json', 'production-authorization'],
+    ['supabase/production-evidence/f1-core.json', 'production-authorization'], ['supabase/config.toml', 'production-authorization'], ['docs/production-reviews/r1.md', 'production-authorization'],
+    ['SUPABASE/Production-Recovery-Floor.JSON', 'production-authorization'], ['supabase/staging-reviewed-migrations.json', 'approval-record'], ['docs/staging-previews/p.md', 'approval-record'],
+    ['apps/../supabase/production-recovery-floor.json', 'unresolvable-path']]) {
+    assert.equal(classifyChangedFile(file)?.risk, risk, file)
+    await assertIneligible((s) => { s.files = [{ filename: 'apps/web/lib/ok.ts', previous_filename: file, status: 'renamed' }]; s.pr.changed_files = 1 }, new RegExp(`is classified as ${risk}`))
+  }
+  // Mutation: without the first rule the exact category disappears (a broader rule happens to name it), so this test is load-bearing.
+  const { copyFileSync, mkdtempSync, readFileSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
+  const dir = mkdtempSync(path.join(tmpdir(), 'prb-mutant-'))
+  for (const dep of ['recovery-lineage.mjs', 'automation-path-policy.mjs']) copyFileSync(path.join('scripts', dep), path.join(dir, dep))
+  const anchor = '  if (AUTHORIZATION_CATEGORIES.includes(authorization)) return { risk: authorization }\n'
+  const source = readFileSync('scripts/release-engineer-auto-merge-policy.mjs', 'utf8')
+  assert.equal(source.split(anchor).length - 1, 1)
+  writeFileSync(path.join(dir, 'release-engineer-auto-merge-policy.mjs'), source.replace(anchor, ''))
+  const mutant = await import(pathToFileURL(path.join(dir, 'release-engineer-auto-merge-policy.mjs')).href)
+  assert.notEqual(mutant.classifyChangedFile('supabase/production-recovery-floor.json')?.risk, 'production-authorization')
+})
+
 test('renames cannot launder a high-risk path: the previous filename is classified too', async () => {
   await assertIneligible((s) => { s.files = [{ filename: 'apps/web/lib/ok.ts', previous_filename: 'apps/api/routers/billing.py' }]; s.pr.changed_files = 1 }, /billing/)
 })

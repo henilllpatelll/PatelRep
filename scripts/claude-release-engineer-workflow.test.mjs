@@ -42,11 +42,12 @@ test('triggers on manual dispatch and the five upstream workflows only', () => {
   assert.doesNotMatch(workflow, /pull_request_target/)
 })
 
-test('never receives production credentials or an environment', () => {
+test('never receives production credentials or a production environment', () => {
   assert.doesNotMatch(executable, /PRODUCTION_|RAILWAY|SUPABASE|STRIPE|SERVICE_ROLE|DATABASE_URL|DB_URL/i)
-  assert.doesNotMatch(workflow, /^\s+environment:/m)
+  // Phase 0.2 Phase E (PR-B): the only environment is the main-only App-key environment of the publish job.
+  assert.deepEqual(workflow.match(/^\s+environment:.*$/gm), ['    environment: trusted-app-automation'])
   const secretRefs = [...workflow.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1])
-  assert.deepEqual([...new Set(secretRefs)].sort(), ['CLAUDE_CODE_OAUTH_TOKEN', 'PATELREP_APP_PRIVATE_KEY'])
+  assert.deepEqual([...new Set(secretRefs)].sort(), ['CLAUDE_CODE_OAUTH_TOKEN', 'RELEASE_ENGINEER_APP_PRIVATE_KEY'])
 })
 
 test('does not itself run production database or deploy commands', () => {
@@ -85,8 +86,10 @@ test('production-release.yml changes only deliberately (trusted release path plu
   // GitHub Actions upgrade (replaces Dependabot #152): exactly five version tokens changed and nothing else (github-script v8->v9 once,
   // upload-artifact v4->v7 twice, supabase/setup-cli v1->v3 twice; the CLI stays pinned to 2.112.0). github-actions-upgrade-contract.test.mjs
   // pins the exact allowed versions and every artifact option; the Actions Runtime Contract CI jobs exercise those exact versions.
+  // Phase 0.2 Phase E (PR-B): one unprivileged step in verify-production-reentry requires the repository owner for a MANUAL dispatch
+  // or re-run (an App token with actions: write cannot start a manual release); trusted-app-automation-contract.mjs pins it.
   // Update deliberately whenever production-release.yml is meant to change.
-  assert.equal(digest, 'bf56b7a5a4ad1fe61afd0654695b5d7f183c079bdd9ab7c65da6e3b4e9adfe00')
+  assert.equal(digest, 'f79e65f207f6e20fefd445959f624f4cd31c4a5fdda7ea2441367093b78db9b6')
 })
 
 test('shared Claude settings are portable and CI-safe', () => {
@@ -158,7 +161,7 @@ test('Deploy Health Check is monitored, only failures of same-repository runs in
   assert.match(workflow, /head_repository\.full_name == github\.repository/)
   assert.match(resolver, /workflowName === 'Deploy Health Check'/)
   assert.match(resolver, /'\.github\/workflows\/production-release\.yml': 'Production Release'/)
-  assert.doesNotMatch(executable, /^\s+environment:/m)
+  assert.deepEqual(executable.match(/^\s+environment:.*$/gm), ['    environment: trusted-app-automation'])
 })
 
 test('Deploy Health Check is a runtime monitor using the dedicated smoke, not source gates', () => {
@@ -215,10 +218,16 @@ test('Claude uses the read-only workflow token; only the publisher job holds the
   assert.doesNotMatch(resolveJob, /app-token|PATELREP_APP|create-github-app-token/)
   assert.match(publishJob, /actions\/create-github-app-token@v3/)
   assert.match(publishJob, /client-id: \$\{\{ vars\.PATELREP_APP_CLIENT_ID \}\}/)
-  assert.match(publishJob, /private-key: \$\{\{ secrets\.PATELREP_APP_PRIVATE_KEY \}\}/)
-  assert.equal((workflow.match(/PATELREP_APP_PRIVATE_KEY/g) ?? []).length, 1)
+  assert.match(publishJob, /private-key: \$\{\{ secrets\.RELEASE_ENGINEER_APP_PRIVATE_KEY \}\}/)
+  assert.equal((workflow.match(/RELEASE_ENGINEER_APP_PRIVATE_KEY/g) ?? []).length, 1)
+  assert.doesNotMatch(workflow, /PATELREP_APP_PRIVATE_KEY/)
   assert.doesNotMatch(workflow, /github_token: \$\{\{ steps\.app-token/)
   assert.doesNotMatch(repairJob, /persist-credentials: true/)
+  // Phase 0.2 Phase E (PR-B): proof first, every checkout before the token, token narrowed and never given to a checkout.
+  assert.ok(publishJob.indexOf('Prove trusted main workflow before credential use') < publishJob.indexOf('actions/checkout'))
+  assert.ok(publishJob.lastIndexOf('actions/checkout') < publishJob.indexOf('create-github-app-token'))
+  assert.match(publishJob, /permission-contents: write\n {10}permission-pull-requests: write\n {10}permission-workflows: write\n/)
+  assert.doesNotMatch(publishJob, /token: \$\{\{ steps\.app-token/)
 })
 
 test('Claude cannot push, commit, create/edit/merge PRs, or dispatch workflows', () => {
@@ -319,11 +328,12 @@ test('only failures from same-repository runs reach the resolver and fork protec
   assert.doesNotMatch(workflow, /pull_request_target/)
 })
 
-test('credentials stay isolated: no production secrets or environment in any job', () => {
+test('credentials stay isolated: no production secrets or production environment in any job', () => {
   assert.doesNotMatch(executable, /PRODUCTION_|RAILWAY|SUPABASE|STRIPE|SERVICE_ROLE|DATABASE_URL|DB_URL/i)
-  assert.doesNotMatch(workflow, /^\s+environment:/m)
-  assert.deepEqual([...new Set([...workflow.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1]))].sort(), ['CLAUDE_CODE_OAUTH_TOKEN', 'PATELREP_APP_PRIVATE_KEY'])
-  assert.doesNotMatch(repairJob, /PATELREP_APP_PRIVATE_KEY/)
+  assert.deepEqual(workflow.match(/^\s+environment:.*$/gm), ['    environment: trusted-app-automation'])
+  assert.match(publishJob, /\n {4}environment: trusted-app-automation\n/)
+  assert.deepEqual([...new Set([...workflow.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((m) => m[1]))].sort(), ['CLAUDE_CODE_OAUTH_TOKEN', 'RELEASE_ENGINEER_APP_PRIVATE_KEY'])
+  assert.doesNotMatch(repairJob, /RELEASE_ENGINEER_APP_PRIVATE_KEY|environment:/)
 })
 
 test('the trusted control-plane SHA is captured from the resolver checkout of main and validated', () => {
@@ -354,7 +364,8 @@ test('failed candidate code never supplies the resolver or publisher implementat
 
 test('the trusted publisher is a sibling checkout outside the repair worktree and patches only the worktree', () => {
   const repairCheckout = section(publishJob, 'path: repair-worktree', '- uses: actions/checkout@v7\n        with:\n          ref: ${{ needs.resolve.outputs.trusted_control_plane_sha }}')
-  assert.match(publishJob, /token: \$\{\{ steps\.app-token\.outputs\.token \}\}\n\s+ref: \$\{\{ needs\.resolve\.outputs\.repair_sha \}\}\n\s+fetch-depth: 0\n\s+path: repair-worktree/)
+  // Phase 0.2 Phase E (PR-B): the candidate worktree is checked out with the read-only workflow token and no persisted credential.
+  assert.match(publishJob, /- uses: actions\/checkout@v7\n {8}with:\n {10}ref: \$\{\{ needs\.resolve\.outputs\.repair_sha \}\}\n {10}fetch-depth: 0\n {10}path: repair-worktree\n {10}persist-credentials: false\n/)
   assert.ok(repairCheckout.length > 0)
   const paths = [...publishJob.matchAll(/^\s+path: (.+)$/gm)].map((m) => m[1].trim())
   assert.deepEqual(paths.filter((p) => !p.includes('runner.temp')).sort(), ['repair-worktree', 'trusted-publisher'])

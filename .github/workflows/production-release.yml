@@ -87,6 +87,22 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
+      # Phase 0.2 Phase E (PR-B): a MANUAL production release is a human decision. An automation credential (any App token with
+      # actions: write) cannot start one by leaving automation_source_run_id blank: only the repository owner's account may
+      # dispatch or re-run a manual release. Every production-environment job depends on this job. Automated requests keep their
+      # own independent provenance revalidation.
+      - name: Require the repository owner for a manual production dispatch
+        if: inputs.automation_source_run_id == ''
+        env:
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$ACTOR" != "$OWNER" ] || [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::A manual production release may be dispatched or re-run only by the repository owner."
+            exit 1
+          fi
       - id: reentry
         name: Refuse unresolved rollback re-entry without exact human authorization
         run: |

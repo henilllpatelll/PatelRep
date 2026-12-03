@@ -71,11 +71,24 @@ jobs:
     if: needs.resolve.outputs.eligible == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Phase 0.2 Phase E (PR-B): the App key exists only in the main-only `trusted-app-automation` environment
+    # (no repository-level key, no fallback name).
+    environment: trusted-app-automation
     # One merge into main at a time; a running merge is never cancelled.
     concurrency:
       group: patelrep-release-engineer-auto-merge-main
       cancel-in-progress: false
     steps:
+      # Trusted execution is proven before any credential is touched: this exact workflow file on main.
+      - name: Prove trusted main workflow before credential use
+        env:
+          EXPECTED_WORKFLOW_REF: henilllpatelll/PatelRep/.github/workflows/claude-release-engineer-auto-merge.yml@refs/heads/main
+        run: |
+          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
+          test "$GITHUB_EVENT_NAME" = workflow_run
+
       # Trusted merge code at the EXACT frozen control-plane SHA. Candidate code is never checked out.
       - uses: actions/checkout@v7
         with:
@@ -90,7 +103,7 @@ jobs:
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
 

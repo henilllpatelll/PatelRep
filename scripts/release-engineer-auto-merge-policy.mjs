@@ -9,6 +9,9 @@ import {
   RUN_ID_PATTERN,
   parseTrailers,
 } from './recovery-lineage.mjs'
+import { AUTHORIZATION_CATEGORIES, canonicalPath, humanOnlyCategory } from './automation-path-policy.mjs'
+
+export { canonicalPath }
 
 export const TRUSTED_BOT = Object.freeze({ login: 'patelrep-release-engineer[bot]', id: 337493489, type: 'Bot' })
 export const GATE_APP = Object.freeze({ slug: 'github-actions', id: 15368 })
@@ -80,16 +83,17 @@ const RISK_RULES = [
     hasAny(t, ['railway', 'vercel', 'docker', 'dockerfile', 'compose', 'terraform', 'infra', 'infrastructure', 'env', 'cron', 'scheduler'])],
 ]
 
-/**
- * Canonical lower-case form of a repository path for path rules: backslashes as separators, empty and `.` segments dropped, Unicode NFC,
- * case folded through upper case (ſ -> s, ı -> i), ignorable code points removed and trailing dots/spaces of each segment removed (a
- * Windows checkout treats `AGENTS.md.` and `AGENTS.md ` as AGENTS.md). Every alias of a high-risk path is therefore classified as it.
- */
-export const canonicalPath = (file) => String(file).normalize('NFC').replace(/[­​-‏‪-‮⁠-⁤⁪-⁯﻿]/g, '').replace(/\\/g, '/')
-  .split('/').filter((s) => s !== '' && s !== '.').map((s) => (s === '..' ? s : s.replace(/[. ]+$/, ''))).filter(Boolean).join('/').toUpperCase().toLowerCase()
+// canonicalPath (re-exported above) is the shared definition in automation-path-policy.mjs: every alias of a high-risk path
+// (case, Unicode, ignorable code points, trailing dots/spaces, backslashes) is classified as it.
 
 /** @returns {{risk: string}|null} null means the file is low risk. */
 export function classifyChangedFile(file) {
+  // Phase 0.2 Phase E (PR-B): records that authorize automation itself (production migration registry, recovery floor and
+  // evidence, staging approval records, the V2/V3 enforcement set and its protected-transition register) are human-only through
+  // the shared automation-path-policy definition, FIRST and independently of every broader rule below. A path naming no single
+  // repository file (`..`, empty) is `unresolvable-path`, also human-only.
+  const authorization = humanOnlyCategory(String(file))
+  if (AUTHORIZATION_CATEGORIES.includes(authorization)) return { risk: authorization }
   const normalized = String(file).replace(/\\/g, '/').replace(/^\.\//, '')
   const lower = canonicalPath(file)
   const tokens = tokensOf(normalized)

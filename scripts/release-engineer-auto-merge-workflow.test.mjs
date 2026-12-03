@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { classifyChangedFile } from './release-engineer-auto-merge-policy.mjs'
+import { checkTrustedAppAutomation, codeOf, EXPECTED_CONSUMERS, splitJobs } from './trusted-app-automation-contract.mjs'
 
 const read = (file) => readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
 const workflow = read('.github/workflows/claude-release-engineer-auto-merge.yml')
@@ -68,8 +69,11 @@ test('merge is gated on eligible=true and serialized globally without cancelling
 
 test('the GitHub App token exists only in the merge job, only as the merge credential', () => {
   assert.equal(workflow.match(/create-github-app-token/g).length, 1)
-  assert.equal(workflow.match(/PATELREP_APP_PRIVATE_KEY/g).length, 1)
-  assert.ok(mergeJob.includes('PATELREP_APP_PRIVATE_KEY'))
+  assert.equal(workflow.match(/RELEASE_ENGINEER_APP_PRIVATE_KEY/g).length, 1)
+  assert.doesNotMatch(workflow, /PATELREP_APP_PRIVATE_KEY/)
+  assert.ok(mergeJob.includes('RELEASE_ENGINEER_APP_PRIVATE_KEY'))
+  assert.match(mergeJob, /\n {4}environment: trusted-app-automation\n/)
+  assert.ok(mergeJob.indexOf('Prove trusted main workflow before credential use') < mergeJob.indexOf('actions/checkout'))
   assert.match(mergeJob, /permission-contents: write/)
   assert.match(mergeJob, /permission-pull-requests: write/)
   assert.doesNotMatch(mergeJob, /permission-(workflows|actions|administration|checks|issues|statuses|environments|secrets)/)
@@ -108,7 +112,9 @@ test('merge uses the exact-SHA merge API with normal merge commits and no bypass
 })
 
 test('Phase 2C ends at merge: no production credentials, environments or release/rollback dispatch', () => {
-  assert.doesNotMatch(workflow, /environment:/)
+  // The only environment is the main-only App-key environment of the merge job (Phase 0.2 Phase E PR-B), never production.
+  assert.deepEqual(workflowCode.match(/^\s+environment:.*$/gm), ['    environment: trusted-app-automation'])
+  assert.doesNotMatch(resolveJob, /environment:/)
   assert.doesNotMatch(workflow, /PRODUCTION_|SUPABASE|RAILWAY|STRIPE|OPENAI|ANTHROPIC|CLAUDE_CODE_OAUTH/)
   assert.doesNotMatch(workflow, /workflow_dispatch|gh workflow run|actions\/workflows\/.*dispatches|createWorkflowDispatch/)
   assert.doesNotMatch(workflowCode, /production-release|production-rollback|Production Release|Production Rollback|production-migration/i)
@@ -196,3 +202,65 @@ test('a no-candidate Staging Candidate run ends in the unprivileged job: eligibl
   assert.match(scripts.deps, /if \(matches\.length === 0\) return null/)
   assert.doesNotMatch(scripts.deps, /catch \{\s*return null/)
 })
+
+// ---- Phase 0.2 Phase E (PR-B): repository-wide Release Engineer App credential isolation -----------------------------------
+const ALL_WORKFLOWS = Object.fromEntries(readdirSync('.github/workflows').filter((f) => /\.ya?ml$/.test(f)).map((f) => [f, read(`.github/workflows/${f}`)]))
+
+test('PR-B: the App credential contract holds for every workflow in the repository', () => {
+  assert.deepEqual(checkTrustedAppAutomation(ALL_WORKFLOWS), [])
+})
+
+test('PR-B: the consumer inventory is the reviewed 6 workflows, 7 jobs, 8 token-creation steps (no reusable workflows or local actions)', () => {
+  const jobs = Object.values(EXPECTED_CONSUMERS).flatMap((j) => Object.values(j))
+  assert.equal(Object.keys(EXPECTED_CONSUMERS).length, 6)
+  assert.equal(jobs.length, 7)
+  assert.equal(jobs.reduce((n, sets) => n + sets.length, 0), 8)
+  let steps = 0
+  for (const [file, text] of Object.entries(ALL_WORKFLOWS)) {
+    assert.doesNotMatch(codeOf(text), /workflow_call:|uses: \.\//, `${file} has no reusable workflow or local action`)
+    for (const job of splitJobs(text)) steps += (job.body.match(/secrets\.RELEASE_ENGINEER_APP_PRIVATE_KEY\b/g) ?? []).length
+  }
+  assert.equal(steps, 8)
+})
+
+/** Each mutation removes or weakens one boundary; the contract must report exactly that boundary's code. */
+const CONTRACT_MUTATIONS = [
+  ['environment removed from the auto-merge job', 'claude-release-engineer-auto-merge.yml', ['    environment: trusted-app-automation\n', ''], 'ENVIRONMENT:claude-release-engineer-auto-merge.yml/merge'],
+  ['production environment instead of the App environment', 'claude-release-engineer-production-request.yml', ['    environment: trusted-app-automation\n', '    environment: production\n'], 'ENVIRONMENT:claude-release-engineer-production-request.yml/request-release'],
+  ['mapping-form environment', 'claude-release-engineer-auto-merge.yml', ['    environment: trusted-app-automation\n', '    environment:\n      name: trusted-app-automation\n'], 'ENVIRONMENT:claude-release-engineer-auto-merge.yml/merge'],
+  ['retired repository-level key name reintroduced', 'production-auto-rollback-request.yml', ['secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY', 'secrets.PATELREP_APP_PRIVATE_KEY'], 'RETIRED_SECRET:production-auto-rollback-request.yml'],
+  ['proof step deleted', 'claude-release-engineer.yml', [/ {6}- name: Prove trusted main workflow before credential use\n(?: {8,}.*\n)+/, ''], 'TRUSTED_PROOF_FIRST:claude-release-engineer.yml/publish'],
+  ['a step runs before the proof', 'claude-release-engineer-auto-merge.yml', ['      - name: Prove trusted main workflow', '      - uses: actions/setup-node@v7\n        with:\n          node-version: "22"\n      - name: Prove trusted main workflow'], 'TRUSTED_PROOF_FIRST:claude-release-engineer-auto-merge.yml/merge'],
+  ['workflow ref on another branch', 'autonomous-feature-builder.yml', ['autonomous-feature-builder.yml@refs/heads/main\n', 'autonomous-feature-builder.yml@refs/heads/feature\n'], 'TRUSTED_PROOF_FIRST:autonomous-feature-builder.yml/publish'],
+  ['main ref check dropped', 'claude-release-engineer-production-request.yml', ['          test "$GITHUB_REF" = refs/heads/main\n', ''], 'TRUSTED_PROOF_FIRST:claude-release-engineer-production-request.yml/request-release'],
+  ['expression smuggled into the proof', 'production-auto-rollback-request.yml', ['test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"', 'test "${{ github.workflow_ref }}" = "$EXPECTED_WORKFLOW_REF"'], 'TRUSTED_PROOF_FIRST:production-auto-rollback-request.yml/request-rollback'],
+  ['event check widened', 'dependency-orchestrator.yml', ['workflow_dispatch|workflow_run|schedule) ;; *)', 'workflow_dispatch|workflow_run|schedule|push) ;; *)'], 'TRUSTED_PROOF_FIRST:dependency-orchestrator.yml/execute'],
+  ['publisher token left unscoped', 'claude-release-engineer.yml', ['          permission-contents: write\n          permission-pull-requests: write\n          permission-workflows: write\n', ''], 'TOKEN_PERMISSIONS:claude-release-engineer.yml/publish'],
+  ['workflows permission added', 'autonomous-feature-builder.yml', ['          permission-pull-requests: write\n', '          permission-pull-requests: write\n          permission-workflows: write\n'], 'TOKEN_PERMISSIONS:autonomous-feature-builder.yml/publish'],
+  ['dispatch token widened to contents', 'claude-release-engineer-production-request.yml', ['          permission-actions: write\n', '          permission-actions: write\n          permission-contents: write\n'], 'TOKEN_PERMISSIONS:claude-release-engineer-production-request.yml/request-release'],
+  ['token step made non-fatal', 'dependency-orchestrator.yml', ['        uses: actions/create-github-app-token@v3\n', '        uses: actions/create-github-app-token@v3\n        continue-on-error: true\n'], 'KEY_USE:dependency-orchestrator.yml/execute'],
+  ['candidate checkout persists credentials', 'claude-release-engineer.yml', ['          path: repair-worktree\n          persist-credentials: false\n', '          path: repair-worktree\n'], 'PERSISTED_CREDENTIALS:claude-release-engineer.yml/publish'],
+  ['App token handed to a checkout', 'autonomous-feature-builder.yml', ['          path: feature-worktree\n          persist-credentials: false\n', '          path: feature-worktree\n          persist-credentials: false\n          token: ${{ steps.app-token.outputs.token }}\n'], 'PERSISTED_CREDENTIALS:autonomous-feature-builder.yml/publish'],
+  ['merge code checked out at the candidate', 'claude-release-engineer-auto-merge.yml', ['ref: ${{ needs.resolve.outputs.trusted_control_plane_sha }}\n          path: trusted-merge', 'ref: ${{ needs.resolve.outputs.candidate_sha }}\n          path: trusted-merge'], 'UNTRUSTED_CHECKOUT:claude-release-engineer-auto-merge.yml/merge'],
+  ['candidate copy of the publisher executed', 'claude-release-engineer.yml', ['node "$GITHUB_WORKSPACE/trusted-publisher/scripts/publish-release-engineer-repair.mjs"', 'node scripts/publish-release-engineer-repair.mjs'], 'CANDIDATE_EXECUTION:claude-release-engineer.yml/publish'],
+  ['package install in a credential job', 'claude-release-engineer-auto-merge.yml', ['      - name: Revalidate and merge the exact candidate SHA\n', '      - run: npm ci\n      - name: Revalidate and merge the exact candidate SHA\n'], 'TOOLCHAIN:claude-release-engineer-auto-merge.yml/merge'],
+  ['a new job consumes the key', 'ci.yml', ['\njobs:\n', '\njobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo "${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}"\n'], 'CONSUMER_INVENTORY'],
+  ['an unrelated job binds the App environment', 'ci.yml', ['\njobs:\n', '\njobs:\n  leak:\n    runs-on: ubuntu-latest\n    environment: trusted-app-automation\n    steps:\n      - run: "true"\n'], 'ENVIRONMENT_SPREAD:ci.yml/leak'],
+  ['the Release Recorder key is moved', 'production-release-record.yml', ['secrets.RELEASE_RECORDER_APP_PRIVATE_KEY', 'secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY'], 'RECORDER_UNTOUCHED:production-release-record.yml'],
+  ['manual release owner guard removed', 'production-release.yml', [/ {6}- name: Require the repository owner for a manual production dispatch\n(?: {8,}.*\n)+/, ''], 'MANUAL_DISPATCH_OWNER_GUARD:production-release.yml'],
+  ['manual rollback owner guard checks the actor only', 'production-rollback.yml', ['if [ "$ACTOR" != "$OWNER" ] || [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then', 'if [ "$ACTOR" != "$OWNER" ]; then'], 'MANUAL_DISPATCH_OWNER_GUARD:production-rollback.yml'],
+  ['manual release owner guard made non-fatal', 'production-release.yml', ['      - name: Require the repository owner for a manual production dispatch\n', '      - name: Require the repository owner for a manual production dispatch\n        continue-on-error: true\n'], 'MANUAL_DISPATCH_OWNER_GUARD:production-release.yml'],
+]
+
+for (const [name, file, [from, to], code] of CONTRACT_MUTATIONS) {
+  test(`PR-B mutation is detected: ${name}`, () => {
+    const original = ALL_WORKFLOWS[file]
+    assert.ok(original, `${file} exists`)
+    const count = typeof from === 'string' ? original.split(from).length - 1 : (original.match(new RegExp(from.source, 'g')) ?? []).length
+    assert.ok(count >= 1, `mutation anchor present in ${file}`)
+    const mutated = typeof from === 'string' ? original.replace(from, to) : original.replace(from, to)
+    assert.notEqual(mutated, original)
+    const problems = checkTrustedAppAutomation({ ...ALL_WORKFLOWS, [file]: mutated })
+    assert.ok(problems.includes(code), `expected ${code}, got ${JSON.stringify(problems)}`)
+  })
+}
