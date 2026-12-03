@@ -201,23 +201,27 @@ test('enforcement and hook source files are byte-identical to Phase 2; graphify 
   // set. It supersedes the earlier pins of the files it touches; content is pinned (LF-normalized sha256) so any other edit must update
   // the pin in a reviewed change. Predecessor pins for the record: command-policy.mjs f525363f…, policy-engine.test.mjs bd27b54b…,
   // path-policy.mjs b30a8bd5…, git-policy.mjs 58200c87…, policy-engine.mjs 4e4a31d5….
+  // Phase 0.2 Phase E (owner-approved protected transition; contract.json phase_e_production_authorization) re-pins exactly four
+  // entries: the six production-authorization paths in contract.json and the engine's runtime floor, docs/production-reviews/ as a
+  // never-authorizable bypass root, and their tests. Predecessor pins: contract.json a1893abb…, policy-engine.mjs d4ce102a…,
+  // bypass-authorization.mjs 44b39eb0…, m1-hardening.test.mjs a395e814….
   const TRANSITION_PINNED = {
     '.claude/hooks/policy-hook.mjs': 'f45a1f9419a5ef26f216b8742775204f8db53f0e4e9f0081e3d2c371f3ac695f',
-    'docs/developer-harness-v2/contract.json': 'a1893abb511f3bd0fdcaeb5249684d2923c6037eb39762d210b8a1eecb061d3b',
+    'docs/developer-harness-v2/contract.json': '73943d13b1b0cba256fb8a8233e0b3ffe5e195e08b895f82dbc9dd24c5bf7803',
     'scripts/developer-harness-v2/command-policy.mjs': 'ac0305f531c8f89c769854eb80ef84afa856dac9b582e5423410558ad2dbd841',
     'scripts/developer-harness-v2/command-tools.mjs': '19eaa90245c95606d9b896d8c7fe52eb2206f01ea2317683cb60775315503b4f',
     'scripts/developer-harness-v2/git-policy.mjs': 'c2e327e18b46dd4c399b0693c42103f3cb66fe7f99976e71eab6f205ede1aa2a',
     'scripts/developer-harness-v2/path-policy.mjs': '03955387f7be1123ccbd56b08045dc3ec7832a8baa5af2eaef891e547fd72e44',
     'scripts/developer-harness-v2/policy-common.mjs': '1e4de44eab93bd838ff9b11e1eccf34a9140c892bc6bab968d7e5f1f9b765dec',
-    'scripts/developer-harness-v2/policy-engine.mjs': 'd4ce102a6f7aebcc9bdad92d705a61f32b3d2a56c3715c68e006cd0c77a8bb10',
+    'scripts/developer-harness-v2/policy-engine.mjs': 'ab3fbeaf73b775f36eed3eeb4a0981b3c4a47a5a2b2802f092596ce2e6a6f52d',
     'scripts/developer-harness-v2/policy-engine.test.mjs': '2934747bd6ead9f6b2326ec7f9b478cc9c161b8e6c81ba34dd6c8cab91384308',
     'scripts/developer-harness-v2/copymove-remediation.test.mjs': 'ddf3815f46899d3a2abe10182e3eb2e1530aee16373ef6c22e516dfed3dd0add',
-    'scripts/developer-harness-v2/m1-hardening.test.mjs': 'a395e8144c3a7248359b54f6e72c0080f9a1c3105b09e1ebd7dad765137d7220',
+    'scripts/developer-harness-v2/m1-hardening.test.mjs': 'c6311052033bebeb07355dfc31bb5b29c17df3645b18d8522bd1c9fca635d604',
     'scripts/developer-harness-v2/path-resolution.test.mjs': 'be4b9c7905d54794af1279fbcb79f38cbb67f168ff8913395ee4807736ff4530',
     'scripts/developer-harness-v2/runtime-failclosed-check.mjs': '5aaca7a977c30f7106bc49b1302e890c4272bffdabfef36aa33bea74c178f3b2',
     // Pin-provenance remediation (owner-authorized, PR #252 review B1/B2/N1): full-sha --from-ref, provenance verification, single --scope.
     // Predecessor pins: bypass-authorization.mjs d4fae120…, bypass-pins.mjs d73e1bd2…, bypass-authorization.test.mjs 100e518c…, bypass-hook.test.mjs 883e3dd7….
-    'scripts/developer-harness-v2/bypass-authorization.mjs': '44b39eb07d3a5a8d12e882d5bc2202f1d271cf4866ac0429dff7bc4ed3262371',
+    'scripts/developer-harness-v2/bypass-authorization.mjs': '53148bb3ec461039034c6d2a6e3566620f007f8c059b148b1351862b15e05ff3',
     'scripts/developer-harness-v2/bypass-digest.mjs': '79fc4296a5368df224e92e9e059f23acbde92f605f861c179829a0d224fb091a',
     // DH-03 Phase C follow-up (R1; separately reviewed re-pin, owner approval required before merge): the only change to bypass-pins.mjs
     // is `-c gc.auto=0 -c maintenance.auto=false` in its hardened git, plus the comment. Predecessor pin: bypass-pins.mjs 5bd3e965….
