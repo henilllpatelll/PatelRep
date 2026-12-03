@@ -168,6 +168,7 @@
   ],
   "d35_note": "D3.5 added P1v2 and P6 (each supersedes an earlier proposal that is kept byte-for-byte). base_main_sha stays the D3.4 baseline the original patches were cut from; every patch is re-checked to apply cleanly against the current tree by d34-proposals.test.mjs.",
   "d36_note": "D3.6 added P6v2 (supersedes P6, kept byte-for-byte) and P7. D3.6 independent-verification remediation added P6v3 (supersedes P6v2, which is kept byte-for-byte with its digest 8a25be45...). P1v2 and P2 are unchanged (digests re-verified against main; both apply). Apply order for the owner integration: P1v2, P6v3, P7, P2 (doc 39).",
+  "phase_e_note": "Phase 0.2 Phase E added the separately reviewed correction C3 (after C1 and C2): the six Phase E protected paths appended to the V3 authority contract. No earlier proposal, correction or D3.5 baseline digest changed; only the contract's post-chain digest moved (from C3.from_sha256 to C3.to_sha256).",
   "integration": {
     "$comment": "D3.6 Workstream B (owner-controlled control-plane integration, branch control-plane/dh3-d36-integration). Integrated proposals are applied byte-for-byte, in integration_order, each as its own commit; integration corrections are SEPARATE digest-pinned patches applied after them. Superseded proposals are historical: never applied, kept byte-for-byte; they apply to the pre-integration base reconstructed by reverse-applying the integrated chain (tests/d34-proposals.test.mjs).",
     "base_main_sha": "c557c5b05d480f0e2f29a2a2a1701842300b58aa",
@@ -203,10 +204,24 @@
         "applies_after": "P2",
         "protected_class": "control plane (.github/**): integration correction, separately reviewed; runs from main only after merge",
         "purpose": "R-25: optional workflow_dispatch input head_sha (full lowercase 40-hex), refused before any staging work unless it equals the PR head; existing manual callers without it keep their behaviour. Exact-source check selection: the dispatch path uses the LATEST run of .github/workflows/ci.yml for the exact head and repository (an older success never masks a newer failure; another workflow named CI never counts); both paths require the CI run to be the repository CI workflow for that head and bind CI Gate to the github-actions check in THAT run's check suite (newest attempt). The Staging Gate check reused is the newest github-actions one."
+      },
+      {
+        "id": "C3",
+        "file": "C3-phase-e-production-authorization-paths.patch",
+        "sha256": "82e2844dea85ae759397700d31b907787205d614a022f7cb6a321c8c49f8a923",
+        "touches": [
+          "docs/developer-harness-v3/authority-contract.json"
+        ],
+        "status": "integrated_correction",
+        "applies_after": "C2",
+        "protected_class": "V3 authority contract (root of trust; owner-only): Phase 0.2 Phase E correction, separately reviewed",
+        "from_sha256": "a21b25fb18361fc5ee3161d8081b7d43d2c7a50619e0caaa5549fd52f38d3767",
+        "to_sha256": "9de91ee11e48c3c62328afebced92c8aac632912e1d0d482f06b4e16eaebd903",
+        "purpose": "Phase 0.2 Phase E: keeps the V3 protected paths a superset of the V2 protected paths (tests/foundation.test.mjs) after the owner-approved V2 transition added six protected paths (docs/developer-harness-v2/contract.json phase_e_production_authorization). It APPENDS exactly those six paths, in the same order, to protected_paths and changes nothing else: no action, evidence type, prohibition, root-of-trust path, activation or limit. from_sha256 is the D3.6 post-chain digest of the contract (unchanged history); to_sha256 is the post-chain digest after C3. Every earlier patch is unchanged; reversing the chain still yields the D3.5 bytes."
       }
     ],
     "post_chain_sha256": {
-      "docs/developer-harness-v3/authority-contract.json": "a21b25fb18361fc5ee3161d8081b7d43d2c7a50619e0caaa5549fd52f38d3767",
+      "docs/developer-harness-v3/authority-contract.json": "9de91ee11e48c3c62328afebced92c8aac632912e1d0d482f06b4e16eaebd903",
       "docs/developer-harness-v3/task-lifecycle.json": "5e6b82a04b9753a7187aea65a5483c7fb28e77f5bdf727b31ca2c5d8dd02e549",
       "scripts/developer-harness-v3/authority/contract.mjs": "9c461d4aef50ee45591b07d92e498655dbc1a237aefaf33204dd8e7d88e8b70f",
       "scripts/developer-harness-v3/authority/evaluator.mjs": "162edb62bea6c2813f2b299d583b75a76297091af53a2089de07412120032766",

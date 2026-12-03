@@ -1,11 +1,12 @@
 // D3.4 protected-change proposals and their D3.6 owner integration: every patch is exact (digest-pinned); the integrated chain (P1v2, P6v3, P7, P2 + the separately reviewed
-// corrections C1, C2) is applied EXACTLY — reversing it on a disposable copy gives the pre-integration base and replaying it reproduces the repository byte-for-byte; superseded
-// proposals are historical (kept byte-for-byte, coherent with that base, never applied). Nothing here changes the repository.
+// corrections C1, C2, then the Phase 0.2 Phase E correction C3) is applied EXACTLY — reversing it on a disposable copy gives the pre-integration base and replaying it reproduces
+// the repository byte-for-byte; superseded proposals are historical (kept byte-for-byte, coherent with that base, never applied). Nothing here changes the repository.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GATES } from '../orchestrator/activation-gates.mjs'
@@ -18,6 +19,15 @@ const sha = (b) => createHash('sha256').update(b).digest('hex')
 // Review M1: exactness is asserted for the V3 ROOT-OF-TRUST files (authority, lifecycle reducer, V3 contracts), which change only through owner proposals appended to the chain;
 // the control-plane files of P2/C2 are pinned by the V2 workflow guard and the staging workflow tests, so later ordinary edits there never break this test.
 const SUPERSEDED = { P1: 'P1v2', P5: 'P6', P6: 'P6v2', P6v2: 'P6v3' }
+// The complete applied chain, in order. Phase 0.2 Phase E appended C3; nothing before it moved.
+const CHAIN = ['P1v2', 'P6v3', 'P7', 'P2', 'C1', 'C2', 'C3']
+// Phase 0.2 Phase E correction C3, pinned HERE independently of the manifest (a manifest edit alone cannot re-point it): the reviewed patch bytes, the contract digest it starts
+// from (the D3.6 post-chain digest, unchanged history) and the one it produces, and the exact six V2 Phase E protected paths it appends.
+const CONTRACT = 'docs/developer-harness-v3/authority-contract.json'
+const C3_SHA256 = '82e2844dea85ae759397700d31b907787205d614a022f7cb6a321c8c49f8a923'
+const C3_FROM = 'a21b25fb18361fc5ee3161d8081b7d43d2c7a50619e0caaa5549fd52f38d3767'
+const C3_TO = '9de91ee11e48c3c62328afebced92c8aac632912e1d0d482f06b4e16eaebd903'
+const PHASE_E_PATHS = ['supabase/staging-duplicate-coverage.json', 'supabase/migration-manifest.json', 'supabase/config.toml', 'supabase/production*', 'supabase/production*/**', 'docs/production-reviews/**']
 
 test('every proposal and correction patch matches its pinned digest, has LF endings and no BOM, and names only its declared files', () => {
   assert.equal(manifest.base_main_sha, '5ced4d309cf3532a490a48dbd06c575994822eac'); assert.ok(manifest.proposals.length >= 2)
@@ -28,13 +38,15 @@ test('every proposal and correction patch matches its pinned digest, has LF endi
   }
 })
 
-test('D3.6 integration status is exact: four proposals integrated in order, the rest superseded (never both a proposal and its replacement), corrections apply after P2', () => {
+test('D3.6 integration status is exact: four proposals integrated in order, the rest superseded (never both a proposal and its replacement), corrections C1 and C2 apply after P2, the Phase E correction C3 after C2', () => {
   const by = Object.fromEntries(manifest.proposals.map((p) => [p.id, p]))
   assert.deepEqual(manifest.integration.integrated_chain, ['P1v2', 'P6v3', 'P7', 'P2']); assert.equal(manifest.integration.base_main_sha, 'c557c5b05d480f0e2f29a2a2a1701842300b58aa')
   for (const [i, id] of manifest.integration.integrated_chain.entries()) { assert.equal(by[id].status, 'integrated', id); assert.equal(by[id].integration_order, i + 1, id); assert.equal(by[id].superseded_by, undefined, `${id} is not superseded`) }
   for (const [old, next] of Object.entries(SUPERSEDED)) { assert.equal(by[old].status, 'superseded', old); assert.equal(by[old].superseded_by, next, old); assert.equal(by[old].integration_order, undefined, `${old} was never integrated`) }
   assert.deepEqual(manifest.proposals.map((p) => p.id).sort(), [...Object.keys(SUPERSEDED), ...manifest.integration.integrated_chain].sort(), 'every proposal is either integrated or superseded')
-  assert.deepEqual(manifest.integration.corrections.map((c) => c.id), ['C1', 'C2']); for (const c of manifest.integration.corrections) { assert.equal(c.status, 'integrated_correction'); assert.equal(c.applies_after, 'P2') }
+  assert.deepEqual(manifest.integration.corrections.map((c) => c.id), ['C1', 'C2', 'C3']); for (const c of manifest.integration.corrections) assert.equal(c.status, 'integrated_correction')
+  assert.deepEqual(Object.fromEntries(manifest.integration.corrections.map((c) => [c.id, c.applies_after])), { C1: 'P2', C2: 'P2', C3: 'C2' }, 'C1 and C2 apply after P2 (D3.6); C3 after C2 (Phase E)')
+  assert.deepEqual(integratedChain().map((c) => c.id), CHAIN, 'the applied chain, in order: no member removed, reordered or added')
 })
 
 test('the integrated chain is applied EXACTLY to the V3 root of trust: reversed on a disposable copy it yields the pre-integration base; replayed on that base it reproduces every such file byte-for-byte', () => {
@@ -43,6 +55,7 @@ test('the integrated chain is applied EXACTLY to the V3 root of trust: reversed 
   assert.ok(!files.some((f) => /^\.github\/|developer-harness-v2|\/tests\/|\/orchestrator\/issuer\//.test(f)), 'review M1: no control-plane, V2, test or development-scope file is ever reverse-applied (later ordinary edits there cannot break the reconstruction)')
   // review O1: base + chain == repository is circular on its own (the base is derived FROM the repository); the post-chain bytes are therefore ALSO pinned independently
   const post = manifest.integration.post_chain_sha256; assert.ok(Object.keys(post).length >= 11)
+  assert.equal(post[CONTRACT], C3_TO, 'the contract post-chain digest is the one the reviewed C3 produces (pinned in this test, not only in the manifest)')
   for (const [f, d] of Object.entries(post)) assert.equal(sha(Buffer.from(readFileSync(path.join(ROOT, f), 'utf8').replace(/\r\n/g, '\n'))), d, `${f} equals its pinned post-integration digest`)
   for (const n of readdirSync(path.join(ROOT, 'scripts/developer-harness-v3/authority'))) assert.ok(Object.hasOwn(post, `scripts/developer-harness-v3/authority/${n}`), `authority/${n} is pinned`)
   const base = disposableCopy([], [], 'dh34-integration-base-', { preIntegration: true }) // throws unless EVERY reverse step applies
@@ -55,6 +68,30 @@ test('the integrated chain is applied EXACTLY to the V3 root of trust: reversed 
   // P1v2's move: the old location exists only in the base, the new one only in the repository
   assert.ok(existsSync(path.join(base, 'scripts/developer-harness-v3/orchestrator/trusted-git.mjs')) && !existsSync(path.join(ROOT, 'scripts/developer-harness-v3/orchestrator/trusted-git.mjs')))
   assert.ok(!existsSync(path.join(base, 'scripts/developer-harness-v3/authority/trusted-git.mjs')) && existsSync(path.join(ROOT, 'scripts/developer-harness-v3/authority/trusted-git.mjs')))
+})
+
+test('Phase E correction C3 is exact: digest-pinned, last in the chain, one file, and it ONLY appends the six V2 Phase E protected paths to the V3 authority contract', () => {
+  const c3 = manifest.integration.corrections.at(-1)
+  assert.deepEqual({ id: c3.id, file: c3.file, sha256: c3.sha256, touches: c3.touches, from: c3.from_sha256, to: c3.to_sha256 },
+    { id: 'C3', file: 'C3-phase-e-production-authorization-paths.patch', sha256: C3_SHA256, touches: [CONTRACT], from: C3_FROM, to: C3_TO })
+  const buf = readFileSync(path.join(DIR, c3.file)); assert.equal(sha(buf), C3_SHA256, 'C3 is byte-for-byte the reviewed patch')
+  // the patch text: ONE removed line, which returns unchanged plus a trailing comma, and two added lines; nothing else is removed
+  const lines = buf.toString('utf8').split('\n'); const removed = lines.filter((l) => l.startsWith('-') && !l.startsWith('---')); const added = lines.filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+  assert.equal(removed.length, 1, removed.join('\n')); assert.equal(added.length, 3, added.join('\n')); assert.equal(added[0], `+${removed[0].slice(1)},`, 'the only removed line comes back byte-identical except for its new trailing comma')
+  // semantics: reverse ONLY C3 on a disposable copy of the repository contract
+  const t = mkdtempSync(path.join(os.tmpdir(), 'dh3-phase-e-c3-')); mkdirSync(path.join(t, 'docs/developer-harness-v3'), { recursive: true })
+  writeFileSync(path.join(t, CONTRACT), readFileSync(path.join(ROOT, CONTRACT), 'utf8').replace(/\r\n/g, '\n'))
+  assert.equal(sha(readFileSync(path.join(t, CONTRACT))), C3_TO, 'the repository contract is exactly the post-C3 bytes')
+  const r = spawnSync('git', ['-c', 'core.autocrlf=false', 'apply', '--reverse', '-p1', path.join(DIR, c3.file)], { cwd: t, encoding: 'utf8' }); assert.equal(r.status, 0, `C3 reverse-applies: ${r.stderr}`)
+  assert.equal(sha(readFileSync(path.join(t, CONTRACT))), C3_FROM, 'reversing C3 alone gives back the D3.6 post-chain contract byte-for-byte')
+  const before = JSON.parse(readFileSync(path.join(t, CONTRACT), 'utf8')); const after = JSON.parse(readFileSync(path.join(ROOT, CONTRACT), 'utf8'))
+  assert.ok(PHASE_E_PATHS.every((p) => !before.protected_paths.includes(p)), 'none of the six was protected before C3')
+  assert.deepEqual(after.protected_paths, [...before.protected_paths, ...PHASE_E_PATHS], 'C3 appends exactly the six paths, in order, after every existing protected path')
+  assert.deepEqual({ ...after, protected_paths: null }, { ...before, protected_paths: null }, 'nothing else in the contract changed: actions, evidence, root of trust, migrations, limits, credentials, activation')
+  assert.deepEqual(after.activation.active_actions, [], 'V3 stays inactive: no action is active')
+  const v2 = JSON.parse(readFileSync(path.join(ROOT, 'docs/developer-harness-v2/contract.json'), 'utf8'))
+  assert.deepEqual(v2.phase_e_production_authorization.added_protected_paths, PHASE_E_PATHS, 'the same six paths, in the same order, as the V2 Phase E transition')
+  assert.deepEqual(v2.protected_paths.slice(-PHASE_E_PATHS.length), PHASE_E_PATHS, 'V2 appended them last as well (the V3-covers-V2 superset itself is tests/foundation.test.mjs)')
 })
 
 test('superseded proposals are HISTORICAL: byte-for-byte as reviewed, coherent with the pre-integration base they were cut against, and NOT what the repository contains', () => {
