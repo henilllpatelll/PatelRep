@@ -234,6 +234,11 @@ def _day_ts(value: str) -> int:
 
 @dataclass
 class LegacyTrueUp:
+    """The outbox worker. It does not check the online-billing kill switch itself: production code must reach it only
+    through the gated entry points (``routers.billing.true_up_tenant``, ``routers.internal.run_monthly_trueup`` and
+    ``default_processor``), which refuse while ONLINE_BILLING_ENABLED is off. Direct construction is for tests with a
+    fake transport."""
+
     store: TrueUpStore
     transport: Any
     actor: str = "legacy-trueup"
@@ -391,8 +396,15 @@ def apply_invoice_event(event: Any, store: TrueUpStore, item_ids: list[str]) -> 
     return len(ops)
 
 
+class OnlineBillingDisabled(RuntimeError):
+    """The Stripe-backed true-up processor is refused while online billing is disabled."""
+
+
 def default_processor() -> LegacyTrueUp:
     from core.config import settings
     from core.database import supabase
 
+    if not settings.stripe_api_configured:
+        # Kill switch at the only production constructor of a Stripe transport for the legacy outbox.
+        raise OnlineBillingDisabled("online billing is disabled")
     return LegacyTrueUp(store=TrueUpStore(supabase), transport=StripeTrueUpTransport(settings.stripe_secret_key or ""))

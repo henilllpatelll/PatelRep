@@ -133,7 +133,8 @@ async def opera_webhook(request: Request):
 async def stripe_webhook(request: Request):
     """Stripe billing event webhook handler."""
     if not settings.stripe_webhook_configured:
-        # Online billing is not enabled: refuse every event before reading or verifying it.
+        # Online billing is disabled (ONLINE_BILLING_ENABLED is not true, or no signing secret): refuse every event
+        # before reading, verifying or processing it.
         raise HTTPException(status_code=503, detail="Billing webhooks are not enabled")
     payload = await request.body()
     sig = request.headers.get("stripe-signature", "")
@@ -195,10 +196,23 @@ def _complete_invoice_item_ids(invoice) -> list[str]:
     return list(dict.fromkeys(ids + complete))
 
 
+def _metadata_hotel_id(obj):
+    """``metadata.hotel_id`` of a Stripe object. stripe-python 16 objects are not dicts (``.get`` raises), so a real
+    verified event needs item access; plain dicts and test doubles work the same way."""
+    from services.agent_billing.webhooks import _get
+
+    hotel_id = _get(_get(obj, "metadata"), "hotel_id")
+    return hotel_id if isinstance(hotel_id, str) and hotel_id else None
+
+
 def _handle_stripe_event(event) -> None:
+    if not settings.stripe_webhook_configured:
+        # Defense in depth for any caller other than the gated route: no subscription, ledger or outbox change while
+        # online billing is disabled.
+        raise RuntimeError("online billing is disabled")
     if event.type in ("customer.subscription.created", "customer.subscription.updated"):
         sub = event.data.object
-        hotel_id = sub.metadata.get("hotel_id")
+        hotel_id = _metadata_hotel_id(sub)
         if hotel_id:
             def _ts(unix):
                 if not unix:
@@ -215,7 +229,7 @@ def _handle_stripe_event(event) -> None:
 
     elif event.type == "customer.subscription.deleted":
         sub = event.data.object
-        hotel_id = sub.metadata.get("hotel_id")
+        hotel_id = _metadata_hotel_id(sub)
         if hotel_id:
             from routers.billing import true_up_tenant
             today = date.today()
@@ -230,7 +244,7 @@ def _handle_stripe_event(event) -> None:
 
     elif event.type == "checkout.session.completed":
         session = event.data.object
-        hotel_id = (session.metadata or {}).get("hotel_id")
+        hotel_id = _metadata_hotel_id(session)
         stripe_sub_id = getattr(session, "subscription", None)
         if hotel_id and stripe_sub_id:
             supabase.table("subscriptions").update({

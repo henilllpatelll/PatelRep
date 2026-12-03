@@ -15,8 +15,9 @@
 - [ ] `SUPABASE_JWT_SECRET` — **not needed in production** (tokens are verified as ES256 against the project JWKS, with role `authenticated`; the API never verifies a token with this value there). Releases older than this change still require it at startup, so remove it only once a rollback below this release is no longer intended. Non-production only, for HS256 test tokens
 - [ ] `OPENAI_API_KEY` — production key with billing enabled
 - [ ] `ANTHROPIC_API_KEY` — production key with billing enabled
-- [ ] `STRIPE_SECRET_KEY` — production `sk_live_...` key
-- [ ] `STRIPE_WEBHOOK_SECRET` — from Stripe dashboard, production webhook
+- [ ] `ONLINE_BILLING_ENABLED` — **leave unset (online billing OFF)**. Online payments stay disabled until a separate commercial-readiness decision and an authorized configuration change; until then no Stripe request, webhook, customer, checkout, portal or monthly true-up happens, whatever the Stripe values below hold. Internal AI-credit accounting and budget limits keep working. When it is set to `true`, the API refuses to start without both Stripe values
+- [ ] `STRIPE_SECRET_KEY` — only when online billing is enabled: production secret key (never inferred valid from its prefix; Stripe decides)
+- [ ] `STRIPE_WEBHOOK_SECRET` — only when online billing is enabled: from Stripe dashboard, production webhook
 - [ ] `CRON_SECRET` — strong random string (min 32 chars)
 - [ ] `APP_ENV` — set to `production`
 - [ ] `APP_URL` — production web URL
@@ -27,6 +28,8 @@
 - [ ] `NEXT_PUBLIC_API_URL` — production API URL (Railway)
 
 ## Stripe Setup
+Only after the commercial-readiness decision authorizes online billing (`ONLINE_BILLING_ENABLED=true`). While billing is off, `POST /v1/webhooks/stripe`, `/v1/billing/checkout` and `/v1/billing/portal` answer 503, `/v1/billing/invoices` returns an empty list, and the monthly true-up cron records an intentional skip in `cron_health` (`last_error` starting `skipped: online billing is disabled`), not a success.
+- [ ] **Back-billing decision recorded before enabling.** Ledgers of months that ended while billing was off stay unfinalized, and the first true-up after enablement would bill every one of them for active subscriptions. The commercial-readiness decision must state whether those periods are billed, waived or cut off, and the activation change must implement that decision (no retroactive charge by configuration alone)
 - [ ] Stripe product created: "PatelRep Base" at $99/month
 - [ ] Stripe webhook endpoint registered for production URL
 - [ ] Test payment flow end-to-end (trial → checkout → paid)

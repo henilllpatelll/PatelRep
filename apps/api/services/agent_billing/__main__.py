@@ -15,6 +15,8 @@
   trueup-run [--limit N]                      process due operations against Stripe TEST MODE only
                                               (needs AGENT_BILLING_STRIPE_TRUEUP_ENABLED, the database switch,
                                               a test-mode key, non-production)
+                                              Both true-up commands are also refused while online billing is
+                                              disabled (ONLINE_BILLING_ENABLED, core.config).
 
 Commands use the backend service credentials from the environment. There is deliberately no command that opts a hotel
 into overage: only the hotel's GM can do that, through the authenticated API.
@@ -113,6 +115,10 @@ def main(argv: list[str] | None = None) -> int:
                                    approver=args.approver, reason=args.reason))
         return 0
     if args.command in ("trueup-prepare", "trueup-run"):
+        if not app_settings.stripe_api_configured:
+            # Independent of, and in addition to, the H4 gates below (which still refuse production and live keys).
+            print("refused: online billing is disabled (ONLINE_BILLING_ENABLED is not true)", file=sys.stderr)
+            return 2
         if not stripe_trueup_allowed(app_env=env, settings=billing, stripe_secret_key=app_settings.stripe_secret_key):
             print("refused: Stripe true-up is disabled (process gate, environment or non test-mode key)", file=sys.stderr)
             return 2

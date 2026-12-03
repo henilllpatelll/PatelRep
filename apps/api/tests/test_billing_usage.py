@@ -23,6 +23,7 @@ from routers import billing as billing_router
 from routers import hotels as hotels_router
 from models.requests import CreateHotelRequest
 from tests.smoke.fake_supabase import FakeDB, FakeQuery
+from tests.billing_support import online_billing_enabled  # noqa: F401  (explicit opt-in fixture)
 
 
 GM = CurrentUser(
@@ -336,6 +337,7 @@ async def test_get_credits_exposes_current_cycle_dates(monkeypatch):
     assert data["period"] == period_start.isoformat()[:7]
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_list_invoices_uses_only_this_hotels_stripe_customer(monkeypatch):
     other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -366,6 +368,7 @@ async def test_list_invoices_uses_only_this_hotels_stripe_customer(monkeypatch):
     assert data[0]["number"] == "ABC-0001"
 
 
+@pytest.mark.usefixtures("online_billing_enabled")
 @pytest.mark.asyncio
 async def test_list_invoices_without_stripe_customer_returns_empty(monkeypatch):
     db = BillingFakeDB({"subscriptions": []})

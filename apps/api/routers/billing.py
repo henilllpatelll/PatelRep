@@ -11,15 +11,19 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
-stripe.api_key = settings.stripe_secret_key
+# The SDK's global key is installed only while online billing is enabled: with billing off, a Stripe call that slipped
+# past every gate fails locally for want of a key instead of reaching Stripe.
+stripe.api_key = settings.stripe_secret_key if settings.stripe_api_configured else None
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/billing", tags=["billing"])
 
+ONLINE_BILLING_DISABLED = "online_billing_disabled"
+
 
 def _require_online_billing() -> None:
-    """Refuse a Stripe-backed action while online billing is not configured (no Stripe request is sent)."""
+    """Refuse a Stripe-backed action while online billing is disabled (no Stripe request is sent)."""
     if not settings.stripe_api_configured:
         raise HTTPException(status_code=503, detail="Online billing is not enabled yet.")
 
@@ -454,9 +458,14 @@ def true_up_tenant(tenant_id: str, period_start: date, *, source: str = "period_
 
     H4 coexistence: consented agent overage is billed by the H4 outbox and subtracted here (same arithmetic as
     services/agent_billing/pricing.py legacy_overage_cents, computed in the database from the locked ledger row).
+
+    Kill switch: while online billing is disabled this returns before anything is prepared, finalized, recorded or sent,
+    whoever calls it and whatever processor is passed (the cron, the webhook, a direct caller).
     """
     from services.billing_trueup import default_processor
 
+    if not settings.stripe_api_configured:
+        return {"status": "skipped", "reason": ONLINE_BILLING_DISABLED}
     worker = processor or default_processor()
     result = worker.run_period(tenant_id, period_start.isoformat(), source=source)
     status = result.get("status")

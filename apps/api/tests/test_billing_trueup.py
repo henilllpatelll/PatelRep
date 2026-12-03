@@ -29,6 +29,10 @@ from services import billing_trueup
 from services.agent_billing.pricing import legacy_overage_cents
 from tests.smoke.fake_supabase import FakeDB
 from tests.smoke.test_webhooks_and_transitions import FakeRequest, stripe_event
+from tests.billing_support import online_billing_enabled  # noqa: F401  (explicit opt-in fixture)
+
+# Every test here pins ENABLED-mode true-up wiring; the default-off kill switch is tested in test_billing_not_configured.py.
+pytestmark = pytest.mark.usefixtures("online_billing_enabled")
 
 
 class StubProcessor:

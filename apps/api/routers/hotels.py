@@ -123,7 +123,7 @@ async def create_hotel(
     }).execute()
 
     # 5. Create Stripe customer (non-blocking — don't fail hotel creation if Stripe fails).
-    #    Skipped, with no Stripe request, while online billing is not configured.
+    #    Skipped, with no Stripe request, while online billing is disabled (ONLINE_BILLING_ENABLED, core.config).
     from core.config import settings
     if settings.stripe_api_configured:
         try:

@@ -5,7 +5,7 @@ import re
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,7 +37,9 @@ def read_packaged_release_identity(path: Path) -> dict[str, str]:
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=str(Path(__file__).parent.parent / ".env")
+        env_file=str(Path(__file__).parent.parent / ".env"),
+        # A configuration error must never echo the settings it was given (credentials included) into logs.
+        hide_input_in_errors=True,
     )
 
     # Supabase
@@ -58,7 +60,10 @@ class Settings(BaseSettings):
     ollama_embedding_model: str = "nomic-embed-text"
     ollama_disable_thinking: bool = True
 
-    # Stripe
+    # Stripe (online billing). OFF unless ONLINE_BILLING_ENABLED=true, whatever Stripe values are present: no Stripe
+    # request, webhook, customer, checkout, portal or true-up happens while it is off. Turning it on is a separate
+    # commercial-readiness decision and an authorized configuration change, and then requires both Stripe values.
+    online_billing_enabled: bool = False
     stripe_secret_key: str = ""
     stripe_webhook_secret: str = ""
 
@@ -142,13 +147,41 @@ class Settings(BaseSettings):
 
     @property
     def stripe_api_configured(self) -> bool:
-        """Online billing calls Stripe only with a configured secret key; otherwise no Stripe request is sent."""
-        return bool(self.stripe_secret_key.strip())
+        """Stripe is called only when online billing is explicitly enabled AND a secret key is set; otherwise no Stripe
+        request is sent. A present key alone never enables billing."""
+        return self.online_billing_enabled and bool(self.stripe_secret_key.strip())
 
     @property
     def stripe_webhook_configured(self) -> bool:
-        """Stripe webhooks are accepted only with a configured signing secret; otherwise they are refused."""
-        return bool(self.stripe_webhook_secret.strip())
+        """Stripe webhooks are accepted only when online billing is explicitly enabled AND a signing secret is set;
+        otherwise they are refused. A present signing secret alone never enables billing."""
+        return self.online_billing_enabled and bool(self.stripe_webhook_secret.strip())
+
+    @field_validator("online_billing_enabled", mode="before")
+    @classmethod
+    def _blank_online_billing_means_disabled(cls, value):
+        """An empty ONLINE_BILLING_ENABLED is "off", not a startup failure; anything else parses as a strict boolean."""
+        if isinstance(value, str) and not value.strip():
+            return False
+        return value
+
+    @model_validator(mode="after")
+    def validate_online_billing(self) -> "Settings":
+        """Fail closed at startup if online billing is explicitly enabled without both Stripe values. Names the missing
+        variables only, never a value. Presence is all this proves: it is not evidence that a value is valid."""
+        if not self.online_billing_enabled:
+            return self
+        missing = [
+            name
+            for name, value in (
+                ("STRIPE_SECRET_KEY", self.stripe_secret_key),
+                ("STRIPE_WEBHOOK_SECRET", self.stripe_webhook_secret),
+            )
+            if not value.strip()
+        ]
+        if missing:
+            raise ValueError("ONLINE_BILLING_ENABLED=true requires " + " and ".join(missing))
+        return self
 
     @model_validator(mode="after")
     def validate_environment_isolation(self) -> "Settings":

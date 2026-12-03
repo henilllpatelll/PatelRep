@@ -100,16 +100,16 @@ Every route in `apps/api/routers/` (API prefix `/v1`), its required role(s), and
 | assets.py | /v1/assets/pm-schedules/{schedule_id}/completions/{completion_id} | GET | none |  |
 | auth.py | /v1/auth/me | GET | none |  |
 | auth.py | /v1/auth/hotel-context | POST | none |  |
-| billing.py | /v1/billing/subscription | GET | gm | require_role('gm') [L28] |
-| billing.py | /v1/billing/credits | GET | gm | require_role('gm') [L40] |
-| billing.py | /v1/billing/portal | POST | gm | require_role('gm') [L124] |
-| billing.py | /v1/billing/checkout | POST | gm | require_role('gm') [L145] |
-| billing.py | /v1/billing/invoices | GET | gm | require_role('gm') [L178] |
-| billing.py | /v1/billing/ai-usage | GET | gm | require_role('gm') [L326] |
-| billing.py | /v1/billing/overage/quote | GET | gm | require_role('gm') [L340] |
-| billing.py | /v1/billing/overage/authorize | POST | gm | require_role('gm') [L365] |
-| billing.py | /v1/billing/overage/revoke | POST | gm | require_role('gm') [L385] |
-| billing.py | /v1/billing/history | GET | gm | require_role('gm') [L399] |
+| billing.py | /v1/billing/subscription | GET | gm | require_role('gm') [L32] |
+| billing.py | /v1/billing/credits | GET | gm | require_role('gm') [L44] |
+| billing.py | /v1/billing/portal | POST | gm | require_role('gm') [L128] |
+| billing.py | /v1/billing/checkout | POST | gm | require_role('gm') [L149] |
+| billing.py | /v1/billing/invoices | GET | gm | require_role('gm') [L182] |
+| billing.py | /v1/billing/ai-usage | GET | gm | require_role('gm') [L330] |
+| billing.py | /v1/billing/overage/quote | GET | gm | require_role('gm') [L344] |
+| billing.py | /v1/billing/overage/authorize | POST | gm | require_role('gm') [L369] |
+| billing.py | /v1/billing/overage/revoke | POST | gm | require_role('gm') [L389] |
+| billing.py | /v1/billing/history | GET | gm | require_role('gm') [L403] |
 | clean_sessions.py | /v1/clean-sessions | POST | housekeeper, housekeeping_supervisor | require_role(*SESSION_ROLES) [L340] |
 | clean_sessions.py | /v1/clean-sessions | GET | none |  |
 | clean_sessions.py | /v1/clean-sessions/active | GET | housekeeper, housekeeping_supervisor | require_role(*SESSION_ROLES) [L515] |
@@ -242,17 +242,17 @@ Every route in `apps/api/routers/` (API prefix `/v1`), its required role(s), and
 | internal.py | /v1/internal/pm/check-due | POST | N/A (not role-based) | verify_cron(...) [L193] |
 | internal.py | /v1/internal/tasks/generate-recurring | POST | N/A (not role-based) | verify_cron(...) [L257] |
 | internal.py | /v1/internal/ai/failure-predictions | POST | N/A (not role-based) | verify_cron(...) [L290] |
-| internal.py | /v1/internal/billing/monthly-trueup | POST | N/A (not role-based) | verify_cron(...) [L345] |
-| internal.py | /v1/internal/logbook/shift-summary | POST | N/A (not role-based) | verify_cron(...) [L371] |
-| internal.py | /v1/internal/reports/daily-summary-email | POST | N/A (not role-based) | verify_cron(...) [L439] |
-| internal.py | /v1/internal/reports/run-schedules | POST | N/A (not role-based) | verify_cron(...) [L568] |
-| internal.py | /v1/internal/schedule/notifications | POST | N/A (not role-based) | verify_cron(...) [L579] |
-| internal.py | /v1/internal/opera/sync-reservations | POST | N/A (not role-based) | verify_cron(...) [L593] |
-| internal.py | /v1/internal/opera/sftp-sync-reports | POST | N/A (not role-based) | verify_cron(...) [L618] |
-| internal.py | /v1/internal/escalations/check | POST | N/A (not role-based) | verify_cron(...) [L697] |
-| internal.py | /v1/internal/predictions/escalations/check | POST | N/A (not role-based) | verify_cron(...) [L882] |
-| internal.py | /v1/internal/lost-found/retention-check | POST | N/A (not role-based) | verify_cron(...) [L946] |
-| internal.py | /v1/internal/logbook/cleanup-expired | POST | N/A (not role-based) | verify_cron(...) [L988] |
+| internal.py | /v1/internal/billing/monthly-trueup | POST | N/A (not role-based) | verify_cron(...) [L347] |
+| internal.py | /v1/internal/logbook/shift-summary | POST | N/A (not role-based) | verify_cron(...) [L376] |
+| internal.py | /v1/internal/reports/daily-summary-email | POST | N/A (not role-based) | verify_cron(...) [L444] |
+| internal.py | /v1/internal/reports/run-schedules | POST | N/A (not role-based) | verify_cron(...) [L573] |
+| internal.py | /v1/internal/schedule/notifications | POST | N/A (not role-based) | verify_cron(...) [L584] |
+| internal.py | /v1/internal/opera/sync-reservations | POST | N/A (not role-based) | verify_cron(...) [L598] |
+| internal.py | /v1/internal/opera/sftp-sync-reports | POST | N/A (not role-based) | verify_cron(...) [L623] |
+| internal.py | /v1/internal/escalations/check | POST | N/A (not role-based) | verify_cron(...) [L702] |
+| internal.py | /v1/internal/predictions/escalations/check | POST | N/A (not role-based) | verify_cron(...) [L887] |
+| internal.py | /v1/internal/lost-found/retention-check | POST | N/A (not role-based) | verify_cron(...) [L951] |
+| internal.py | /v1/internal/logbook/cleanup-expired | POST | N/A (not role-based) | verify_cron(...) [L993] |
 | inventory.py | /v1/inventory/locations | POST | chief_engineer, engineer, gm | require_role(*_MANAGER_ROLES) [L79] |
 | inventory.py | /v1/inventory/locations | GET | none |  |
 | inventory.py | /v1/inventory/parts | POST | chief_engineer, engineer, gm | require_role(*_MANAGER_ROLES) [L109] |
