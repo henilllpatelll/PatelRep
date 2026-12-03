@@ -60,6 +60,7 @@ jobs:
       repair_branch: ${{ steps.ctx.outputs.repair_branch }}
       repair_pr_number: ${{ steps.ctx.outputs.repair_pr_number }}
       upstream_workflow: ${{ steps.ctx.outputs.upstream_workflow }}
+      owner_required_pending: ${{ steps.ctx.outputs.owner_required_pending }}
     steps:
       # Trusted resolver pinned to the default branch (never failed PR/candidate code).
       - uses: actions/checkout@v7
@@ -99,6 +100,16 @@ jobs:
         run: |
           echo "::warning::Autonomous retry limit reached for recovery root $ROOT (next attempt $ATTEMPT would exceed $MAX). Claude was not invoked; the repair PR stays open for human investigation."
           echo "Autonomous retry limit reached for recovery root $ROOT after $MAX attempts. Dispatch this workflow manually to continue." >> "$GITHUB_STEP_SUMMARY"
+
+      # Phase 0.2 Phase E (F3): an earlier run already ended "owner action required" for this workflow and exact code.
+      - name: Report pending owner action
+        if: steps.ctx.outputs.owner_required_pending == 'true'
+        env:
+          UPSTREAM: ${{ steps.ctx.outputs.upstream_workflow }}
+          SHA: ${{ steps.ctx.outputs.repair_sha }}
+        run: |
+          echo "::notice::Owner action is already required for $UPSTREAM at $SHA; Claude was not invoked again."
+          echo "Owner action is already required for $UPSTREAM at $SHA (see the earlier release engineer run's summary and repair-output artifact). Claude was not invoked again; dispatch this workflow manually to retry." >> "$GITHUB_STEP_SUMMARY"
 
   repair:
     name: Diagnose and repair (read-only)
@@ -261,6 +272,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Publish repair commit and PR
+        id: publish
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
@@ -276,3 +288,13 @@ jobs:
           MANUAL: ${{ needs.resolve.outputs.manual }}
         working-directory: repair-worktree
         run: node "$GITHUB_WORKSPACE/trusted-publisher/scripts/publish-release-engineer-repair.mjs"
+
+      # F3 dedupe marker: identifiers only (upstream workflow, exact SHA, root), no patch content.
+      - name: Record owner-required marker
+        if: steps.publish.outputs.owner_required == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.publish.outputs.owner_required_key }}
+          path: ${{ runner.temp }}/owner-required/marker.json
+          retention-days: 14
+          if-no-files-found: error

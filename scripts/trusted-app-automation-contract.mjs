@@ -93,21 +93,40 @@ const field = (step, key) => {
   return m ? m[1].trim() : null
 }
 const jobField = (body, key) => {
-  const m = new RegExp(`^ {4}${key}:(.*)$`, 'm').exec(body)
+  const m = new RegExp(`^ {4}${key}\\s*:(.*)$`, 'mi').exec(body)
   return m ? m[1].trim() : null
 }
-/** Environment a job binds: the string form, the mapping form's `name:`, or null. */
+/** Marker for an environment value this parser cannot interpret: always treated as credential-bearing (fail closed). */
+const UNPARSEABLE = '<unparseable>'
+/**
+ * Environment a job binds (lower-case, unquoted): the string form, the block mapping's `name:` (any child position), the flow
+ * mapping's `name:`, or UNPARSEABLE (block scalars and anything else); null when the job binds none. GitHub environment
+ * names are case-insensitive and YAML may quote them (review rounds 2 and 3).
+ */
 const environmentOf = (body) => {
   const value = jobField(body, 'environment')
   if (value === null) return null
-  // GitHub environment names are case-insensitive and YAML may quote them (review round 2, N2).
   const norm = (v) => v.trim().replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase()
+  if (value.startsWith('{')) {
+    const m = /^\{(?:.*[,{]\s*)?name\s*:\s*(['"]?[^,}'"]+['"]?)\s*[,}]/i.exec(value)
+    return m ? norm(m[1]) : UNPARSEABLE
+  }
+  if (/^[|>]/.test(value)) return UNPARSEABLE
   if (value !== '') return norm(value)
-  const m = /^ {4}environment:\s*\n {6}name:\s*(\S.*)$/m.exec(body)
-  return m ? norm(m[1]) : ''
+  const lines = body.split('\n')
+  const at = lines.findIndex((l) => /^ {4}environment\s*:\s*$/i.test(l))
+  for (const line of lines.slice(at + 1)) {
+    if (!/^ {6}\S/.test(line)) break
+    const m = /^ {6}name\s*:\s*(\S.*)$/i.exec(line)
+    if (m) return /^[|>]/.test(m[1]) ? UNPARSEABLE : norm(m[1])
+  }
+  return UNPARSEABLE
 }
-const secretRefs = (text, name) => (raw(text).match(new RegExp(`secrets\\s*\\.\\s*${name}\\b`, 'g')) ?? []).length
-const DYNAMIC_SECRETS = /secrets\s*\[|toJSON\(\s*secrets\s*\)/
+// GitHub resolves secret names and expression functions case-insensitively.
+const secretRefs = (text, name) => (raw(text).match(new RegExp(`secrets\\s*\\.\\s*${name}\\b`, 'gi')) ?? []).length
+const DYNAMIC_SECRETS = /secrets\s*\[|tojson\(\s*secrets\s*\)/i
+/** Jobs without a credential environment that still create a human authorization record: owner-only first step. */
+export const OWNER_ONLY_FIRST_STEP = Object.freeze({ 'production-incident-reentry.yml': ['authorize'] })
 
 /** Credential-bearing environments: a job binding one of these (or a computed environment) must start with an initiator guard. */
 const CREDENTIAL_ENVIRONMENTS = new Set(['production', 'release-recording'])
@@ -157,13 +176,15 @@ export function checkTrustedAppAutomation(workflows) {
   const consumers = {}
 
   for (const [file, text] of Object.entries(workflows)) {
-    for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`).test(raw(text))) add(`RETIRED_NAME_USED:${file}`)
+    for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`, 'i').test(raw(text))) add(`RETIRED_NAME_USED:${file}`)
+    // A jobs section this parser cannot split (for example a workflow indented by 4 spaces) is never treated as empty.
+    if (/^\s*jobs\s*:/m.test(raw(text)) && splitJobs(text).length === 0) add(`UNPARSEABLE_WORKFLOW:${file}`)
     if (/^\s*pull_request_target\s*:/m.test(codeOf(text)) && secretRefs(text, APP_KEY_SECRET) > 0) add(`TRIGGER:${file}`)
     // Dynamic access (secrets['NAME'], toJSON(secrets)) would hide a key use from every count below.
     if (DYNAMIC_SECRETS.test(raw(text))) add(`DYNAMIC_SECRETS_ACCESS:${file}`)
     for (const job of splitJobs(text)) {
       const refs = secretRefs(job.body, APP_KEY_SECRET)
-      const binds = job.body.includes(TRUSTED_APP_ENVIRONMENT)
+      const binds = job.body.toLowerCase().includes(TRUSTED_APP_ENVIRONMENT)
       if (refs > 0) (consumers[file] ??= {})[job.name] = refs
       if (binds && !EXPECTED_CONSUMERS[file]?.[job.name]) add(`ENVIRONMENT_SPREAD:${file}/${job.name}`)
     }
@@ -257,7 +278,7 @@ export function checkTrustedAppAutomation(workflows) {
     let guarded = 0
     for (const job of splitJobs(text)) {
       const env = environmentOf(job.body)
-      if (env === null || env === TRUSTED_APP_ENVIRONMENT || !(CREDENTIAL_ENVIRONMENTS.has(env) || env.includes('${{'))) continue
+      if (env === null || env === TRUSTED_APP_ENVIRONMENT || !(CREDENTIAL_ENVIRONMENTS.has(env) || env.includes('${{') || env === UNPARSEABLE)) continue
       guarded += 1
       const first = splitSteps(job.body)[0] ?? ''
       const allowed = INITIATOR_GUARDED[file]?.automated ? [AUTOMATED_GUARD, OWNER_ONLY_GUARD] : [OWNER_ONLY_GUARD]
@@ -267,6 +288,12 @@ export function checkTrustedAppAutomation(workflows) {
     }
     if (guarded > 0 && /^defaults\s*:/m.test(raw(text))) add(`INITIATOR_GUARD_DEFAULTS:${file}`)
     if (guarded !== (INITIATOR_GUARDED[file]?.jobs ?? 0)) add(`INITIATOR_GUARD_INVENTORY:${file}`)
+  }
+  for (const [file, jobNames] of Object.entries(OWNER_ONLY_FIRST_STEP)) {
+    for (const jobName of jobNames) {
+      const job = splitJobs(workflows[file] ?? '').find((j) => j.name === jobName)
+      if (!job || splitSteps(job.body)[0] !== OWNER_ONLY_GUARD) add(`INITIATOR_GUARD:${file}/${jobName}`)
+    }
   }
 
   return [...problems].sort()

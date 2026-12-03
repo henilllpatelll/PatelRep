@@ -274,6 +274,15 @@ const CONTRACT_MUTATIONS = [
   ['capitalized production environment without a guard', 'ci.yml', ['\njobs:\n', '\njobs:\n  sneaky:\n    runs-on: ubuntu-latest\n    environment: "Production"\n    steps:\n      - run: "true"\n'], 'INITIATOR_GUARD:ci.yml/sneaky'],
   ['workflow-level shell defaults around guarded jobs', 'production-rollback.yml', ['\njobs:\n', '\ndefaults:\n  run:\n    shell: bash -c "exit 0" {0}\n\njobs:\n'], 'INITIATOR_GUARD_DEFAULTS:production-rollback.yml'],
   ['job-level shell defaults on a guarded job', 'production-migration-evidence.yml', ['    environment: production\n', '    environment: production\n    defaults:\n      run:\n        shell: bash -c "exit 0" {0}\n'], 'INITIATOR_GUARD_DEFAULTS:production-migration-evidence.yml/audit'],
+  // Independent security review round 3 (F2, F4): case-insensitive and fail-closed parsing.
+  ['App environment bound in another case', 'ci.yml', ['\njobs:\n', '\njobs:\n  leak:\n    runs-on: ubuntu-latest\n    environment: Trusted-App-Automation\n    steps:\n      - run: "true"\n'], 'ENVIRONMENT_SPREAD:ci.yml/leak'],
+  ['lower-case secret name', 'ci.yml', ['\njobs:\n', '\njobs:\n  leak:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo "${{ secrets.release_engineer_app_private_key }}"\n'], 'CONSUMER_INVENTORY'],
+  ['toJson(secrets) in another case', 'ci.yml', ['\njobs:\n', '\njobs:\n  dump:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo "${{ toJson(secrets) }}"\n'], 'DYNAMIC_SECRETS_ACCESS:ci.yml'],
+  ['production mapping with url before name', 'ci.yml', ['\njobs:\n', '\njobs:\n  sneaky:\n    runs-on: ubuntu-latest\n    environment:\n      url: https://example.invalid\n      name: production\n    steps:\n      - run: "true"\n'], 'INITIATOR_GUARD:ci.yml/sneaky'],
+  ['production flow mapping', 'ci.yml', ['\njobs:\n', '\njobs:\n  sneaky:\n    runs-on: ubuntu-latest\n    environment: { name: production }\n    steps:\n      - run: "true"\n'], 'INITIATOR_GUARD:ci.yml/sneaky'],
+  ['environment as a block scalar', 'ci.yml', ['\njobs:\n', '\njobs:\n  sneaky:\n    runs-on: ubuntu-latest\n    environment: >-\n      production\n    steps:\n      - run: "true"\n'], 'INITIATOR_GUARD:ci.yml/sneaky'],
+  ['jobs section the parser cannot split', 'feature-rollout.yml', ['\njobs:\n', '\n    jobs:\n'], 'UNPARSEABLE_WORKFLOW:feature-rollout.yml'],
+  ['re-entry authorization guard removed', 'production-incident-reentry.yml', [/ {6}- name: Require the repository owner for this attempt\n(?: {8,}.*\n)+/, ''], 'INITIATOR_GUARD:production-incident-reentry.yml/authorize'],
   ['manual release owner guard made non-fatal', 'production-release.yml', ['      - name: Require the repository owner for a manual production dispatch\n', '      - name: Require the repository owner for a manual production dispatch\n        continue-on-error: true\n'], 'MANUAL_DISPATCH_OWNER_GUARD:production-release.yml'],
 ]
 
@@ -339,7 +348,7 @@ test('initiator guard (release and rollback): exact outcome for every initiator,
 })
 
 test('owner-only guard (feature rollout, migration evidence, release record): only the owner passes', () => {
-  for (const file of ['feature-rollout.yml', 'production-migration-evidence.yml', 'production-release-record.yml']) {
+  for (const file of ['feature-rollout.yml', 'production-migration-evidence.yml', 'production-release-record.yml', 'production-incident-reentry.yml']) {
     const script = guardScript(file, 'Require the repository owner for this attempt')
     for (const [name, env, status] of OWNER_ONLY_CASES) assert.equal(runGuard(script, env), status, `${file}: ${name}`)
   }

@@ -99,6 +99,15 @@
   null
  ],
  [
+  "claude-release-engineer.yml",
+  "publish",
+  "upload",
+  "${{ steps.publish.outputs.owner_required_key }}",
+  "${{ runner.temp }}/owner-required/marker.json",
+  "14",
+  "error"
+ ],
+ [
   "dependency-orchestrator.yml",
   "resolve",
   "upload",

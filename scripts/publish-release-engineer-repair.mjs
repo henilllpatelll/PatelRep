@@ -4,7 +4,7 @@
 // per attempt, stamps the authoritative recovery-lineage trailers, pushes normally (never force) and
 // creates or updates exactly one PR. Every precondition failure throws, so publishing fails closed.
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -14,6 +14,7 @@ import {
   RUN_ID_PATTERN,
   ROOT_PATTERN,
   formatTrailers,
+  ownerRequiredMarkerName,
   parseTrailers,
   recoveryBranchFor,
 } from './recovery-lineage.mjs'
@@ -94,6 +95,7 @@ async function requireTargetPrHasNoAuthorizationPaths(deps, pr) {
     fail(`PR #${pr.number} changed-file list could not be proven complete`)
   }
   const names = files.flatMap((f) => [f.filename, f.previous_filename || null])
+  if (names.some((n) => n != null && (typeof n !== 'string' || /[\u0000-\u001f\u007f]/.test(n)))) fail(`PR #${pr.number} lists a file name with a control character`)
   requireNoAuthorizationPaths(names, `PR #${pr.number} already changes`)
   return names
 }
@@ -141,6 +143,9 @@ export async function publishRepair(input, deps) {
     if (prWorkflow) return ownerRequired(`PR #${target.number} already changes ${prWorkflow.path}; the release engineer never adds commits to it`, [prWorkflow.path])
   } else {
     if (repairBranch !== recoveryBranchFor(root)) fail('new recovery branch must be claude/recovery-<root>')
+    // A NEW recovery branch must start from a commit already on main: otherwise the one repair commit would carry along
+    // whatever the unmerged base already changes (authorization records, .github) into an App-authored PR.
+    if ((await deps.isOnMain(repairSha)) !== true) fail(`repair SHA ${repairSha} is not on main; a new recovery branch must start from main`)
     if (await deps.remoteBranchSha(repairBranch)) fail(`recovery branch ${repairBranch} already exists; refusing to overwrite or reuse it`)
     if ((await deps.findOpenPrs(repairBranch)).length > 0) fail(`an open PR already exists for ${repairBranch}`)
   }
@@ -222,6 +227,10 @@ export function realDeps({ repo, patchFile }) {
       if (paths.some((p) => /[\u0000-\u001f\u007f]/.test(p))) fail('a staged path contains a control character')
       return paths
     },
+    // The checkout fetched all branches (fetch-depth 0); a missing origin/main or an error is "not on main" (fail closed).
+    isOnMain: async (sha) => {
+      try { execFileSync('git', ['merge-base', '--is-ancestor', sha, 'refs/remotes/origin/main'], { stdio: 'ignore' }); return true } catch { return false }
+    },
     stagedLinks: async (sha) => linkPathsFromRawZ(run('git', ['diff', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', sha])),
     // The checkout persists no credential; only this push receives the App token (scoped header, this child process only).
     push: async (branch) => { run('git', ['push', 'origin', `HEAD:refs/heads/${branch}`], { env: gitHubPushEnv(process.env.GH_TOKEN) }) },
@@ -259,20 +268,30 @@ async function main() {
   )
   if (result.action === 'owner_required') {
     const report = renderOwnerRequired({ ...result, root: env.ROOT_FAILED_RUN_ID, failedRunId: env.FAILED_RUN_ID, upstreamWorkflow: env.UPSTREAM_WORKFLOW })
-    console.log(`::warning::Owner action required: ${result.reason}. Nothing was committed or pushed.`)
+    console.log(`::warning::Owner action required: ${clean(result.reason)}. Nothing was committed or pushed.`)
     if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, report)
+    // Dedupe marker (identifiers only, no patch content): the resolver skips a later automatic run for the same upstream
+    // workflow and exact code while this marker exists, so a persistent failure does not re-run Claude every time.
+    const key = ownerRequiredMarkerName(env.UPSTREAM_WORKFLOW, env.REPAIR_SHA)
+    const dir = path.join(env.RUNNER_TEMP || '.', 'owner-required')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path.join(dir, 'marker.json'), `${JSON.stringify({ upstream_workflow: env.UPSTREAM_WORKFLOW, repair_sha: env.REPAIR_SHA, root: env.ROOT_FAILED_RUN_ID })}\n`)
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `owner_required=true\nowner_required_key=${key}\n`)
     return
   }
   console.log(`Repair ${result.action}: PR #${result.prNumber} at ${result.commitSha}`)
 }
 
+/** Control characters (workflow-command and markdown injection) replaced in anything echoed to the log or summary. */
+const clean = (s) => String(s ?? '').replace(/[\u0000-\u001f\u007f`]/g, '?')
+
 /** The owner-required job summary: what was refused, where the proposed patch is, and that no retry follows. */
 export function renderOwnerRequired({ reason, paths, root, failedRunId, upstreamWorkflow }) {
-  const list = (paths ?? []).slice(0, 20).map((p) => `- \`${String(p).replace(/[`\n\r]/g, '?').slice(0, 200)}\``)
+  const list = (paths ?? []).slice(0, 20).map((p) => `- \`${clean(p).slice(0, 200)}\``)
   return [
     '## Owner action required (release engineer)',
     '',
-    `The repair for ${String(upstreamWorkflow ?? '').slice(0, 80)} run ${failedRunId} (recovery root ${root}) was NOT published: ${reason}.`,
+    `The repair for ${clean(upstreamWorkflow).slice(0, 80)} run ${clean(failedRunId)} (recovery root ${clean(root)}) was NOT published: ${clean(reason)}.`,
     'Automated publishers never create, modify, rename or delete files under `.github/` (workflow files included) and never add',
     'symbolic links or submodules. Nothing was committed or pushed, and no PR was created or updated.',
     '',
@@ -280,7 +299,8 @@ export function renderOwnerRequired({ reason, paths, root, failedRunId, upstream
     '',
     "Next step: download this run's `repair-output` artifact (`repair.patch` and `summary.md`, see \"Owner action required\"),",
     'review it, and apply it yourself on a branch through the normal PR, CI Gate and Staging Gate path.',
-    'This result is final for this run; the release engineer does not retry it.',
+    'This result is final: later automatic runs for the same workflow and exact code are skipped while the marker artifact',
+    'of this run exists (14 days); a manual dispatch of the release engineer is never skipped.',
     '',
   ].join('\n')
 }

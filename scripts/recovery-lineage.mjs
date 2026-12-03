@@ -19,6 +19,17 @@ export const RUN_ID_PATTERN = /^[1-9][0-9]{0,19}$/
 export const ROOT_PATTERN = /^(?:[1-9][0-9]{0,19}|manual-[1-9][0-9]{0,19})$/
 const ATTEMPT_PATTERN = /^[1-9][0-9]?$/
 
+/**
+ * Phase 0.2 Phase E (F3): artifact name of the owner-required marker for an upstream workflow and the exact failing code.
+ * Written by the trusted publisher when a repair needs the owner; read by the resolver to skip repeated automatic runs.
+ */
+export function ownerRequiredMarkerName(upstreamWorkflow, sha) {
+  if (!/^[0-9a-f]{40}$/.test(sha ?? '')) throw new Error('owner-required marker: SHA is invalid')
+  const slug = String(upstreamWorkflow ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)
+  if (!slug) throw new Error('owner-required marker: upstream workflow is invalid')
+  return `release-engineer-owner-required-${slug}-${sha}`
+}
+
 export function recoveryBranchFor(root) {
   if (!ROOT_PATTERN.test(root)) throw new Error(`recovery lineage: invalid root ${root}`)
   return `${RECOVERY_BRANCH_PREFIX}${root}`

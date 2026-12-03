@@ -34,7 +34,7 @@ const baseInput = (overrides = {}) => ({
 })
 
 function makeDeps({ head = REPAIR_SHA, staged = true, ahead = 1, prs = [openPr()], remoteBranch = null, openForBranch = [[]],
-  stagedPaths = ['apps/web/components/RoomCard.tsx'], prFiles = [{ filename: 'apps/web/components/RoomCard.tsx' }], stagedLinks = [] } = {}) {
+  stagedPaths = ['apps/web/components/RoomCard.tsx'], prFiles = [{ filename: 'apps/web/components/RoomCard.tsx' }], stagedLinks = [], onMain = true } = {}) {
   const calls = []
   let prReads = 0
   let branchLookups = 0
@@ -47,6 +47,7 @@ function makeDeps({ head = REPAIR_SHA, staged = true, ahead = 1, prs = [openPr()
     hasStagedChanges: async () => staged,
     stagedPaths: async () => stagedPaths,
     stagedLinks: async () => stagedLinks,
+    isOnMain: async () => onMain,
     listPrFiles: async () => prFiles,
     commit: async (m) => { calls.push('commit'); message = m; return NEW_SHA },
     commitMessage: async () => message,
@@ -240,9 +241,55 @@ test('F3: the owner-required summary is actionable and says no retry follows', a
   const text = renderOwnerRequired({ reason: 'the repair changes .github/workflows/ci.yml', paths: ['.github/workflows/ci.yml', 'x`y\nz'], root: ROOT, failedRunId: '1', upstreamWorkflow: 'CI' })
   assert.match(text, /^## Owner action required \(release engineer\)/)
   assert.match(text, /`repair-output` artifact/)
-  assert.match(text, /does not retry it/)
+  assert.match(text, /later automatic runs for the same workflow and exact code are skipped/)
+  assert.match(text, /a manual dispatch of the release engineer is never skipped/)
   assert.match(text, /Nothing was committed or pushed/)
   assert.match(text, /- `x\?y\?z`/, 'path text cannot break out of its code span')
+})
+
+test('review round 3 F1: a NEW recovery branch must start from a main commit; an existing PR target is unaffected', async () => {
+  const deps = makeDeps({ prs: [], openForBranch: [[]], onMain: false })
+  await assert.rejects(publishRepair(baseInput({ repairPrNumber: '', attempt: 1, failedRunId: ROOT }), deps), /is not on main; a new recovery branch must start from main/)
+  assert.deepEqual(deps.calls, [], 'refused before applying the patch')
+  for (const bad of [undefined, 'true', 1]) await assert.rejects(publishRepair(baseInput({ repairPrNumber: '', attempt: 1, failedRunId: ROOT }), { ...makeDeps({ prs: [], openForBranch: [[]] }), isOnMain: async () => bad }), /not on main/)
+  assert.equal((await publishRepair(baseInput(), makeDeps({ onMain: false }))).action, 'updated', 'an open PR target is covered by its own file list')
+  const mutant = await importMutant('publish-release-engineer-repair.mjs', "if ((await deps.isOnMain(repairSha)) !== true)", 'if (false)', PUBLISHER_DEPS)
+  assert.equal((await mutant.publishRepair(baseInput({ repairPrNumber: '', attempt: 1, failedRunId: ROOT }), makeDeps({ prs: [], openForBranch: [[]], onMain: false }))).action, 'created', 'mutation detected')
+})
+
+test('review round 3 F1 real git: isOnMain is true only for commits reachable from origin/main and false when the ref is missing', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdtempSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const { realDeps } = await import('./publish-release-engineer-repair.mjs')
+  const work = mkdtempSync(path.join(tmpdir(), 'publisher-onmain-'))
+  const git = (...args) => execFileSync('git', args, { cwd: work, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  git('init')
+  git('config', 'user.email', 'dev@example.com')
+  git('config', 'user.name', 'dev')
+  writeFileSync(path.join(work, 'a.txt'), '1\n'); git('add', '.'); git('commit', '-m', 'one')
+  const one = git('rev-parse', 'HEAD')
+  writeFileSync(path.join(work, 'a.txt'), '2\n'); git('commit', '-am', 'two')
+  const two = git('rev-parse', 'HEAD')
+  const cwd = process.cwd()
+  process.chdir(work)
+  try {
+    const deps = realDeps({ repo: REPO, patchFile: path.join(work, 'none') })
+    assert.equal(await deps.isOnMain(one), false, 'no origin/main ref: fail closed')
+    git('update-ref', 'refs/remotes/origin/main', one)
+    assert.equal(await deps.isOnMain(one), true)
+    assert.equal(await deps.isOnMain(two), false, 'a commit beyond main is not on main')
+  } finally {
+    process.chdir(cwd)
+  }
+})
+
+test('review round 3 F3/F5: owner-required marker name is exact, and PR file names with control characters fail closed', async () => {
+  const { ownerRequiredMarkerName } = await import('./recovery-lineage.mjs')
+  assert.equal(ownerRequiredMarkerName('Deploy Health Check', 'a'.repeat(40)), `release-engineer-owner-required-deploy-health-check-${'a'.repeat(40)}`)
+  for (const [wf, sha] of [['CI', 'abc'], ['', 'a'.repeat(40)], ['!!!', 'a'.repeat(40)]]) assert.throws(() => ownerRequiredMarkerName(wf, sha))
+  await assert.rejects(publishRepair(baseInput(), makeDeps({ prFiles: [{ filename: 'apps/a\n::error::x.ts' }] })), /control character/)
 })
 
 test('F3: the raw-diff link parser reads modes exactly and fails closed', async () => {
@@ -433,6 +480,8 @@ test('F3 real git: a workflow file, a rename into .github, or a symlink is owner
     writeFileSync(path.join(work, 'a.txt'), 'one\n')
     git(work, 'add', '.')
     git(work, 'commit', '-m', 'init')
+    // The base is on main: record the remote-tracking ref locally (no push; the remote stays empty).
+    git(work, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
     const base = git(work, 'rev-parse', 'HEAD')
     // An index-only symlink entry must not be re-staged from the working tree (Windows checkouts have no symlink file).
     if (prepare(work) !== 'staged') git(work, 'add', '-A')
@@ -481,6 +530,8 @@ test('PR-B real git: a staged authorization record (NUL-listed, renamed or zero-
     writeFileSync(path.join(work, 'a.txt'), 'one\n')
     git(work, 'add', '.')
     git(work, 'commit', '-m', 'init')
+    // The base is on main: record the remote-tracking ref locally (no push; the remote stays empty).
+    git(work, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
     const base = git(work, 'rev-parse', 'HEAD')
     prepare(work)
     git(work, 'add', '-A')

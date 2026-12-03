@@ -12,6 +12,7 @@ import {
   MAX_AUTOMATIC_REPAIR_ATTEMPTS,
   PUBLISHER_EMAIL,
   RECOVERY_BRANCH_PREFIX,
+  ownerRequiredMarkerName,
   parseTrailers,
   recoveryBranchFor,
   rootFromRecoveryBranch,
@@ -199,7 +200,14 @@ export async function resolveRepairContext({ eventName, run, repo, fallbackSha, 
     if (failedSourceBranch?.startsWith(RECOVERY_PREFIX)) fail(`failed source ${failedSourceBranch} is a recovery branch without an open PR`)
     repairBranch = recoveryBranchFor(root)
   }
-  return lineageResult({ eventName, upstreamWorkflow: workflowName, failedRunId: rootFailedRunId, root, attempt, repairSha, repairBranch, repairPrNumber })
+  const result = lineageResult({ eventName, upstreamWorkflow: workflowName, failedRunId: rootFailedRunId, root, attempt, repairSha, repairBranch, repairPrNumber })
+  // Phase 0.2 Phase E (F3): a repair that needs the owner (for example a workflow change) is not re-attempted automatically for
+  // the same upstream workflow and exact code while the publisher's owner-required marker exists. Manual dispatch never skips.
+  if (!result.manual && !result.skip && typeof deps.ownerRequiredMarkerExists === 'function' &&
+      (await deps.ownerRequiredMarkerExists(ownerRequiredMarkerName(workflowName, repairSha))) === true) {
+    return { ...result, skip: true, ownerRequiredPending: true }
+  }
+  return result
 }
 
 /** Validates the manual failed_run_id input; returns '' when none was given. */
@@ -235,6 +243,17 @@ function realDeps(repo) {
     getCommit: async (sha) => {
       const data = JSON.parse(gh(['api', `repos/${repo}/commits/${sha}`]))
       return { message: data.commit?.message ?? '', authorEmail: data.commit?.author?.email ?? '' }
+    },
+    // Only a non-expired marker uploaded by a run of THIS workflow on main counts (read-only API calls; any error throws,
+    // so the resolver fails closed and Claude is not invoked).
+    ownerRequiredMarkerExists: async (name) => {
+      const data = JSON.parse(gh(['api', `repos/${repo}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`]))
+      for (const artifact of data.artifacts ?? []) {
+        if (artifact?.name !== name || artifact.expired !== false || artifact.workflow_run?.head_branch !== 'main') continue
+        const run = JSON.parse(gh(['api', `repos/${repo}/actions/runs/${Number(artifact.workflow_run.id)}`]))
+        if (String(run.path ?? '').split('@')[0] === '.github/workflows/claude-release-engineer.yml' && run.head_repository?.full_name === repo) return true
+      }
+      return false
     },
     commitExists: async (sha) => {
       try {
@@ -273,6 +292,7 @@ async function main() {
     repair_pr_number: result.repairPrNumber,
     root_failed_run_id: result.rootFailedRunId,
     upstream_workflow: result.upstreamWorkflow,
+    owner_required_pending: String(result.ownerRequiredPending === true),
   }
   for (const [key, value] of Object.entries(lines)) {
     if (/[\r\n]/.test(value)) fail(`output ${key} contains a newline`)
