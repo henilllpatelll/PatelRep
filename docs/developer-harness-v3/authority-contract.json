@@ -96,7 +96,9 @@
     "CLAUDE.md", "AGENTS.md", "**/CLAUDE.md", "**/AGENTS.md", ".gitmodules", "**/.gitattributes", "**/package.json", "**/package-lock.json", "**/.npmrc", "**/Dockerfile", "railway.toml", "vercel.json", "**/.env*", "docs/developer-harness-v2/**", "docs/developer-harness-v3/**",
     ".husky/**", ".vscode/**", ".gitattributes", "supabase/staging-reviewed-migrations.json", "docs/staging-previews/**",
     ".wolf/OPENWOLF.md", ".wolf/config.json", ".wolf/cron-manifest.json", ".wolf/cerebrum.md", ".wolf/knowledge/**",
-    ".wolf/anatomy.md", ".wolf/buglog.json", ".wolf/reframe-frameworks.md", ".wolf/identity.md"
+    ".wolf/anatomy.md", ".wolf/buglog.json", ".wolf/reframe-frameworks.md", ".wolf/identity.md",
+    "supabase/staging-duplicate-coverage.json", "supabase/migration-manifest.json", "supabase/config.toml",
+    "supabase/production*", "supabase/production*/**", "docs/production-reviews/**"
   ],
   "root_of_trust_paths": [
     "docs/developer-harness-v3/authority-contract.json", "docs/developer-harness-v3/task-lifecycle.json", "docs/developer-harness-v3/trusted-keys.json",
