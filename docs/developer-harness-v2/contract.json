@@ -170,7 +170,13 @@
     ".wolf/anatomy.md",
     ".wolf/buglog.json",
     ".wolf/reframe-frameworks.md",
-    ".wolf/identity.md"
+    ".wolf/identity.md",
+    "supabase/staging-duplicate-coverage.json",
+    "supabase/migration-manifest.json",
+    "supabase/config.toml",
+    "supabase/production*",
+    "supabase/production*/**",
+    "docs/production-reviews/**"
   ],
   "protected_infrastructure": [
     ".github/workflows/ci.yml",
@@ -237,6 +243,11 @@
     "scopes_file": "docs/developer-harness-v2/bypass-scopes.json",
     "added_actions": ["run_privileged_infrastructure"],
     "rule": "Additive classification (run_privileged_infrastructure is human_approval, the class of the run_unreviewed_script finding it refines). No action class in this contract changed; the transition changes only how bypassPermissions resolves non-forbidden findings."
+  },
+  "phase_e_production_authorization": {
+    "approved_by": "owner, through the protected-transition entry that names the reviewed commit (human-merged first)",
+    "added_protected_paths": ["supabase/staging-duplicate-coverage.json", "supabase/migration-manifest.json", "supabase/config.toml", "supabase/production*", "supabase/production*/**", "docs/production-reviews/**"],
+    "rule": "Additive only, appended after the M1 paths: production migration authorization records (registry, recovery floor, pinned evidence and every other supabase/production* record), supabase/config.toml, production review records and the remaining staging trusted-control-plane records become protected paths for developer-agent edits (human approval per occurrence). The engine's runtime floor (policy-engine.mjs REQUIRED_PROTECTED_PATHS) requires all six, so a contract that drops any of them fails closed; in bypassPermissions they stay never-authorizable (supabase/ and docs/production-reviews/ are bypass policy roots in bypass-authorization.mjs). No action class, existing protected path, protected infrastructure entry or forbidden operation changes. Mirrors scripts/automation-path-policy.mjs, which keeps every automated publisher and merge path away from the same records."
   },
   "frozen_artifacts": {
     "migration_262": "supabase/migrations/262_agent_verified_human_identity.sql",

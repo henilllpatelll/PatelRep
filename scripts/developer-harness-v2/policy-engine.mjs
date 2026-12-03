@@ -91,6 +91,10 @@ const REQUIRED_PROTECTED_PATHS = ['.github/**', 'supabase/migrations/**', 'scrip
 // Phase 4 M1 (human-approved): OpenWolf files that steer or record developer-agent behavior. Appended, never replacing.
 REQUIRED_PROTECTED_PATHS.push('.wolf/OPENWOLF.md', '.wolf/config.json', '.wolf/cron-manifest.json', '.wolf/cerebrum.md', '.wolf/knowledge/**', '.wolf/anatomy.md',
   '.wolf/buglog.json', '.wolf/reframe-frameworks.md', '.wolf/identity.md')
+// Phase 0.2 Phase E (owner-approved protected transition): production authorization and staging trusted-control-plane records.
+// Appended after M1, never replacing; mirrors scripts/automation-path-policy.mjs (contract.json phase_e_production_authorization).
+REQUIRED_PROTECTED_PATHS.push('supabase/staging-duplicate-coverage.json', 'supabase/migration-manifest.json', 'supabase/config.toml',
+  'supabase/production*', 'supabase/production*/**', 'docs/production-reviews/**')
 const REQUIRED_INFRASTRUCTURE = ['.github/workflows/ci.yml', '.github/workflows/staging-candidate.yml', '.github/workflows/production-release.yml',
   '.github/workflows/production-rollback.yml', '.github/workflows/claude-release-engineer-auto-merge.yml', 'scripts/publish-feature-builder-change.mjs',
   'scripts/publish-release-engineer-repair.mjs', 'scripts/merge-release-engineer-repair.mjs', '.githooks/pre-push']
