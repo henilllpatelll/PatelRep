@@ -102,7 +102,7 @@ export function checkTrustedAppAutomation(workflows) {
   const consumers = {}
 
   for (const [file, text] of Object.entries(workflows)) {
-    for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`).test(codeOf(text))) add(`RETIRED_SECRET:${file}`)
+    for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`).test(codeOf(text))) add(`RETIRED_NAME_USED:${file}`)
     if (/^\s*pull_request_target\s*:/m.test(codeOf(text)) && secretRefs(text, APP_KEY_SECRET) > 0) add(`TRIGGER:${file}`)
     for (const job of splitJobs(text)) {
       const refs = secretRefs(job.body, APP_KEY_SECRET)
@@ -146,7 +146,7 @@ export function checkTrustedAppAutomation(workflows) {
             /continue-on-error/.test(step) || secretRefs(step, APP_KEY_SECRET) !== 1) add(`KEY_USE:${where}`)
         const granted = [...step.matchAll(/^ {10}permission-([a-z-]+): (\S+)$/gm)].map((m) => `${m[1]}=${m[2]}`).sort()
         const expected = (permissionSets[index] ?? []).map((p) => `${p}=write`).sort()
-        if (JSON.stringify(granted) !== JSON.stringify(expected)) add(`TOKEN_PERMISSIONS:${where}`)
+        if (JSON.stringify(granted) !== JSON.stringify(expected)) add(`MINTED_SCOPE:${where}`)
       })
       if (tokenSteps.length !== permissionSets.length) add(`KEY_USE:${where}`)
 
