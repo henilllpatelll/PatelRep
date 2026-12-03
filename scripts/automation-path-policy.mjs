@@ -30,7 +30,10 @@ const base = (p) => p.slice(p.lastIndexOf('/') + 1)
 /** Ordered [category, predicate(canonicalPath)] rules. Deliberately broad: a false positive only means a human writes it. */
 export const HUMAN_ONLY_RULES = Object.freeze([
   ['production-authorization', (p) => p.startsWith('supabase/production') || p === 'supabase/config.toml' || under(p, 'docs/production-reviews')],
-  ['approval-record', (p) => p === 'supabase/staging-reviewed-migrations.json' || under(p, 'docs/staging-previews')],
+  // Includes the staging trusted control plane's other protected records (scripts/staging-trusted-control-plane.mjs): the
+  // grandfathered-duplicate coverage probes and the immutable released-migration baseline (a new migration never edits it).
+  ['approval-record', (p) => p === 'supabase/staging-reviewed-migrations.json' || under(p, 'docs/staging-previews') ||
+    p === 'supabase/staging-duplicate-coverage.json' || p === 'supabase/migration-manifest.json'],
   ['developer-harness-enforcement', (p) =>
     under(p, 'docs/developer-harness-v2') || under(p, 'docs/developer-harness-v3') || p.startsWith('scripts/developer-harness') ||
     under(p, '.claude') || under(p, '.githooks') || under(p, '.husky') || under(p, '.vscode') || under(p, '.wolf') ||

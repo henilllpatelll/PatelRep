@@ -231,7 +231,10 @@ test('Production Release automated mode: optional input, provenance verified in 
 })
 
 test('manual mode is unchanged: the verification step is skipped unless the automation input is present', () => {
-  assert.equal(release.match(/inputs\.automation_source_run_id != ''/g).length, 2) // setup-node + verification only
+  // setup-node + verification, plus (Phase 0.2 Phase E PR-B) the AUTOMATED flag of the initiator guard in each of the 8
+  // credential-bearing jobs; that flag only widens the guard from owner-only to owner-or-Release-Engineer-App.
+  assert.equal(release.match(/inputs\.automation_source_run_id != ''/g).length, 10)
+  assert.equal(release.match(/^ {10}AUTOMATED: \$\{\{ inputs\.automation_source_run_id != '' \}\}$/gm).length, 8)
   assert.match(release, /version_bump:\n {8}description: [^\n]*\n {8}required: true\n {8}type: choice\n {8}default: patch\n {8}options: \[patch, minor, major\]/)
   assert.match(release, /release_sha:\n {8}description: [^\n]*\n {8}required: false/)
   assert.match(release, /requestedSha \|\| currentMainSha/)

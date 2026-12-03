@@ -52,6 +52,17 @@ jobs:
       actions: read
       checks: read
     steps:
+      # Phase 0.2 Phase E (PR-B): operator-only workflow; an App token with actions: write must not start or re-run it.
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
       # Trusted recorder code: this workflow's own commit on main. The release target is checked out separately and
       # is only ever read (git history for release notes); none of its code is executed.
       - uses: actions/checkout@v7

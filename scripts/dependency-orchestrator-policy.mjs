@@ -183,6 +183,11 @@ export function classifyPr({ pr, files, mainVersions, policy, research = null })
   }
   // Phase 0.2 Phase E (PR-B): records that authorize automation itself are refused by the shared definition, independently of
   // allowed_paths (a later, broader allowlist entry cannot expose them), in every alias and both rename directions.
+  if (!Number.isInteger(pr.changed_files) || pr.changed_files !== files.length) {
+    violations.push('changed-file list could not be proven complete')
+    categories.add('unexpected-files')
+    raise('high', 'the PR file list may be truncated')
+  }
   const authorization = findHumanOnlyPath(files.flatMap((f) => [f.filename, f.previous_filename || null]))
   if (authorization) {
     violations.push(`authorization record changed: ${authorization.path} (${authorization.category})`)

@@ -248,7 +248,7 @@ test('PR-B shared policy: categories, aliases, ordinary paths and fail-closed in
   const expected = {
     'production-authorization': ['supabase/production-reviewed-migrations.json', 'supabase/production-recovery-floor.json', 'supabase/production-evidence/a/b.json',
       'supabase/production-duplicate-forward-repairs.json', 'supabase/config.toml', 'docs/production-reviews/r.md'],
-    'approval-record': ['supabase/staging-reviewed-migrations.json', 'docs/staging-previews/x/y.md'],
+    'approval-record': ['supabase/staging-reviewed-migrations.json', 'docs/staging-previews/x/y.md', 'supabase/staging-duplicate-coverage.json', 'supabase/migration-manifest.json'],
     'developer-harness-enforcement': ['docs/developer-harness-v2/protected-transitions.json', 'docs/developer-harness-v3/x.md', 'scripts/developer-harness-v2/ci/carry-forward.mjs',
       'scripts/developer-harness-v2-ci-workflow.test.mjs', '.claude/settings.json', '.githooks/pre-push', '.husky/x', '.vscode/settings.json', '.wolf/cerebrum.md',
       'graphify-out/auto_update.py', '.mcp.json', 'AGENTS.md', 'apps/mobile/CLAUDE.md', 'apps/web/.gitattributes'],

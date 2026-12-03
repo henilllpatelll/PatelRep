@@ -129,6 +129,18 @@ jobs:
       pr_number: ${{ steps.resolve.outputs.pr_number }}
       reason: ${{ steps.resolve.outputs.reason }}
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -303,6 +315,18 @@ jobs:
     permissions:
       contents: read
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -335,6 +359,18 @@ jobs:
     outputs:
       pending: ${{ steps.drift.outputs.pending }}
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
@@ -399,6 +435,18 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
@@ -456,6 +504,18 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
@@ -515,6 +575,18 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
@@ -557,6 +629,18 @@ jobs:
       name: production
       url: ${{ vars.PRODUCTION_WEB_URL }}
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
@@ -602,6 +686,18 @@ jobs:
       actions: read
       checks: read
     steps:
+      # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
+      - name: Require an authorized initiator for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}

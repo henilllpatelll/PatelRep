@@ -246,6 +246,30 @@ test('Phase 0.2 Phase E (PR-B): authorization records are refused even when a br
   assert.equal(mutant.classifyPr({ pr, files: pr.files, mainVersions: mainVersions(), policy: broad }).never_automatic, false, 'the mutant would merge it, so the refusal is load-bearing')
 })
 
+test('Phase 0.2 Phase E (PR-B): a PR file list that cannot be proven complete is never automatic', async () => {
+  for (const changed of [2, 3001, undefined, '1']) {
+    const pr = prFixture(92, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3', extra: { changed_files: changed } })
+    const result = classify(pr)
+    assert.equal(result.never_automatic, true, String(changed))
+    assert.ok(result.violations.includes('changed-file list could not be proven complete'), String(changed))
+  }
+  assert.equal(classify(prFixture(93, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3' })).never_automatic, false, 'a complete list is unaffected')
+  // Mutation: without the check a truncated listing (3001 reported, 1 listed) would classify as automatic.
+  const { copyFileSync, mkdtempSync, readFileSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
+  const dir = mkdtempSync(path.join(tmpdir(), 'prb-mutant-'))
+  for (const dep of ['dependency-orchestrator-versions.mjs', 'automation-path-policy.mjs']) copyFileSync(path.join('scripts', dep), path.join(dir, dep))
+  const source = readFileSync('scripts/dependency-orchestrator-policy.mjs', 'utf8')
+  const anchor = 'if (!Number.isInteger(pr.changed_files) || pr.changed_files !== files.length) {'
+  assert.equal(source.split(anchor).length - 1, 1)
+  writeFileSync(path.join(dir, 'dependency-orchestrator-policy.mjs'), source.replace(anchor, 'if (false) {'))
+  const mutant = await import(pathToFileURL(path.join(dir, 'dependency-orchestrator-policy.mjs')).href)
+  const pr = prFixture(94, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3', extra: { changed_files: 3001 } })
+  assert.equal(mutant.classifyPr({ pr, files: pr.files, mainVersions: mainVersions(), policy: policyWith() }).never_automatic, false)
+})
+
 test('GitHub Actions PRs may edit workflow files yet stay human-only', () => {
   const policy = policyWith({ allowed_paths: { npm: [], pip: [], 'github-actions': ['.github/workflows/'] } })
   const pr = prFixture(71, { files: [{ filename: '.github/workflows/ci.yml', patch: '@@\n-      - uses: actions/checkout@v6\n+      - uses: actions/checkout@v7' }] })

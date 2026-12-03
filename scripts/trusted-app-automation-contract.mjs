@@ -50,25 +50,30 @@ export const OWNER_GUARDED = Object.freeze({ 'production-release.yml': 'verify-p
 const PROOF_STEP = '- name: Prove trusted main workflow before credential use'
 const OWNER_GUARD_STEP = '- name: Require the repository owner for a manual production dispatch'
 
-/** Executable lines only (full-line comments removed), LF line endings. */
+/** Executable lines only (full-line comments removed), LF line endings. Used for presence checks, never for secret counting. */
 export const codeOf = (text) => String(text).replace(/\r\n/g, '\n').split('\n').filter((line) => !/^\s*#/.test(line)).join('\n')
+const raw = (text) => String(text).replace(/\r\n/g, '\n')
 
-/** Top-level jobs of a workflow: [{name, body}] (body includes the header line). */
+/**
+ * Top-level jobs of a workflow: [{name, body}] (body includes the header line). Bodies are RAW text: a `#` line inside a
+ * `run: |` block is still expanded by GitHub, so secret references are counted on raw text. Column-0 comments are skipped.
+ */
 export function splitJobs(text) {
-  const lines = codeOf(text).split('\n')
+  const lines = raw(text).split('\n')
   const start = lines.findIndex((line) => line === 'jobs:')
   if (start < 0) return []
   const jobs = []
   for (let i = start + 1; i < lines.length; i += 1) {
     const header = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(lines[i])
     if (header) jobs.push({ name: header[1], lines: [lines[i]] })
+    else if (/^#/.test(lines[i])) continue
     else if (/^\S/.test(lines[i])) break
     else if (jobs.length) jobs.at(-1).lines.push(lines[i])
   }
   return jobs.map((job) => ({ name: job.name, body: job.lines.join('\n') }))
 }
 
-/** Steps of a job body: array of step texts (each starts with `      - `). */
+/** Steps of a job body: array of step texts (each starts with `      - `); full-line comments between steps are dropped. */
 export function splitSteps(jobBody) {
   const lines = jobBody.split('\n')
   const at = lines.findIndex((line) => line === '    steps:')
@@ -76,6 +81,7 @@ export function splitSteps(jobBody) {
   const steps = []
   for (const line of lines.slice(at + 1)) {
     if (/^ {6}- /.test(line)) steps.push([line])
+    else if (/^ {6}#/.test(line)) continue
     else if (/^ {0,4}\S/.test(line)) break
     else if (steps.length) steps.at(-1).push(line)
   }
@@ -90,7 +96,51 @@ const jobField = (body, key) => {
   const m = new RegExp(`^ {4}${key}:(.*)$`, 'm').exec(body)
   return m ? m[1].trim() : null
 }
-const secretRefs = (text, name) => (codeOf(text).match(new RegExp(`secrets\\.${name}\\b`, 'g')) ?? []).length
+/** Environment a job binds: the string form, the mapping form's `name:`, or null. */
+const environmentOf = (body) => {
+  const value = jobField(body, 'environment')
+  if (value === null) return null
+  if (value !== '') return value
+  const m = /^ {4}environment:\s*\n {6}name:\s*(\S.*)$/m.exec(body)
+  return m ? m[1].trim() : ''
+}
+const secretRefs = (text, name) => (raw(text).match(new RegExp(`secrets\\s*\\.\\s*${name}\\b`, 'g')) ?? []).length
+const DYNAMIC_SECRETS = /secrets\s*\[|toJSON\(\s*secrets\s*\)/
+
+/** Credential-bearing environments: a job binding one of these (or a computed environment) must start with an initiator guard. */
+const CREDENTIAL_ENVIRONMENTS = new Set(['production', 'release-recording'])
+const guardStep = (name, body) => `      - name: ${name}\n        env:\n${body}`
+/** Automated-capable initiator guard: only where the automated Release Engineer request path dispatches. */
+const AUTOMATED_GUARD = guardStep('Require an authorized initiator for this attempt', [
+  '          TRIGGERING_ACTOR: ${{ github.triggering_actor }}',
+  '          OWNER: ${{ github.repository_owner }}',
+  "          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}",
+  '        run: |',
+  '          test -n "$OWNER"',
+  '          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi',
+  '          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi',
+  '          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."',
+  '          exit 1',
+].join('\n'))
+/** Owner-only initiator guard: every other credential-bearing job. */
+const OWNER_ONLY_GUARD = guardStep('Require the repository owner for this attempt', [
+  '          TRIGGERING_ACTOR: ${{ github.triggering_actor }}',
+  '          OWNER: ${{ github.repository_owner }}',
+  '        run: |',
+  '          test -n "$OWNER"',
+  '          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then',
+  '            echo "::error::Only the repository owner may start or re-run this workflow."',
+  '            exit 1',
+  '          fi',
+].join('\n'))
+/** file -> number of credential-bearing jobs (reviewed inventory) and whether the automated-capable guard is allowed there. */
+export const INITIATOR_GUARDED = Object.freeze({
+  'production-release.yml': { jobs: 8, automated: true },
+  'production-rollback.yml': { jobs: 5, automated: true },
+  'production-release-record.yml': { jobs: 1, automated: false },
+  'production-migration-evidence.yml': { jobs: 1, automated: false },
+  'feature-rollout.yml': { jobs: 1, automated: false },
+})
 
 /**
  * @param {Record<string, string>} workflows  file name -> workflow text, for EVERY file in .github/workflows
@@ -102,8 +152,10 @@ export function checkTrustedAppAutomation(workflows) {
   const consumers = {}
 
   for (const [file, text] of Object.entries(workflows)) {
-    for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`).test(codeOf(text))) add(`RETIRED_NAME_USED:${file}`)
+    for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`).test(raw(text))) add(`RETIRED_NAME_USED:${file}`)
     if (/^\s*pull_request_target\s*:/m.test(codeOf(text)) && secretRefs(text, APP_KEY_SECRET) > 0) add(`TRIGGER:${file}`)
+    // Dynamic access (secrets['NAME'], toJSON(secrets)) would hide a key use from every count below.
+    if (DYNAMIC_SECRETS.test(raw(text))) add(`DYNAMIC_SECRETS_ACCESS:${file}`)
     for (const job of splitJobs(text)) {
       const refs = secretRefs(job.body, APP_KEY_SECRET)
       const binds = job.body.includes(TRUSTED_APP_ENVIRONMENT)
@@ -137,14 +189,18 @@ export function checkTrustedAppAutomation(workflows) {
         proof.includes('test "$GITHUB_REF" = refs/heads/main\n') &&
         proof.includes('test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"\n') &&
         proof.includes(EXPECTED_EVENT_CHECK[file]) &&
-        !/\$\{\{|continue-on-error|\|\| true|set \+e/.test(proof.replace(/^ {10}EXPECTED_WORKFLOW_REF: .*$/m, ''))
+        !/\$\{\{|continue-on-error|\|\| true|set \+e/.test(proof.replace(/^ {10}EXPECTED_WORKFLOW_REF: .*$/m, '')) &&
+        // An `if:` can skip the proof; a `shell:` override (or a workflow/job `defaults:` block) can neutralize `test` failures.
+        !/^ {8}(if|shell|working-directory)\s*:/m.test(proof) && !/^defaults\s*:/m.test(raw(text)) && jobField(body, 'defaults') === null
       if (!proofOk) add(`TRUSTED_PROOF_FIRST:${where}`)
 
       const tokenSteps = steps.filter((step) => secretRefs(step, APP_KEY_SECRET) > 0)
       tokenSteps.forEach((step, index) => {
         if (field(step, 'uses') !== 'actions/create-github-app-token@v3' || field(step, 'private-key') !== `\${{ secrets.${APP_KEY_SECRET} }}` ||
-            /continue-on-error/.test(step) || secretRefs(step, APP_KEY_SECRET) !== 1) add(`KEY_USE:${where}`)
-        const granted = [...step.matchAll(/^ {10}permission-([a-z-]+): (\S+)$/gm)].map((m) => `${m[1]}=${m[2]}`).sort()
+            /continue-on-error/.test(step) || secretRefs(step, APP_KEY_SECRET) !== 1 ||
+            // The token is minted for this repository only: no owner/repositories/app-id overrides.
+            /^\s+(owner|repositories|app-id)\s*:/m.test(step)) add(`KEY_USE:${where}`)
+        const granted = [...step.matchAll(/^\s+permission-([a-z-]+)\s*:\s*(\S+)\s*$/gm)].map((m) => `${m[1]}=${m[2]}`).sort()
         const expected = (permissionSets[index] ?? []).map((p) => `${p}=write`).sort()
         if (JSON.stringify(granted) !== JSON.stringify(expected)) add(`MINTED_SCOPE:${where}`)
       })
@@ -186,6 +242,21 @@ export function checkTrustedAppAutomation(workflows) {
       guard.includes('if [ "$ACTOR" != "$OWNER" ] || [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then\n') && /\n {12}exit 1\n/.test(`${guard}\n`) &&
       !/continue-on-error/.test(guard)
     if (!ok) add(`MANUAL_DISPATCH_OWNER_GUARD:${file}`)
+  }
+
+  // Every job that binds a credential-bearing environment (or a computed one) starts with an exact initiator guard: GitHub's
+  // "re-run failed jobs" / single-job re-run reuses upstream results, so a guard in an earlier job is not enough.
+  for (const [file, text] of Object.entries(workflows)) {
+    let guarded = 0
+    for (const job of splitJobs(text)) {
+      const env = environmentOf(job.body)
+      if (env === null || env === TRUSTED_APP_ENVIRONMENT || !(CREDENTIAL_ENVIRONMENTS.has(env) || env.includes('${{'))) continue
+      guarded += 1
+      const first = splitSteps(job.body)[0] ?? ''
+      const allowed = INITIATOR_GUARDED[file]?.automated ? [AUTOMATED_GUARD, OWNER_ONLY_GUARD] : [OWNER_ONLY_GUARD]
+      if (!allowed.includes(first)) add(`INITIATOR_GUARD:${file}/${job.name}`)
+    }
+    if (guarded !== (INITIATOR_GUARDED[file]?.jobs ?? 0)) add(`INITIATOR_GUARD_INVENTORY:${file}`)
   }
 
   return [...problems].sort()
