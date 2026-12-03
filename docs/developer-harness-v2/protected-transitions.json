@@ -23,6 +23,47 @@
           "to": "2c4e8fe0f5e8a170567c2551568028af6ef74975038c74d6a0115585a2731408"
         }
       ]
+    },
+    {
+      "id": "PT-0002",
+      "pull_request": 276,
+      "head_sha": "ed6f2f40b3337608ef5d0c3a58ac568fb4cbfc43",
+      "approved_by": "owner",
+      "approved_on": "2026-12-03",
+      "expires_on": "2026-12-10",
+      "reason": "Phase 0.2 Phase E: owner-reviewed production authorization protections, runtime enforcement floor and bypass restrictions; V3 compatibility and C3 integration verified on exact reviewed candidate.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/contract.json",
+          "from": "a1893abb511f3bd0fdcaeb5249684d2923c6037eb39762d210b8a1eecb061d3b",
+          "to": "73943d13b1b0cba256fb8a8233e0b3ffe5e195e08b895f82dbc9dd24c5bf7803"
+        },
+        {
+          "path": "scripts/developer-harness-v2/bypass-authorization.mjs",
+          "from": "44b39eb07d3a5a8d12e882d5bc2202f1d271cf4866ac0429dff7bc4ed3262371",
+          "to": "53148bb3ec461039034c6d2a6e3566620f007f8c059b148b1351862b15e05ff3"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "3455756519cb379eb5e53b26107c378925adaec35232058b2015734702ae3874",
+          "to": "d2a243e6a34d5c5917eca3fb36342f6b08ea3443cc11b6b07a94fe1753eecd9f"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/openwolf-hooks.test.mjs",
+          "from": "dd195b1a2dab1ce84a2a7a028ca90e5bbe1f59a6ad9d031b5fc9b2611e16b04e",
+          "to": "42c9fe33462a8fff64c7e88ab304760942e84f3ec14feabde4b65ce8e5317c95"
+        },
+        {
+          "path": "scripts/developer-harness-v2/m1-hardening.test.mjs",
+          "from": "a395e8144c3a7248359b54f6e72c0080f9a1c3105b09e1ebd7dad765137d7220",
+          "to": "c6311052033bebeb07355dfc31bb5b29c17df3645b18d8522bd1c9fca635d604"
+        },
+        {
+          "path": "scripts/developer-harness-v2/policy-engine.mjs",
+          "from": "d4ce102a6f7aebcc9bdad92d705a61f32b3d2a56c3715c68e006cd0c77a8bb10",
+          "to": "ab3fbeaf73b775f36eed3eeb4a0981b3c4a47a5a2b2802f092596ce2e6a6f52d"
+        }
+      ]
     }
   ]
 }
