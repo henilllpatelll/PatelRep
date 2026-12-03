@@ -35,6 +35,7 @@ const makeDeps = ({ pr = openPr(), artifact, openPrs = [], commitKnown = true, c
     return artifact
   },
   commitExists: async () => commitKnown,
+  ownerRequiredMarkerExists: async () => false,
 })
 
 const resolve = (run, deps, eventName = 'workflow_run') =>

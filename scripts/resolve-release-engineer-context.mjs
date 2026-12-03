@@ -203,8 +203,7 @@ export async function resolveRepairContext({ eventName, run, repo, fallbackSha, 
   const result = lineageResult({ eventName, upstreamWorkflow: workflowName, failedRunId: rootFailedRunId, root, attempt, repairSha, repairBranch, repairPrNumber })
   // Phase 0.2 Phase E (F3): a repair that needs the owner (for example a workflow change) is not re-attempted automatically for
   // the same upstream workflow and exact code while the publisher's owner-required marker exists. Manual dispatch never skips.
-  if (!result.manual && !result.skip && typeof deps.ownerRequiredMarkerExists === 'function' &&
-      (await deps.ownerRequiredMarkerExists(ownerRequiredMarkerName(workflowName, repairSha))) === true) {
+  if (!result.manual && !result.skip && (await deps.ownerRequiredMarkerExists(ownerRequiredMarkerName(workflowName, repairSha))) === true) {
     return { ...result, skip: true, ownerRequiredPending: true }
   }
   return result
@@ -250,6 +249,8 @@ function realDeps(repo) {
       const data = JSON.parse(gh(['api', `repos/${repo}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`]))
       for (const artifact of data.artifacts ?? []) {
         if (artifact?.name !== name || artifact.expired !== false || artifact.workflow_run?.head_branch !== 'main') continue
+        // The publish job uploads markers with 14-day retention; a longer-lived artifact of the same name was not written by it.
+        if (!(Date.parse(artifact.expires_at) - Date.now() <= 15 * 24 * 3600 * 1000)) continue
         const run = JSON.parse(gh(['api', `repos/${repo}/actions/runs/${Number(artifact.workflow_run.id)}`]))
         if (String(run.path ?? '').split('@')[0] === '.github/workflows/claude-release-engineer.yml' && run.head_repository?.full_name === repo) return true
       }

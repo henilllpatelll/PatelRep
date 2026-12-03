@@ -63,14 +63,21 @@ export function splitJobs(text) {
   const start = lines.findIndex((line) => line === 'jobs:')
   if (start < 0) return []
   const jobs = []
+  let unparseable = false
   for (let i = start + 1; i < lines.length; i += 1) {
-    const header = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(lines[i])
+    // A job header may carry a trailing comment (review round 3); any other 2-space-indented content is not understood.
+    const header = /^ {2}([A-Za-z0-9_-]+)\s*:\s*(?:#.*)?$/.exec(lines[i])
     if (header) jobs.push({ name: header[1], lines: [lines[i]] })
     else if (/^#/.test(lines[i])) continue
     else if (/^\S/.test(lines[i])) break
-    else if (jobs.length) jobs.at(-1).lines.push(lines[i])
+    else {
+      if (/^ {2}[^\s#]/.test(lines[i]) || (!jobs.length && /\S/.test(lines[i]) && !/^\s*#/.test(lines[i]))) unparseable = true
+      if (jobs.length) jobs.at(-1).lines.push(lines[i])
+    }
   }
-  return jobs.map((job) => ({ name: job.name, body: job.lines.join('\n') }))
+  const result = jobs.map((job) => ({ name: job.name, body: job.lines.join('\n') }))
+  result.unparseable = unparseable
+  return result
 }
 
 /** Steps of a job body: array of step texts (each starts with `      - `); full-line comments between steps are dropped. */
@@ -106,7 +113,11 @@ const UNPARSEABLE = '<unparseable>'
 const environmentOf = (body) => {
   const value = jobField(body, 'environment')
   if (value === null) return null
-  const norm = (v) => v.trim().replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase()
+  // Trailing comments are stripped; anything that is then not a bare name or a `${{ }}` expression is UNPARSEABLE.
+  const norm = (v) => {
+    const n = v.replace(/\s+#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase()
+    return /^[a-z0-9_.\-/ ]+$/.test(n) || /^\$\{\{[^}]*\}\}$/.test(n) ? n : UNPARSEABLE
+  }
   if (value.startsWith('{')) {
     const m = /^\{(?:.*[,{]\s*)?name\s*:\s*(['"]?[^,}'"]+['"]?)\s*[,}]/i.exec(value)
     return m ? norm(m[1]) : UNPARSEABLE
@@ -178,7 +189,7 @@ export function checkTrustedAppAutomation(workflows) {
   for (const [file, text] of Object.entries(workflows)) {
     for (const retired of RETIRED_SECRETS) if (new RegExp(`\\b${retired}\\b`, 'i').test(raw(text))) add(`RETIRED_NAME_USED:${file}`)
     // A jobs section this parser cannot split (for example a workflow indented by 4 spaces) is never treated as empty.
-    if (/^\s*jobs\s*:/m.test(raw(text)) && splitJobs(text).length === 0) add(`UNPARSEABLE_WORKFLOW:${file}`)
+    if (/^\s*jobs\s*:/m.test(raw(text)) && (splitJobs(text).length === 0 || splitJobs(text).unparseable)) add(`UNPARSEABLE_WORKFLOW:${file}`)
     if (/^\s*pull_request_target\s*:/m.test(codeOf(text)) && secretRefs(text, APP_KEY_SECRET) > 0) add(`TRIGGER:${file}`)
     // Dynamic access (secrets['NAME'], toJSON(secrets)) would hide a key use from every count below.
     if (DYNAMIC_SECRETS.test(raw(text))) add(`DYNAMIC_SECRETS_ACCESS:${file}`)
