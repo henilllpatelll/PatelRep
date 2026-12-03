@@ -160,7 +160,7 @@ class Settings(BaseSettings):
     @field_validator("online_billing_enabled", mode="before")
     @classmethod
     def _blank_online_billing_means_disabled(cls, value):
-        """An empty ONLINE_BILLING_ENABLED is "off", not a startup failure; anything else parses as a strict boolean."""
+        """An empty ONLINE_BILLING_ENABLED is "off", not a startup failure; anything else uses standard boolean parsing."""
         if isinstance(value, str) and not value.strip():
             return False
         return value
