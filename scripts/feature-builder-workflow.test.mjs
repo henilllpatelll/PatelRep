@@ -40,8 +40,21 @@ test('only trusted publish job receives the GitHub App write token', () => {
   assert.doesNotMatch(build, /create-github-app-token/)
   assert.match(publish, /actions\/create-github-app-token@v3/)
   assert.match(publish, /PATELREP_APP_CLIENT_ID/)
-  assert.match(publish, /PATELREP_APP_PRIVATE_KEY/)
+  assert.match(publish, /private-key: \$\{\{ secrets\.RELEASE_ENGINEER_APP_PRIVATE_KEY \}\}/)
+  assert.doesNotMatch(workflow, /PATELREP_APP_PRIVATE_KEY/)
   assert.match(publish, /publish-feature-builder-change\.mjs/)
+})
+
+test('Phase 0.2 Phase E (PR-B): the publish job binds the main-only App environment, proves main first and persists no credential', () => {
+  const publish = jobSection('publish')
+  assert.deepEqual(workflow.match(/^\s+environment:.*$/gm), ['    environment: trusted-app-automation'])
+  assert.match(publish, /\n {4}environment: trusted-app-automation\n/)
+  assert.ok(publish.indexOf('Prove trusted main workflow before credential use') < publish.indexOf('actions/checkout'))
+  assert.ok(publish.lastIndexOf('actions/checkout') < publish.indexOf('create-github-app-token'), 'the token is minted after every checkout')
+  assert.equal((publish.match(/persist-credentials: false/g) ?? []).length, (publish.match(/actions\/checkout@/g) ?? []).length)
+  assert.doesNotMatch(publish, /token: \$\{\{ steps\.app-token/)
+  assert.match(publish, /permission-contents: write\n {10}permission-pull-requests: write\n/)
+  assert.doesNotMatch(publish, /permission-(workflows|actions|administration|environments|secrets)/)
 })
 
 test('workflow contains no merge or production mutation path', () => {

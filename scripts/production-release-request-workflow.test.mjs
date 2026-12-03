@@ -105,7 +105,8 @@ test('request-release is gated, globally serialized without cancelling, and reva
 
 test('the App token exists only in request-release, after revalidation, scoped to actions: write, and only dispatches', () => {
   assert.equal(request.match(/create-github-app-token/g).length, 1)
-  assert.equal(request.match(/PATELREP_APP_PRIVATE_KEY/g).length, 1)
+  assert.equal(request.match(/RELEASE_ENGINEER_APP_PRIVATE_KEY/g).length, 1)
+  assert.doesNotMatch(request, /PATELREP_APP_PRIVATE_KEY/)
   assert.match(requestJob, /id: app-token\n {8}if: steps\.revalidate\.outputs\.dispatch == 'true'/)
   assert.match(requestJob, /permission-actions: write/)
   assert.doesNotMatch(requestJob, /permission-(contents|pull-requests|workflows|administration|checks|issues|statuses|environments|secrets|deployments)/)
@@ -121,7 +122,10 @@ test('the App token exists only in request-release, after revalidation, scoped t
 })
 
 test('the requester has zero production authority and cannot roll back', () => {
-  assert.doesNotMatch(requestCode, /environment:|PRODUCTION_(?!AUTO_RELEASE_ENABLED)|SUPABASE|RAILWAY|STRIPE|OPENAI|ANTHROPIC|CLAUDE_CODE_OAUTH/)
+  // Phase 0.2 Phase E (PR-B): the only environment is the main-only App-key environment of request-release, never production.
+  assert.deepEqual(requestCode.match(/^\s+environment:.*$/gm), ['    environment: trusted-app-automation'])
+  assert.match(requestJob, /\n {4}environment: trusted-app-automation\n/)
+  assert.doesNotMatch(requestCode.replace('    environment: trusted-app-automation\n', ''), /environment:|PRODUCTION_(?!AUTO_RELEASE_ENABLED)|SUPABASE|RAILWAY|STRIPE|OPENAI|ANTHROPIC|CLAUDE_CODE_OAUTH/)
   assert.doesNotMatch(requestCode, /production-rollback|rollback/i)
   assert.doesNotMatch(requestCode, /approve|reviewers|deployment_protection|environments\//i)
   assert.doesNotMatch(requestCode, /gh pr merge|merge-release-engineer-repair|enable-auto-merge|bypass|rulesets/i)
@@ -227,7 +231,10 @@ test('Production Release automated mode: optional input, provenance verified in 
 })
 
 test('manual mode is unchanged: the verification step is skipped unless the automation input is present', () => {
-  assert.equal(release.match(/inputs\.automation_source_run_id != ''/g).length, 2) // setup-node + verification only
+  // setup-node + verification, plus (Phase 0.2 Phase E PR-B) the AUTOMATED flag of the initiator guard in each of the 8
+  // credential-bearing jobs; that flag only widens the guard from owner-only to owner-or-Release-Engineer-App.
+  assert.equal(release.match(/inputs\.automation_source_run_id != ''/g).length, 10)
+  assert.equal(release.match(/^ {10}AUTOMATED: \$\{\{ inputs\.automation_source_run_id != '' \}\}$/gm).length, 8)
   assert.match(release, /version_bump:\n {8}description: [^\n]*\n {8}required: true\n {8}type: choice\n {8}default: patch\n {8}options: \[patch, minor, major\]/)
   assert.match(release, /release_sha:\n {8}description: [^\n]*\n {8}required: false/)
   assert.match(release, /requestedSha \|\| currentMainSha/)

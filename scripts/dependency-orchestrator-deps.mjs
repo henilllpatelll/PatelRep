@@ -148,6 +148,8 @@ export function realDeps({ repo, readToken, writeToken = null, policyPath, state
           labels: pr.labels.map((l) => l.name), mergeable_state: pr.mergeable_state, behind_by: compare.behind_by,
           commit_authors: commits.map((c) => c.author?.login ?? `unknown:${(c.commit.author?.name ?? '').slice(0, 20)}`),
           files: paged(`repos/${repo}/pulls/${pr.number}/files?per_page=100`).map((f) => ({ filename: f.filename, status: f.status, patch: f.patch ?? '', previous_filename: f.previous_filename })),
+          // Phase 0.2 Phase E (PR-B): GitHub truncates file listings; classifyPr refuses a list it cannot prove complete.
+          changed_files: pr.changed_files,
           ...reviewFacts(pr.number), checks: checkFacts(pr.head.sha),
           repair_in_flight: workflowActive('claude-release-engineer.yml'),
         })

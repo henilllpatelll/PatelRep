@@ -70,11 +70,24 @@ jobs:
     if: needs.resolve.outputs.eligible == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Phase 0.2 Phase E (PR-B): the App key exists only in the main-only `trusted-app-automation` environment
+    # (no repository-level key, no fallback name). This is NOT the `production` environment: no production credential.
+    environment: trusted-app-automation
     # One production request at a time; a running request is never cancelled.
     concurrency:
       group: patelrep-production-release-request
       cancel-in-progress: false
     steps:
+      # Trusted execution is proven before any credential is touched: this exact workflow file on main.
+      - name: Prove trusted main workflow before credential use
+        env:
+          EXPECTED_WORKFLOW_REF: henilllpatelll/PatelRep/.github/workflows/claude-release-engineer-production-request.yml@refs/heads/main
+        run: |
+          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
+          test "$GITHUB_EVENT_NAME" = workflow_run
+
       # Trusted request code at the EXACT frozen control-plane SHA. Candidate code is never checked out.
       - uses: actions/checkout@v7
         with:
@@ -102,7 +115,7 @@ jobs:
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
           permission-actions: write
 
       # Always a patch release at the exact merge commit. The dispatched run re-verifies all provenance before any

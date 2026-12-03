@@ -42,6 +42,8 @@ export function prFixture(number, { eco = 'npm', name, from, to, files = null, r
     head: { sha: SHA(number), ref: ref ?? `dependabot/${eco}/${name}`, repo: 'o/r' }, base: { ref: 'main', repo: 'o/r' },
     labels, mergeable_state: mergeable, behind_by: behind, commit_authors: authors,
     files: files ?? [{ filename: file, patch: eco === 'npm' ? npmPatch(name, from, to) : pipPatch(name, from, to) }],
+    // Live data carries GitHub's changed_files count; the fixture keeps it consistent with whatever `files` holds (override via extra).
+    get changed_files() { return this.files.length },
     changes_requested: false, unresolved_threads: 0, repair_in_flight: false,
     checks: { ci_gate: null, migration_gate: null, staging_gate: null, failing: [], ci_pending: false, ...checks },
     ...extra,

@@ -185,7 +185,19 @@ jobs:
       actions: read
       pull-requests: read
       checks: read
+    # Phase 0.2 Phase E (PR-B): the App key exists only in the main-only `trusted-app-automation` environment
+    # (no repository-level key, no fallback name).
+    environment: trusted-app-automation
     steps:
+      # Trusted execution is proven before any credential is touched: this exact workflow file on main.
+      - name: Prove trusted main workflow before credential use
+        env:
+          EXPECTED_WORKFLOW_REF: henilllpatelll/PatelRep/.github/workflows/dependency-orchestrator.yml@refs/heads/main
+        run: |
+          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
+          case "$GITHUB_EVENT_NAME" in workflow_dispatch|workflow_run|schedule) ;; *) echo "::error::unexpected event $GITHUB_EVENT_NAME"; exit 1 ;; esac
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve.outputs.trusted_sha }}
@@ -226,7 +238,7 @@ jobs:
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
       - name: Create dispatch App token
@@ -235,7 +247,7 @@ jobs:
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
           permission-actions: write
       - name: Execute (re-plans from fresh state; refuses on drift)
         env:
@@ -278,7 +290,19 @@ jobs:
       actions: read
       pull-requests: read
       checks: read
+    # Phase 0.2 Phase E (PR-B): the App key exists only in the main-only `trusted-app-automation` environment
+    # (no repository-level key, no fallback name).
+    environment: trusted-app-automation
     steps:
+      # Trusted execution is proven before any credential is touched: this exact workflow file on main.
+      - name: Prove trusted main workflow before credential use
+        env:
+          EXPECTED_WORKFLOW_REF: henilllpatelll/PatelRep/.github/workflows/dependency-orchestrator.yml@refs/heads/main
+        run: |
+          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
+          case "$GITHUB_EVENT_NAME" in workflow_dispatch|workflow_run|schedule) ;; *) echo "::error::unexpected event $GITHUB_EVENT_NAME"; exit 1 ;; esac
       # Trusted merge code at the EXACT frozen control-plane SHA. Candidate code is never checked out.
       - uses: actions/checkout@v7
         with:
@@ -297,7 +321,7 @@ jobs:
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
       - name: Revalidate and merge

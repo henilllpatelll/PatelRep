@@ -2,6 +2,7 @@
 // classification, dependency-aware ordering and the exact-identity merge gate. No I/O.
 // Nothing here trusts PR text: updates come from manifest diffs, never from titles or bodies.
 import { bumpKind, compareVersions, declaredVersion, satisfies } from './dependency-orchestrator-versions.mjs'
+import { findHumanOnlyPath } from './automation-path-policy.mjs'
 
 export const SHA_PATTERN = /^[0-9a-f]{40}$/
 export const PACKAGE_NAME = /^(@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
@@ -179,6 +180,19 @@ export function classifyPr({ pr, files, mainVersions, policy, research = null })
     violations.push(`non-manifest files changed: ${unexpected.slice(0, 5).join(', ')}${unexpected.length > 5 ? '…' : ''}`)
     categories.add('unexpected-files')
     raise('high', 'PR changes files outside the dependency manifests')
+  }
+  // Phase 0.2 Phase E (PR-B): records that authorize automation itself are refused by the shared definition, independently of
+  // allowed_paths (a later, broader allowlist entry cannot expose them), in every alias and both rename directions.
+  if (!Number.isInteger(pr.changed_files) || pr.changed_files !== files.length) {
+    violations.push('changed-file list could not be proven complete')
+    categories.add('unexpected-files')
+    raise('high', 'the PR file list may be truncated')
+  }
+  const authorization = findHumanOnlyPath(files.flatMap((f) => [f.filename, f.previous_filename || null]))
+  if (authorization) {
+    violations.push(`authorization record changed: ${authorization.path} (${authorization.category})`)
+    categories.add('authorization-record')
+    raise('high', 'changes a record that authorizes automation (human-only)')
   }
   if (files.some((f) => f.filename.startsWith('.github/'))) { categories.add('github-actions'); raise('high', 'changes GitHub Actions / release infrastructure') }
   if (files.some((f) => /(^|\/)supabase\/|(^|\/)migrations\/|\.sql$/.test(f.filename))) { categories.add('database'); raise('high', 'touches database schema or migrations') }

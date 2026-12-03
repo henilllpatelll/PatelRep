@@ -3,6 +3,8 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import { AUTHORIZATION_CATEGORIES, humanOnlyCategory, linkPathsFromRawZ } from './automation-path-policy.mjs'
+import { gitHubPushEnv } from './publisher-git-auth.mjs'
 
 const SHA = /^[0-9a-f]{40}$/
 const RUN_ID = /^[1-9][0-9]{0,19}$/
@@ -16,6 +18,9 @@ const BLOCKED_PATHS = [
   /^scripts\/(?:production-|release-|claude-release-engineer|resolve-release-engineer|publish-release-engineer|recovery-lineage|staging-|feature-builder|publish-feature-builder|feature-orchestrator|dispatch-feature-builder|resolve-feature-orchestrator)/,
   /^docs\/(?:PRODUCTION_RUNBOOK|RELEASE_PROCESS|AUTONOMOUS_RELEASE_ENGINEER|AUTONOMOUS_FEATURE_BUILDER|CLAUDE_FEATURE_ORCHESTRATOR)\.md$/,
 ]
+// Phase 0.2 Phase E (PR-B): the shared human-only definition (production authorization records, approval records, the V2/V3
+// enforcement set and its protected-transition register, agent configuration, and everything under .github), in every alias.
+const REFUSED_CATEGORIES = Object.freeze([...AUTHORIZATION_CATEGORIES, 'github-automation'])
 
 function fail(message) {
   throw new Error(`publish feature: ${message}`)
@@ -40,12 +45,37 @@ export function validateChangedPaths(nameStatusText) {
       if (BLOCKED_PATHS.some((pattern) => pattern.test(changedPath))) {
         fail(`feature builder cannot modify protected control-plane path ${changedPath}`)
       }
+      const category = humanOnlyCategory(changedPath)
+      if (REFUSED_CATEGORIES.includes(category)) {
+        fail(`feature builder cannot modify protected control-plane path ${changedPath} (${category})`)
+      }
       if (changedPath.startsWith('supabase/migrations/') && !status.startsWith('A')) {
         fail(`existing migration history is immutable: ${changedPath} has status ${status}`)
       }
     }
   }
   return entries
+}
+
+/**
+ * Converts `git diff --name-status -z` output (NUL-separated, never quoted or escaped) into the tab/newline form
+ * validateChangedPaths reads. A path containing a control character (tab, newline, ...) is refused: it could not be
+ * represented unambiguously.
+ */
+export function nameStatusFromZ(raw) {
+  const parts = String(raw ?? '').split('\0')
+  if (parts.at(-1) === '') parts.pop()
+  const lines = []
+  for (let i = 0; i < parts.length;) {
+    const status = parts[i++]
+    const count = /^[RC]/.test(status) ? 2 : 1
+    const paths = parts.slice(i, i + count)
+    i += count
+    if (!/^[A-Z][0-9]{0,3}$/.test(status) || paths.length !== count || paths.some((p) => !p)) fail('could not parse changed-file status')
+    if (paths.some((p) => /[\u0000-\u001f\u007f]/.test(p))) fail('a changed path contains a control character')
+    lines.push([status, ...paths].join('\t'))
+  }
+  return lines.join('\n')
 }
 
 export function buildCommitMessage({ featureName, runId, baseSha }) {
@@ -112,8 +142,11 @@ function main() {
   if (existingPrs.length !== 0) fail(`an open PR already exists for ${branch}`)
 
   run('git', ['apply', '--index', '--binary', patchFile])
-  const nameStatus = run('git', ['diff', '--cached', '--name-status', baseSha])
-  validateChangedPaths(nameStatus)
+  const nameStatusZ = execFileSync('git', ['diff', '--cached', '--name-status', '-z', '-M', baseSha], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+  validateChangedPaths(nameStatusFromZ(nameStatusZ))
+  // A symbolic link or submodule can point at a protected path or outside the tree: never published automatically.
+  const links = linkPathsFromRawZ(execFileSync('git', ['diff', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', baseSha], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))
+  if (links.length > 0) fail(`feature builder cannot publish a symbolic link or submodule: ${links[0]}`)
 
   run('git', ['config', 'user.name', 'patelrep-feature-builder[bot]'])
   run('git', ['config', 'user.email', 'patelrep-feature-builder[bot]@users.noreply.github.com'])
@@ -125,7 +158,10 @@ function main() {
   const commitsAhead = Number(run('git', ['rev-list', '--count', `${baseSha}..HEAD`]))
   if (commitsAhead !== 1) fail(`expected exactly one feature commit, found ${commitsAhead}`)
 
-  run('git', ['push', 'origin', `HEAD:refs/heads/${branch}`])
+  // The checkout persists no credential; only this push receives the App token (scoped header, this child process only).
+  const token = String(process.env.GH_TOKEN ?? '')
+  if (!token) fail('GH_TOKEN (the GitHub App token) is required to push')
+  run('git', ['push', 'origin', `HEAD:refs/heads/${branch}`], { env: gitHubPushEnv(token) })
 
   const summary = summaryFile && existsSync(summaryFile) ? readFileSync(summaryFile, 'utf8') : ''
   const bodyFile = path.join(process.env.RUNNER_TEMP || '.', 'feature-builder-pr-body.md')

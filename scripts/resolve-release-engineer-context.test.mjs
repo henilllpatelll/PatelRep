@@ -35,6 +35,7 @@ const makeDeps = ({ pr = openPr(), artifact, openPrs = [], commitKnown = true, c
     return artifact
   },
   commitExists: async () => commitKnown,
+  ownerRequiredMarkerExists: async () => false,
 })
 
 const resolve = (run, deps, eventName = 'workflow_run') =>
@@ -212,4 +213,21 @@ test('workflow identity fails closed: a spoofed name cannot override the path, a
   await assert.rejects(resolve({ ...base, name: 'Production Release', path: '.github/workflows/other.yml@refs/heads/main' }, makeDeps({ artifact })), /unsupported upstream workflow/)
   await assert.rejects(resolve({ ...base, name: 'Production Release ' + MAIN_SHA }, makeDeps({ artifact })), /unsupported upstream workflow/)
   await assert.rejects(resolve({ ...base, name: 'Production Release', path: '.github/workflows/claude-release-engineer.yml@refs/heads/main' }, makeDeps({ artifact })), /unsupported upstream workflow/)
+})
+
+// ---- Phase 0.2 Phase E (review round 3, F3): an owner-required result is not re-attempted automatically -----------------------
+test('owner-required marker: automatic runs for the same workflow and exact code skip Claude; manual dispatch never does', async () => {
+  const healthRun = { id: 610, name: 'Deploy Health Check', path: '.github/workflows/deploy-check.yml', head_sha: MAIN_SHA, head_branch: 'main', head_repository: { full_name: REPO } }
+  const asked = []
+  const withMarker = (exists) => ({ ...makeDeps(), ownerRequiredMarkerExists: async (name) => { asked.push(name); return exists } })
+  const pending = await resolve(healthRun, withMarker(true))
+  assert.equal(pending.skip, true)
+  assert.equal(pending.ownerRequiredPending, true)
+  assert.deepEqual(asked, [`release-engineer-owner-required-deploy-health-check-${MAIN_SHA}`])
+  const fresh = await resolve(healthRun, withMarker(false))
+  assert.equal(fresh.skip, false)
+  assert.equal(fresh.ownerRequiredPending, undefined)
+  const manual = await resolve({ ...healthRun, status: 'completed', conclusion: 'failure' }, withMarker(true), 'workflow_dispatch')
+  assert.equal(manual.skip, false, 'a manual dispatch is never skipped')
+  await assert.rejects(resolve(healthRun, { ...makeDeps(), ownerRequiredMarkerExists: async () => { throw new Error('api down') } }), /api down/, 'lookup errors fail closed (no Claude)')
 })

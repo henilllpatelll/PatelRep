@@ -115,10 +115,13 @@ test('untrusted values reach scripts only through env, never interpolated into s
   for (const key of ['INPUT_ACTION', 'INPUT_PR_NUMBERS', 'INPUT_RESTART']) assert.match(code, new RegExp(`${key}: \\$\\{\\{ inputs\\.`))
 })
 
-test('no production surface: no environments, no production workflows, only the allowed secrets', () => {
-  assert.doesNotMatch(code, /^\s+environment:/m)
+test('no production surface: no production environment, no production workflows, only the allowed secrets', () => {
+  // Phase 0.2 Phase E (PR-B): execute and merge (the two App-key jobs) bind the main-only App-key environment; nothing else does.
+  assert.deepEqual(code.match(/^\s+environment:.*$/gm), ['    environment: trusted-app-automation', '    environment: trusted-app-automation'])
+  for (const section of [execute, merge]) assert.match(section, /\n {4}environment: trusted-app-automation\n/)
+  assert.doesNotMatch(resolve + research, /environment:/)
   assert.doesNotMatch(code, /production|rollback|release_sha|RAILWAY|VERCEL|SUPABASE|STRIPE|PRODUCTION_AUTO_RELEASE/i)
-  assert.deepEqual([...new Set([...code.matchAll(/secrets\.([A-Z_]+)/g)].map((m) => m[1]))].sort(), ['CLAUDE_CODE_OAUTH_TOKEN', 'PATELREP_APP_PRIVATE_KEY'])
+  assert.deepEqual([...new Set([...code.matchAll(/secrets\.([A-Z_]+)/g)].map((m) => m[1]))].sort(), ['CLAUDE_CODE_OAUTH_TOKEN', 'RELEASE_ENGINEER_APP_PRIVATE_KEY'])
   assert.deepEqual([...new Set([...code.matchAll(/vars\.([A-Z_]+)/g)].map((m) => m[1]))].sort(), ['DEPENDENCY_ORCHESTRATOR_PAUSED', 'DEPENDENCY_ORCHESTRATOR_TICKS', 'PATELREP_APP_CLIENT_ID'])
 })
 

@@ -35,7 +35,7 @@ const makeDeps = ({ pr = openPr(), artifact, commit = humanCommit, stagingRunId 
     if (artifact === undefined) throw new Error('release-engineer context: artifact is missing')
     return artifact
   },
-  commitExists: async () => true,
+  commitExists: async () => true, ownerRequiredMarkerExists: async () => false,
   getCommit: async () => commit,
 })
 

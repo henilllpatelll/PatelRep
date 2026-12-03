@@ -621,13 +621,32 @@ guards, versioning, or rollback semantics (all control-plane paths are high-risk
 ## Tooling and permissions
 
 - Auth: `CLAUDE_CODE_OAUTH_TOKEN` (Claude subscription). `ANTHROPIC_API_KEY` is not used.
-- Only the publisher job uses a short-lived token from the PatelRep GitHub App (`PATELREP_APP_CLIENT_ID`,
-  `PATELREP_APP_PRIVATE_KEY`) for writes, never a PAT. Claude itself only gets the read-only workflow token.
-- The PatelRep App already has `Workflows: Read & write`, so Claude **may** repair
-  `.github/workflows/**`. Workflow changes follow the same path as any repair: a repair branch and
-  PR, never a direct push to `main`, and they must pass the normal `CI Gate` and `Staging Gate`.
-  Editing a workflow file does not grant the repair workflow any production secret: it has none,
-  and GitHub Environment boundaries and target guards stay authoritative.
+- Only the publisher job uses a short-lived token from the PatelRep GitHub App (`PATELREP_APP_CLIENT_ID` variable,
+  `RELEASE_ENGINEER_APP_PRIVATE_KEY` secret) for writes, never a PAT. Claude itself only gets the read-only workflow token.
+- Phase 0.2 Phase E (PR-B): the App private key exists only as an environment secret of `trusted-app-automation`
+  (custom deployment policy: branch `main` only, no tags, administrator bypass off). There is no repository-level key and
+  no fallback name; the retired name `PATELREP_APP_PRIVATE_KEY` is never referenced. Every job that mints an App token
+  (Release Engineer publish, Auto-Merge merge, Production Request, Auto-Rollback Request, Feature Builder publish,
+  Dependency Orchestrator execute/merge) binds that environment, first proves the exact repository, `refs/heads/main` and
+  its own workflow file on main, persists no git credential, and mints a token narrowed to exact permissions. The
+  publishers push with a per-command credential and refuse records that authorize automation itself (production migration
+  registry, recovery floor and evidence, staging approval records, the V2/V3 enforcement set and its protected-transition
+  register): `scripts/automation-path-policy.mjs`. `scripts/trusted-app-automation-contract.mjs` pins all of this.
+  A missing key fails the App-token job closed; CI, Staging and every other workflow are unaffected.
+- A MANUAL Production Release or Production Rollback (blank `automation_source_run_id`) must be dispatched and re-run by
+  the repository owner's account, checked in the first unprivileged job. An App token with `actions: write` can therefore
+  only start the automated mode, which re-verifies its own provenance and stays inert while the activation variables are
+  not `true`.
+- **Workflow changes are owner-applied only (F3, owner decision 2026-12-03).** The release engineer may
+  diagnose a workflow failure and propose a change, but it never publishes anything under `.github/`
+  (workflow files included, in any alias, case or rename direction), never adds a symbolic link or
+  submodule, and never adds a commit to a PR that already changes `.github/`. The publisher token is
+  minted with exactly `contents: write` and `pull-requests: write` (no `workflows`), so GitHub also
+  rejects any workflow push. Such a repair ends with **Owner action required** in the job summary:
+  nothing is committed or pushed, the proposed patch is in the run's `repair-output` artifact, and the
+  run is not retried. The owner applies it on a branch through the normal PR, `CI Gate` and
+  `Staging Gate` path. No workflow in this repository needs the App's `Workflows` permission; the
+  owner should remove it at the App level before installing the replacement key.
 - Claude gets only the read-only workflow token. It cannot push, commit, edit PRs or dispatch
   workflows (its tool list allows read-only git and `gh` inspection only); `supabase`, `railway` and
   `psql` are denied.

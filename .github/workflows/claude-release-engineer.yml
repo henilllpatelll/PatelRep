@@ -60,6 +60,7 @@ jobs:
       repair_branch: ${{ steps.ctx.outputs.repair_branch }}
       repair_pr_number: ${{ steps.ctx.outputs.repair_pr_number }}
       upstream_workflow: ${{ steps.ctx.outputs.upstream_workflow }}
+      owner_required_pending: ${{ steps.ctx.outputs.owner_required_pending }}
     steps:
       # Trusted resolver pinned to the default branch (never failed PR/candidate code).
       - uses: actions/checkout@v7
@@ -99,6 +100,16 @@ jobs:
         run: |
           echo "::warning::Autonomous retry limit reached for recovery root $ROOT (next attempt $ATTEMPT would exceed $MAX). Claude was not invoked; the repair PR stays open for human investigation."
           echo "Autonomous retry limit reached for recovery root $ROOT after $MAX attempts. Dispatch this workflow manually to continue." >> "$GITHUB_STEP_SUMMARY"
+
+      # Phase 0.2 Phase E (F3): an earlier run already ended "owner action required" for this workflow and exact code.
+      - name: Report pending owner action
+        if: steps.ctx.outputs.owner_required_pending == 'true'
+        env:
+          UPSTREAM: ${{ steps.ctx.outputs.upstream_workflow }}
+          SHA: ${{ steps.ctx.outputs.repair_sha }}
+        run: |
+          echo "::notice::Owner action is already required for $UPSTREAM at $SHA; Claude was not invoked again."
+          echo "Owner action is already required for $UPSTREAM at $SHA (see the earlier release engineer run's summary and repair-output artifact). Claude was not invoked again; dispatch this workflow manually to retry." >> "$GITHUB_STEP_SUMMARY"
 
   repair:
     name: Diagnose and repair (read-only)
@@ -166,6 +177,9 @@ jobs:
             comment, merge, or run any git command that changes history or branches: a trusted publisher
             step will create the single repair commit, push it and open or update the PR from your working
             tree. Never push directly to main and do not dispatch Production Release.
+            Never change anything under .github/ (workflows included): the publisher refuses to publish such a
+            change and only the owner applies it. If the fix needs a workflow change, leave .github/ untouched and
+            put the exact proposed change (file, before, after, reason) in the report under "Owner action required".
             When finished, write a short markdown report to .repair-report/summary.md with the sections
             "Root cause", "Changes" and "Tests run" (it is collected and removed before publishing).
           claude_args: >-
@@ -204,27 +218,33 @@ jobs:
     if: needs.repair.outputs.has_changes == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Phase 0.2 Phase E (PR-B): the App key exists only in the main-only `trusted-app-automation` environment
+    # (no repository-level key, no fallback name).
+    environment: trusted-app-automation
     concurrency:
       group: claude-recovery-root-${{ needs.resolve.outputs.root_failed_run_id }}
       cancel-in-progress: false
     steps:
-      # The only job holding the write-capable PatelRep GitHub App token.
-      - name: Create PatelRep GitHub App token
-        id: app-token
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PATELREP_APP_PRIVATE_KEY }}
+      # Trusted execution is proven before any credential is touched: this exact workflow file on main.
+      - name: Prove trusted main workflow before credential use
+        env:
+          EXPECTED_WORKFLOW_REF: henilllpatelll/PatelRep/.github/workflows/claude-release-engineer.yml@refs/heads/main
+        run: |
+          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
+          case "$GITHUB_EVENT_NAME" in workflow_run|workflow_dispatch) ;; *) echo "::error::unexpected event $GITHUB_EVENT_NAME"; exit 1 ;; esac
 
       # Two SIBLING checkouts under the workspace: the repair worktree (exact failing candidate, the only
-      # place a Claude patch is ever applied) and the trusted publisher code (exact frozen control-plane
-      # SHA, no persisted credentials). Candidate or patched files can never replace publisher code.
+      # place a Claude patch is ever applied; candidate content is DATA, never executed, and no credential is
+      # persisted next to it) and the trusted publisher code (exact frozen control-plane SHA, no persisted
+      # credentials). Candidate or patched files can never replace publisher code.
       - uses: actions/checkout@v7
         with:
-          token: ${{ steps.app-token.outputs.token }}
           ref: ${{ needs.resolve.outputs.repair_sha }}
           fetch-depth: 0
           path: repair-worktree
+          persist-credentials: false
 
       - uses: actions/checkout@v7
         with:
@@ -238,7 +258,21 @@ jobs:
           name: repair-output
           path: ${{ runner.temp }}/repair-out
 
+      # The only job holding the write-capable PatelRep GitHub App token, minted last and narrowed to what the
+      # publisher needs (one push, one PR create/update). Explicit minimum set: NO `workflows` permission, so GitHub itself
+      # also rejects any push that touches .github/workflows/**; the publisher refuses .github/** before committing and
+      # reports "owner action required" instead. Handed to the trusted publisher only.
+      - name: Create PatelRep GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.PATELREP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Publish repair commit and PR
+        id: publish
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
@@ -254,3 +288,13 @@ jobs:
           MANUAL: ${{ needs.resolve.outputs.manual }}
         working-directory: repair-worktree
         run: node "$GITHUB_WORKSPACE/trusted-publisher/scripts/publish-release-engineer-repair.mjs"
+
+      # F3 dedupe marker: identifiers only (upstream workflow, exact SHA, root), no patch content.
+      - name: Record owner-required marker
+        if: steps.publish.outputs.owner_required == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.publish.outputs.owner_required_key }}
+          path: ${{ runner.temp }}/owner-required/marker.json
+          retention-days: 14
+          if-no-files-found: error

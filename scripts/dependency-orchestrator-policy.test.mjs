@@ -216,6 +216,60 @@ test('registry requirements bind only packages the repository declares; transiti
   assert.match(result.problems.get(70)[0], /requires cryptography >=99/)
 })
 
+test('Phase 0.2 Phase E (PR-B): authorization records are refused even when a broadened allowlist would admit them', async () => {
+  const records = ['docs/developer-harness-v2/protected-transitions.json', 'supabase/production-recovery-floor.json', 'supabase/production-reviewed-migrations.json', 'supabase/staging-reviewed-migrations.json']
+  const broad = policyWith({ allowed_paths: { npm: ['apps/web/package.json'], pip: ['apps/api/requirements.txt'], 'github-actions': [], other: ['docs/developer-harness-v2/', 'supabase/'] } })
+  for (const record of records) {
+    for (const extra of [{ filename: record }, { filename: 'apps/api/requirements.txt', previous_filename: record }, { filename: record.toUpperCase() }]) {
+      const pr = prFixture(90, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3' })
+      pr.files = [...pr.files, extra]
+      const result = classifyPr({ pr, files: pr.files, mainVersions: mainVersions(), policy: broad })
+      assert.equal(result.never_automatic, true, JSON.stringify(extra))
+      assert.ok(result.categories.includes('authorization-record'), JSON.stringify(extra))
+      assert.ok(result.violations.some((v) => v.startsWith('authorization record changed: ')), JSON.stringify(extra))
+    }
+  }
+  // Mutation: without the shared refusal, the broadened allowlist would make the register edit automatic.
+  const { copyFileSync, mkdtempSync, readFileSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
+  const dir = mkdtempSync(path.join(tmpdir(), 'prb-mutant-'))
+  for (const dep of ['dependency-orchestrator-versions.mjs', 'automation-path-policy.mjs']) copyFileSync(path.join('scripts', dep), path.join(dir, dep))
+  const source = readFileSync('scripts/dependency-orchestrator-policy.mjs', 'utf8')
+  const anchor = '  if (authorization) {'
+  assert.equal(source.split(anchor).length - 1, 1)
+  writeFileSync(path.join(dir, 'dependency-orchestrator-policy.mjs'), source.replace(anchor, '  if (false) {'))
+  const mutant = await import(pathToFileURL(path.join(dir, 'dependency-orchestrator-policy.mjs')).href)
+  const pr = prFixture(91, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3' })
+  pr.files = [...pr.files, { filename: 'docs/developer-harness-v2/protected-transitions.json' }]
+  assert.equal(mutant.classifyPr({ pr, files: pr.files, mainVersions: mainVersions(), policy: broad }).never_automatic, false, 'the mutant would merge it, so the refusal is load-bearing')
+})
+
+test('Phase 0.2 Phase E (PR-B): a PR file list that cannot be proven complete is never automatic', async () => {
+  for (const changed of [2, 3001, undefined, '1']) {
+    const pr = prFixture(92, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3', extra: { changed_files: changed } })
+    const result = classify(pr)
+    assert.equal(result.never_automatic, true, String(changed))
+    assert.ok(result.violations.includes('changed-file list could not be proven complete'), String(changed))
+  }
+  assert.equal(classify(prFixture(93, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3' })).never_automatic, false, 'a complete list is unaffected')
+  // Mutation: without the check a truncated listing (3001 reported, 1 listed) would classify as automatic.
+  const { copyFileSync, mkdtempSync, readFileSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
+  const dir = mkdtempSync(path.join(tmpdir(), 'prb-mutant-'))
+  for (const dep of ['dependency-orchestrator-versions.mjs', 'automation-path-policy.mjs']) copyFileSync(path.join('scripts', dep), path.join(dir, dep))
+  const source = readFileSync('scripts/dependency-orchestrator-policy.mjs', 'utf8')
+  const anchor = 'if (!Number.isInteger(pr.changed_files) || pr.changed_files !== files.length) {'
+  assert.equal(source.split(anchor).length - 1, 1)
+  writeFileSync(path.join(dir, 'dependency-orchestrator-policy.mjs'), source.replace(anchor, 'if (false) {'))
+  const mutant = await import(pathToFileURL(path.join(dir, 'dependency-orchestrator-policy.mjs')).href)
+  const pr = prFixture(94, { eco: 'pip', name: 'requests', from: '2.32.0', to: '2.32.3', extra: { changed_files: 3001 } })
+  assert.equal(mutant.classifyPr({ pr, files: pr.files, mainVersions: mainVersions(), policy: policyWith() }).never_automatic, false)
+})
+
 test('GitHub Actions PRs may edit workflow files yet stay human-only', () => {
   const policy = policyWith({ allowed_paths: { npm: [], pip: [], 'github-actions': ['.github/workflows/'] } })
   const pr = prFixture(71, { files: [{ filename: '.github/workflows/ci.yml', patch: '@@\n-      - uses: actions/checkout@v6\n+      - uses: actions/checkout@v7' }] })
