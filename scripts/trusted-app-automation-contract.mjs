@@ -75,6 +75,13 @@ export function splitJobs(text) {
       if (jobs.length) jobs.at(-1).lines.push(lines[i])
     }
   }
+  // Job keys must sit at exactly 4 spaces (review round 4): a body with no 4-space key, any 3-space line, or a YAML merge key /
+  // anchor / alias at job level could hide `environment`, `defaults` or `steps` from this parser, so it is never accepted.
+  for (const job of jobs) {
+    const content = job.lines.slice(1).filter((l) => /\S/.test(l) && !/^\s*#/.test(l))
+    if (!content.some((l) => /^ {4}\S/.test(l)) || content.some((l) => /^ {3}\S/.test(l)) ||
+        content.some((l) => /^ {4}(<<\s*:|[^#\s][^#]*:\s*[&*])/.test(l))) unparseable = true
+  }
   const result = jobs.map((job) => ({ name: job.name, body: job.lines.join('\n') }))
   result.unparseable = unparseable
   return result

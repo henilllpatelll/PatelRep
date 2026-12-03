@@ -285,6 +285,10 @@ const CONTRACT_MUTATIONS = [
   ['production environment with a trailing comment', 'ci.yml', ['\njobs:\n', '\njobs:\n  sneaky:\n    runs-on: ubuntu-latest\n    environment: production # note\n    steps:\n      - run: "true"\n'], 'INITIATOR_GUARD:ci.yml/sneaky'],
   ['job header with a trailing comment hides an unguarded production job', 'production-rollback.yml', ['\n  production-rollback-evidence:\n', '\n  sneaky: # note\n    runs-on: ubuntu-latest\n    environment: production\n    steps:\n      - run: "true"\n\n  production-rollback-evidence:\n'], 'INITIATOR_GUARD:production-rollback.yml/sneaky'],
   ['unrecognized content at job level', 'ci.yml', ['\njobs:\n', '\njobs:\n  "quoted-job":\n    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n'], 'UNPARSEABLE_WORKFLOW:ci.yml'],
+  ['job keys indented 3 spaces', 'ci.yml', ['\njobs:\n', '\njobs:\n  evil:\n   runs-on: ubuntu-latest\n   environment: production\n   steps:\n     - run: "true"\n'], 'UNPARSEABLE_WORKFLOW:ci.yml'],
+  ['job keys indented 6 spaces', 'ci.yml', ['\njobs:\n', '\njobs:\n  evil:\n      runs-on: ubuntu-latest\n      environment: production\n      steps:\n        - run: "true"\n'], 'UNPARSEABLE_WORKFLOW:ci.yml'],
+  ['YAML merge key at job level', 'ci.yml', ['\njobs:\n', '\njobs:\n  evil:\n    <<: *prod\n    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n'], 'UNPARSEABLE_WORKFLOW:ci.yml'],
+  ['YAML alias for a job-level value', 'ci.yml', ['\njobs:\n', '\njobs:\n  evil:\n    runs-on: ubuntu-latest\n    environment: *prodenv\n    steps:\n      - run: "true"\n'], 'UNPARSEABLE_WORKFLOW:ci.yml'],
   ['re-entry authorization guard removed','production-incident-reentry.yml', [/ {6}- name: Require the repository owner for this attempt\n(?: {8,}.*\n)+/, ''], 'INITIATOR_GUARD:production-incident-reentry.yml/authorize'],
   ['manual release owner guard made non-fatal', 'production-release.yml', ['      - name: Require the repository owner for a manual production dispatch\n', '      - name: Require the repository owner for a manual production dispatch\n        continue-on-error: true\n'], 'MANUAL_DISPATCH_OWNER_GUARD:production-release.yml'],
 ]
