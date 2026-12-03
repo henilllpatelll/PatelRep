@@ -40,7 +40,10 @@ test('P7 regression: P7 changes NO existing action (the D3.2 delivery actions ar
   const before = JSON.parse(readFileSync(path.join(base, 'docs/developer-harness-v3/authority-contract.json'), 'utf8')); const after = loadContractFile()
   for (const a of Object.keys(before.actions)) assert.deepEqual(after.actions[a], before.actions[a], `${a} unchanged by the integration`)
   for (const k of Object.keys(before.evidence_types)) assert.deepEqual(after.evidence_types[k], before.evidence_types[k], `evidence ${k} unchanged`)
-  for (const k of ['prohibited', 'protected_paths', 'activation', 'financial_limits', 'preserved_v2']) if (Object.hasOwn(before, k)) assert.deepEqual(after[k], before[k], `${k} unchanged`)
+  for (const k of ['prohibited', 'activation', 'financial_limits', 'preserved_v2']) if (Object.hasOwn(before, k)) assert.deepEqual(after[k], before[k], `${k} unchanged`)
+  // protected_paths: unchanged by the D3.6 integration; the only later change is the separately reviewed Phase 0.2 Phase E correction C3, which APPENDS exactly these six paths
+  // (pinned with its digests in tests/d34-proposals.test.mjs). Every pre-integration protected path is kept, in place.
+  assert.deepEqual(after.protected_paths, [...before.protected_paths, 'supabase/staging-duplicate-coverage.json', 'supabase/migration-manifest.json', 'supabase/config.toml', 'supabase/production*', 'supabase/production*/**', 'docs/production-reviews/**'], 'protected_paths: the pre-integration list plus exactly the six C3 paths')
   assert.deepEqual(Object.keys(after.actions).filter((a) => !Object.hasOwn(before.actions, a)).sort(), ['dispatch_staging_candidate', 'open_draft_pull_request', 'rerun_ci_jobs', 'update_pull_request_metadata'], 'exactly the four P7 actions were added')
   for (const f of ['evaluator', 'security', 'promotion', 'foundation']) { assert.ok(EXPECTED_FILES.includes(`${f}.test.mjs`)); assert.match(src(`tests/${f}.test.mjs`), /from '\.\.\/authority\//, `${f} imports the REPOSITORY authority`) }
   assert.match(src('tests/security.test.mjs'), /sec #2/, 'the git-listing security test exists and now runs in place')

@@ -27,8 +27,11 @@ export class ScopeError extends Error {
 // Roots no scope may cover (validated) and no bypass session may write (evaluated): the V2 policy itself, agent configuration and the
 // repository control plane. A scope that only *partly* overlaps (e.g. `scripts/developer-harness-v3/**` vs V3's authority) is filtered
 // at evaluation by NEVER_GLOBS instead.
+// Phase 0.2 Phase E: production review records (docs/production-reviews/) join supabase/ (which already holds every production
+// authorization record) as a root no scope may cover and no bypass session may write.
 export const POLICY_ROOTS = Object.freeze(['.claude/', '.github/', '.githooks/', '.husky/', '.vscode/', '.wolf/', 'supabase/', 'scripts/developer-harness-v2/',
-  'docs/developer-harness-v2/', 'docs/staging-previews/', 'claude.md', 'agents.md', '.mcp.json', '.gitattributes', 'scripts/developer-harness-v2-ci-workflow.test.mjs'])
+  'docs/developer-harness-v2/', 'docs/staging-previews/', 'docs/production-reviews/', 'claude.md', 'agents.md', '.mcp.json', '.gitattributes',
+  'scripts/developer-harness-v2-ci-workflow.test.mjs'])
 export const NEVER_GLOBS = Object.freeze([...POLICY_ROOTS.map((r) => (r.endsWith('/') ? `${r}**` : r)), '**/CLAUDE.md', '**/AGENTS.md',
   // Developer Harness V3 root-of-trust: its authority code and machine-readable contracts stay owner-only.
   'scripts/developer-harness-v3/authority/**', 'docs/developer-harness-v3/*.json'])

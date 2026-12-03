@@ -32,11 +32,13 @@ const PROTECTED = {
 
 test('protected files change ONLY through the reviewed, digest-pinned integration chain: untouched ones are byte-identical to verified main; reversing the chain reproduces EVERY pinned D3.5 digest', () => {
   // D3.6 integration: before, every PROTECTED file had to equal its D3.5 digest (nothing was applied). Now the owner integration applied P1v2, P6v3, P7, P2 and the separately
-  // reviewed corrections C1/C2. The stronger statement: a protected file the chain does not touch is UNCHANGED, and the chain reversed on a disposable copy gives back exactly
-  // the pinned bytes of every file it does touch — so no protected byte changed outside a reviewed patch.
+  // reviewed corrections C1/C2; Phase 0.2 Phase E appended the separately reviewed correction C3 (the authority contract only). The stronger statement: a protected file the chain
+  // does not touch is UNCHANGED, and the chain reversed on a disposable copy gives back exactly the pinned bytes of every file it does touch — so no protected byte changed outside
+  // a reviewed patch. The D3.5 digests above are the original ones and never move.
   const sha = (b) => createHash('sha256').update(b).digest('hex')
   const chain = integratedChain(); const touched = new Set(chain.flatMap((c) => c.touches))
-  assert.deepEqual(chain.map((c) => c.id), ['P1v2', 'P6v3', 'P7', 'P2', 'C1', 'C2'])
+  assert.deepEqual(chain.map((c) => c.id), ['P1v2', 'P6v3', 'P7', 'P2', 'C1', 'C2', 'C3'])
+  assert.deepEqual(chain.at(-1).touches, ['docs/developer-harness-v3/authority-contract.json'], 'C3 touches the authority contract only')
   for (const [f, d] of Object.entries(PROTECTED)) if (!touched.has(f)) assert.equal(sha(readFileSync(path.join(ROOT, f))), d, `${f} is untouched by the integration`)
   const base = disposableCopy([], Object.keys(PROTECTED), 'dh35-boundaries-', { preIntegration: true })
   for (const [f, d] of Object.entries(PROTECTED)) assert.equal(sha(readFileSync(path.join(base, f))), d, `${f}: the pre-integration bytes are exactly the pinned D3.5 bytes`)

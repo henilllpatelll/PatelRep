@@ -146,7 +146,9 @@ export const rootDigests = (root) => Object.fromEntries(ROOT_FILES.map((rel) => 
 
 /**
  * Reviewed pins (LF-normalized sha256), taken at DH-03 (Phase C) and moved here unchanged by the Phase C follow-up. Values shared with
- * openwolf-hooks.test.mjs's reviewed pin maps match them exactly (e.g. policy-hook.mjs f45a1f94…, contract.json a1893abb…).
+ * openwolf-hooks.test.mjs's reviewed pin maps match them exactly (e.g. policy-hook.mjs f45a1f94…, contract.json 73943d13…).
+ * Phase 0.2 Phase E (owner-approved protected transition) re-pinned contract.json, policy-engine.mjs, bypass-authorization.mjs,
+ * m1-hardening.test.mjs and openwolf-hooks.test.mjs; predecessors a1893abb…, d4ce102a…, 44b39eb0…, a395e814…, dd195b1a….
  * A legitimate change updates these pins in a separately reviewed, owner-approved commit; on Staging Candidate it additionally needs a
  * matching authorization in trusted main's docs/developer-harness-v2/protected-transitions.json.
  */
@@ -164,12 +166,12 @@ export const PINS = Object.freeze({
   '.wolf/hooks/stop.js': 'a3087628cd762fd73182947f4d3cbced3f904623c961e94e0a15968f560dbedf',
   'AGENTS.md': '7172523d4ddb3c3771f39cb7db48515bd575a3435520a5d5fba1add8e6391753',
   'docs/developer-harness-v2/bypass-scopes.json': '80affb3a5e1a498cec41ff8e35ab44a113b196f26ceba56fbb4f5edaf357bd29',
-  'docs/developer-harness-v2/contract.json': 'a1893abb511f3bd0fdcaeb5249684d2923c6037eb39762d210b8a1eecb061d3b',
+  'docs/developer-harness-v2/contract.json': '73943d13b1b0cba256fb8a8233e0b3ffe5e195e08b895f82dbc9dd24c5bf7803',
   'docs/developer-harness-v2/historical-provenance.json': 'f89abf65953044c1f2849300d06aed77564892168798a09b9802336db7988c0d',
   'docs/developer-harness-v2/phase-3-archive-manifest.json': '401df6c4d836d05b45e625da572d3cff98f9d377289107371eff911540f52c44',
   'graphify-out/auto_update.py': '8aebd40073c28d13758fc485b6a5adc552fadab55e701a1b22b084572cf10bf8',
   'scripts/developer-harness-v2-ci-workflow.test.mjs': 'f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0',
-  'scripts/developer-harness-v2/bypass-authorization.mjs': '44b39eb07d3a5a8d12e882d5bc2202f1d271cf4866ac0429dff7bc4ed3262371',
+  'scripts/developer-harness-v2/bypass-authorization.mjs': '53148bb3ec461039034c6d2a6e3566620f007f8c059b148b1351862b15e05ff3',
   'scripts/developer-harness-v2/bypass-authorization.test.mjs': '97f82fc1ee6c06c54f4331eadb1e4138c10aac545b8a5827f17168d2106d81fd',
   'scripts/developer-harness-v2/bypass-digest.mjs': '79fc4296a5368df224e92e9e059f23acbde92f605f861c179829a0d224fb091a',
   'scripts/developer-harness-v2/bypass-git-index.mjs': 'dd900befa6258c3cd23c050f98ae1d0f8f423776ba302edd257d831f18d22b99',
@@ -195,7 +197,7 @@ export const PINS = Object.freeze({
   'scripts/developer-harness-v2/testing/rules.mjs': '82689b684734735a014257f68e43922c437ec27216716cb17de7541157cd682c',
   'scripts/developer-harness-v2/testing/runner.mjs': 'cbad8eabc567f74321758d667564b13f1b7713cac19b363cf0b7bc52c5a32f73',
   'scripts/developer-harness-v2/context/memory-curate.test.mjs': '193f2a0692c8d97f1d59be8a4ff3bee01a3dd839831755ce17483a777d5b3fb4',
-  'scripts/developer-harness-v2/context/openwolf-hooks.test.mjs': 'dd195b1a2dab1ce84a2a7a028ca90e5bbe1f59a6ad9d031b5fc9b2611e16b04e',
+  'scripts/developer-harness-v2/context/openwolf-hooks.test.mjs': '42c9fe33462a8fff64c7e88ab304760942e84f3ec14feabde4b65ce8e5317c95',
   'scripts/developer-harness-v2/contract.test.mjs': 'c5cc14c89e61c971ce0bc09539540521a564a45686e17b4b68d0a2118283c7a9',
   'scripts/developer-harness-v2/copymove-remediation.test.mjs': 'ddf3815f46899d3a2abe10182e3eb2e1530aee16373ef6c22e516dfed3dd0add',
   'scripts/developer-harness-v2/file-command-policy.mjs': 'a145306bb30fad145acfeb6c67ff3443d0b1eae0416afbd3f6affa942e245c60',
@@ -206,11 +208,11 @@ export const PINS = Object.freeze({
   'scripts/developer-harness-v2/github-write-policy.mjs': '95a6895fcf92c376f64d40f2f159d4c5e36a886a13427fd208b9a90db831ff61',
   'scripts/developer-harness-v2/git-policy.mjs': 'c2e327e18b46dd4c399b0693c42103f3cb66fe7f99976e71eab6f205ede1aa2a',
   'scripts/developer-harness-v2/http-request-policy.mjs': '0c3fe18bede56308ee8c539a979b0b8cff58941dbc86c5677879bca833be4f80',
-  'scripts/developer-harness-v2/m1-hardening.test.mjs': 'a395e8144c3a7248359b54f6e72c0080f9a1c3105b09e1ebd7dad765137d7220',
+  'scripts/developer-harness-v2/m1-hardening.test.mjs': 'c6311052033bebeb07355dfc31bb5b29c17df3645b18d8522bd1c9fca635d604',
   'scripts/developer-harness-v2/path-policy.mjs': '03955387f7be1123ccbd56b08045dc3ec7832a8baa5af2eaef891e547fd72e44',
   'scripts/developer-harness-v2/path-resolution.test.mjs': 'be4b9c7905d54794af1279fbcb79f38cbb67f168ff8913395ee4807736ff4530',
   'scripts/developer-harness-v2/policy-common.mjs': '1e4de44eab93bd838ff9b11e1eccf34a9140c892bc6bab968d7e5f1f9b765dec',
-  'scripts/developer-harness-v2/policy-engine.mjs': 'd4ce102a6f7aebcc9bdad92d705a61f32b3d2a56c3715c68e006cd0c77a8bb10',
+  'scripts/developer-harness-v2/policy-engine.mjs': 'ab3fbeaf73b775f36eed3eeb4a0981b3c4a47a5a2b2802f092596ce2e6a6f52d',
   'scripts/developer-harness-v2/policy-engine.test.mjs': '2934747bd6ead9f6b2326ec7f9b478cc9c161b8e6c81ba34dd6c8cab91384308',
   'scripts/developer-harness-v2/policy-fixtures.mjs': 'd72f331ae9f0e74691ab56836a1dcfd9ec5643ef9642c0e8f3a03c7cfbdb0498',
   'scripts/developer-harness-v2/policy-fixtures-copymove.mjs': 'e4419a86cf11bb09df8f3079e3eaba1baa60d895e9e8ab5ede7c189d9dc592bc',
