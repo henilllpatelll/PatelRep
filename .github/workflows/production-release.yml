@@ -135,10 +135,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
@@ -321,10 +322,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
@@ -365,10 +367,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
@@ -441,10 +444,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
@@ -510,10 +514,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
@@ -581,10 +586,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
@@ -635,10 +641,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
@@ -692,10 +699,11 @@ jobs:
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           test -n "$OWNER"
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7

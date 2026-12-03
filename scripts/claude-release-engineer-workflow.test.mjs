@@ -89,9 +89,10 @@ test('production-release.yml changes only deliberately (trusted release path plu
   // Phase 0.2 Phase E (PR-B): one unprivileged step in verify-production-reentry requires the repository owner for a MANUAL dispatch
   // or re-run (an App token with actions: write cannot start a manual release); trusted-app-automation-contract.mjs pins it.
   // PR-B (independent review round 1): every production / release-recording job starts with an initiator guard, because a single-job
-  // re-run reuses upstream results; trusted-app-automation-contract.mjs pins the exact guard text.
+  // re-run reuses upstream results; trusted-app-automation-contract.mjs pins the exact guard text. Review round 2: the App branch of
+  // the guard is limited to run attempt 1, so only the owner can re-run (whole or single job).
   // Update deliberately whenever production-release.yml is meant to change.
-  assert.equal(digest, '45f6744a0863afdc983dd02389c5bd1445d00739eaad60843439c2158d3e9a72')
+  assert.equal(digest, '00cd17a8d8fa48d336ac839ddf666c156221d4dcdc546177b9e8c89718fbcd88')
 })
 
 test('shared Claude settings are portable and CI-safe', () => {

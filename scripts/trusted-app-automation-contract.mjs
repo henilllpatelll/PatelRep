@@ -100,9 +100,11 @@ const jobField = (body, key) => {
 const environmentOf = (body) => {
   const value = jobField(body, 'environment')
   if (value === null) return null
-  if (value !== '') return value
+  // GitHub environment names are case-insensitive and YAML may quote them (review round 2, N2).
+  const norm = (v) => v.trim().replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase()
+  if (value !== '') return norm(value)
   const m = /^ {4}environment:\s*\n {6}name:\s*(\S.*)$/m.exec(body)
-  return m ? m[1].trim() : ''
+  return m ? norm(m[1]) : ''
 }
 const secretRefs = (text, name) => (raw(text).match(new RegExp(`secrets\\s*\\.\\s*${name}\\b`, 'g')) ?? []).length
 const DYNAMIC_SECRETS = /secrets\s*\[|toJSON\(\s*secrets\s*\)/
@@ -115,10 +117,13 @@ const AUTOMATED_GUARD = guardStep('Require an authorized initiator for this atte
   '          TRIGGERING_ACTOR: ${{ github.triggering_actor }}',
   '          OWNER: ${{ github.repository_owner }}',
   "          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}",
+  // The App may only start the FIRST attempt: a re-run (whole or single job) is an owner action, so a single-job re-run of an old
+  // automated run can never skip the automated provenance revalidation (review round 2, N1).
+  '          RUN_ATTEMPT: ${{ github.run_attempt }}',
   '        run: |',
   '          test -n "$OWNER"',
   '          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi',
-  '          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ]; then exit 0; fi',
+  '          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi',
   '          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."',
   '          exit 1',
 ].join('\n'))
@@ -255,7 +260,10 @@ export function checkTrustedAppAutomation(workflows) {
       const first = splitSteps(job.body)[0] ?? ''
       const allowed = INITIATOR_GUARDED[file]?.automated ? [AUTOMATED_GUARD, OWNER_ONLY_GUARD] : [OWNER_ONLY_GUARD]
       if (!allowed.includes(first)) add(`INITIATOR_GUARD:${file}/${job.name}`)
+      // A job-level shell default could neutralize the guard's `exit 1` (review round 2, N3).
+      if (jobField(job.body, 'defaults') !== null) add(`INITIATOR_GUARD_DEFAULTS:${file}/${job.name}`)
     }
+    if (guarded > 0 && /^defaults\s*:/m.test(raw(text))) add(`INITIATOR_GUARD_DEFAULTS:${file}`)
     if (guarded !== (INITIATOR_GUARDED[file]?.jobs ?? 0)) add(`INITIATOR_GUARD_INVENTORY:${file}`)
   }
 
