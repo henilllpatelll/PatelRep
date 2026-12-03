@@ -9,9 +9,10 @@
 
 ## Environment Variables
 ### Railway (API)
-- [ ] `SUPABASE_URL` — production Supabase URL
+- [ ] `SUPABASE_URL` — production Supabase URL (`https://`; the API refuses to fetch signing keys over plain HTTP in production, in staging, without an explicit `APP_ENV`, or against `PRODUCTION_SUPABASE_HOST`)
+- [ ] `PRODUCTION_SUPABASE_HOST` — the production Supabase hostname, also in any local `.env` pointing at production (no HS256 or plain-HTTP key fetch is ever accepted against it)
 - [ ] `SUPABASE_SERVICE_ROLE_KEY` — service role key (never expose publicly)
-- [ ] `SUPABASE_JWT_SECRET` — from Supabase Auth settings
+- [ ] `SUPABASE_JWT_SECRET` — **not needed in production** (tokens are verified as ES256 against the project JWKS, with role `authenticated`; the API never verifies a token with this value there). Releases older than this change still require it at startup, so remove it only once a rollback below this release is no longer intended. Non-production only, for HS256 test tokens
 - [ ] `OPENAI_API_KEY` — production key with billing enabled
 - [ ] `ANTHROPIC_API_KEY` — production key with billing enabled
 - [ ] `STRIPE_SECRET_KEY` — production `sk_live_...` key

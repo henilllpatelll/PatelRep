@@ -43,7 +43,11 @@ class Settings(BaseSettings):
     # Supabase
     supabase_url: str
     supabase_service_role_key: str
-    supabase_jwt_secret: str
+    # Legacy shared secret. Never used to verify tokens in production (ES256 via JWKS only);
+    # elsewhere it enables the HS256 fixture path and the non-production OPERA key fallback.
+    supabase_jwt_secret: str = ""
+    # Expected `iss` of Supabase access tokens. Empty = "<SUPABASE_URL project root>/auth/v1".
+    supabase_jwt_issuer: str = ""
 
     # AI
     ai_provider: str = "hosted"
@@ -118,6 +122,24 @@ class Settings(BaseSettings):
             return url[: -len("/rest/v1")]
         return url
 
+    @property
+    def supabase_jwt_issuer_expected(self) -> str:
+        """The only `iss` accepted on Supabase access tokens."""
+        configured = self.supabase_jwt_issuer.strip().rstrip("/")
+        return configured or f"{self.supabase_project_url}/auth/v1"
+
+    @property
+    def app_env_explicit(self) -> bool:
+        """True when APP_ENV came from the environment or an argument, not from the default."""
+        return "app_env" in self.model_fields_set
+
+    @property
+    def targets_production_supabase(self) -> bool:
+        """True when SUPABASE_URL is the configured production Supabase host."""
+        production_host = self.production_supabase_host.strip().lower()
+        configured_host = (urlparse(self.supabase_project_url).hostname or "").lower()
+        return bool(production_host) and configured_host == production_host
+
     @model_validator(mode="after")
     def validate_environment_isolation(self) -> "Settings":
         """Fail closed if a staging API is not pointed at its staged database."""
@@ -126,6 +148,14 @@ class Settings(BaseSettings):
         )
         self.release_sha = packaged_identity.get("release_sha", self.release_sha)
         self.release_version = packaged_identity.get("release_version", self.release_version)
+
+        if (
+            self.app_env in ("development", "test", "staging")
+            and not self.opera_credential_encryption_key.strip()
+            and not self.supabase_jwt_secret.strip()
+        ):
+            # services.opera.crypto would otherwise derive its non-production key from an empty value.
+            raise ValueError(f"APP_ENV={self.app_env} requires an OPERA credential encryption key")
 
         if self.app_env != "staging":
             return self
