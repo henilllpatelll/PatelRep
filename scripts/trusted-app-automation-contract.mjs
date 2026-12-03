@@ -154,7 +154,7 @@ export function checkTrustedAppAutomation(workflows) {
         if (/^ {6}- uses: \.\/|^ {8}uses: \.\//m.test(step)) add(`CANDIDATE_EXECUTION:${where}`)
         if (/\b(npm (ci|install|i|run|exec)|npx|yarn|pnpm|pip3? install|setup-python)\b/.test(step)) add(`TOOLCHAIN:${where}`)
         if (field(step, 'uses')?.startsWith('actions/checkout@')) {
-          if (field(step, 'persist-credentials') !== 'false' || field(step, 'token') !== null) add(`PERSISTED_CREDENTIALS:${where}`)
+          if (field(step, 'persist-credentials') !== 'false' || field(step, 'token') !== null) add(`CHECKOUT_KEEPS_AUTH:${where}`)
           const path = field(step, 'path')
           const ref = field(step, 'ref')
           if (path && path in CANDIDATE_WORKTREES) { if (ref !== CANDIDATE_WORKTREES[path]) add(`UNTRUSTED_CHECKOUT:${where}`) } else if (!TRUSTED_REFS.has(ref)) add(`UNTRUSTED_CHECKOUT:${where}`)
