@@ -4,7 +4,8 @@
 // step it guards). It is a TRIPWIRE against accidental or unnoticed weakening, not a security boundary: under `pull_request` a PR's
 // own ci.yml and this file both run, so one PR could edit both. Human review of .github/** and scripts/** remains the backstop.
 // It pins, against baselines taken from main eb597d55 (independent of the catalog this phase edits):
-//   * the workflow preamble and top-level keys (no workflow-wide `defaults:` / `env:` / `permissions:`), triggers and concurrency;
+//   * the workflow preamble and top-level keys (no workflow-wide `defaults:` / `env:`; exactly one workflow-wide `permissions:` block,
+//     the read-only `contents: read` default, so no job depends on the repository's default token setting), triggers and concurrency;
 //   * the exact harness step (command, timeout, no if/continue-on-error/env/shell) and its position after the existing step;
 //   * the whole approved Phase 8 `release-workflow-contract` job block, byte-for-byte (sha256, LF-normalized), uniquely identified —
 //     so alternate YAML spellings (`"if":`, `if :`, `? if`, flow mappings) or shell backgrounding cannot slip past the key readers;
@@ -46,17 +47,29 @@ const BASELINE_GATE_BLOCK_SHA256 = '49333cd7de5dbf7d6bce9a43437d4acbf46c1e9c9158
  * sha256 of the whole approved Phase 8 `release-workflow-contract` job block (LF line endings; from its `  release-workflow-contract:`
  * head up to, not including, the next job head): eb597d55's checkout / Node 22 / contract step plus this phase's guard entry and
  * harness step. A regression tripwire, NOT a security boundary — a PR that edits this guard and ci.yml together can re-pin it.
+ * Re-pinned by the DH-03 Phase C follow-up, whose ONLY edit to this block is the corrected comment above the `Fetch pinned provenance
+ * commits` step (it now names the historical-provenance fetch and the enforcing Staging Candidate copy; no command, step, key or
+ * permission changed). Previous pin: f235c68e82a359483c990be04cdd880a5c8be9b1a5f8ea0791d9bd95474703fe.
  */
-const BASELINE_RELEASE_BLOCK_SHA256 = 'f235c68e82a359483c990be04cdd880a5c8be9b1a5f8ea0791d9bd95474703fe'
+const BASELINE_RELEASE_BLOCK_SHA256 = '59024bf6f65c7cf9c753beb80407ad61150d660a90780c5abf5afc96aceec8e2'
 /**
- * sha256 of the ENTIRE approved Phase 8 ci.yml (LF line endings) — the content reviewed at 3f9e9667, literal on purpose (never derived
- * from the checkout). Any legitimate future change to ci.yml must come with a separately reviewed update of this pin. Like the block
- * pins it is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the
- * structural checks below stay in force independently of it.
+ * sha256 of the ENTIRE approved ci.yml (LF line endings), literal on purpose (never derived from the checkout). Reviewed at 3f9e9667
+ * (Phase 8, pin ad829248…); re-pinned by the CI/Staging least-privilege control-plane change, whose ONLY ci.yml edits are the
+ * read-only workflow-wide `permissions:` default (TOP_LEVEL_PERMISSIONS below) and no Actions cache in the credential-holding
+ * Room-Board Pixel-Diff Regression job (the CI Gate and Release Workflow Contract block pins are unchanged). Re-pinned again by
+ * Phase B secret scanning, whose ONLY ci.yml edits are inside the Security Scan job: setup-node moved before setup-python, and two
+ * credential-scan steps plus their comment added before any dependency install (no job, permission, secret or gate change; the
+ * previous pin was 77bbf066adaab952084709e86ec3d5224087480716a92734c91eb71ab73bdc27). Re-pinned by the DH-03 Phase C follow-up, whose ONLY
+ * ci.yml edit is that same Release Workflow Contract comment (previous pin f0336028efb577e939a031db8e554f7d8f42881de15ea7ea85eca8bd815ce182). Any legitimate future
+ * change to ci.yml must come with a separately reviewed update of this pin. Like the block pins it
+ * is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the structural
+ * checks below stay in force independently of it.
  */
-const BASELINE_WORKFLOW_SHA256 = 'ad829248a3f58ab1627ae4e64380d7f3ecda8504c7db25541433168daae711a6'
+const BASELINE_WORKFLOW_SHA256 = 'd137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd'
+/** The ONLY workflow-wide permissions ci.yml may declare: a read-only default, between `concurrency:` and `jobs:`. */
+const TOP_LEVEL_PERMISSIONS = 'permissions:\n  contents: read\n'
 /** Baseline counts of words that grant or identify authority (any case, any YAML spelling): `permissions`, and `CI Gate` / `ci-gate`. */
-const BASELINE_PERMISSIONS_WORDS = 3
+const BASELINE_PERMISSIONS_WORDS = 4
 const BASELINE_CI_GATE_WORDS = 6
 /** Keys whose effect on execution matters; they must never appear in a flow mapping (`{"if": false}`) anywhere in the file. */
 const EXEC_KEYS = 'if|permissions|environment|continue-on-error|shell|defaults|env|secrets|needs|uses|run|runs-on|timeout-minutes|with|strategy|container|services|steps'
@@ -104,17 +117,16 @@ const BASELINE_PERMISSIONS = { 'actions-runtime-contract-produce': 'contents: re
 const BASELINE_HARNESS_FILES = `contract policy-engine policy-hook m1-hardening copymove-remediation path-resolution runtime-sandbox-env context/archive context/context-packs
 context/instructions context/memory-curate context/openwolf-hooks routing/roles routing/router coordination/coordination evaluation/usage-import
 evaluation/evaluation testing/catalog testing/changes testing/select testing/runner testing/checklist testing/evaluate`.split(/\s+/).map((x) => `scripts/developer-harness-v2/${x}.test.mjs`)
-/** Independent copy of the approved expected-skip allowlist (file, name, nesting, reason). */
+/**
+ * Independent copy of the approved expected-skip allowlist (file, name, nesting, reason). DH-03 removed the five historical-provenance
+ * skips of the squash-merged PR #247 (that evidence is now required and prepared by the trusted CI step); only the optional local-only
+ * archive check may skip. Re-adding any entry needs a separately reviewed change to this pin.
+ */
 const PINNED_ALLOWED_SKIPS = [
-  ['scripts/developer-harness-v2/context/archive.test.mjs', 'manifest entries match the source commit blobs (when history is available)', 0, 'source commit not in local history'],
-  ['scripts/developer-harness-v2/context/archive.test.mjs', 'only approved paths were untracked relative to the source commit', 0, 'source commit not in local history'],
-  ['scripts/developer-harness-v2/context/memory-curate.test.mjs', 'old-to-new mapping re-derived from the source blob (when available in local history)', 0, 'source blob 8cccb11b944e not in local history (shallow clone)'],
-  ['scripts/developer-harness-v2/context/openwolf-hooks.test.mjs', 'simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the Phase 3 hooks write nothing', 0, 'Phase 2 settings not in local history'],
-  ['scripts/developer-harness-v2/context/openwolf-hooks.test.mjs', 'enforcement and hook source files are byte-identical to Phase 2; graphify auto_update untouched', 0, 'Phase 2 commit not in local history'],
   // PR #250 Linux CI: optional local-only evidence (the external Phase 3 archive is never present in CI) — not a squash-merge skip.
   ['scripts/developer-harness-v2/context/archive.test.mjs', 'external archive verifies byte-for-byte against the manifest (when the archive is present locally)', 0, 'external Phase 3 archive not available in this environment (optional local-only evidence)'],
 ]
-const PINNED_MAX_ALLOWED_SKIPS = 6
+const PINNED_MAX_ALLOWED_SKIPS = 1
 
 // ── Minimal, strict structure readers for this workflow's layout ──────────────────────────────────────────────────────────────
 const uncomment = (t) => t.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n')
@@ -173,11 +185,12 @@ function checkWorkflow(raw) {
   if (/^\s*(?:-\s+)?(?:"[^"\n]*"|'[^'\n]*')\s*:(?:\s|$)/m.test(text)) p.push('YAML_NONCANONICAL_KEY')
   if (/^\s*(?:-\s+)?[A-Za-z_][\w-]*\s+:(?:\s|$)/m.test(text)) p.push('YAML_NONCANONICAL_KEY')
   if (new RegExp(String.raw`[{,]\s*(?:\?\s*)?["']?(?:${EXEC_KEYS})["']?\s*:`).test(text)) p.push('YAML_NONCANONICAL_KEY')
-  if (/^permissions:/m.test(text)) p.push('TOP_LEVEL_PERMISSIONS')
-  // Workflow-wide keys (`defaults:`, `env:`, `permissions:` …) anywhere at column 0, or anything before `on:`, would reach every job.
+  // Exactly one workflow-wide permissions key, and it is exactly the approved read-only default right before `jobs:`.
+  if ((text.match(/^permissions\b/gm) ?? []).length !== 1 || !text.includes(`\n\n${TOP_LEVEL_PERMISSIONS}\njobs:\n`)) p.push('TOP_LEVEL_PERMISSIONS')
+  // Workflow-wide keys (`defaults:`, `env:`, a second `permissions:` …) anywhere at column 0, or anything before `on:`, would reach every job.
   const topLevel = text.split('\n').filter((l) => /^[^\s#]/.test(l)).map((l) => /^([A-Za-z_][\w-]*):/.exec(l)?.[1] ?? `<${l.slice(0, 20)}>`)
-  if (topLevel.join() !== 'name,on,concurrency,jobs' || !text.startsWith('name: CI\n\non:\n')) p.push('TOP_LEVEL_KEYS_CHANGED')
-  if (text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\njobs:\n') + 1) !== `${BASELINE_HEADER}\n`) p.push('TRIGGERS_OR_CONCURRENCY_CHANGED')
+  if (topLevel.join() !== 'name,on,concurrency,permissions,jobs' || !text.startsWith('name: CI\n\non:\n')) p.push('TOP_LEVEL_KEYS_CHANGED')
+  if (text.slice(text.indexOf('\non:\n') + 1, text.indexOf('\njobs:\n') + 1) !== `${BASELINE_HEADER}\n${TOP_LEVEL_PERMISSIONS}\n`) p.push('TRIGGERS_OR_CONCURRENCY_CHANGED')
   if (/^\s+environment:/m.test(text)) p.push('ENVIRONMENT_ADDED')
   if (/secrets:\s*inherit/.test(text)) p.push('SECRETS_INHERITED')
   // Allowlist, not denylist, and no expression parsing to fool: GitHub expressions are case-insensitive and have many forms
@@ -338,6 +351,11 @@ const MUTATIONS = {
   'job-level if': ['    name: Release Workflow Contract\n', "    name: Release Workflow Contract\n    if: github.actor == 'nobody'\n", 'RELEASE_JOB_KEYS'],
   'job permissions broadened': ['    name: Release Workflow Contract\n', '    name: Release Workflow Contract\n    permissions:\n      contents: write\n', 'PERMISSIONS_CHANGED'],
   'top-level write-all permissions': ['\njobs:\n', '\npermissions: write-all\n\njobs:\n', 'TOP_LEVEL_PERMISSIONS'],
+  // Least-privilege default: the read-only workflow-wide block may be neither widened, replaced, upgraded nor removed.
+  'top-level permissions widened': [`\n${TOP_LEVEL_PERMISSIONS}`, '\npermissions:\n  contents: read\n  checks: write\n', 'TOP_LEVEL_PERMISSIONS'],
+  'top-level permissions replaced by write-all': [`\n${TOP_LEVEL_PERMISSIONS}`, '\npermissions: write-all\n', 'TOP_LEVEL_PERMISSIONS'],
+  'top-level contents upgraded to write': ['  contents: read\n\njobs:\n', '  contents: write\n\njobs:\n', 'TOP_LEVEL_PERMISSIONS'],
+  'top-level permissions removed': [`\n${TOP_LEVEL_PERMISSIONS}\n`, '\n', 'TOP_LEVEL_PERMISSIONS'],
   'secret handed to the harness step': [STEP, `${STEP}        env:\n          TOKEN: \${{ secrets.RAILWAY_TOKEN }}\n`, 'SECRETS_CHANGED'],
   'environment binding added': ['    name: Release Workflow Contract\n', '    name: Release Workflow Contract\n    environment: staging\n', 'ENVIRONMENT_ADDED'],
   'Node version changed': ['          node-version: "22"\n      - name: Verify release workflow contracts', '          node-version: "20"\n      - name: Verify release workflow contracts', 'RELEASE_NODE_VERSION'],
@@ -485,8 +503,8 @@ test('job identity and permissions are strict and the whole approved ci.yml is p
 test('the approved expected-skip allowlist is pinned exactly', () => {
   assert.deepEqual(ALLOWED_SKIPS.map((a) => [a.file, a.name, a.nesting, a.reason]), PINNED_ALLOWED_SKIPS)
   assert.equal(MAX_ALLOWED_SKIPS, PINNED_MAX_ALLOWED_SKIPS)
-  assert.equal(ALLOWED_SKIPS.filter((a) => /squash-merged/.test(a.why)).length, 5, 'five historical-provenance skips')
-  assert.ok(/local-only evidence/.test(ALLOWED_SKIPS[5].why) && !/squash-merged into/.test(ALLOWED_SKIPS[5].why), 'the sixth has its own explanation')
+  assert.equal(ALLOWED_SKIPS.filter((a) => /squash-merged/.test(a.why)).length, 0, 'no historical-provenance skip is allowed (DH-03: required evidence)')
+  assert.ok(/local-only evidence/.test(ALLOWED_SKIPS[0].why) && !/squash-merged into/.test(ALLOWED_SKIPS[0].why), 'the only entry is optional local-only evidence')
 })
 
 test('the harness registry still covers every baseline suite and test file, and this phase\'s runner test', () => {

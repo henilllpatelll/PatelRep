@@ -172,7 +172,9 @@ export function classifyPr({ pr, files, mainVersions, policy, research = null })
 
   const allowed = Object.values(policy.allowed_paths).flat()
   const isAllowed = (file) => allowed.some((entry) => (entry.endsWith('/') ? file.startsWith(entry) && !file.slice(entry.length).includes('/') : file === entry))
-  const unexpected = files.map((f) => f.filename).filter((f) => !isAllowed(f))
+  // A rename is classified by BOTH names: renaming a non-manifest file (for example the DH-03 authorization register) onto a manifest
+  // path would otherwise delete or move it inside an "expected" diff.
+  const unexpected = files.flatMap((f) => [f.filename, f.previous_filename]).filter((f) => typeof f === 'string' && f !== '' && !isAllowed(f))
   if (unexpected.length) {
     violations.push(`non-manifest files changed: ${unexpected.slice(0, 5).join(', ')}${unexpected.length > 5 ? '…' : ''}`)
     categories.add('unexpected-files')

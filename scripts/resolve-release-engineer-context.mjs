@@ -151,6 +151,13 @@ export async function resolveRepairContext({ eventName, run, repo, fallbackSha, 
     if (!SHA.test(context.candidate_sha)) fail('candidate SHA is not a 40-character SHA')
     if (!NUMBER.test(context.pr_number)) fail('candidate PR number is invalid')
     if (!BRANCH.test(context.candidate_branch)) fail('candidate branch is invalid')
+    // The artifact is uploaded in a run that also executes candidate code, so it is trusted only when bound to the
+    // channel candidate code cannot write: the GitHub Actions Staging Gate check on the candidate head that THIS run's
+    // resolve job stamped with its run id (external_id; only the workflow's evidence-publishing jobs hold checks: write).
+    const gates = await deps.listStagingGateChecks(context.candidate_sha)
+    const bound = (Array.isArray(gates) ? gates : []).some((check) => check?.name === 'Staging Gate' && check.app?.slug === 'github-actions'
+      && check.app?.id === 15368 && check.head_sha === context.candidate_sha && check.external_id === String(rootFailedRunId))
+    if (!bound) fail(`staging-candidate-context is not bound to the Staging Gate that run ${rootFailedRunId} claimed for the candidate head`)
     const pr = await deps.getPr(Number(context.pr_number))
     requireSameRepoPr(pr, repo, context.candidate_sha, context.candidate_branch)
     repairSha = context.candidate_sha
@@ -222,6 +229,9 @@ function realDeps(repo) {
       if (files.length !== 1 || files[0] !== 'context.json') fail(`artifact ${name} has unexpected files`)
       return JSON.parse(readFileSync(path.join(dir, 'context.json'), 'utf8'))
     },
+    listStagingGateChecks: async (sha) =>
+      JSON.parse(gh(['api', '--paginate', '--slurp', `repos/${repo}/commits/${sha}/check-runs?check_name=Staging%20Gate&filter=all&per_page=100`]))
+        .flatMap((page) => page.check_runs ?? []),
     getCommit: async (sha) => {
       const data = JSON.parse(gh(['api', `repos/${repo}/commits/${sha}`]))
       return { message: data.commit?.message ?? '', authorEmail: data.commit?.author?.email ?? '' }

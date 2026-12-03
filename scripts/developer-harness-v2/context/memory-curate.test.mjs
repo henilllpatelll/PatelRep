@@ -1,12 +1,17 @@
 // Developer Harness V2 — Phase 3 curated-memory preservation tests. Offline, deterministic.
+// Required historical evidence (DH-03): the archived source cerebrum is read from the Phase 2 baseline (phase2_source of
+// docs/developer-harness-v2/historical-provenance.json) ONLY through ci/historical-provenance.verifiedTreeContents (hardened git, no
+// replace objects, grafts or alternates, recorded tree id and SHA-256 content digest recomputed from exactly the bytes used). Missing or
+// unverifiable evidence FAILS the old-to-new mapping test; it never becomes a skip. Without it locally, run
+// `node scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs` first.
 // Run: node --test scripts/developer-harness-v2/context/memory-curate.test.mjs
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { loadEvidence, verifiedTreeContents } from '../ci/historical-provenance.mjs'
 import { KNOWLEDGE_FILE_CAP_BYTES, TOPICS, estimateTokens } from './knowledge-topics.mjs'
 import {
   CEREBRUM_INDEX_BUDGET_TOKENS, PROVENANCE_FILE, SOURCE_PATH, curate, entryId, findSecrets, knowledgeEntries, loadConsolidation,
@@ -19,9 +24,7 @@ const KDIR = path.join(REPO, '.wolf', 'knowledge')
 const prov = JSON.parse(readFileSync(path.join(KDIR, PROVENANCE_FILE), 'utf8'))
 const files = loadKnowledge(KDIR)
 const found = knowledgeEntries(files)
-const sourceBlob = (() => {
-  try { return execFileSync('git', ['-C', REPO, 'cat-file', 'blob', `${prov.source.commit}:${SOURCE_PATH}`], { maxBuffer: 1 << 26 }).toString('utf8') } catch { return null }
-})()
+const HISTORICAL = loadEvidence(REPO)
 
 test('the cerebrum index fits its ~2,000-token budget (ESTIMATED, conservative chars/3.5)', () => {
   const text = readFileSync(path.join(REPO, '.wolf/cerebrum.md'), 'utf8')
@@ -50,8 +53,13 @@ test('every original entry, including all Do-Not-Repeat lessons, is retained wit
   }
 })
 
-test('old-to-new mapping re-derived from the source blob (when available in local history)', (t) => {
-  if (sourceBlob === null) { t.skip(`source blob ${prov.source.commit.slice(0, 12)} not in local history (shallow clone)`); return }
+test('old-to-new mapping re-derived from the verified source blob (required historical evidence)', () => {
+  assert.equal(prov.source.commit, HISTORICAL.commits.phase2_source.sha, 'the provenance source is the recorded phase2_source commit')
+  let files
+  try { files = verifiedTreeContents(REPO, HISTORICAL, 'phase2_source') } catch (e) { assert.fail(`required source evidence unavailable or unverified: ${e.message}`) }
+  const blob = files.get(SOURCE_PATH)
+  assert.ok(blob, `${SOURCE_PATH} exists in the verified source tree`)
+  const sourceBlob = blob.toString('utf8')
   const { entries } = parseCerebrum(sourceBlob)
   const dnrSource = entries.filter((e) => e.kind === 'dnr')
   assert.equal(dnrSource.length, prov.counts.dnr_parsed)

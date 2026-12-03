@@ -1,0 +1,39 @@
+{
+  "$comment": "DH-03 required historical provenance (owner-reviewed control-plane record; changes need human approval). PR #247 was squash-merged, so the Phase 2 / Phase 3 source commit is not an ancestor of main. Lineage: phase2_source is an ancestor of the reviewed PR #247 head; the landed squash commit has the byte-identical tree; the landed commit is an ancestor of main. Checked by scripts/developer-harness-v2/ci/historical-provenance.mjs (trusted preparation: ci/fetch-pinned-provenance.mjs; offline: context/archive.test.mjs). tree_sha256 = SHA-256 over every tree entry 'mode type path NUL sha256(blob)'. transition = the Phase 3 untracking (owner-approved 2026-11-22): paths deleted from phase2_source to landed; later reviewed changes (for example #260) come after landed and are not part of it.",
+  "kind": "developer-harness-v2/historical-provenance",
+  "version": 1,
+  "repository": "henilllpatelll/PatelRep",
+  "commits": {
+    "phase2_source": {
+      "sha": "8cccb11b944ef77b1f29897d0d7575f519f54e90",
+      "tree": "22866d516bcb32ddb7056c59586f7c15ca83ffd1",
+      "tree_sha256": "cc3da5306d6a426ee62305442fa73c530ab36c13b20468c5ae19a2405830081a",
+      "role": "Phase 2 enforcement baseline and Phase 3 archive source (PR #247 branch)"
+    },
+    "reviewed_head": {
+      "sha": "509197b28bfc5a95980e5b56d305b33813126cc0",
+      "tree": "43776a137f98179abdd8f82098b41c4b9776b8bf",
+      "tree_sha256": "dcb81a1de09512146494f83f010cef453dbc0a25ec59c442b1413bd557adb6fe",
+      "pull_request": 247,
+      "role": "reviewed head of PR #247 (refs/pull/247/head)"
+    },
+    "landed": {
+      "sha": "eb597d5534bfa4398c56813e019c779cbd09d6a3",
+      "tree": "43776a137f98179abdd8f82098b41c4b9776b8bf",
+      "pull_request": 247,
+      "role": "squash merge of PR #247 on main (2026-11-23)"
+    }
+  },
+  "fetch_depth": {
+    "phase2_source": 1,
+    "reviewed_head": 12,
+    "landed": 1
+  },
+  "max_deepen": 4096,
+  "transition": {
+    "from": "phase2_source",
+    "to": "landed",
+    "deleted_count": 205,
+    "deleted_paths_sha256": "88a4fb65c1b7759835fb85ab8e10409a86364897d35f2b8c27662c481de94217"
+  }
+}

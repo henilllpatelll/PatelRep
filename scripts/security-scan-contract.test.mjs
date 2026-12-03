@@ -105,6 +105,28 @@ test('Security Scan job has no condition that could skip it', () => {
   assert.doesNotMatch(securityJob(), /^\s{4}if:/m)
 })
 
+// --- Credential scan: every tracked file of the commit under test, redacted, fail closed, before any dependency install. ---
+test('Security Scan runs the credential scanner regression tests and a full tracked-tree scan before installing anything', () => {
+  const job = securityJob()
+  const tests = job.indexOf('        run: node --test scripts/secret-scan/secret-scan.test.mjs\n')
+  const scan = job.indexOf('        run: node scripts/secret-scan/secret-scan.mjs --repo . --rev HEAD\n')
+  const installs = ['pip install', 'npm ci'].map((c) => job.indexOf(c))
+  assert.ok(tests > 0 && scan > tests, 'regression tests, then the scan')
+  assert.ok(installs.every((i) => i > scan), 'the scan runs before any dependency (and its install hooks) is installed')
+  assert.doesNotMatch(job, /^\s{8}(?:if|continue-on-error|shell|env):/m, 'no step of the job is conditional, masked, re-shelled or re-configured')
+  assert.doesNotMatch(job, /--print-fingerprints|--verbose|--trusted-copy-of/, 'CI never prints fingerprints; the trusted-copy mode belongs to Staging Candidate')
+  assert.equal((ci.match(/scripts\/secret-scan\//g) ?? []).length, 2, 'the scanner is invoked only from Security Scan')
+})
+
+test('the trusted copy of the scan runs from main in Staging Candidate and gates the Staging Gate', () => {
+  const staging = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'staging-candidate.yml'), 'utf8')
+  assert.match(staging, /^ {2}trusted-secret-scan:\n {4}name: Trusted secret scan of the exact candidate\n/m)
+  assert.match(staging, /\n {8}working-directory: \.trusted-control-plane\n {8}run: node scripts\/secret-scan\/secret-scan\.mjs --repo "\$CANDIDATE_REPO" --rev "\$CANDIDATE_SHA" --trusted-copy-of scripts\/secret-scan\n/)
+  // Staging preparation waits for the trusted secret scan (and, since DH-03, for the trusted provenance check as well).
+  assert.match(staging, /\n {2}prepare-staging-database:\n {4}name: [^\n]+\n {4}needs: \[resolve-candidate, trusted-secret-scan, trusted-provenance\]\n/)
+  assert.match(staging, /SECRET_SCAN: \$\{\{ needs\.trusted-secret-scan\.result \}\}/)
+})
+
 test('release docs no longer describe Security Scan as advisory or outside CI Gate', () => {
   const docs = fs.readFileSync(path.join(ROOT, 'docs', 'RELEASE_PROCESS.md'), 'utf8')
   assert.doesNotMatch(docs, /Security Scan[^\n]*not yet part/i)

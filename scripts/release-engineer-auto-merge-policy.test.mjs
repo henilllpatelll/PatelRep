@@ -359,6 +359,27 @@ test('high-risk changed files always require a human merge, with a clear reason'
   assert.equal(classifyChangedFile('apps/api/routers/auth.py').risk, 'auth-security')
 })
 
+test('DH-03: the authorization register and the V2 enforcement files are human-only, in every form and alias', async () => {
+  const REGISTER = 'docs/developer-harness-v2/protected-transitions.json'
+  const enforcement = [REGISTER, 'docs/developer-harness-v2/contract.json', 'docs/developer-harness-v2/bypass-scopes.json', 'docs/developer-harness-v2/historical-provenance.json',
+    'docs/developer-harness-v2/13-phase-8-ci-integration.md', 'docs/developer-harness-v3/authority.md', 'AGENTS.md', 'apps/web/AGENTS.md', 'graphify-out/auto_update.py', '.wolf/hooks/shared.js', '.wolf/cerebrum.md']
+  const aliases = ['docs\\developer-harness-v2\\protected-transitions.json', './docs/developer-harness-v2/protected-transitions.json', 'DOCS/Developer-Harness-V2/Protected-Transitions.JSON',
+    'docs//developer-harness-v2/./protected-transitions.json', 'docs/developer​-harness-v2/protected-transitions.json', 'docs/developer-harness-v2./protected-transitions.json',
+    'agents.md', 'AGENTS.MD', 'AGENTS.md.', 'AGENTS.md ', 'AGENTſ.md', 'Graphify-Out/auto_update.py', '.WOLF/hooks/stop.js']
+  for (const file of [...enforcement, ...aliases]) assert.equal(classifyChangedFile(file)?.risk, 'developer-harness-enforcement', file)
+  // Register-only changes of every kind (added, modified, removed) and renames in either direction, alone or beside low-risk repairs.
+  for (const status of ['added', 'modified', 'removed']) {
+    await assertIneligible((s) => { s.files = [{ filename: REGISTER, status }]; s.pr.changed_files = 1 }, /human review required because changed file docs\/developer-harness-v2\/protected-transitions\.json is classified as developer-harness-enforcement/)
+  }
+  await assertIneligible((s) => { s.files = [{ filename: 'apps/web/lib/ok.json', previous_filename: REGISTER, status: 'renamed' }]; s.pr.changed_files = 1 }, /protected-transitions\.json is classified as developer-harness-enforcement/)
+  await assertIneligible((s) => { s.files = [{ filename: REGISTER, previous_filename: 'apps/web/lib/ok.json', status: 'renamed' }]; s.pr.changed_files = 1 }, /developer-harness-enforcement/)
+  for (const file of [REGISTER, ...aliases, 'AGENTS.md', 'graphify-out/auto_update.py']) {
+    await assertIneligible((s) => { s.files = [{ filename: 'apps/web/components/RoomCard.tsx' }, { filename: file }] }, /is classified as developer-harness-enforcement/)
+  }
+  // Ordinary repairs are unaffected (README and docs elsewhere stay low risk).
+  for (const file of ['README.md', 'docs/USER_GUIDE.md', 'apps/web/components/housekeeping/RoomCard.tsx']) assert.equal(classifyChangedFile(file), null, file)
+})
+
 test('renames cannot launder a high-risk path: the previous filename is classified too', async () => {
   await assertIneligible((s) => { s.files = [{ filename: 'apps/web/lib/ok.ts', previous_filename: 'apps/api/routers/billing.py' }]; s.pr.changed_files = 1 }, /billing/)
 })

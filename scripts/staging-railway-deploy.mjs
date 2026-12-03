@@ -1,8 +1,37 @@
 #!/usr/bin/env node
+// Runs from the TRUSTED control-plane checkout (Staging Candidate) with the staging Railway Project Token in its
+// environment. The candidate tree it uploads is DATA: it is archived and sent to Railway, never installed or executed here.
 import { spawn } from 'node:child_process'
+import { lstatSync, readdirSync, realpathSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const CLI = '@railway/cli@4.30.0'
+
+/**
+ * The uploader archives whatever the upload path contains while it holds the deploy credential. Accept only plain
+ * directories and regular files, so no symbolic link (or other special entry) in a candidate tree can make it read,
+ * follow or archive anything outside that tree. Throws (fail closed) on the first other entry; returns the entry count.
+ */
+export function assertPlainUploadTree(root, { maxEntries = 200_000 } = {}) {
+  const top = lstatSync(root)
+  if (!top.isDirectory()) throw new Error(`the upload path ${JSON.stringify(root)} is not a plain directory`)
+  // No ancestor may be a link either: the real path must be the path itself (a linked `apps` would redirect the upload).
+  if (realpathSync.native(root) !== resolve(root)) throw new Error(`the upload path ${JSON.stringify(root)} is reached through a symbolic link`)
+  let entries = 0
+  const pending = [root]
+  while (pending.length > 0) {
+    const directory = pending.pop()
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      entries += 1
+      if (entries > maxEntries) throw new Error(`the upload tree has more than ${maxEntries} entries`)
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) pending.push(path)
+      else if (!entry.isFile()) throw new Error(`the upload tree contains a symbolic link or special file: ${JSON.stringify(path)}`)
+    }
+  }
+  return entries
+}
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
 // `railway up --ci` calls process::exit(1) on ANY build-log stream error, even when the deployment
@@ -138,10 +167,27 @@ function run(args, { tee }) {
 }
 
 async function main() {
+  // `--check <path>`: only prove the upload tree is plain data (run before anything is written into it); no upload.
+  if (process.argv[2] === '--check') {
+    try {
+      assertPlainUploadTree(process.argv[3] ?? '')
+      console.log('Upload tree is plain data.')
+      process.exit(0)
+    } catch (error) {
+      console.error(`::error::Refusing the upload tree: ${error.message}`)
+      process.exit(2)
+    }
+  }
   const [path] = process.argv.slice(2)
   const { STAGING_RAILWAY_PROJECT_ID: projectId, TARGET_SERVICE_ID: serviceId, RAILWAY_TOKEN } = process.env
   if (!path || !projectId || !serviceId || !RAILWAY_TOKEN) {
     console.error('usage: staging-railway-deploy.mjs <path>; requires RAILWAY_TOKEN, STAGING_RAILWAY_PROJECT_ID, TARGET_SERVICE_ID')
+    process.exit(2)
+  }
+  try {
+    assertPlainUploadTree(path)
+  } catch (error) {
+    console.error(`::error::Refusing to upload: ${error.message}`)
     process.exit(2)
   }
   const result = await deployWithRecovery({

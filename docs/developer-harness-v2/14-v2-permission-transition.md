@@ -273,6 +273,68 @@ The first interactive launch shows Claude Code's own warning dialog (accepting s
 settings; a project file cannot set it). Do not set `defaultMode: "bypassPermissions"` anywhere: bypass must remain an explicit
 launch. Sessions on `main` get no bypass authorization. Other modes behave as before.
 
+### Pre-launch verification and the DH-01 launch guard
+
+The V2 hook is loaded from the **launch checkout's** `.claude/settings.json`. A session launched in a checkout whose branch predates
+the policy entry (or drops it) runs with no V2 enforcement at all, silently (DH-01). Before relying on a session:
+
+1. Launch only in the root of a worktree whose V2 files equal `main`'s (any branch made from, or merged with, current `origin/main`).
+2. `/hooks` must list `node "$CLAUDE_PROJECT_DIR/.claude/hooks/local-hook.mjs" policy`. A listing alone does not prove execution:
+   ask for a content search outside the repository; the answer must be a denial or approval prompt naming "Developer Harness V2 policy".
+
+The **launch guard** (`scripts/developer-harness-v2/launch-guard/`) enforces this for every session of the owner's Windows account. It
+is a **user-level** hook (the user's Claude settings, outside every checkout), because a project-level check cannot exist in the
+stale checkout it has to catch. When a tool call involves PatelRep it requires the launch checkout's policy entry (`onFailure:
+"block"`) and the LF-normalized SHA-256 of `.claude/settings.json`, both hooks, `contract.json`, `bypass-scopes.json` and the hooks'
+import closure (exactly what the V2 hook loads) to match an owner-pinned set taken from trusted `main` (git objects, not a work
+tree). The unpinned `settings.local.json` may not set `env`, `disableAllHooks` or command-executing keys (`hooks`, `statusLine`,
+`*Helper`, plugins, `enabledMcpjsonServers`, ...), and an environment that makes the V2 hook inert (the GitHub Actions runner
+triple) is refused. Otherwise every privileged tool (anything but reads, searches and planning) is denied with a fixed
+`DH01.<CODE>` reason, in every permission mode. Credential paths stay unreadable; non-PatelRep sessions are unaffected. It never
+relaxes a V2 decision.
+
+**Enforcement point.** No Claude Code hook can stop a session from starting, and Claude Code loads hooks when a session starts.
+The guard's SessionStart entry verifies the launch checkout, writes a write-once launch record for the session (next to the pins)
+and prints a banner (verified / NOT VERIFIED). Enforcement happens at the **first privileged tool invocation** (PreToolUse, exit 2):
+it needs a VERIFIED launch record for this session (created only at `startup`/`resume`, for the directory Claude Code reported) AND
+a checkout that still verifies now. Fixing a stale checkout in place never unlocks a running session; **relaunch**. `/clear` starts a
+session without a launch record, so privileged tools are denied until a relaunch. A stale checkout's own SessionStart hooks still
+run before any tool call (DH-02).
+
+**Owner installation** (plain terminal, every Claude Code session closed; agents are denied all of it):
+
+1. `git fetch origin`, then copy the two guard files from `origin/main` (not from a work tree) into `<home>/.claude/hooks/`:
+   `git show origin/main:scripts/developer-harness-v2/launch-guard/patelrep-launch-guard.mjs` and `…/patelrep-launch-guard-hook.mjs`.
+2. Pin: `node <hooks>/patelrep-launch-guard.mjs --pins <hooks>/patelrep-launch-guard.pins.json --pin <a PatelRep checkout> --ref
+   origin/main --expect <sha> --label main --replace`, where `<sha>` is the output of `git ls-remote origin refs/heads/main`. Reads
+   are hardened (no replacement objects or grafts, no inherited `GIT_*` environment, git from an absolute PATH entry outside the
+   checkout). It refuses a ref without the policy entry, any other commit than `--expect`, and import forms it cannot follow.
+3. Verify: `… --pins <pins> --home <home> --verify <worktree root>` prints `VERIFIED` (or `NOT VERIFIED: DH01.<CODE>, …`).
+4. Register: `node register-hooks.mjs --settings <home>/.claude/settings.json --backup <private backup path> --hooks-dir <hooks>
+   --home <home>` (taken from `origin/main` the same way). It appends one PreToolUse entry (`matcher "*"`, `onFailure "block"`,
+   timeout 10) and one SessionStart entry, keeps every existing hook in order, refuses duplicate keys, linked files or
+   `disableAllHooks`, writes a fresh backup first and prints counts only.
+5. Acceptance: a stale checkout is denied at the first privileged call; fixing it in place without relaunching stays denied
+   (`DH01.SESSION_NOT_VERIFIED`) and a relaunch works; a verified worktree works and still shows a real V2 denial; an edit of the user
+   settings is denied; a non-PatelRep project is unchanged; with the hook entry file renamed, the first privileged call is denied
+   (`onFailure`); the pins file's commit equals `ls-remote`. Launch checkouts must not keep `env`, `enabledMcpjsonServers` or other
+   command-executing keys in `.claude/settings.local.json` (move them to reviewed settings or remove them).
+
+**Maintenance.** After a merged PR changes any pinned file, re-run step 2; until then sessions in updated checkouts are denied (fail
+closed). `--replace` keeps only `main`'s set; another reviewed base can be added without `--replace`. The registered command names an
+absolute `node.exe`: moving or removing it (or Git Bash, which runs hook commands on Windows) makes every hook call fail, and with
+`matcher "*"` and `onFailure: "block"` that blocks every tool in **every** project until the registration is fixed by hand.
+
+**Residuals.** User-level settings are writable by code the owner's account runs (R-1), so this is an accident guard, not a sandbox;
+the strong form is admin-owned managed settings (required before V3 activation). The guard's own checks cannot run when hooks never
+run: `disableAllHooks` in user, managed, project-local or another project's settings; the `--setting-sources`/`--settings` launch
+flags; shell-environment settings that break hook execution (`BASH_ENV`, `ENV`, `CLAUDE_CODE_SHELL_PREFIX`,
+`CLAUDE_CODE_GIT_BASH_PATH`) set outside reviewed settings. Self-protection is a text tripwire: shell commands that reach the guard
+files or the user settings without naming them (relative paths after `cd`, computed paths, other interpreters) are not caught.
+`/resume` inside an already running session (not a new launch) re-reads a session's earlier record; relaunch after any fix. Grep
+inside an unverified PatelRep checkout relies on ripgrep's ignore rules to skip `.env` files, as V2 itself does. `node.exe` and Git
+Bash are not pinned.
+
 ### Updating PR #252 after this PR merges
 
 In the D3.3 worktree (`C:\Users\Henil\projects\PatelRep-d33`), keeping its uncommitted isolation evidence intact:
