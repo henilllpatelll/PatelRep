@@ -58,6 +58,8 @@ export const PRIVILEGED_STAGING_FILES = [
   'apps/web/e2e/fixtures/staging-fixture-users.mjs',
   'apps/web/package.json',
   'apps/web/package-lock.json',
+  // Runs with the staging Railway Project Token; the candidate tree is only its upload source.
+  'scripts/staging-railway-deploy.mjs',
 ];
 
 /** Trusted-tree directories where an untracked file could shadow or extend privileged code. */

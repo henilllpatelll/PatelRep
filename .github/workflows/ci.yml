@@ -11,6 +11,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   lint-api:
     name: Lint / API
@@ -284,11 +287,10 @@ jobs:
     needs: build-web
     steps:
       - uses: actions/checkout@v7
+      # No Actions cache in a job that holds credentials: a restored cache entry is written to disk before this job's code runs.
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: apps/web/package-lock.json
       - name: Install dependencies
         run: cd apps/web && npm ci
       # The image's bundled browser build only matches whatever @playwright/test
@@ -361,12 +363,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      # Credential scan first, before any dependency is installed: every tracked file of the commit under test, read as git
+      # objects; findings name the rule, path and line, never a value; any error fails the job. This is the PR's own copy,
+      # for early feedback. The enforcing copy is the trusted-secret-scan job of Staging Candidate (main's scanner and main's
+      # reviewed exceptions against the exact candidate head). Pinned by the Security Scan contract test.
+      - name: Credential scanner regression tests (synthetic fixtures)
+        run: node --test scripts/secret-scan/secret-scan.test.mjs
+      - name: Scan every tracked file for privileged credentials (values withheld)
+        run: node scripts/secret-scan/secret-scan.mjs --repo . --rev HEAD
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - name: Scan Python deps
         run: |
           pip install pip-audit
@@ -386,8 +396,10 @@ jobs:
           node-version: "22"
       - name: Verify release workflow contracts
         run: node --test scripts/feature-builder.test.mjs scripts/feature-builder-workflow.test.mjs scripts/feature-orchestrator-policy.test.mjs scripts/feature-orchestrator-workflow.test.mjs scripts/staging-candidate-workflow.test.mjs scripts/destructive-db-guard.test.mjs scripts/staging-migration-plan.test.mjs scripts/migration-security-classifier.test.mjs scripts/database-safety-contract.test.mjs scripts/staging-target-guard.test.mjs scripts/remote-migration-apply.test.mjs scripts/staging-railway-deploy.test.mjs scripts/claude-release-engineer-workflow.test.mjs scripts/resolve-release-engineer-context.test.mjs scripts/production-monitor-smoke.test.mjs scripts/recovery-lineage-resolver.test.mjs scripts/publish-release-engineer-repair.test.mjs scripts/release-engineer-auto-merge-policy.test.mjs scripts/release-engineer-auto-merge-workflow.test.mjs scripts/public-smoke.test.mjs scripts/production-release-request-policy.test.mjs scripts/production-release-request-workflow.test.mjs scripts/production-release-recorder.test.mjs scripts/production-release-recorder-workflow.test.mjs scripts/production-release-evidence.test.mjs scripts/production-release-stabilization.test.mjs scripts/production-release-stabilization-workflow.test.mjs scripts/production-auto-rollback-policy.test.mjs scripts/production-auto-rollback-workflow.test.mjs scripts/production-auto-rollback-circuit-breaker.test.mjs scripts/production-rollback-runtime-capture.test.mjs scripts/production-rollback-evidence.test.mjs scripts/production-rollback-evidence-workflow.test.mjs scripts/production-incident-reentry.test.mjs scripts/production-incident-reentry-workflow.test.mjs scripts/production-operations-notify.test.mjs scripts/production-operations-notify-workflow.test.mjs scripts/production-release-audit.test.mjs scripts/production-release-audit-workflow.test.mjs scripts/release-resilience-drill.test.mjs scripts/release-resilience-drill-workflow.test.mjs scripts/production-recovery-readiness.test.mjs scripts/production-recovery-readiness-workflow.test.mjs scripts/production-automation-watchdog.test.mjs scripts/production-automation-watchdog-notify.test.mjs scripts/production-automation-watchdog-workflow.test.mjs scripts/production-readiness-certification.test.mjs scripts/production-readiness-certification-workflow.test.mjs scripts/production-runtime-identity.test.mjs scripts/production-release-request-cli.test.mjs scripts/check-db-drift.test.mjs scripts/audit-production-migration-evidence.test.mjs scripts/production-migration-reconciliation.test.mjs scripts/production-migration-apply-workspace.test.mjs scripts/staging-migration-apply-workspace.test.mjs scripts/staging-trusted-control-plane.test.mjs scripts/staging-trusted-execution.test.mjs scripts/staging-reviewed-migration-preview.test.mjs scripts/staging-reviewed-migration-preview-workflow.test.mjs scripts/dependency-orchestrator-policy.test.mjs scripts/dependency-orchestrator-engine.test.mjs scripts/dependency-orchestrator-run.test.mjs scripts/dependency-orchestrator-workflow.test.mjs scripts/ci-gate-room-board.test.mjs scripts/github-actions-upgrade-contract.test.mjs scripts/actions-runtime-contract.test.mjs scripts/security-scan-contract.test.mjs scripts/developer-harness-v2-ci-workflow.test.mjs
-      # Trusted CI preparation. This is the ONLY network access of this job: it makes every reviewed commit pinned in docs/developer-harness-v2/bypass-scopes.json resolvable,
-      # so no test has to fetch. Pinned by scripts/developer-harness-v2-ci-workflow.test.mjs.
+      # CI preparation (the PR's own copy, for early feedback; the enforcing copy is the trusted-provenance job of Staging Candidate). After the
+      # checkout, this step is the job's only network access: it fetches every reviewed commit pinned in docs/developer-harness-v2/bypass-scopes.json
+      # (from origin) and the required historical provenance of docs/developer-harness-v2/historical-provenance.json (from the fixed public URL only),
+      # and verifies both, so no test has to fetch. Pinned by scripts/developer-harness-v2-ci-workflow.test.mjs.
       - name: Fetch pinned provenance commits
         timeout-minutes: 5
         run: node scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs

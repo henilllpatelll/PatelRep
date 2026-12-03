@@ -55,6 +55,18 @@ test('billing, auth, framework, github-actions and unexpected files are never au
   assert.ok(sneaky.violations.some((v) => v.includes('non-manifest files')))
   assert.equal(sneaky.never_automatic, true)
   assert.equal(classify(prFixture(6, { files: [{ filename: 'supabase/migrations/001.sql', patch: '@@\n+drop table x;' }] })).categories.includes('database'), true)
+  // DH-03: the authorization register and V2 enforcement files are never automatic, including when renamed onto a manifest path.
+  const REGISTER = 'docs/developer-harness-v2/protected-transitions.json'
+  for (const files of [
+    [{ filename: REGISTER, status: 'modified', patch: '@@\n+{}' }],
+    [{ filename: REGISTER, status: 'removed', patch: '' }],
+    [{ filename: 'apps/web/package.json', patch: '@@\n-    "clsx": "^2.1.0",\n+    "clsx": "^2.1.1",' }, { filename: REGISTER, status: 'added', patch: '@@\n+{}' }],
+    [{ filename: 'apps/web/package.json', previous_filename: REGISTER, status: 'renamed', patch: '@@\n-    "clsx": "^2.1.0",\n+    "clsx": "^2.1.1",' }],
+    [{ filename: 'AGENTS.md', patch: '@@\n+x' }], [{ filename: 'graphify-out/auto_update.py', patch: '@@\n+x' }],
+  ]) {
+    const r = classify(prFixture(7, { files }))
+    assert.ok(r.categories.includes('unexpected-files') && r.never_automatic, JSON.stringify(files.map((f) => [f.filename, f.previous_filename])))
+  }
 })
 
 test('low-risk minor/patch updates are mergeable candidates; majors are at least medium', () => {

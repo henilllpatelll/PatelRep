@@ -49,8 +49,16 @@ const startsWithAny = (tokens, prefixes) => tokens.some((token) => prefixes.some
 const hasAny = (tokens, words) => tokens.some((token) => words.includes(token))
 const DEPENDENCY_FILES = /(^|\/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|pipfile(\.lock)?)$/
 
+const under = (p, dir) => p === dir || p.startsWith(`${dir}/`)
 /** Ordered rules; the first match names the risk. Deliberately conservative: false positives only mean a human merges. */
 const RISK_RULES = [
+  // DH-03: the Developer Harness V2 enforcement set and the authorization register that approves changes to it are human-only. The
+  // register (docs/developer-harness-v2/protected-transitions.json) is deliberately unpinned, so this rule is what keeps an automated
+  // merge from authorizing automation's own protected changes. Agent instructions (AGENTS.md anywhere), harness contracts (V2 and V3),
+  // the graphify hook and OpenWolf hooks/memory are covered too.
+  ['developer-harness-enforcement', (p) =>
+    p === 'docs/developer-harness-v2/protected-transitions.json' || under(p, 'docs/developer-harness-v2') || under(p, 'docs/developer-harness-v3') ||
+    p === 'agents.md' || p.endsWith('/agents.md') || under(p, 'graphify-out') || under(p, '.wolf')],
   ['github-automation', (p) => p === '.github' || p.startsWith('.github/')],
   ['database', (p, t) =>
     p.startsWith('supabase/') || p.includes('/migrations/') || p.endsWith('.sql') ||
@@ -72,10 +80,18 @@ const RISK_RULES = [
     hasAny(t, ['railway', 'vercel', 'docker', 'dockerfile', 'compose', 'terraform', 'infra', 'infrastructure', 'env', 'cron', 'scheduler'])],
 ]
 
+/**
+ * Canonical lower-case form of a repository path for path rules: backslashes as separators, empty and `.` segments dropped, Unicode NFC,
+ * case folded through upper case (ſ -> s, ı -> i), ignorable code points removed and trailing dots/spaces of each segment removed (a
+ * Windows checkout treats `AGENTS.md.` and `AGENTS.md ` as AGENTS.md). Every alias of a high-risk path is therefore classified as it.
+ */
+export const canonicalPath = (file) => String(file).normalize('NFC').replace(/[­​-‏‪-‮⁠-⁤⁪-⁯﻿]/g, '').replace(/\\/g, '/')
+  .split('/').filter((s) => s !== '' && s !== '.').map((s) => (s === '..' ? s : s.replace(/[. ]+$/, ''))).filter(Boolean).join('/').toUpperCase().toLowerCase()
+
 /** @returns {{risk: string}|null} null means the file is low risk. */
 export function classifyChangedFile(file) {
   const normalized = String(file).replace(/\\/g, '/').replace(/^\.\//, '')
-  const lower = normalized.toLowerCase()
+  const lower = canonicalPath(file)
   const tokens = tokensOf(normalized)
   for (const [risk, matches] of RISK_RULES) {
     if (matches(lower, tokens)) return { risk }

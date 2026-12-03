@@ -12,7 +12,8 @@
 //     environment is the runner allowlist, and every suite has its catalog timeout;
 //   * results come from structured node:test events (this module is also the reporter), not from scraping text. A non-zero exit, a
 //     signal, a timeout, a missing or unparseable result, a file without its own summary (crash / no tests), a file with no passing
-//     test, a todo, a count mismatch or any skip that is not EXACTLY in ALLOWED_SKIPS fails the run;
+//     test, a todo, a count mismatch, any skip that is not EXACTLY in ALLOWED_SKIPS, or a known required historical assertion skipped
+//     inside a passing test (KNOWN_PARTIAL_DIAGNOSTICS) fails the run;
 //   * allowed skips are reported separately and are never counted as passed. An allowed test that now passes is reported; an allowed
 //     entry that is not observed exactly once fails the run (stale or ambiguous allowlist).
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
@@ -27,27 +28,26 @@ const SELF = fileURLToPath(import.meta.url)
 export const HARNESS_DIR = 'scripts/developer-harness-v2'
 /** The seven suites that existed when Phase 8 started (main eb597d55). Removing one can never pass silently. */
 export const BASELINE_SUITE_IDS = Object.freeze(['harness.contract', 'harness.policy', 'harness.context', 'harness.routing', 'harness.coordination', 'harness.evaluation', 'harness.testing'])
-export const MAX_ALLOWED_SKIPS = 6
+export const MAX_ALLOWED_SKIPS = 1
 
-const HISTORY_WHY = 'PR #247 was squash-merged into main as eb597d55; the Phase 2 / Phase 3 source commit these provenance checks compare against ' +
-  '(8cccb11b944ef77b1f29897d0d7575f519f54e90) is not an ancestor of main and is absent from the CI checkout, so the historical comparison cannot execute.'
 const ARCHIVE_WHY = 'The external Phase 3 archive is optional local-only evidence kept outside the repository on a developer machine; it is never ' +
   'available in CI. This is unrelated to the squash merge: when the archive is present locally the test runs and verifies it byte-for-byte.'
-const f = (file, name, reason, why = HISTORY_WHY) => Object.freeze({ file: `${HARNESS_DIR}/${file}`, name, nesting: 0, reason, why })
+const f = (file, name, reason, why) => Object.freeze({ file: `${HARNESS_DIR}/${file}`, name, nesting: 0, reason, why })
 /**
  * EXACT skips that are allowed: matched on repository-relative file, full test name, nesting level and full skip reason with `===`.
  * No patterns. Changing this list needs human approval; scripts/developer-harness-v2-ci-workflow.test.mjs pins it.
+ * DH-03: the five historical-provenance skips of the squash-merged PR #247 were REMOVED. Their evidence is REQUIRED: the trusted
+ * preparation (ci/fetch-pinned-provenance.mjs) fetches and verifies it (docs/developer-harness-v2/historical-provenance.json), so a
+ * historical skip is now an unexpected skip and fails the run. Only genuinely optional, local-only evidence may be listed here.
  */
 export const ALLOWED_SKIPS = Object.freeze([
-  f('context/archive.test.mjs', 'manifest entries match the source commit blobs (when history is available)', 'source commit not in local history'),
-  f('context/archive.test.mjs', 'only approved paths were untracked relative to the source commit', 'source commit not in local history'),
-  f('context/memory-curate.test.mjs', 'old-to-new mapping re-derived from the source blob (when available in local history)', 'source blob 8cccb11b944e not in local history (shallow clone)'),
-  f('context/openwolf-hooks.test.mjs', 'simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the Phase 3 hooks write nothing', 'Phase 2 settings not in local history'),
-  f('context/openwolf-hooks.test.mjs', 'enforcement and hook source files are byte-identical to Phase 2; graphify auto_update untouched', 'Phase 2 commit not in local history'),
   f('context/archive.test.mjs', 'external archive verifies byte-for-byte against the manifest (when the archive is present locally)',
     'external Phase 3 archive not available in this environment (optional local-only evidence)', ARCHIVE_WHY),
 ])
-/** Exact diagnostics that mark a historical assertion skipped INSIDE a passing test. Reported only; they never count as a pass. */
+/**
+ * Exact diagnostics that mark a REQUIRED historical assertion skipped INSIDE a passing test. Since DH-03 an observed one FAILS the run
+ * (RESULT.REQUIRED_ASSERTION_SKIPPED); it is still listed in the report and never counted as a pass.
+ */
 export const KNOWN_PARTIAL_DIAGNOSTICS = Object.freeze([
   Object.freeze({ file: `${HARNESS_DIR}/context/openwolf-hooks.test.mjs`, message: 'SKIPPED deep-equal vs Phase 2: commit not in local history (shallow clone)' }),
 ])
@@ -217,6 +217,7 @@ export function evaluateRun({ suiteId, files, root, exec, parsed, allowlist = AL
     if (!COUNT_KEYS.every((k) => isNum(g.counts?.[k]) && g.counts[k] === totals[k])) problems.push('RESULT.COUNT_MISMATCH')
   }
   if (skipEvents !== totals.skipped) problems.push('RESULT.SKIP_COUNT_MISMATCH')
+  if (partial.length) problems.push('RESULT.REQUIRED_ASSERTION_SKIPPED')
   if (failures.length) problems.push('RESULT.TEST_FAILED')
   if (unexpectedSkips.length) problems.push('SKIP.UNEXPECTED')
   return { suite: suiteId, status: problems.length ? 'FAILED' : 'PASSED', files: files.length, counts: totals, failures, allowed_skips: allowedSkips,
@@ -295,10 +296,10 @@ export function formatReport({ results, summary }) {
     for (const x of r.problems) out.push(`         problem: ${x}`)
   }
   const allowed = results.flatMap((r) => r.allowed_skips)
-  out.push('', `Allowed exact skips — historical provenance or local-only evidence (NOT EXECUTED, not counted as passed): ${allowed.length}`)
+  out.push('', `Allowed exact skips — optional local-only evidence (NOT EXECUTED, not counted as passed): ${allowed.length}`)
   for (const x of allowed) out.push(`  - ${x.file} :: ${x.name} — ${x.reason}`)
   const partial = results.flatMap((r) => r.partial)
-  out.push(`Historical assertions skipped inside a passing test (reported, not counted): ${partial.length}`)
+  out.push(`Required historical assertions skipped inside a passing test (FAIL, not counted): ${partial.length}`)
   for (const x of partial) out.push(`  - ${x.file} — ${x.message}`)
   out.push(`Allowed skips that now pass: ${summary.known_skip_now_passes.length}`)
   for (const x of summary.known_skip_now_passes) out.push(`  - ${x.file} :: ${x.name}`)

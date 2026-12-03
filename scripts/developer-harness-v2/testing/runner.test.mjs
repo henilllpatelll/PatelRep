@@ -179,7 +179,10 @@ test('END TO END: a real lightweight harness suite runs through the allowlisted 
   const plan = previewPlan(one('harness.contract'), { root: ROOT })
   assert.equal(plan.entries[0].action, 'WILL_RUN')
   const r = await runPlan(plan, { root: ROOT }); const s = r.results[0]
-  assert.equal(s.status, RESULT.PASSED, JSON.stringify(s.steps?.[0] && { ...s.steps[0], output: s.steps[0].output?.slice(-400) })); assert.ok(s.steps[0].tests_discovered > 0); assert.equal(r.tree_digest_start, r.tree_digest_end)
+  // On failure, also show every `not ok` block of the (already sanitized) inner output, so a failing inner test is identifiable.
+  const lines = String(s.steps?.[0]?.output ?? '').split('\n')
+  const notOk = lines.flatMap((l, i) => (/^\s*not ok /.test(l) ? [lines.slice(i, i + 30).join('\n')] : [])).join('\n---\n').slice(0, 8000)
+  assert.equal(s.status, RESULT.PASSED, `${JSON.stringify(s.steps?.[0] && { ...s.steps[0], output: s.steps[0].output?.slice(-400) })}\n${notOk}`); assert.ok(s.steps[0].tests_discovered > 0); assert.equal(r.tree_digest_start, r.tree_digest_end)
 })
 
 const rep = (run, sel = select('apps/web/lib/a.ts'), identity) => buildReport({ selection: sel, plan: null, run, identity: identity ?? { head_sha: 'h'.repeat(40), tree_digest: 'T', changed_file_digest: 'c', task_id: null, branch: 'b', base_sha: null, phase5_scope_digest: null, task_checkpoint: 'not_consulted' } })

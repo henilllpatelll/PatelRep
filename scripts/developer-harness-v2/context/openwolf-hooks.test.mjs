@@ -1,5 +1,10 @@
 // Developer Harness V2 — Phase 3 hook-behavior tests: advisory OpenWolf bookkeeping is opt-in, the Phase 2 policy hook
 // still runs and fails closed. Offline: no network, no model calls, no dev servers.
+// Required historical evidence (DH-03): the Phase 2 baseline 8cccb11b (phase2_source of docs/developer-harness-v2/historical-provenance.json)
+// is read ONLY through ci/historical-provenance.verifiedTreeContents: hardened git (absolute executable, no GIT_* environment, no replace
+// objects, grafts or alternates), the recorded tree id, and the recorded SHA-256 over every blob recomputed from exactly the bytes used.
+// Missing or unverifiable evidence FAILS these tests; it never becomes a skip. In a clone without it, run the trusted preparation
+// `node scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs` first.
 // Run: node --test scripts/developer-harness-v2/context/openwolf-hooks.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -9,14 +14,29 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { loadEvidence, verifiedTreeContents } from '../ci/historical-provenance.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..', '..', '..')
 const PHASE2 = '8cccb11b944ef77b1f29897d0d7575f519f54e90'
 const read = (rel) => readFileSync(path.join(REPO, rel), 'utf8')
 const settings = JSON.parse(read('.claude/settings.json'))
-const gitShow = (rev, rel) => { try { return execFileSync('git', ['-C', REPO, 'show', `${rev}:${rel}`], { maxBuffer: 1 << 26 }).toString('utf8') } catch { return null } }
-const phase2Settings = JSON.parse(gitShow(PHASE2, '.claude/settings.json') ?? 'null')
+const HISTORICAL = loadEvidence(REPO)
+let phase2Tree
+/** Verified Phase 2 tree (computed once); throws with the HIST problem codes when the required evidence is missing or does not verify. */
+const phase2Files = () => {
+  phase2Tree ??= (() => { try { return { files: verifiedTreeContents(REPO, HISTORICAL, 'phase2_source') } } catch (e) { return { error: e.message } } })()
+  if (phase2Tree.error) throw new Error(`required Phase 2 evidence unavailable or unverified: ${phase2Tree.error}`)
+  return phase2Tree.files
+}
+/** Literal (raw-byte) content of `rel` in the verified Phase 2 tree, or null when the verified tree has no such path. */
+const phase2Show = (rel) => { const b = phase2Files().get(rel); return b === undefined ? null : b.toString('utf8') }
+const phase2Settings = () => { const text = phase2Show('.claude/settings.json'); assert.notEqual(text, null, 'Phase 2 settings exist in the verified tree'); return JSON.parse(text) }
+
+test('the Phase 2 baseline read here is the recorded, verified phase2_source commit', () => {
+  assert.equal(PHASE2, HISTORICAL.commits.phase2_source.sha)
+  assert.ok(phase2Files().size > 0)
+})
 
 const commandsOf = (s) => Object.entries(s.hooks ?? {}).flatMap(([event, groups]) => groups.flatMap((g) => g.hooks.map((h) => ({ event, matcher: g.matcher, ...h }))))
 const argsOf = (command) => command.replace(/^node "\$CLAUDE_PROJECT_DIR\/\.claude\/hooks\/local-hook\.mjs"\s*/, '').split(/\s+/).filter(Boolean)
@@ -51,7 +71,7 @@ function runSession(projectDir, hookCommands, launcher) {
   }
 }
 
-test('settings: the Phase 2 policy entry is the only registered hook and is unchanged', (t) => {
+test('settings: the Phase 2 policy entry is the only registered hook and is unchanged', () => {
   const cmds = commandsOf(settings)
   assert.equal(cmds.length, 1)
   assert.deepEqual(Object.keys(settings.hooks), ['PreToolUse'])
@@ -61,18 +81,17 @@ test('settings: the Phase 2 policy entry is the only registered hook and is unch
   assert.equal(policy.timeout, 10)
   assert.ok(!policy.async)
   assert.match(policy.command, /local-hook\.mjs" policy$/)
-  if (phase2Settings) {
-    assert.deepEqual(settings.hooks.PreToolUse[0], phase2Settings.hooks.PreToolUse[0], 'policy entry deep-equal to Phase 2')
+  {
+    const phase2 = phase2Settings()
+    assert.deepEqual(settings.hooks.PreToolUse[0], phase2.hooks.PreToolUse[0], 'policy entry deep-equal to Phase 2')
     // V2 permission transition (owner decision 2026-11-24, 14-v2-permission-transition.md) is the ONLY permitted permissions change:
     // `disableBypassPermissionsMode` and exactly these routine ask rules were removed; nothing was added and deny/allow are unchanged.
     const TRANSITION_REMOVED_ASK = ['Bash(git push*)', 'Bash(npm install*)', 'Bash(npm i *)', 'Bash(npm ci*)', 'Bash(npm uninstall*)', 'Bash(npm update*)', 'Bash(pip install*)', 'Bash(gh pr create*)']
-    const { disableBypassPermissionsMode, ...phase2Rest } = phase2Settings.permissions
+    const { disableBypassPermissionsMode, ...phase2Rest } = phase2.permissions
     assert.equal(disableBypassPermissionsMode, 'disable', 'Phase 2 had disabled bypass mode')
     assert.deepEqual(settings.permissions, { ...phase2Rest, ask: phase2Rest.ask.filter((r) => !TRANSITION_REMOVED_ASK.includes(r)) }, 'permissions unchanged apart from the recorded transition')
     for (const r of TRANSITION_REMOVED_ASK) assert.ok(phase2Rest.ask.includes(r), `${r} existed in Phase 2`)
-    assert.deepEqual(settings.enabledPlugins, phase2Settings.enabledPlugins)
-  } else {
-    t.diagnostic('SKIPPED deep-equal vs Phase 2: commit not in local history (shallow clone)')
+    assert.deepEqual(settings.enabledPlugins, phase2.enabledPlugins)
   }
 })
 
@@ -93,8 +112,8 @@ test('OpenWolf scheduler and paid ai_task jobs are disabled; manual commands rem
   assert.ok(existsSync(path.join(REPO, '.wolf/hooks/session-start.js')), 'hook scripts kept for explicit use')
 })
 
-test('simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the Phase 3 hooks write nothing', (t) => {
-  if (!phase2Settings) { t.skip('Phase 2 settings not in local history'); return }
+test('simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the Phase 3 hooks write nothing', () => {
+  const phase2 = phase2Settings()
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'dhv2-wolfsim-'))
   try {
     mkdirSync(path.join(tmp, '.claude/hooks'), { recursive: true })
@@ -106,7 +125,7 @@ test('simulated session: Phase 2 baseline hooks wrote tracked .wolf files; the P
     })) writeFileSync(path.join(tmp, rel), text)
     const watched = ['.wolf']
     const launcher = path.join(tmp, '.claude/hooks/local-hook.mjs')
-    const advisory = commandsOf(phase2Settings).filter((h) => !/ policy$/.test(h.command) && !/graphify/.test(h.command))
+    const advisory = commandsOf(phase2).filter((h) => !/ policy$/.test(h.command) && !/graphify/.test(h.command))
     const before = snapshot(tmp, watched)
     runSession(tmp, advisory, launcher)
     const baselineWrites = changed(before, snapshot(tmp, watched))
@@ -145,8 +164,8 @@ test('Phase 2 enforcement still denies a forbidden action and fails closed on ma
   assert.equal(run(JSON.stringify({ ...EVENTS.PreToolUse, cwd: REPO, tool_name: 'Read', tool_input: { file_path: `${REPO}/.wolf/knowledge/web.dnr.md` } })).status, 0, 'reading curated memory is allowed')
 })
 
-test('enforcement and hook source files are byte-identical to Phase 2; graphify auto_update untouched', (t) => {
-  if (!phase2Settings) { t.skip('Phase 2 commit not in local history'); return }
+test('enforcement and hook source files are byte-identical to Phase 2; graphify auto_update untouched', () => {
+  phase2Files()
   const same = [
     '.claude/hooks/local-hook.mjs', '.claude/hooks/policy-hook.mjs', 'graphify-out/auto_update.py', 'docs/developer-harness-v2/contract.json', 'AGENTS.md',
     ...readdirSync(path.join(REPO, '.wolf/hooks')).filter((f) => f.endsWith('.js') || f === 'package.json').map((f) => `.wolf/hooks/${f}`),
@@ -200,7 +219,9 @@ test('enforcement and hook source files are byte-identical to Phase 2; graphify 
     // Predecessor pins: bypass-authorization.mjs d4fae120…, bypass-pins.mjs d73e1bd2…, bypass-authorization.test.mjs 100e518c…, bypass-hook.test.mjs 883e3dd7….
     'scripts/developer-harness-v2/bypass-authorization.mjs': '44b39eb07d3a5a8d12e882d5bc2202f1d271cf4866ac0429dff7bc4ed3262371',
     'scripts/developer-harness-v2/bypass-digest.mjs': '79fc4296a5368df224e92e9e059f23acbde92f605f861c179829a0d224fb091a',
-    'scripts/developer-harness-v2/bypass-pins.mjs': '5bd3e965d0c9337856c36cc8fd4de08b49d06365f8ca232730a27568c1cc7419',
+    // DH-03 Phase C follow-up (R1; separately reviewed re-pin, owner approval required before merge): the only change to bypass-pins.mjs
+    // is `-c gc.auto=0 -c maintenance.auto=false` in its hardened git, plus the comment. Predecessor pin: bypass-pins.mjs 5bd3e965….
+    'scripts/developer-harness-v2/bypass-pins.mjs': '92b4523140d3fb0268aa9ae25e24a7f9e7d9a67c54c99f4f4e612ac053fb6d9a',
     'scripts/developer-harness-v2/bypass-git-index.mjs': 'dd900befa6258c3cd23c050f98ae1d0f8f423776ba302edd257d831f18d22b99',
     'scripts/developer-harness-v2/bypass-authorization.test.mjs': '97f82fc1ee6c06c54f4331eadb1e4138c10aac545b8a5827f17168d2106d81fd',
     'scripts/developer-harness-v2/bypass-hook.test.mjs': 'af49f37f8e7af80ee311a545989389cf11211b0de6db71e2c6f252991f2a5b63',
@@ -222,38 +243,38 @@ test('enforcement and hook source files are byte-identical to Phase 2; graphify 
   }
   for (const rel of same) {
     if (TRANSITION_PINNED[rel]) {
-      if (TRANSITION_NEW.has(rel)) assert.equal(gitShow(PHASE2, rel), null, `${rel} is new in the V2 permission transition`)
-      else assert.notEqual(read(rel), gitShow(PHASE2, rel), `${rel} carries the approved V2 permission transition`)
+      if (TRANSITION_NEW.has(rel)) assert.equal(phase2Show(rel), null, `${rel} is new in the V2 permission transition`)
+      else assert.notEqual(read(rel), phase2Show(rel), `${rel} carries the approved V2 permission transition`)
       assert.equal(createHash('sha256').update(read(rel).split(CR + LF).join(LF)).digest('hex'), TRANSITION_PINNED[rel], `${rel} differs from the approved V2 permission transition content`)
       continue
     }
     if (PATHRES_NEW.has(rel)) {
-      assert.equal(gitShow(PHASE2, rel), null, `${rel} is new in the Phase 4 path-resolution remediation`)
+      assert.equal(phase2Show(rel), null, `${rel} is new in the Phase 4 path-resolution remediation`)
       if (PATHRES_PINNED[rel]) assert.equal(createHash('sha256').update(read(rel).split(CR + LF).join(LF)).digest('hex'), PATHRES_PINNED[rel], `${rel} differs from the approved path-resolution content`)
       continue
     }
     if (PATHRES_PINNED[rel]) {
-      assert.notEqual(read(rel), gitShow(PHASE2, rel), `${rel} carries the approved path-resolution remediation`)
+      assert.notEqual(read(rel), phase2Show(rel), `${rel} carries the approved path-resolution remediation`)
       assert.equal(createHash('sha256').update(read(rel).split(CR + LF).join(LF)).digest('hex'), PATHRES_PINNED[rel], `${rel} differs from the approved path-resolution content`)
       continue
     }
-    if (M1_NEW.has(rel)) { assert.equal(gitShow(PHASE2, rel), null, `${rel} is new in Phase 4`); continue }
-    if (REMEDIATION_NEW.has(rel)) { assert.equal(gitShow(PHASE2, rel), null, `${rel} is new in the Phase 4 remediation`); continue }
+    if (M1_NEW.has(rel)) { assert.equal(phase2Show(rel), null, `${rel} is new in Phase 4`); continue }
+    if (REMEDIATION_NEW.has(rel)) { assert.equal(phase2Show(rel), null, `${rel} is new in the Phase 4 remediation`); continue }
     if (REMEDIATION_PINNED[rel]) {
-      assert.notEqual(read(rel), gitShow(PHASE2, rel), `${rel} carries the approved remediation`)
+      assert.notEqual(read(rel), phase2Show(rel), `${rel} carries the approved remediation`)
       assert.equal(createHash('sha256').update(read(rel).split(CR + LF).join(LF)).digest('hex'), REMEDIATION_PINNED[rel], `${rel} differs from the approved remediation content`)
       continue
     }
     if (M1_FILES.has(rel)) {
-      assert.equal(additiveOver(gitShow(PHASE2, rel), read(rel)), null, `${rel}: a Phase 2 line was removed or changed (M1 must be additive)`)
-      assert.notEqual(read(rel), gitShow(PHASE2, rel), `${rel} carries the approved M1 addition`)
+      assert.equal(additiveOver(phase2Show(rel), read(rel)), null, `${rel}: a Phase 2 line was removed or changed (M1 must be additive)`)
+      assert.notEqual(read(rel), phase2Show(rel), `${rel} carries the approved M1 addition`)
       // The ordered-subsequence check cannot see an INSERTED line, so the two enforcement sources are also pinned (LF-normalized
       // sha256 of the approved post-M1 content). Any further edit to them must update this pin in a reviewed change.
       const pin = M1_PINNED[rel]
       if (pin) assert.equal(createHash('sha256').update(read(rel).split(CR + LF).join(LF)).digest('hex'), pin, `${rel} differs from the approved post-M1 content`)
       continue
     }
-    assert.equal(read(rel), gitShow(PHASE2, rel), `${rel} unchanged`)
+    assert.equal(read(rel), phase2Show(rel), `${rel} unchanged`)
   }
 })
 

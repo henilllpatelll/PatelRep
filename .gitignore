@@ -132,3 +132,24 @@ e2e/agent-browser/reports/*
 
 # graphify incremental cache (regenerated on demand)
 **/graphify-out/cache/
+
+# Local scratch files, page snapshots, report exports and root-level captures (never commit)
+/notes
+/snap*.yml
+/*.png
+/*.PNG
+/*.jpg
+/*.jpeg
+/*.pdf
+/*.PDF
+/*.zip
+.obsidian/
+/node/
+/node.tar.xz
+# App-level scratch captures (one level only: apps/mobile/assets/ and e2e snapshot baselines stay tracked)
+/apps/*/*.png
+/apps/*/*.jpg
+/apps/mobile/.tmp-*
+*.har
+*.trace
+*.webm

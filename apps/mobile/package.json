@@ -6,6 +6,7 @@
     "start": "expo start",
     "start:staging": "node scripts/staging-env.js start",
     "check:staging-env": "node scripts/staging-env.js check",
+    "eas-build-post-install": "node scripts/check-eas-client-env.js",
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",
