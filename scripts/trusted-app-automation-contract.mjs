@@ -25,8 +25,8 @@ const CW = ['contents', 'pull-requests']
 /** file -> job -> the exact permission set of each token step, in order. */
 export const EXPECTED_CONSUMERS = Object.freeze({
   'autonomous-feature-builder.yml': { publish: [CW] },
-  // workflows: preserves the documented Release Engineer ability to push a .github/workflows/** repair (human merge only).
-  'claude-release-engineer.yml': { publish: [[...CW, 'workflows']] },
+  // F3 (owner decision 2026-12-03): no token may carry `workflows`; workflow changes are owner-applied only.
+  'claude-release-engineer.yml': { publish: [CW] },
   'claude-release-engineer-auto-merge.yml': { merge: [CW] },
   'claude-release-engineer-production-request.yml': { 'request-release': [['actions']] },
   'dependency-orchestrator.yml': { execute: [CW, ['actions']], merge: [CW] },
@@ -204,7 +204,9 @@ export function checkTrustedAppAutomation(workflows) {
         if (field(step, 'uses') !== 'actions/create-github-app-token@v3' || field(step, 'private-key') !== `\${{ secrets.${APP_KEY_SECRET} }}` ||
             /continue-on-error/.test(step) || secretRefs(step, APP_KEY_SECRET) !== 1 ||
             // The token is minted for this repository only: no owner/repositories/app-id overrides.
-            /^\s+(owner|repositories|app-id)\s*:/m.test(step)) add(`KEY_USE:${where}`)
+            /^\s+(owner|repositories|app-id)\s*:/m.test(step) ||
+            // A missing environment credential must fail the job: the step may never be conditioned on secrets or env.
+            /^ {8}if\s*:.*\b(secrets|env|vars)\b/m.test(step)) add(`KEY_USE:${where}`)
         const granted = [...step.matchAll(/^\s+permission-([a-z-]+)\s*:\s*(\S+)\s*$/gm)].map((m) => `${m[1]}=${m[2]}`).sort()
         const expected = (permissionSets[index] ?? []).map((p) => `${p}=write`).sort()
         if (JSON.stringify(granted) !== JSON.stringify(expected)) add(`MINTED_SCOPE:${where}`)

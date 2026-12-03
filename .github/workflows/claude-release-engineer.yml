@@ -166,6 +166,9 @@ jobs:
             comment, merge, or run any git command that changes history or branches: a trusted publisher
             step will create the single repair commit, push it and open or update the PR from your working
             tree. Never push directly to main and do not dispatch Production Release.
+            Never change anything under .github/ (workflows included): the publisher refuses to publish such a
+            change and only the owner applies it. If the fix needs a workflow change, leave .github/ untouched and
+            put the exact proposed change (file, before, after, reason) in the report under "Owner action required".
             When finished, write a short markdown report to .repair-report/summary.md with the sections
             "Root cause", "Changes" and "Tests run" (it is collected and removed before publishing).
           claude_args: >-
@@ -245,8 +248,9 @@ jobs:
           path: ${{ runner.temp }}/repair-out
 
       # The only job holding the write-capable PatelRep GitHub App token, minted last and narrowed to what the
-      # publisher needs (one push, one PR create/update). `workflows: write` keeps the documented ability to push a
-      # repair of .github/workflows/** to the recovery branch (always a human merge). Handed to the trusted publisher only.
+      # publisher needs (one push, one PR create/update). Explicit minimum set: NO `workflows` permission, so GitHub itself
+      # also rejects any push that touches .github/workflows/**; the publisher refuses .github/** before committing and
+      # reports "owner action required" instead. Handed to the trusted publisher only.
       - name: Create PatelRep GitHub App token
         id: app-token
         uses: actions/create-github-app-token@v3
@@ -255,7 +259,6 @@ jobs:
           private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
-          permission-workflows: write
 
       - name: Publish repair commit and PR
         env:

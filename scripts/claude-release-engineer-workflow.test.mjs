@@ -150,12 +150,16 @@ test('resolver never trusts staging workflow_run head data and fails closed', ()
   assert.match(workflow, /Never push directly to main/)
 })
 
-test('workflow-file edits are allowed through repair PRs, documented against the App permission', () => {
+test('F3: workflow changes are owner-applied only; the publisher token has no workflows permission', () => {
+  // Claude may still diagnose and edit locally (the deny list is unchanged), but the prompt and the publisher keep .github/ out.
   assert.doesNotMatch(workflow, /disallowedTools[^\n]*\.github\/workflows/)
-  assert.doesNotMatch(workflow, /Edit\(\.github/)
-  assert.match(doc, /Workflows: Read & write/)
-  assert.doesNotMatch(doc, /deliberately has no `workflows`/)
-  assert.match(doc, /may\*\* repair\s+`\.github\/workflows\/\*\*`/)
+  assert.match(workflow, /Never change anything under \.github\/ \(workflows included\)/)
+  assert.match(workflow, /"Owner action required"/)
+  assert.doesNotMatch(workflow, /permission-workflows/)
+  assert.match(doc, /Workflow changes are owner-applied only \(F3, owner decision 2026-12-03\)/)
+  assert.match(doc, /No workflow in this repository needs the App's `Workflows` permission/)
+  assert.doesNotMatch(doc, /may\*\* repair\s+`\.github\/workflows\/\*\*`/)
+  assert.match(publisher, /export const OWNER_APPLIED_CATEGORIES = Object\.freeze\(\['github-automation'\]\)/)
 })
 
 test('Deploy Health Check is monitored, only failures of same-repository runs invoke Claude', () => {
@@ -229,7 +233,9 @@ test('Claude uses the read-only workflow token; only the publisher job holds the
   // Phase 0.2 Phase E (PR-B): proof first, every checkout before the token, token narrowed and never given to a checkout.
   assert.ok(publishJob.indexOf('Prove trusted main workflow before credential use') < publishJob.indexOf('actions/checkout'))
   assert.ok(publishJob.lastIndexOf('actions/checkout') < publishJob.indexOf('create-github-app-token'))
-  assert.match(publishJob, /permission-contents: write\n {10}permission-pull-requests: write\n {10}permission-workflows: write\n/)
+  // F3: explicit minimum set (never omitted, which would inherit every installation permission), and never `workflows`.
+  assert.match(publishJob, /permission-contents: write\n {10}permission-pull-requests: write\n\n/)
+  assert.doesNotMatch(workflow, /permission-workflows/)
   assert.doesNotMatch(publishJob, /token: \$\{\{ steps\.app-token/)
 })
 

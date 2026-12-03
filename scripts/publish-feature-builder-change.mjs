@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
-import { AUTHORIZATION_CATEGORIES, humanOnlyCategory } from './automation-path-policy.mjs'
+import { AUTHORIZATION_CATEGORIES, humanOnlyCategory, linkPathsFromRawZ } from './automation-path-policy.mjs'
 import { gitHubPushEnv } from './publisher-git-auth.mjs'
 
 const SHA = /^[0-9a-f]{40}$/
@@ -144,6 +144,9 @@ function main() {
   run('git', ['apply', '--index', '--binary', patchFile])
   const nameStatusZ = execFileSync('git', ['diff', '--cached', '--name-status', '-z', '-M', baseSha], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   validateChangedPaths(nameStatusFromZ(nameStatusZ))
+  // A symbolic link or submodule can point at a protected path or outside the tree: never published automatically.
+  const links = linkPathsFromRawZ(execFileSync('git', ['diff', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', baseSha], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }))
+  if (links.length > 0) fail(`feature builder cannot publish a symbolic link or submodule: ${links[0]}`)
 
   run('git', ['config', 'user.name', 'patelrep-feature-builder[bot]'])
   run('git', ['config', 'user.email', 'patelrep-feature-builder[bot]@users.noreply.github.com'])

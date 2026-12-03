@@ -57,6 +57,24 @@ export function humanOnlyCategory(file) {
 }
 
 /**
+ * Paths whose NEW mode is a symbolic link (120000) or a gitlink/submodule (160000), from
+ * `git diff --cached --raw --no-renames -z <base>` output. A link can point anywhere (a protected path, outside the tree), so
+ * no automated publisher publishes one; any unparseable record throws (fail closed).
+ */
+export function linkPathsFromRawZ(rawOutput) {
+  const parts = String(rawOutput ?? '').split('\0')
+  if (parts.at(-1) === '') parts.pop()
+  const links = []
+  for (let i = 0; i < parts.length; i += 2) {
+    const meta = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{7,64} [0-9a-f]{7,64} [A-Z][0-9]{0,3}$/.exec(parts[i] ?? '')
+    const file = parts[i + 1]
+    if (!meta || !file) throw new Error('automation path policy: unparseable raw diff record')
+    if (meta[2] === '120000' || meta[2] === '160000') links.push(file)
+  }
+  return links
+}
+
+/**
  * First path (in order) whose category is in `categories`; renames must pass BOTH names.
  * @param {Iterable<string|null|undefined>} paths  null/undefined entries (an absent previous name) are skipped
  * @returns {{path: string, category: string}|null}

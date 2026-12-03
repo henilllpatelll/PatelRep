@@ -235,7 +235,14 @@ const CONTRACT_MUTATIONS = [
   ['main ref check dropped', 'claude-release-engineer-production-request.yml', ['          test "$GITHUB_REF" = refs/heads/main\n', ''], 'TRUSTED_PROOF_FIRST:claude-release-engineer-production-request.yml/request-release'],
   ['expression smuggled into the proof', 'production-auto-rollback-request.yml', ['test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"', 'test "${{ github.workflow_ref }}" = "$EXPECTED_WORKFLOW_REF"'], 'TRUSTED_PROOF_FIRST:production-auto-rollback-request.yml/request-rollback'],
   ['event check widened', 'dependency-orchestrator.yml', ['workflow_dispatch|workflow_run|schedule) ;; *)', 'workflow_dispatch|workflow_run|schedule|push) ;; *)'], 'TRUSTED_PROOF_FIRST:dependency-orchestrator.yml/execute'],
-  ['publisher token left unscoped', 'claude-release-engineer.yml', ['          permission-contents: write\n          permission-pull-requests: write\n          permission-workflows: write\n', ''], 'MINTED_SCOPE:claude-release-engineer.yml/publish'],
+  ['publisher token left unscoped', 'claude-release-engineer.yml', ['          permission-contents: write\n          permission-pull-requests: write\n', ''], 'MINTED_SCOPE:claude-release-engineer.yml/publish'],
+  // F3 (owner decision): no App token may carry workflows: write again.
+  ['workflows permission reintroduced on the Release Engineer publisher', 'claude-release-engineer.yml', ['          permission-pull-requests: write\n', '          permission-pull-requests: write\n          permission-workflows: write\n'], 'MINTED_SCOPE:claude-release-engineer.yml/publish'],
+  ['workflows permission added to the merge token', 'claude-release-engineer-auto-merge.yml', ['          permission-pull-requests: write\n', '          permission-pull-requests: write\n          permission-workflows: write\n'], 'MINTED_SCOPE:claude-release-engineer-auto-merge.yml/merge'],
+  // Missing environment credential / repository-level fallback.
+  ['repository-level fallback restored', 'claude-release-engineer.yml', ['private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}', 'private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY || secrets.PATELREP_APP_PRIVATE_KEY }}'], 'RETIRED_NAME_USED:claude-release-engineer.yml'],
+  ['fallback to another key', 'dependency-orchestrator.yml', ['private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY }}\n          permission-contents: write', 'private-key: ${{ secrets.RELEASE_ENGINEER_APP_PRIVATE_KEY || secrets.OTHER_APP_KEY }}\n          permission-contents: write'], 'KEY_USE:dependency-orchestrator.yml/execute'],
+  ['missing credential silently skipped', 'claude-release-engineer-auto-merge.yml', ['        uses: actions/create-github-app-token@v3\n', "        if: env.APP_KEY_PRESENT == 'true'\n        uses: actions/create-github-app-token@v3\n"], 'KEY_USE:claude-release-engineer-auto-merge.yml/merge'],
   ['workflows permission added', 'autonomous-feature-builder.yml', ['          permission-pull-requests: write\n', '          permission-pull-requests: write\n          permission-workflows: write\n'], 'MINTED_SCOPE:autonomous-feature-builder.yml/publish'],
   ['dispatch token widened to contents', 'claude-release-engineer-production-request.yml', ['          permission-actions: write\n', '          permission-actions: write\n          permission-contents: write\n'], 'MINTED_SCOPE:claude-release-engineer-production-request.yml/request-release'],
   ['token step made non-fatal', 'dependency-orchestrator.yml', ['        uses: actions/create-github-app-token@v3\n', '        uses: actions/create-github-app-token@v3\n        continue-on-error: true\n'], 'KEY_USE:dependency-orchestrator.yml/execute'],
@@ -280,5 +287,83 @@ for (const [name, file, [from, to], code] of CONTRACT_MUTATIONS) {
     assert.notEqual(mutated, original)
     const problems = checkTrustedAppAutomation({ ...ALL_WORKFLOWS, [file]: mutated })
     assert.ok(problems.includes(code), `expected ${code}, got ${JSON.stringify(problems)}`)
+  })
+}
+
+// ---- Behavioral proof: the real initiator-guard shell text, executed for every initiator case -------------------------------
+/** The `run: |` body of the first step named `stepName` in a workflow, de-indented exactly as GitHub runs it. */
+function guardScript(file, stepName) {
+  const text = ALL_WORKFLOWS[file]
+  const at = text.indexOf(`      - name: ${stepName}\n`)
+  assert.ok(at >= 0, `${file} has ${stepName}`)
+  const lines = text.slice(at).split('\n')
+  const run = lines.findIndex((l) => l === '        run: |')
+  const body = []
+  for (const line of lines.slice(run + 1)) { if (!line.startsWith('          ')) break; body.push(line.slice(10)) }
+  return body.join('\n')
+}
+// GitHub runs these steps with bash. On Windows, `bash` on PATH is often the WSL launcher, which cannot take this
+// environment; Git for Windows' bash is used there when present (Linux CI uses its own bash).
+const GIT_BASH = 'C:/Program Files/Git/bin/bash.exe'
+const BASH = process.platform === 'win32' && process.getBuiltinModule('node:fs').existsSync(GIT_BASH) ? GIT_BASH : 'bash'
+function runGuard(script, env) {
+  const { spawnSync } = process.getBuiltinModule('node:child_process')
+  const r = spawnSync(BASH, ['-e', '-c', script], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8' })
+  assert.equal(r.error, undefined, 'bash runs')
+  return r.status
+}
+const OWNER = 'henilllpatelll'
+const APP = 'patelrep-release-engineer[bot]'
+const AUTOMATED_CASES = [
+  ['owner, manual, first attempt', { TRIGGERING_ACTOR: OWNER, OWNER, AUTOMATED: 'false', RUN_ATTEMPT: '1' }, 0],
+  ['owner re-runs an automated run', { TRIGGERING_ACTOR: OWNER, OWNER, AUTOMATED: 'true', RUN_ATTEMPT: '3' }, 0],
+  ['App dispatches a MANUAL run', { TRIGGERING_ACTOR: APP, OWNER, AUTOMATED: 'false', RUN_ATTEMPT: '1' }, 1],
+  ['App automated, first attempt', { TRIGGERING_ACTOR: APP, OWNER, AUTOMATED: 'true', RUN_ATTEMPT: '1' }, 0],
+  ['App re-runs an automated run (single job or whole)', { TRIGGERING_ACTOR: APP, OWNER, AUTOMATED: 'true', RUN_ATTEMPT: '2' }, 1],
+  ['another user, automated', { TRIGGERING_ACTOR: 'someone', OWNER, AUTOMATED: 'true', RUN_ATTEMPT: '1' }, 1],
+  ['another bot, automated', { TRIGGERING_ACTOR: 'dependabot[bot]', OWNER, AUTOMATED: 'true', RUN_ATTEMPT: '1' }, 1],
+  ['owner identity unavailable', { TRIGGERING_ACTOR: '', OWNER: '', AUTOMATED: 'false', RUN_ATTEMPT: '1' }, 1],
+]
+const OWNER_ONLY_CASES = [
+  ['owner', { TRIGGERING_ACTOR: OWNER, OWNER }, 0],
+  ['App', { TRIGGERING_ACTOR: APP, OWNER }, 1],
+  ['another user', { TRIGGERING_ACTOR: 'someone', OWNER }, 1],
+  ['owner identity unavailable', { TRIGGERING_ACTOR: '', OWNER: '' }, 1],
+]
+
+test('initiator guard (release and rollback): exact outcome for every initiator, owner identity and run attempt', () => {
+  for (const file of ['production-release.yml', 'production-rollback.yml']) {
+    const script = guardScript(file, 'Require an authorized initiator for this attempt')
+    for (const [name, env, status] of AUTOMATED_CASES) assert.equal(runGuard(script, env), status, `${file}: ${name}`)
+  }
+})
+
+test('owner-only guard (feature rollout, migration evidence, release record): only the owner passes', () => {
+  for (const file of ['feature-rollout.yml', 'production-migration-evidence.yml', 'production-release-record.yml']) {
+    const script = guardScript(file, 'Require the repository owner for this attempt')
+    for (const [name, env, status] of OWNER_ONLY_CASES) assert.equal(runGuard(script, env), status, `${file}: ${name}`)
+  }
+})
+
+test('manual-dispatch guard (first job): an App-initiated manual production dispatch is refused', () => {
+  for (const file of ['production-release.yml', 'production-rollback.yml']) {
+    const script = guardScript(file, 'Require the repository owner for a manual production dispatch')
+    assert.equal(runGuard(script, { ACTOR: OWNER, TRIGGERING_ACTOR: OWNER, OWNER }), 0, file)
+    assert.equal(runGuard(script, { ACTOR: APP, TRIGGERING_ACTOR: APP, OWNER }), 1, `${file}: App`)
+    assert.equal(runGuard(script, { ACTOR: OWNER, TRIGGERING_ACTOR: APP, OWNER }), 1, `${file}: App re-run`)
+    assert.equal(runGuard(script, { ACTOR: '', TRIGGERING_ACTOR: '', OWNER: '' }), 1, `${file}: no owner`)
+  }
+})
+
+for (const [name, from, to, env] of [
+  ['run-attempt limit removed', ' && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi', '; then exit 0; fi', { TRIGGERING_ACTOR: APP, OWNER, AUTOMATED: 'true', RUN_ATTEMPT: '2' }],
+  ['automated-mode check removed', '[ "$AUTOMATED" = true ] && ', '', { TRIGGERING_ACTOR: APP, OWNER, AUTOMATED: 'false', RUN_ATTEMPT: '1' }],
+  ['owner presence check removed', 'test -n "$OWNER"\n', '', { TRIGGERING_ACTOR: '', OWNER: '', AUTOMATED: 'false', RUN_ATTEMPT: '1' }],
+]) {
+  test(`behavioral mutation is detected (initiator guard): ${name}`, () => {
+    const script = guardScript('production-release.yml', 'Require an authorized initiator for this attempt')
+    assert.equal(runGuard(script, env), 1, 'the real guard refuses')
+    assert.ok(script.includes(from), 'mutation anchor present')
+    assert.equal(runGuard(script.replace(from, to), env), 0, 'the mutant admits it, so the case above is load-bearing')
   })
 }

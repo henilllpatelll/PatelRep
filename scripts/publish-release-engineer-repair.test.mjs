@@ -34,7 +34,7 @@ const baseInput = (overrides = {}) => ({
 })
 
 function makeDeps({ head = REPAIR_SHA, staged = true, ahead = 1, prs = [openPr()], remoteBranch = null, openForBranch = [[]],
-  stagedPaths = ['apps/web/components/RoomCard.tsx'], prFiles = [{ filename: 'apps/web/components/RoomCard.tsx' }] } = {}) {
+  stagedPaths = ['apps/web/components/RoomCard.tsx'], prFiles = [{ filename: 'apps/web/components/RoomCard.tsx' }], stagedLinks = [] } = {}) {
   const calls = []
   let prReads = 0
   let branchLookups = 0
@@ -46,6 +46,7 @@ function makeDeps({ head = REPAIR_SHA, staged = true, ahead = 1, prs = [openPr()
     applyPatch: async () => { calls.push('apply') },
     hasStagedChanges: async () => staged,
     stagedPaths: async () => stagedPaths,
+    stagedLinks: async () => stagedLinks,
     listPrFiles: async () => prFiles,
     commit: async (m) => { calls.push('commit'); message = m; return NEW_SHA },
     commitMessage: async () => message,
@@ -189,8 +190,67 @@ test('PR-B: an unprovable target PR file list (truncated or malformed) fails clo
 })
 
 test('PR-B: ordinary repairs and PRs are unaffected', async () => {
-  const deps = makeDeps({ stagedPaths: ['apps/api/routers/tasks.py', 'scripts/check-thing.mjs', '.github/workflows/ci.yml'] })
+  const deps = makeDeps({ stagedPaths: ['apps/api/routers/tasks.py', 'scripts/check-thing.mjs', 'docs/github-notes.md'] })
   assert.equal((await publishRepair(baseInput(), deps)).action, 'updated')
+})
+
+// ---- F3 (owner decision 2026-12-03): workflow and other .github changes are owner-applied, never published -------------------
+const WORKFLOW_PATHS = ['.github/workflows/ci.yml', '.github/workflows/new.yml', '.GitHub/Workflows/CI.YML', '.github\\workflows\\ci.yml',
+  '.github/workflows./ci.yml', '.git​hub/workflows/ci.yml', './.github//workflows/ci.yml', '.github/dependabot.yml', '.github/CODEOWNERS',
+  '.github/dependency-orchestrator.policy.json', '.github/actions/x/action.yml']
+
+test('F3: a repair that creates, modifies, renames or deletes anything under .github is an owner-required result: no commit, no push', async () => {
+  for (const file of WORKFLOW_PATHS) {
+    // --no-renames lists both sides, so a rename into or out of .github always shows the .github side.
+    for (const staged of [[file], ['apps/web/a.ts', file], [file, 'apps/web/renamed-away.yml']]) {
+      const deps = makeDeps({ stagedPaths: staged })
+      const result = await publishRepair(baseInput(), deps)
+      assert.equal(result.action, 'owner_required', file)
+      assert.deepEqual(result.paths, [file])
+      assert.deepEqual(deps.calls, ['apply'], `${file}: nothing committed or pushed`)
+    }
+  }
+})
+
+test('F3: an existing repair PR that already changes .github is never appended to (either rename side), before any patch is applied', async () => {
+  for (const files of [[{ filename: '.github/workflows/ci.yml' }], [{ filename: 'apps/x.yml', previous_filename: '.github/workflows/ci.yml' }],
+    [{ filename: '.GitHub/workflows/x.yml', previous_filename: 'apps/x.yml' }], [{ filename: 'apps/a.ts' }, { filename: '.github/CODEOWNERS' }]]) {
+    const deps = makeDeps({ prs: [openPr({ changed_files: files.length })], prFiles: files })
+    const result = await publishRepair(baseInput(), deps)
+    assert.equal(result.action, 'owner_required')
+    assert.deepEqual(deps.calls, [], 'refused before the patch is applied')
+  }
+  // An incomplete inventory of such a PR fails closed rather than being treated as clean.
+  await assert.rejects(publishRepair(baseInput(), makeDeps({ prs: [openPr({ changed_files: 2 })], prFiles: [{ filename: 'apps/a.ts' }] })), /could not be proven complete/)
+})
+
+test('F3: symbolic links and submodules are owner-required; unreadable change or link lists fail closed', async () => {
+  const deps = makeDeps({ stagedLinks: ['apps/web/link-to-workflows'] })
+  const result = await publishRepair(baseInput(), deps)
+  assert.equal(result.action, 'owner_required')
+  assert.deepEqual(deps.calls, ['apply'])
+  for (const bad of [[], null, 'apps/a.ts']) await assert.rejects(publishRepair(baseInput(), makeDeps({ stagedPaths: bad })), /staged change list could not be read/)
+  await assert.rejects(publishRepair(baseInput(), makeDeps({ stagedLinks: null })), /staged link list could not be read/)
+  // Authorization records still fail hard, even beside a workflow change.
+  await assert.rejects(publishRepair(baseInput(), makeDeps({ stagedPaths: ['.github/workflows/ci.yml', 'supabase/production-recovery-floor.json'] })), /human-only/)
+})
+
+test('F3: the owner-required summary is actionable and says no retry follows', async () => {
+  const { renderOwnerRequired } = await import('./publish-release-engineer-repair.mjs')
+  const text = renderOwnerRequired({ reason: 'the repair changes .github/workflows/ci.yml', paths: ['.github/workflows/ci.yml', 'x`y\nz'], root: ROOT, failedRunId: '1', upstreamWorkflow: 'CI' })
+  assert.match(text, /^## Owner action required \(release engineer\)/)
+  assert.match(text, /`repair-output` artifact/)
+  assert.match(text, /does not retry it/)
+  assert.match(text, /Nothing was committed or pushed/)
+  assert.match(text, /- `x\?y\?z`/, 'path text cannot break out of its code span')
+})
+
+test('F3: the raw-diff link parser reads modes exactly and fails closed', async () => {
+  const { linkPathsFromRawZ } = await import('./automation-path-policy.mjs')
+  const z = (...records) => records.map(([meta, p]) => `${meta}\0${p}\0`).join('')
+  assert.deepEqual(linkPathsFromRawZ(z([':000000 100644 0000000 abcdef1 A', 'a.ts'], [':000000 120000 0000000 abcdef1 A', 'l'], [':100644 160000 abcdef1 abcdef2 T', 's'], [':120000 000000 abcdef1 0000000 D', 'gone'])), ['l', 's'])
+  assert.deepEqual(linkPathsFromRawZ(''), [])
+  for (const bad of ['garbage\0x\0', ':000000 120000 0000000 abcdef1 A\0', ':000000 12000 0000000 abcdef1 A\0x\0']) assert.throws(() => linkPathsFromRawZ(bad), /unparseable/)
 })
 
 test('PR-B: the push credential is per-command, scoped to github.com, and never persisted', async () => {
@@ -224,15 +284,29 @@ async function importMutant(rel, from, to, dependencies) {
 
 const PUBLISHER_DEPS = ['recovery-lineage.mjs', 'automation-path-policy.mjs', 'publisher-git-auth.mjs']
 const PUBLISHER_MUTATIONS = [
-  ['staged-path refusal removed', "  requireNoAuthorizationPaths(await deps.stagedPaths(repairSha), 'the repair changes')\n", '',
+  ['staged-path refusal removed', "  requireNoAuthorizationPaths(staged, 'the repair changes')\n", '',
     () => makeDeps({ stagedPaths: ['supabase/production-recovery-floor.json'] })],
-  ['target-PR refusal removed', '    await requireTargetPrHasNoAuthorizationPaths(deps, target)\n', '',
+  ['target-PR refusal removed', '    const prPaths = await requireTargetPrHasNoAuthorizationPaths(deps, target)\n', '    const prPaths = []\n',
     () => makeDeps({ prFiles: [{ filename: 'docs/developer-harness-v2/protected-transitions.json' }] })],
   ['file-list completeness check removed', 'files.length !== pr.changed_files', 'false',
     () => makeDeps({ prs: [openPr({ changed_files: 2 })], prFiles: [{ filename: 'apps/web/ok.ts' }] })],
   ['previous filename ignored', '[f.filename, f.previous_filename || null]', '[f.filename]',
     () => makeDeps({ prFiles: [{ filename: 'apps/web/ok.json', previous_filename: 'supabase/production-reviewed-migrations.json' }] })],
 ]
+// F3 mutations: each removes one owner-required refusal; the real publisher returns owner_required, the mutant publishes.
+for (const [name, from, to, scenario] of [
+  ['workflow publication prohibition removed', '  if (workflow) return ownerRequired(', '  if (false) return ownerRequired(', () => makeDeps({ stagedPaths: ['.github/workflows/ci.yml'] })],
+  ['.github category dropped from the owner-applied set', "Object.freeze(['github-automation'])", 'Object.freeze([])', () => makeDeps({ stagedPaths: ['.GitHub/Workflows/x.yml'] })],
+  ['existing workflow PR appended to', '    if (prWorkflow) return ownerRequired(', '    if (false) return ownerRequired(', () => makeDeps({ prFiles: [{ filename: 'apps/x.yml', previous_filename: '.github/workflows/ci.yml' }] })],
+  ['symlink and submodule refusal removed', '  if (links.length > 0) return ownerRequired(', '  if (false) return ownerRequired(', () => makeDeps({ stagedLinks: ['apps/web/link'] })],
+]) {
+  test(`F3 mutation is detected (publisher): ${name}`, async () => {
+    assert.equal((await publishRepair(baseInput(), scenario())).action, 'owner_required', 'the real publisher refuses to publish')
+    const mutant = await importMutant('publish-release-engineer-repair.mjs', from, to, PUBLISHER_DEPS)
+    assert.equal((await mutant.publishRepair(baseInput(), scenario())).action, 'updated', 'the mutant publishes, so the refusal is load-bearing')
+  })
+}
+
 for (const [name, from, to, scenario] of PUBLISHER_MUTATIONS) {
   test(`PR-B mutation is detected (publisher): ${name}`, async () => {
     await assert.rejects(publishRepair(baseInput(), scenario()), /human-only|could not be proven complete/, 'the real publisher refuses')
@@ -328,6 +402,56 @@ test('real git operations: one stamped commit, plain push to a bare remote, trai
     assert.equal(git(remote, 'show', `claude/recovery-${ROOT}:a.txt`), 'two')
   } finally {
     process.chdir(cwd)
+  }
+})
+
+test('F3 real git: a workflow file, a rename into .github, or a symlink is owner-required and nothing is committed or pushed', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { mkdirSync, mkdtempSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const { realDeps } = await import('./publish-release-engineer-repair.mjs')
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  for (const [label, prepare] of [
+    ['new workflow file', (work) => { mkdirSync(path.join(work, '.github/workflows'), { recursive: true }); writeFileSync(path.join(work, '.github/workflows/x.yml'), 'on: push\n') }],
+    ['case-variant workflow path', (work) => { mkdirSync(path.join(work, '.GitHub/Workflows'), { recursive: true }); writeFileSync(path.join(work, '.GitHub/Workflows/x.yml'), 'on: push\n') }],
+    ['rename into .github', (work) => { mkdirSync(path.join(work, '.github/workflows'), { recursive: true }); git(work, 'mv', 'a.txt', '.github/workflows/a.yml') }],
+    ['symlink entry', (work) => {
+      const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: work, input: '.github/workflows/ci.yml', encoding: 'utf8' }).trim()
+      git(work, 'update-index', '--add', '--cacheinfo', `120000,${blob},apps-link`)
+      return 'staged'
+    }],
+  ]) {
+    const root = mkdtempSync(path.join(tmpdir(), 'publisher-f3-'))
+    const remote = path.join(root, 'remote.git')
+    const work = path.join(root, 'work')
+    git(root, 'init', '--bare', remote)
+    git(root, 'init', work)
+    git(work, 'remote', 'add', 'origin', remote)
+    git(work, 'config', 'user.email', 'dev@example.com')
+    git(work, 'config', 'user.name', 'dev')
+    writeFileSync(path.join(work, 'a.txt'), 'one\n')
+    git(work, 'add', '.')
+    git(work, 'commit', '-m', 'init')
+    const base = git(work, 'rev-parse', 'HEAD')
+    // An index-only symlink entry must not be re-staged from the working tree (Windows checkouts have no symlink file).
+    if (prepare(work) !== 'staged') git(work, 'add', '-A')
+    const patchFile = path.join(root, 'repair.patch')
+    writeFileSync(patchFile, execFileSync('git', ['diff', '--cached', '--binary', '-M'], { cwd: work, encoding: 'utf8' }))
+    assert.ok(readFileSync(patchFile, 'utf8').startsWith('diff --git'), `${label}: the fixture patch is not empty`)
+    git(work, 'reset', '--hard', 'HEAD')
+    git(work, 'clean', '-fdq')
+    const cwd = process.cwd()
+    process.chdir(work)
+    try {
+      const deps = { ...realDeps({ repo: REPO, patchFile }), getPr: async () => null, findOpenPrs: async () => [], createPr: async () => 5, updatePrBody: async () => {} }
+      const result = await publishRepair({ repo: REPO, repairSha: base, repairBranch: `claude/recovery-${ROOT}`, repairPrNumber: '', root: ROOT, attempt: 1, failedRunId: ROOT, upstreamWorkflow: 'CI', summary: 'x' }, deps)
+      assert.equal(result.action, 'owner_required', label)
+      assert.equal(git(work, 'rev-parse', 'HEAD'), base, `${label}: no commit`)
+      assert.equal(git(remote, 'for-each-ref'), '', `${label}: nothing pushed`)
+    } finally {
+      process.chdir(cwd)
+    }
   }
 })
 

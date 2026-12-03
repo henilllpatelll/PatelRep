@@ -4,7 +4,7 @@
 // per attempt, stamps the authoritative recovery-lineage trailers, pushes normally (never force) and
 // creates or updates exactly one PR. Every precondition failure throws, so publishing fails closed.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -17,7 +17,7 @@ import {
   parseTrailers,
   recoveryBranchFor,
 } from './recovery-lineage.mjs'
-import { findHumanOnlyPath } from './automation-path-policy.mjs'
+import { findHumanOnlyPath, linkPathsFromRawZ } from './automation-path-policy.mjs'
 import { gitHubPushEnv } from './publisher-git-auth.mjs'
 
 const SHA = /^[0-9a-f]{40}$/
@@ -93,8 +93,20 @@ async function requireTargetPrHasNoAuthorizationPaths(deps, pr) {
   if (!Array.isArray(files) || !Number.isInteger(pr.changed_files) || files.length !== pr.changed_files) {
     fail(`PR #${pr.number} changed-file list could not be proven complete`)
   }
-  requireNoAuthorizationPaths(files.flatMap((f) => [f.filename, f.previous_filename || null]), `PR #${pr.number} already changes`)
+  const names = files.flatMap((f) => [f.filename, f.previous_filename || null])
+  requireNoAuthorizationPaths(names, `PR #${pr.number} already changes`)
+  return names
 }
+
+/**
+ * F3 (owner decision 2026-12-03): the release engineer never publishes a change under .github/ (workflow files included, in any
+ * alias, case or rename direction), never adds a symbolic link or submodule, and never appends to a PR that already changes
+ * .github/. Such a repair is a diagnosis for the owner: nothing is committed or pushed, the proposed patch stays in the
+ * repair job's `repair-output` artifact, and the run ends with an actionable owner-required result (not a failure, so it is
+ * never retried as a repair of its own).
+ */
+export const OWNER_APPLIED_CATEGORIES = Object.freeze(['github-automation'])
+const ownerRequired = (reason, paths) => ({ action: 'owner_required', reason, paths })
 
 function requireOpenSameRepoPr(pr, repo, expectedBranch, expectedSha) {
   if (pr.state !== 'open') fail(`PR #${pr.number} is no longer open`)
@@ -107,7 +119,7 @@ function requireOpenSameRepoPr(pr, repo, expectedBranch, expectedSha) {
 /**
  * @param {object} input repo, repairSha, repairBranch, repairPrNumber ('' for none), root, attempt, failedRunId,
  *   upstreamWorkflow, manual, summary
- * @param {object} deps headSha, applyPatch, hasStagedChanges, stagedPaths(sha), commit(message), commitsAhead(sha), push(branch),
+ * @param {object} deps headSha, applyPatch, hasStagedChanges, stagedPaths(sha), stagedLinks(sha), commit(message), commitsAhead(sha), push(branch),
  *   getPr(n), listPrFiles(n), findOpenPrs(branch), remoteBranchSha(branch), createPr({title, body, head}), updatePrBody(n, body)
  */
 export async function publishRepair(input, deps) {
@@ -124,7 +136,9 @@ export async function publishRepair(input, deps) {
   if (repairPrNumber) {
     const target = await deps.getPr(Number(repairPrNumber))
     requireOpenSameRepoPr(target, repo, repairBranch, repairSha)
-    await requireTargetPrHasNoAuthorizationPaths(deps, target)
+    const prPaths = await requireTargetPrHasNoAuthorizationPaths(deps, target)
+    const prWorkflow = findHumanOnlyPath(prPaths, OWNER_APPLIED_CATEGORIES)
+    if (prWorkflow) return ownerRequired(`PR #${target.number} already changes ${prWorkflow.path}; the release engineer never adds commits to it`, [prWorkflow.path])
   } else {
     if (repairBranch !== recoveryBranchFor(root)) fail('new recovery branch must be claude/recovery-<root>')
     if (await deps.remoteBranchSha(repairBranch)) fail(`recovery branch ${repairBranch} already exists; refusing to overwrite or reuse it`)
@@ -133,7 +147,14 @@ export async function publishRepair(input, deps) {
 
   await deps.applyPatch()
   if (!(await deps.hasStagedChanges())) fail('the repair produced no changes')
-  requireNoAuthorizationPaths(await deps.stagedPaths(repairSha), 'the repair changes')
+  const staged = await deps.stagedPaths(repairSha)
+  if (!Array.isArray(staged) || staged.length === 0) fail('the staged change list could not be read')
+  requireNoAuthorizationPaths(staged, 'the repair changes')
+  const workflow = findHumanOnlyPath(staged, OWNER_APPLIED_CATEGORIES)
+  if (workflow) return ownerRequired(`the repair changes ${workflow.path}, which only the owner may apply`, staged.filter((p) => findHumanOnlyPath([p], OWNER_APPLIED_CATEGORIES)))
+  const links = await deps.stagedLinks(repairSha)
+  if (!Array.isArray(links)) fail('the staged link list could not be read')
+  if (links.length > 0) return ownerRequired(`the repair adds a symbolic link or submodule at ${links[0]}`, links)
 
   const commitSha = await deps.commit(buildCommitMessage({ upstreamWorkflow, failedRunId, root, attempt }))
   if ((await deps.commitsAhead(repairSha)) !== 1) fail('expected exactly one repair commit')
@@ -201,6 +222,7 @@ export function realDeps({ repo, patchFile }) {
       if (paths.some((p) => /[\u0000-\u001f\u007f]/.test(p))) fail('a staged path contains a control character')
       return paths
     },
+    stagedLinks: async (sha) => linkPathsFromRawZ(run('git', ['diff', '--cached', '--raw', '--no-renames', '--no-abbrev', '-z', sha])),
     // The checkout persists no credential; only this push receives the App token (scoped header, this child process only).
     push: async (branch) => { run('git', ['push', 'origin', `HEAD:refs/heads/${branch}`], { env: gitHubPushEnv(process.env.GH_TOKEN) }) },
     getPr: async (number) => JSON.parse(gh(['api', `repos/${repo}/pulls/${number}`])),
@@ -235,7 +257,32 @@ async function main() {
     },
     realDeps({ repo: env.REPO, patchFile }),
   )
+  if (result.action === 'owner_required') {
+    const report = renderOwnerRequired({ ...result, root: env.ROOT_FAILED_RUN_ID, failedRunId: env.FAILED_RUN_ID, upstreamWorkflow: env.UPSTREAM_WORKFLOW })
+    console.log(`::warning::Owner action required: ${result.reason}. Nothing was committed or pushed.`)
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, report)
+    return
+  }
   console.log(`Repair ${result.action}: PR #${result.prNumber} at ${result.commitSha}`)
+}
+
+/** The owner-required job summary: what was refused, where the proposed patch is, and that no retry follows. */
+export function renderOwnerRequired({ reason, paths, root, failedRunId, upstreamWorkflow }) {
+  const list = (paths ?? []).slice(0, 20).map((p) => `- \`${String(p).replace(/[`\n\r]/g, '?').slice(0, 200)}\``)
+  return [
+    '## Owner action required (release engineer)',
+    '',
+    `The repair for ${String(upstreamWorkflow ?? '').slice(0, 80)} run ${failedRunId} (recovery root ${root}) was NOT published: ${reason}.`,
+    'Automated publishers never create, modify, rename or delete files under `.github/` (workflow files included) and never add',
+    'symbolic links or submodules. Nothing was committed or pushed, and no PR was created or updated.',
+    '',
+    ...list,
+    '',
+    "Next step: download this run's `repair-output` artifact (`repair.patch` and `summary.md`, see \"Owner action required\"),",
+    'review it, and apply it yourself on a branch through the normal PR, CI Gate and Staging Gate path.',
+    'This result is final for this run; the release engineer does not retry it.',
+    '',
+  ].join('\n')
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

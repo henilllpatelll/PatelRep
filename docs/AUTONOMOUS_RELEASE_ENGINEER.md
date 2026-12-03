@@ -637,11 +637,16 @@ guards, versioning, or rollback semantics (all control-plane paths are high-risk
   the repository owner's account, checked in the first unprivileged job. An App token with `actions: write` can therefore
   only start the automated mode, which re-verifies its own provenance and stays inert while the activation variables are
   not `true`.
-- The PatelRep App already has `Workflows: Read & write`, so Claude **may** repair
-  `.github/workflows/**`. Workflow changes follow the same path as any repair: a repair branch and
-  PR, never a direct push to `main`, and they must pass the normal `CI Gate` and `Staging Gate`.
-  Editing a workflow file does not grant the repair workflow any production secret: it has none,
-  and GitHub Environment boundaries and target guards stay authoritative.
+- **Workflow changes are owner-applied only (F3, owner decision 2026-12-03).** The release engineer may
+  diagnose a workflow failure and propose a change, but it never publishes anything under `.github/`
+  (workflow files included, in any alias, case or rename direction), never adds a symbolic link or
+  submodule, and never adds a commit to a PR that already changes `.github/`. The publisher token is
+  minted with exactly `contents: write` and `pull-requests: write` (no `workflows`), so GitHub also
+  rejects any workflow push. Such a repair ends with **Owner action required** in the job summary:
+  nothing is committed or pushed, the proposed patch is in the run's `repair-output` artifact, and the
+  run is not retried. The owner applies it on a branch through the normal PR, `CI Gate` and
+  `Staging Gate` path. No workflow in this repository needs the App's `Workflows` permission; the
+  owner should remove it at the App level before installing the replacement key.
 - Claude gets only the read-only workflow token. It cannot push, commit, edit PRs or dispatch
   workflows (its tool list allows read-only git and `gh` inspection only); `supabase`, `railway` and
   `psql` are denied.
