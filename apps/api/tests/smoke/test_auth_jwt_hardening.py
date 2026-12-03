@@ -146,7 +146,7 @@ def test_production_http_refuses_unacceptable_tokens(production, case):
 def test_production_http_refuses_hs256_while_the_temporary_secret_is_still_set(production, monkeypatch):
     """Production keeps SUPABASE_JWT_SECRET only for rollback safety: it must never verify a token."""
     client, _ = production
-    secret = "temporary-containment-secret-at-least-32-chars"
+    secret = "synthetic-fixture-standin-for-the-temporary-secret"
     monkeypatch.setattr(settings, "supabase_jwt_secret", secret)
     token = jwt.encode(_claims(), secret, algorithm="HS256")
     assert client.get("/v1/auth/me", headers=_headers(token)).status_code == 401
