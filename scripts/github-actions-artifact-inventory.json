@@ -171,6 +171,24 @@
   "ignore"
  ],
  [
+  "production-approval-rehearsal.yml",
+  "wait-for-approval",
+  "upload",
+  "production-approval-rehearsal-record",
+  "${{ runner.temp }}/rehearsal/rehearsal-record.json",
+  "7",
+  "error"
+ ],
+ [
+  "production-approval-rehearsal.yml",
+  "sibling-claim",
+  "upload",
+  "production-approval-rehearsal-sibling-record",
+  "${{ runner.temp }}/sibling/rehearsal-record.json",
+  "7",
+  "error"
+ ],
+ [
   "production-automation-watchdog.yml",
   "watchdog",
   "upload",

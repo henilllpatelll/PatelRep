@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { classifyChangedFile } from './release-engineer-auto-merge-policy.mjs'
+// Phase 0.2 Phase E (PR-A v5, F6 r1): registers the credential-free rehearsal suite in the Release Workflow Contract job.
+import './production-approval-rehearsal-verify.test.mjs'
 
 const read = (file) => readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
 const code = (source) => source.split('\n').filter((line) => !/^\s*#/.test(line)).join('\n')
@@ -306,8 +308,16 @@ test('Production Rollback preserves manual dispatch and hardens optional automat
 // ---- no human Environment approval is assumed or impersonated; the trusted gates are the safety boundary -----------------
 
 test('no workflow impersonates a human deployment approval and no production file claims a required reviewer', () => {
+  // Phase 0.2 Phase E (PR-A v5, F6 r1): the three credential-free rehearsal workflows READ environment protection (GET only) to
+  // record what GitHub reports; they may never write, approve, touch pending deployments or hold a secret. Their full contract is
+  // in production-approval-rehearsal-verify.test.mjs (registered by the import at the top of this file).
+  const REHEARSAL = ['production-approval-rehearsal.yml', 'production-approval-rehearsal-e7.yml', 'production-approval-rehearsal-e8.yml']
   for (const file of readdirSync('.github/workflows')) {
     const source = code(read(`.github/workflows/${file}`))
+    if (REHEARSAL.includes(file)) {
+      assert.doesNotMatch(source, /pending_deployments|deployment_protection_rule|\/approve\b|--method|\s-X\s|\s--input\b|\s-[fF]\s|secrets\./i, `${file} only reads (GET) and holds no secret`)
+      continue
+    }
     assert.doesNotMatch(source, /pending_deployments|deployment_protection_rule|environments\/[^\n]*(reviewers|protection)|\/approve\b/i, `${file} never calls the deployment-approval API`)
   }
   for (const [name, text] of [['production-release', release], ['production-rollback', rollback], ['production-request', request]]) {
