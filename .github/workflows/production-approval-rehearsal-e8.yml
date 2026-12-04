@@ -1,0 +1,76 @@
+name: Production Approval Rehearsal E8 (queue max, credential-free)
+run-name: "Production Approval Rehearsal E8: ${{ inputs.label }} (${{ inputs.hold }})"
+
+# Phase 0.2 Phase E (PR-A v5, F6 r1, experiment E8). Owner-dispatched ONLY, after separate owner authorization. No secret, no
+# database, no deploy. Questions: is `queue: max` accepted at workflow level; do several pending runs then queue instead of
+# replacing each other; in which order do they start; what does a manual cancel of one queued run do; and does a run that waits
+# for environment approval hold the queue (PR-D option (d)). The group and the environment are rehearsal-only, no job-level
+# group exists here, and this is the only workflow that uses the key, so a parser rejection can only break this file.
+# Procedure, expected observations and failure conditions: F6 procedure, section E8.
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Dispatch-order label recorded in the run name (A first, then B, C, D)"
+        required: true
+        type: choice
+        options: [A, B, C, D]
+      hold:
+        description: "sleep = hold the group by running 150 s; approval = hold it by waiting for rehearsal approval"
+        required: true
+        type: choice
+        options: [sleep, approval]
+
+concurrency:
+  group: production-approval-rehearsal-e8
+  cancel-in-progress: false
+  queue: max
+
+permissions:
+  contents: read
+
+jobs:
+  hold-running:
+    name: E8 run (holds the group while running)
+    if: inputs.hold == 'sleep'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      - env:
+          LABEL: ${{ inputs.label }}
+        run: |
+          echo "E8 $LABEL started at $(date -u +%Y-%m-%dT%H:%M:%SZ), run ${{ github.run_id }}"
+          sleep 150
+          echo "E8 $LABEL finished at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  hold-approval:
+    name: E8 run (holds the group while waiting for approval)
+    if: inputs.hold == 'approval'
+    runs-on: ubuntu-latest
+    environment: production-migration-approval-rehearsal
+    timeout-minutes: 10
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      - env:
+          LABEL: ${{ inputs.label }}
+        run: echo "E8 $LABEL approved and running at $(date -u +%Y-%m-%dT%H:%M:%SZ), run ${{ github.run_id }}"

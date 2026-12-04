@@ -1,0 +1,69 @@
+name: Production Approval Rehearsal E7 (job-level concurrency, credential-free)
+run-name: "Production Approval Rehearsal E7: ${{ inputs.role }}"
+
+# Phase 0.2 Phase E (PR-A v5, F6 r1, experiment E7). Owner-dispatched ONLY, after separate owner authorization. No secret, no
+# database, no deploy. Question: does a job that waits for environment approval hold its JOB-LEVEL concurrency group, so that a
+# job of another run in the same group cannot start? (PR-D option (b).)
+# Deliberately NO workflow-level concurrency: nothing but the job-level group below can serialize these runs, so a workflow-level
+# group cannot mask the result. The group and the environment are rehearsal-only; nothing here names production-deploy.
+# Procedure, expected observations and failure conditions: F6 procedure, section E7.
+
+on:
+  workflow_dispatch:
+    inputs:
+      role:
+        description: "holder = waits for rehearsal approval inside the job-level group; follower = same job-level group, no approval"
+        required: true
+        type: choice
+        options: [holder, follower]
+
+permissions:
+  contents: read
+
+jobs:
+  holder:
+    name: E7 holder (waits for approval inside the job-level group)
+    if: inputs.role == 'holder'
+    runs-on: ubuntu-latest
+    environment: production-migration-approval-rehearsal
+    concurrency:
+      group: production-approval-rehearsal-e7
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      - run: echo "E7 holder approved and running at $(date -u +%Y-%m-%dT%H:%M:%SZ), run ${{ github.run_id }} attempt ${{ github.run_attempt }}"
+
+  follower:
+    name: E7 follower (same job-level group, no approval)
+    if: inputs.role == 'follower'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: production-approval-rehearsal-e7
+      cancel-in-progress: false
+    timeout-minutes: 10
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      # Long enough to observe a second follower queueing behind this one (E7b) once the group is free.
+      - run: |
+          echo "E7 follower started at $(date -u +%Y-%m-%dT%H:%M:%SZ), run ${{ github.run_id }}"
+          sleep 90
+          echo "E7 follower finished at $(date -u +%Y-%m-%dT%H:%M:%SZ)"

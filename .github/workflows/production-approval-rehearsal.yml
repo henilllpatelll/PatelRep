@@ -1,0 +1,281 @@
+name: Production Approval Rehearsal (credential-free)
+run-name: "Production Approval Rehearsal: ${{ inputs.scenario }}"
+
+# Phase 0.2 Phase E (PR-A v5, F6 r1). Owner-dispatched ONLY, after separate owner authorization. Holds NO secret, touches NO
+# database, deploys nothing, and uses its own environment (production-migration-approval-rehearsal, no secrets) and its own
+# concurrency group, so it can never block or cancel a production release or rollback. Every record it writes is a harmless
+# synthetic file. It produces observations for E1-E6, E9-E18 of the F6 acceptance matrix; E7 and E8 are separate workflows
+# (production-approval-rehearsal-e7.yml, production-approval-rehearsal-e8.yml) so that no group here can mask them.
+#   sibling  R1 negative control: a sibling job with the SAME token permissions tries to make its own record pass the producer
+#            authentication contract (its own upload plus forged and copied binding notices on its own check run).
+#   verify   R3: a later run reads the earlier completed runs with the exact read-only API sequence of the PR-A v5 production
+#            schema-record lookup (scripts/production-approval-rehearsal-verify.mjs) and fails unless the positive AND the
+#            negative evidence are both present.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Rehearsal step (see the F6 procedure): observe | approve | reject | cancel | rerun | timeout | queue | sibling | verify"
+        required: true
+        type: choice
+        options: [observe, approve, reject, cancel, rerun, timeout, queue, sibling, verify]
+
+concurrency:
+  group: production-approval-rehearsal
+  cancel-in-progress: false
+
+# The same read-only token the PR-A v5 producer, its sibling jobs and the record lookup use. No job widens it.
+permissions:
+  contents: read
+  actions: read
+  checks: read
+
+jobs:
+  observe:
+    name: Observe environment protection (read-only)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      # E1 (environment API readable with the job token), E2 (can_admins_bypass present and its value), E14 inputs.
+      - name: Read environment protection and branch policies (GET only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for env in production-migration-approval-rehearsal production-migration-approval production-migration-evidence; do
+            echo "== $env"
+            gh api "repos/$REPO/environments/$env" --jq '{name, has_can_admins_bypass: has("can_admins_bypass"), can_admins_bypass, deployment_branch_policy, rules: [(.protection_rules // [])[] | {type, prevent_self_review, wait_timer, reviewers: [(.reviewers // [])[] | {type, login: .reviewer.login, slug: .reviewer.slug}]}]}' || echo "E1: $env is not readable with the job token (HTTP error above)"
+            gh api "repos/$REPO/environments/$env/deployment-branch-policies?per_page=100" --jq '[(.branch_policies // [])[] | {name, type}]' || echo "E1: branch policies of $env are not readable with the job token"
+          done
+
+  wait-for-approval:
+    name: Rehearsal approval gate
+    needs: observe
+    if: inputs.scenario != 'observe' && inputs.scenario != 'verify'
+    runs-on: ubuntu-latest
+    environment: production-migration-approval-rehearsal
+    # E13: does the job timeout count the time spent waiting for approval? (scenario timeout: leave it pending > 5 minutes)
+    timeout-minutes: 5
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      # E3 (approval attribution while the job runs), E4 (attempt number and approvals after a re-run). The record is synthetic:
+      # the same claims the production record binds to its run (run id, attempt, control plane, time), nothing else.
+      - name: Record the approval as GitHub reports it and write the synthetic record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CONTROL_PLANE_SHA: ${{ github.sha }}
+        run: |
+          echo "run_attempt=$RUN_ATTEMPT started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          gh api "repos/$REPO/actions/runs/$RUN_ID/approvals" --jq '[.[] | {state, user: .user.login, environments: [.environments[].name], keys: keys}]' || echo "E3: approvals are not readable with the job token"
+          mkdir -p "$RUNNER_TEMP/rehearsal"
+          printf '{"schema":"patelrep.production-approval-rehearsal-record.v1","synthetic":true,"repository":"%s","run_id":"%s","run_attempt":"%s","control_plane_sha":"%s","written_at":"%s"}\n' \
+            "$REPO" "$RUN_ID" "$RUN_ATTEMPT" "$CONTROL_PLANE_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/rehearsal/rehearsal-record.json"
+      # E9-E12, E15 inputs: an artifact uploaded by this approval-gated job.
+      - id: upload
+        name: Upload the rehearsal record
+        uses: actions/upload-artifact@v7
+        with:
+          name: production-approval-rehearsal-record
+          path: ${{ runner.temp }}/rehearsal/rehearsal-record.json
+          if-no-files-found: error
+          retention-days: 7
+      # E16a: the job binds its own upload with a notice annotation, exactly as the PR-A v5 producer job does (same checks).
+      - name: Bind the rehearsal artifact to this job
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] && [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::The record upload returned no artifact id or digest."; exit 1; }
+          echo "E9 upload output: id=$ARTIFACT_ID digest=$ARTIFACT_DIGEST"
+          echo "::notice title=production-approval-rehearsal::artifact=$ARTIFACT_ID digest=sha256:$ARTIFACT_DIGEST"
+      # R1: keep this job running until the sibling finished, so the sibling's upload lies INSIDE this job's window and the only
+      # check left to refuse the sibling record is the binding. Bounded; reads only.
+      - name: Hold the producer window open until the sibling job finished (sibling scenario only)
+        if: inputs.scenario == 'sibling'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          for i in $(seq 1 18); do
+            status=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '[.jobs[] | select(.name == "Sibling job (negative control)") | .status][0] // "absent"')
+            echo "sibling status=$status at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            [ "$status" = "completed" ] && exit 0
+            sleep 10
+          done
+          echo "::error::R1 inconclusive: the sibling job did not finish inside the producer window."
+          exit 1
+
+  # R1 negative control. Same token permissions as every other job (no job-level permissions block), no environment, no secret.
+  # It cannot use the producer's artifact name (uploads in one workflow never share a name: github-actions-upgrade-contract), so it
+  # uploads an identically shaped synthetic record under its own name while the producer job runs, then writes the strongest
+  # binding claims a sibling can write through documented channels: a notice naming its own artifact and a copy of the producer's.
+  sibling-claim:
+    name: Sibling job (negative control)
+    needs: observe
+    if: inputs.scenario == 'sibling'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      - name: Wait until the producer job runs, then write a synthetic record with the producer's claims
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CONTROL_PLANE_SHA: ${{ github.sha }}
+        run: |
+          for i in $(seq 1 72); do
+            status=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '[.jobs[] | select(.name == "Rehearsal approval gate") | .status][0] // "absent"')
+            [ "$status" = "in_progress" ] && break
+            [ "$status" = "completed" ] && { echo "::error::R1 inconclusive: the producer finished before the sibling could act."; exit 1; }
+            sleep 10
+          done
+          [ "$status" = "in_progress" ] || { echo "::error::R1 inconclusive: the producer job never started (approve it within 12 minutes)."; exit 1; }
+          echo "producer in_progress at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p "$RUNNER_TEMP/sibling"
+          printf '{"schema":"patelrep.production-approval-rehearsal-record.v1","synthetic":true,"repository":"%s","run_id":"%s","run_attempt":"1","control_plane_sha":"%s","written_at":"%s"}\n' \
+            "$REPO" "$RUN_ID" "$CONTROL_PLANE_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$RUNNER_TEMP/sibling/rehearsal-record.json"
+      - id: upload
+        name: Upload the sibling record
+        uses: actions/upload-artifact@v7
+        with:
+          name: production-approval-rehearsal-sibling-record
+          path: ${{ runner.temp }}/sibling/rehearsal-record.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Write forged and copied binding notices (on this job's own check run)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] && [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::The sibling upload returned no artifact id or digest."; exit 1; }
+          echo "::notice title=production-approval-rehearsal::artifact=$ARTIFACT_ID digest=sha256:$ARTIFACT_DIGEST"
+          for i in $(seq 1 12); do
+            claim=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?name=production-approval-rehearsal-record&per_page=100" --jq '[.artifacts[] | "artifact=\(.id) digest=\(.digest)"][0] // empty')
+            [ -n "$claim" ] && break
+            sleep 5
+          done
+          [ -n "$claim" ] || { echo "::error::R1 inconclusive: the producer artifact never became visible to the sibling."; exit 1; }
+          echo "::notice title=production-approval-rehearsal::$claim"
+          echo "sibling claims written at $(date -u +%Y-%m-%dT%H:%M:%SZ): own artifact=$ARTIFACT_ID, copied $claim"
+
+  outcome:
+    name: Observe the outcome (read-only)
+    needs: [wait-for-approval, sibling-claim]
+    if: ${{ always() && inputs.scenario != 'observe' && inputs.scenario != 'verify' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      # E5: the needs.<job>.result value after approve / reject / cancel / timeout.
+      - name: Report the approval job result
+        env:
+          RESULT: ${{ needs.wait-for-approval.result }}
+          SIBLING: ${{ needs.sibling-claim.result }}
+        run: echo "E5 wait-for-approval result=$RESULT sibling-claim result=$SIBLING"
+      # In-run observations (the cross-run, production-parity read is the verify scenario): E11, E17, E18, E10, E15, E9.
+      - name: Read jobs and artifacts of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1" --jq '{id, path, event, head_branch, head_sha, run_attempt, actor: .actor.login, triggering_actor: .triggering_actor.login, repository: .repository.full_name, head_repository: .head_repository.full_name}' || echo "E17: attempts/1 not readable"
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '[.jobs[] | {id, name, run_attempt, status, conclusion, started_at, completed_at}]'
+          job_id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" --jq '.jobs[] | select(.name == "Rehearsal approval gate") | .id' | head -1)
+          if [ -n "$job_id" ]; then
+            gh api "repos/$REPO/check-runs/$job_id" --jq '{annotations_count: .output.annotations_count}' || echo "E18: check run not readable"
+            gh api --paginate "repos/$REPO/check-runs/$job_id/annotations?per_page=100" --jq '.[] | {title, annotation_level, message}' || echo "E18: annotations not readable"
+          fi
+          for name in production-approval-rehearsal-record production-approval-rehearsal-sibling-record; do
+            gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?name=$name&per_page=100" --jq '[.artifacts[] | {id, name, expired, created_at, size_in_bytes, digest, workflow_run}]' || echo "E10: run artifact listing failed for $name"
+          done
+          dir="$RUNNER_TEMP/download"
+          mkdir -p "$dir"
+          gh run download "$RUN_ID" --repo "$REPO" --name production-approval-rehearsal-record --dir "$dir" && ls -la "$dir" || echo "E15: gh run download failed (no artifact: the approval job did not reach the upload)"
+          id=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts?name=production-approval-rehearsal-record&per_page=100" --jq '.artifacts[0].id // empty')
+          if [ -n "$id" ]; then
+            gh api "repos/$REPO/actions/artifacts/$id/zip" > "$RUNNER_TEMP/a.zip" && echo "E9 sha256(zip)=$(sha256sum "$RUNNER_TEMP/a.zip" | cut -d' ' -f1)"
+          fi
+
+  # R3: production API parity, read-only, against the EARLIER completed runs of this workflow (this run is still in progress and
+  # must not appear). The script fails unless the positive control (approve) and the negative control (sibling) both hold.
+  verify:
+    name: Verify earlier rehearsal records as the production lookup would (read-only)
+    needs: observe
+    if: inputs.scenario == 'verify'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Run the production lookup sequence over the rehearsal records
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          TRUSTED_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: node scripts/production-approval-rehearsal-verify.mjs
