@@ -81,13 +81,18 @@ function options(overrides = {}) {
     configPath: join(fixture.repo, 'supabase', 'config.toml'),
     coveragePath: join(fixture.repo, 'supabase', 'staging-duplicate-coverage.json'),
     supabaseBin: CLI_BIN,
+    // SYNTHETIC GUARD METADATA, never a connection. `target` is only handed to the real assertStagingTarget, which must
+    // accept it under its project binding (Supabase-shaped hosts, the database URL's project reference equal to the
+    // expected staging API host's, distinct production hosts). No CLI, psql or driver call ever reads it: every actual
+    // connection uses `databaseUrl` above, the disposable loopback container (fixture.databaseUrl). The project
+    // references are placeholders that name no real project.
     target: {
-      databaseUrl: fixture.databaseUrl,
-      supabaseUrl: 'https://synthetic-staging.example',
-      expectedDatabaseHost: '127.0.0.1',
-      expectedSupabaseHost: 'synthetic-staging.example',
-      productionDatabaseHost: 'production-db.invalid',
-      productionSupabaseHost: 'production.invalid',
+      databaseUrl: 'postgresql://postgres@db.syntheticstagingref.supabase.co:5432/postgres',
+      supabaseUrl: 'https://syntheticstagingref.supabase.co',
+      expectedDatabaseHost: 'db.syntheticstagingref.supabase.co',
+      expectedSupabaseHost: 'syntheticstagingref.supabase.co',
+      productionDatabaseHost: 'db.syntheticproductionref.supabase.co',
+      productionSupabaseHost: 'syntheticproductionref.supabase.co',
     },
     ...overrides,
   };
