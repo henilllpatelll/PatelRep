@@ -54,6 +54,17 @@ Phase 4 uses the GitHub `staging` Environment for all candidate credentials. Con
 
 Configure these non-secret Environment variables: `STAGING_SUPABASE_URL`, `STAGING_EXPECTED_SUPABASE_HOST`, `STAGING_EXPECTED_DATABASE_HOST`, `PRODUCTION_SUPABASE_HOST`, `PRODUCTION_DATABASE_HOST`, `STAGING_API_URL`, `STAGING_WEB_URL`, `STAGING_RAILWAY_ENVIRONMENT=staging`, `STAGING_RAILWAY_PROJECT_ID`, `STAGING_RAILWAY_API_SERVICE_ID`, `STAGING_RAILWAY_WEB_SERVICE_ID`, `PRODUCTION_RAILWAY_API_SERVICE_ID`, and `PRODUCTION_RAILWAY_WEB_SERVICE_ID`. The production values are deny-list assertions; staging service IDs must differ from them.
 
+`scripts/staging-target-guard.mjs` also binds the database URL to the staging **project**: it derives the project reference from the
+connection form (direct `db.<ref>.supabase.co:5432`, dedicated pooler `db.<ref>.supabase.co:6543`, or shared pooler
+`aws-N-<region>.pooler.supabase.com` on 5432 or 6543 with user `<role>.<ref>`) and requires it to equal the reference in
+`STAGING_EXPECTED_SUPABASE_HOST`, and to differ from production's. A shared pooler host serves every project in its region, so the host
+check alone cannot tell projects apart. Any other connection form, more than one host, and libpq query parameters that override the
+host, port, user or service are refused. The URL may carry only exact, non-routing libpq keywords (TLS, authentication, timeouts,
+keepalives, client identification), each once, and no fragment: `options` (a shared pooler can route by a reference in it),
+`replication`, the legacy `requiressl` alias and any unknown parameter are refused. The guard also refuses when an environment
+variable that libpq or pgx would use to redirect the connection is present (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGDATABASE`, `PGUSER`,
+`PGSERVICE`, `PGSERVICEFILE`, `PGSYSCONFDIR`, `PGOPTIONS`, `PGTARGETSESSIONATTRS`, `PGLOADBALANCEHOSTS`); never set them in a guarded job.
+
 `Staging Candidate` migrates the persistent shared staging database forward only (never reset or rebuilt) for every eligible same-repository PR SHA, upserts the synthetic tenant fixture, deploys API before web, and verifies that `/health`, `/ready`, and the web metadata all report the exact same SHA. It has no permanent staging branch and never deploys `main` as a candidate. Its Playwright suite uses the six synthetic role accounts and only creates synthetic data.
 
 **Authentication migration bootstrap:** `Staging Candidate` is triggered by `workflow_run`, so GitHub executes the workflow definition from `main`, not this PR's proposed definition. Until the project-token change is merged, candidate deployment steps still use `STAGING_RAILWAY_API_TOKEN` (account/workspace token via `RAILWAY_API_TOKEN`). This legacy secret must remain valid and authorized for the staging project during the transition; creating `STAGING_RAILWAY_PROJECT_TOKEN` alone does not change pre-merge runs. After the change reaches `main`, those steps use the staging-scoped project token via `RAILWAY_TOKEN`. Never inject both CLI authentication variables in the same step or work around a failing staging gate. Check the token type, project/environment scope, and staging-job logs if verification fails.
