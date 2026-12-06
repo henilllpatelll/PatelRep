@@ -33,6 +33,78 @@
       "fingerprint": "sha256:ceff9599b198b4401246ec391d9df031b6b392091527d907f6fd894852119deb",
       "reason": "Deliberately real-looking, patterned synthetic value that the V2 bypass commit check must refuse (a regression test of that detector); it is not a credential.",
       "reviewed_in": "#270"
+    },
+    {
+      "id": "SSX-0005",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:b0e0a0610bc0769bd4da58e8c8721d950a366fb879cc2ebf8b34d6c37b764fd1",
+      "reason": "Non-secret diagnostic identifier production-release.yml/deploy-api in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0006",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:c6636fba8e979e217bfcd541d8c07cb8b2e506a538f5a8aff8c5f841c17268a4",
+      "reason": "Non-secret diagnostic identifier production-rollback.yml/compatibility-check in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0007",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:f615e855767e3744978f933fcd232e35dbd35f82063b6297c0ac92626a6e80f9",
+      "reason": "Non-secret diagnostic identifier production-release.yml/production-migration-gate in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0008",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:594034e7cc7f3f75643d136d7b81e01086c6f56373017f382beff67b135b5e06",
+      "reason": "Non-secret diagnostic identifier production-release.yml/production-db-migrate in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0009",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:4c4e6f524b28da732a6d0c9c9e50ee3d2561c96364715d15bbf20eea980835da",
+      "reason": "Non-secret diagnostic identifier production-release.yml/deploy-web in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0010",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:a1e8f3f5f6c44462d1441c35c1ae936960c1d48328e28f202ccc3fb5871ba17a",
+      "reason": "Non-secret diagnostic identifier production-release.yml/production-db-preflight in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0011",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:0046404f02268a1ee823f7bfa7fc89cea0983546c3d6242005cbe7b4200c2814",
+      "reason": "Non-secret diagnostic identifier production-release.yml/resolve-and-verify-eligibility in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0012",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:1d8a2ca3c32935362cf466d6fb3ef35394505ce3dd49bbf2a6e849f4d854410f",
+      "reason": "Non-secret diagnostic identifier production-migration-evidence.yml in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0013",
+      "path": "scripts/production-migration-approval-workflow.test.mjs",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:5082421acc637171d4367a7db9dd9787008544e5be1151bd6dccd887f0ab42be",
+      "reason": "Non-secret diagnostic identifier production-migration-evidence.yml/audit in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
+      "reviewed_in": "#280"
     }
   ]
 }
