@@ -410,9 +410,15 @@ test('selects the requested database URL and optional safe diagnostic flag', () 
   }), { environment: 'production', databaseUrl: 'postgresql://production', allowPending: false, showRemoteMigrationNames: true });
 });
 
-test('production preflight retains pipefail and excludes bypasses and migration repair', () => {
+// Phase 0.2 Phase E (PR-A): the production preflight no longer pipes the drift CLI through grep. Trusted main's boundary
+// (production-migration-boundary.mjs) evaluates the candidate's migrations (git blobs) with the same evaluateLiveMigrationDrift and
+// refuses unknown or unresolved production rows itself; production-migration-authorization.test.mjs proves each refusal.
+test('production preflight runs the trusted boundary on the shared evaluator and excludes bypasses and migration repair', () => {
   const workflow = readFileSync('.github/workflows/production-release.yml', 'utf8');
-  assert.match(workflow, /set -o pipefail\s+node scripts\/check-db-drift\.mjs --environment production --allow-pending \| tee drift\.txt/);
+  const boundary = readFileSync('scripts/production-migration-boundary.mjs', 'utf8');
+  assert.match(workflow, /run: node scripts\/production-migration-boundary\.mjs preflight/);
+  assert.match(boundary, /import \{ classifyPsqlFailure, evaluateLiveMigrationDrift \} from '\.\/check-db-drift\.mjs'/);
+  assert.match(boundary, /if \(evaluation\.unknownOnRemote\.length\) refuse\(/);
   assert.doesNotMatch(workflow, /continue-on-error/);
   assert.doesNotMatch(workflow, /migration repair/);
 });

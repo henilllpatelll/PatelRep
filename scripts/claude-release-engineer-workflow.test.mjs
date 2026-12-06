@@ -91,8 +91,16 @@ test('production-release.yml changes only deliberately (trusted release path plu
   // PR-B (independent review round 1): every production / release-recording job starts with an initiator guard, because a single-job
   // re-run reuses upstream results; trusted-app-automation-contract.mjs pins the exact guard text. Review round 2: the App branch of
   // the guard is limited to run attempt 1, so only the owner can re-run (whole or single job).
+  // Phase 0.2 Phase E (PR-A): independent production migration approval boundary. The DB preflight and the new
+  // production-migration-gate run trusted main's production-migration-boundary.mjs with the read-only evidence credential (environment
+  // production-migration-evidence); production-db-migrate is the only mutation job (environment production-migration-approval,
+  // owner-only, first attempt only); deploy-api needs the gate's fresh applied_verified / none_pending_verified verdict instead of
+  // accepting a skipped migration job. production-migration-approval-workflow.test.mjs pins the contract.
+  // PR-A v5: production-db-migrate also runs in verify-schema mode (nothing pending, no current schema verification), runs the schema
+  // contracts in a READ ONLY transaction, records the verification (schema-record) and uploads production-schema-verification; the
+  // preflight publishes the schema state and database identity and the gate re-reads durable records with the job token.
   // Update deliberately whenever production-release.yml is meant to change.
-  assert.equal(digest, '00cd17a8d8fa48d336ac839ddf666c156221d4dcdc546177b9e8c89718fbcd88')
+  assert.equal(digest, '52f2eaeb185116c09cface71484c998844ded8335c6ce66406ff372860867fed')
 })
 
 test('shared Claude settings are portable and CI-safe', () => {
@@ -137,7 +145,8 @@ test('production release publishes only release identifiers for failure recovery
   assert.match(productionRelease, /JSON\.stringify\(\{ release_sha: targetSha, pr_number: prNumber \}\)/)
   assert.match(productionRelease, /name: production-release-context/)
   assert.match(productionRelease, /retention-days: 3/)
-  assert.match(productionRelease, /check-db-drift\.mjs --environment production --allow-pending/)
+  // Phase 0.2 Phase E (PR-A): migration-history verification runs in trusted main's boundary script, not the candidate's drift CLI.
+  assert.match(productionRelease, /node scripts\/production-migration-boundary\.mjs preflight/)
 })
 
 test('resolver never trusts staging workflow_run head data and fails closed', () => {

@@ -138,6 +138,18 @@ jobs:
           if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
+      # Phase 0.2 Phase E (PR-A): no database credential may be visible to a `production` job. The migration credential lives only
+      # in production-migration-approval, the read-only one only in production-migration-evidence, and the legacy write-capable
+      # PRODUCTION_SUPABASE_DB_URL has no consumer any more: delete it (and rotate that role) as part of the PR-A cutover.
+      - name: Refuse database credentials in the production environment
+        env:
+          MUTATION_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          EVIDENCE_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
+          LEGACY_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          test -z "$MUTATION_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_MIGRATION_DATABASE_URL is visible in the production environment (or repository/organization). Remove it there."; exit 1; }
+          test -z "$EVIDENCE_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_EVIDENCE_DATABASE_URL is visible in the production environment (or repository/organization). Remove it there."; exit 1; }
+          test -z "$LEGACY_CREDENTIAL_PROBE" || { echo "::error::The legacy write-capable PRODUCTION_SUPABASE_DB_URL is still configured. Delete it from the production environment (PR-A cutover) and rotate that role."; exit 1; }
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -194,11 +206,14 @@ jobs:
             core.setOutput('short_sha', targetSha.slice(0, 7))
             core.setOutput('target_version', requestedVersion)
 
+  # Phase 0.2 Phase E (PR-A): the read-only evidence role and trusted main's tooling only. The rollback target's migration files
+  # are read as git blobs (data); none of the target's scripts run with a production database credential, and a rollback
+  # never applies, repairs or reverses a migration.
   compatibility-check:
     name: Database compatibility check
     needs: resolve-and-verify-target
     runs-on: ubuntu-latest
-    environment: production
+    environment: production-migration-evidence
     steps:
       # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
       - name: Require an authorized initiator for this attempt
@@ -213,60 +228,54 @@ jobs:
           if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
+      - name: Require trusted main
+        run: test "$GITHUB_REF" = refs/heads/main
+      # Trusted control plane only: the run's own commit on main. The release candidate is never checked out in this job; its
+      # migration files are read as git blobs (data) by the trusted boundary script.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.resolve-and-verify-target.outputs.target_sha }}
-          fetch-depth: 1
-      - name: Prove exact rollback-target checkout
-        run: git checkout --detach "${{ needs.resolve-and-verify-target.outputs.target_sha }}" && test "$(git rev-parse HEAD)" = "${{ needs.resolve-and-verify-target.outputs.target_sha }}"
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: supabase/setup-cli@v3
-        with:
-          version: 2.112.0
-      - name: Refuse any non-production database target
-        run: node scripts/production-target-guard.mjs
+          package-manager-cache: false
+      - name: Refuse migration database credentials outside their own environments
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+          MUTATION_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          LEGACY_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          test -z "$MUTATION_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_MIGRATION_DATABASE_URL is visible outside production-migration-approval (repository, organization or this environment). Remove it there."; exit 1; }
+          test -z "$LEGACY_CREDENTIAL_PROBE" || { echo "::error::The write-capable PRODUCTION_SUPABASE_DB_URL is visible outside the production environment (repository or organization secret). Remove it there."; exit 1; }
+      - name: Install PostgreSQL client for read-only verification
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      # Manual and automated rollback alike require CLEAN history against the exact rollback target: the target may neither need a
+      # migration production lacks ("Missing on production" is now a refusal, never a notice) nor miss one production has.
+      - id: compatibility
+        name: Compare the rollback target's migrations with production (trusted tooling, read-only role)
+        run: node scripts/production-migration-boundary.mjs rollback-compatibility
+        env:
+          TARGET_SHA: ${{ needs.resolve-and-verify-target.outputs.target_sha }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
           PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
           PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
           PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
           STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
           STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
-      - name: Install PostgreSQL client for read-only migration verification
-        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
-      - name: Compare rollback target's migrations against what production has applied
-        id: drift
-        run: |
-          node scripts/check-db-drift.mjs --environment production --allow-pending | tee drift.txt
-
-          if [ -n "$AUTOMATION_SOURCE_RUN_ID" ]; then
-            if ! grep -qx "Status: CLEAN" drift.txt; then
-              echo "::error::Automated rollback requires CLEAN production migration history at the exact previous release. Any drift or ambiguity stays human-only."
-              exit 1
-            fi
-            echo "Automated rollback database compatibility verified CLEAN."
-            exit 0
-          fi
-
-          if grep -q "Missing on production" drift.txt; then
-            echo "::notice::Production has migrations this older release's code never saw -- expected for a same-release-line rollback (expand-only schema changes old code simply does not use)."
-          fi
-          if grep -q "Unknown on production" drift.txt; then
-            echo "::error::Production has migrations not present in this repository's history at all. Investigate before rolling back -- never auto-repaired."
-            exit 1
-          fi
+      - name: Require the trusted CLEAN verdict for the exact rollback target
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
-          AUTOMATION_SOURCE_RUN_ID: ${{ inputs.automation_source_run_id }}
+          VERDICT: ${{ steps.compatibility.outputs.verdict }}
+          VERDICT_TARGET: ${{ steps.compatibility.outputs.target_sha }}
+          TARGET_SHA: ${{ needs.resolve-and-verify-target.outputs.target_sha }}
+        run: test "$VERDICT" = clean && test "$VERDICT_TARGET" = "$TARGET_SHA"
       - name: State rollback database safety contract
         run: |
-          echo "This workflow never runs a reverse/contract migration automatically."
+          echo "This workflow never runs a reverse/contract migration automatically and holds no migration-capable database credential."
           if [ -n "$AUTOMATION_SOURCE_RUN_ID" ]; then
             echo "Automated mode: Phase 3C independently proved the failing release applied zero migrations, and this job required CLEAN drift at the exact rollback target."
           else
-            echo "Manual mode: there is no separate Environment approval pause; the dispatching operator must have confirmed:"
+            echo "Manual mode: this job required CLEAN drift at the exact rollback target; there is no separate Environment approval pause. The dispatching operator must have confirmed:"
             echo "  - no destructive/CONTRACT migration shipped between $TARGET_VERSION and the current production release, OR"
             echo "  - if one did, this rollback has been reviewed and is known safe (see docs/DATABASE_MIGRATIONS.md)."
             echo "If unsure, stop this run and use a feature-flag kill switch or a forward-fix PR instead."

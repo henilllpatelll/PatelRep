@@ -180,10 +180,14 @@ test('only the two dedicated request workflows can dispatch Production Release o
 
 // ---- Production Release: authority preserved, automated provenance independently verified -----------------------------
 
-test('every production job keeps the `production` Environment (secret scoping) and the shared non-cancelling lock', () => {
+test('every production job keeps its credential-scoping Environment and the shared non-cancelling lock', () => {
   assert.match(release, /concurrency:\n {2}# [^\n]*\n {2}# [^\n]*\n {2}group: production-deploy\n {2}cancel-in-progress: false/)
-  const gated = ['resolve-and-verify-eligibility', 'production-db-preflight', 'production-db-migrate', 'deploy-api', 'deploy-web', 'verify-production-release']
+  const gated = ['resolve-and-verify-eligibility', 'production-db-preflight', 'production-db-migrate', 'production-migration-gate', 'deploy-api', 'deploy-web', 'verify-production-release']
   for (const job of gated) assert.match(jobSection(release, job), /environment:/, `${job} keeps its production environment`)
+  // Phase 0.2 Phase E (PR-A): database jobs bind the dedicated migration environments, never `production`.
+  for (const job of ['production-db-preflight', 'production-migration-gate']) assert.match(jobSection(release, job), /\n {4}environment: production-migration-evidence\n/, `${job} uses the read-only evidence environment`)
+  assert.match(jobSection(release, 'production-db-migrate'), /\n {4}environment: production-migration-approval\n/)
+  for (const job of ['resolve-and-verify-eligibility', 'deploy-api', 'deploy-web']) assert.match(jobSection(release, job), /\n {4}environment: production\n/)
   // The Release Recorder App credentials live ONLY in the separate `release-recording` Environment (two jobs), never in `production`.
   for (const job of gated) assert.doesNotMatch(jobSection(release, job), /environment: release-recording|RELEASE_RECORDER/, `${job} never sees recorder credentials`)
   assert.equal(releaseCode.match(/^\s+environment: release-recording$/gm).length, 2, 'only the recording preflight and the tag job use release-recording')
@@ -234,9 +238,14 @@ test('Production Release automated mode: optional input, provenance verified in 
 
 test('manual mode is unchanged: the verification step is skipped unless the automation input is present', () => {
   // setup-node + verification, plus (Phase 0.2 Phase E PR-B) the AUTOMATED flag of the initiator guard in each of the 8
-  // credential-bearing jobs; that flag only widens the guard from owner-only to owner-or-Release-Engineer-App.
-  assert.equal(release.match(/inputs\.automation_source_run_id != ''/g).length, 10)
-  assert.equal(release.match(/^ {10}AUTOMATED: \$\{\{ inputs\.automation_source_run_id != '' \}\}$/gm).length, 8)
+  // automated-capable credential-bearing jobs; that flag only widens the guard from owner-only to owner-or-Release-Engineer-App.
+  // PR-A keeps 8: production-db-migrate's guard becomes OWNER-ONLY and the new read-only production-migration-gate adds one. PR-A
+  // also passes AUTOMATED to the two boundary steps (preflight, apply), where it can only REFUSE (automated releases never apply
+  // migrations). PR-A v5 (F1) passes it to one more boundary step, schema-record, where it again can only REFUSE (records come
+  // only from the owner-dispatched first attempt).
+  assert.equal(release.match(/inputs\.automation_source_run_id != ''/g).length, 13)
+  assert.equal(release.match(/^ {10}AUTOMATED: \$\{\{ inputs\.automation_source_run_id != '' \}\}$/gm).length, 11)
+  assert.equal(release.match(/^ {10}AUTOMATED: \$\{\{ inputs\.automation_source_run_id != '' \}\}\n {10}RUN_ATTEMPT:/gm).length, 8)
   assert.match(release, /version_bump:\n {8}description: [^\n]*\n {8}required: true\n {8}type: choice\n {8}default: patch\n {8}options: \[patch, minor, major\]/)
   assert.match(release, /release_sha:\n {8}description: [^\n]*\n {8}required: false/)
   assert.match(release, /requestedSha \|\| currentMainSha/)
@@ -307,6 +316,9 @@ test('Production Rollback preserves manual dispatch and hardens optional automat
 
 // ---- no human Environment approval is assumed or impersonated; the trusted gates are the safety boundary -----------------
 
+// Deploys still have no human Environment approval. Phase 0.2 Phase E (PR-A) adds exactly one, confined to the production DATABASE
+// mutation job (production-migration-approval); it is verified in-job, never impersonated or assumed, and pinned by
+// production-migration-approval-workflow.test.mjs.
 test('no workflow impersonates a human deployment approval and no production file claims a required reviewer', () => {
   // Phase 0.2 Phase E (PR-A v5, F6 r1): the three credential-free rehearsal workflows READ environment protection (GET only) to
   // record what GitHub reports; they may never write, approve, touch pending deployments or hold a secret. Their full contract is
@@ -325,13 +337,14 @@ test('no workflow impersonates a human deployment approval and no production fil
   }
 })
 
-test('Production Release keeps every fail-closed gate now that no Environment approval pauses it', () => {
+test('Production Release keeps every fail-closed gate (no Environment approval pauses a deploy)', () => {
   for (const gate of [
     /main\.data\.commit\.sha/, // resolves the exact requested SHA
     /CI Gate/, /Staging Gate/, // trusted status contexts
     /tree/i, // merged tree identity vs the staging-verified tree
     /production-target-guard|Refuse a non-production/i, // production DB / Railway target guards
-    /check-db-drift\.mjs --environment production --allow-pending/, // migration-history/drift verification
+    /production-migration-boundary\.mjs preflight/, // migration-history/drift verification (trusted main's boundary, PR-A)
+    /production-migration-boundary\.mjs gate/, // fresh read-only migration verdict before the API deploy (PR-A)
     /git checkout --detach/, // exact detached checkout
     /needs: \[[^\]]*deploy-api[^\]]*\]/, // web only after the API deploy
     /verify-production-release/, // final verification before tag/release
@@ -432,10 +445,14 @@ test('production-release job gates are fail-closed and do not propagate an inten
     assert.doesNotMatch(header, /always\(\)/, `${name} job-level condition must not use always()`)
   }
 
+  // Phase 0.2 Phase E (PR-A): a skipped migration job is no longer evidence. deploy-api depends only on the migration gate, which
+  // must succeed with an exact verified state from this attempt.
   const api = jobIf('deploy-api')
   assert.match(api, /needs\.resolve-and-verify-eligibility\.outputs\.eligible == 'true'/)
-  assert.match(api, /needs\.production-db-preflight\.result == 'success'/)
-  assert.match(api, /\(needs\.production-db-migrate\.result == 'success' \|\| needs\.production-db-migrate\.result == 'skipped'\)/)
+  assert.match(api, /needs\.production-migration-gate\.result == 'success'/)
+  assert.match(api, /\(needs\.production-migration-gate\.outputs\.state == 'applied_verified' \|\| needs\.production-migration-gate\.outputs\.state == 'none_pending_verified'\)/)
+  assert.doesNotMatch(api, /production-db-migrate|production-db-preflight|'skipped'/)
+  assert.match(jobSection(release, 'deploy-api'), /needs: \[resolve-and-verify-eligibility, compute-version, release-recording-preflight, production-migration-gate\]/)
 
   const web = jobIf('deploy-web')
   for (const clause of [
@@ -455,8 +472,8 @@ test('production-release job gates are fail-closed and do not propagate an inten
     assert.ok(tag.includes(`needs.${dep}.result == 'success'`), `tagging requires ${dep} success`)
   }
 
-  // Only the API gate may tolerate the skipped migration; no other job references it or accepts 'skipped'.
-  for (const name of ['deploy-web', 'verify-production-release', 'tag-and-release']) {
+  // No deploy or recording job references the migration job or accepts 'skipped'; only the gate (which decides) waits for it.
+  for (const name of ['deploy-api', 'deploy-web', 'verify-production-release', 'tag-and-release']) {
     const condition = jobIf(name)
     assert.doesNotMatch(condition, /production-db-migrate/, `${name} must not reference the migration job`)
     assert.doesNotMatch(condition, /'skipped'/, `${name} must not accept a skipped dependency`)

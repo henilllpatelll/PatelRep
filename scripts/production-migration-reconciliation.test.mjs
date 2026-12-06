@@ -353,6 +353,8 @@ test('the audit adds a read-only preflight and the release path still blocks unk
   assert.match(audit, /migration_preflight: runMigrationPreflight\(/)
   assert.match(audit, /allowPending: true/)
   assert.doesNotMatch(read('.github/workflows/production-release.yml'), /migration repair/)
-  assert.match(read('.github/workflows/production-release.yml'), /grep -q "Unknown on production" drift\.txt/)
+  // Phase 0.2 Phase E (PR-A): the release preflight's trusted boundary refuses unknown production rows itself.
+  assert.match(read('.github/workflows/production-release.yml'), /node scripts\/production-migration-boundary\.mjs preflight/)
+  assert.match(read('scripts/production-migration-boundary.mjs'), /production has migrations the candidate does not contain/)
   assert.match(read('scripts/check-db-drift.mjs'), /Unknown on \$\{environment\}/)
 })

@@ -20,6 +20,14 @@ name: Production Release
 # production secrets and variables, but no separate human deployment approval is required -- this workflow itself
 # enforces release eligibility and fails closed. In automated mode it independently re-verifies the whole provenance
 # (scripts/production-release-request.mjs release) before any production step.
+#
+# Phase 0.2 Phase E (PR-A) adds exactly one human approval, and only for a production DATABASE MUTATION: the
+# production-db-migrate job binds the `production-migration-approval` Environment, which alone holds the migration
+# credential. It runs only when a reviewed authorization on main binds the exact pending migrations, only for the owner's own
+# dispatch, and never in automated mode (automated requests with pending migrations are refused in the preflight). Every
+# other database step uses the read-only `production-migration-evidence` role and trusted main's tooling; the API deploy
+# needs the production-migration-gate's fresh verdict (applied_verified or none_pending_verified). See
+# docs/RELEASE_PROCESS.md ("Production migration approval boundary").
 # Manual dispatches leave `automation_source_run_id` blank and keep the original semantics unchanged.
 
 # Phase 3A adds only a sanitized evidence ledger after the release graph finishes. The ledger job has no
@@ -142,6 +150,18 @@ jobs:
           if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
+      # Phase 0.2 Phase E (PR-A): no database credential may be visible to a `production` job. The migration credential lives only
+      # in production-migration-approval, the read-only one only in production-migration-evidence, and the legacy write-capable
+      # PRODUCTION_SUPABASE_DB_URL has no consumer any more: delete it (and rotate that role) as part of the PR-A cutover.
+      - name: Refuse database credentials in the production environment
+        env:
+          MUTATION_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          EVIDENCE_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
+          LEGACY_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          test -z "$MUTATION_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_MIGRATION_DATABASE_URL is visible in the production environment (or repository/organization). Remove it there."; exit 1; }
+          test -z "$EVIDENCE_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_EVIDENCE_DATABASE_URL is visible in the production environment (or repository/organization). Remove it there."; exit 1; }
+          test -z "$LEGACY_CREDENTIAL_PROBE" || { echo "::error::The legacy write-capable PRODUCTION_SUPABASE_DB_URL is still configured. Delete it from the production environment (PR-A cutover) and rotate that role."; exit 1; }
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -352,14 +372,30 @@ jobs:
           TAG_TOKEN: ${{ steps.recorder-token.outputs.token }}
           REPO: ${{ github.repository }}
 
+  # Phase 0.2 Phase E (PR-A): production migration authorization boundary. Read-only evidence role only; trusted main's
+  # tooling (production-migration-boundary.mjs) reads the candidate's migrations as git blobs. When anything is pending, the
+  # single reviewed authorization on trusted main (supabase/production-reviewed-migrations.json, added only through the
+  # owner-controlled PR-C process) must bind the exact candidate, tree, PR, ordered files, raw-byte digests, live history and
+  # control plane; otherwise the release stops here. Automated requests never apply migrations.
   production-db-preflight:
     name: Production database pre-flight
     needs: resolve-and-verify-eligibility
     if: needs.resolve-and-verify-eligibility.outputs.eligible == 'true'
     runs-on: ubuntu-latest
-    environment: production
+    environment: production-migration-evidence
     outputs:
-      pending: ${{ steps.drift.outputs.pending }}
+      pending: ${{ steps.boundary.outputs.pending }}
+      state: ${{ steps.boundary.outputs.state }}
+      history_fingerprint: ${{ steps.boundary.outputs.history_fingerprint }}
+      pending_fingerprint: ${{ steps.boundary.outputs.pending_fingerprint }}
+      pending_files: ${{ steps.boundary.outputs.pending_files }}
+      authorization_id: ${{ steps.boundary.outputs.authorization_id }}
+      evaluated_at: ${{ steps.boundary.outputs.evaluated_at }}
+      run_attempt: ${{ steps.boundary.outputs.run_attempt }}
+      control_plane_sha: ${{ steps.boundary.outputs.control_plane_sha }}
+      release_sha: ${{ steps.boundary.outputs.release_sha }}
+      schema_verification: ${{ steps.boundary.outputs.schema_verification }}
+      database_identity: ${{ steps.boundary.outputs.database_identity }}
     steps:
       # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
       - name: Require an authorized initiator for this attempt
@@ -374,69 +410,182 @@ jobs:
           if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
+      - name: Require trusted main
+        run: test "$GITHUB_REF" = refs/heads/main
+      # Trusted control plane only: the run's own commit on main. The release candidate is never checked out in this job; its
+      # migration files are read as git blobs (data) by the trusted boundary script.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
-          fetch-depth: 1
-      - name: Prove exact release checkout
-        run: git checkout --detach "${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}" && test "$(git rev-parse HEAD)" = "${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}"
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: supabase/setup-cli@v3
-        with:
-          version: 2.112.0
-      - name: Confirm migration history is safe to release
-        run: node scripts/check-migrations.mjs
-      - name: Refuse any non-production database target
-        run: node scripts/production-target-guard.mjs
+          package-manager-cache: false
+      - name: Refuse migration database credentials outside their own environments
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
-          PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
-          PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
-          PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
-          STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
-          STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
-      - name: Install PostgreSQL client for read-only migration verification
-        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
-      - name: Show pending production migrations (list-only, no apply)
-        id: drift
+          MUTATION_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          LEGACY_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
         run: |
-          set +e
-          set -o pipefail
-          node scripts/check-db-drift.mjs --environment production --allow-pending | tee drift.txt
-          status=$?
-          set +o pipefail
-          set -e
-          if grep -q "Unknown on production" drift.txt; then
-            echo "::error::Unexpected migrations found on production that are not in this repository. STOPPING -- this requires manual investigation, never automatic repair."
-            exit 1
-          fi
-          if grep -q "^Status: CLEAN" drift.txt; then
-            echo "pending=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "pending=true" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
+          test -z "$MUTATION_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_MIGRATION_DATABASE_URL is visible outside production-migration-approval (repository, organization or this environment). Remove it there."; exit 1; }
+          test -z "$LEGACY_CREDENTIAL_PROBE" || { echo "::error::The write-capable PRODUCTION_SUPABASE_DB_URL is visible outside the production environment (repository or organization secret). Remove it there."; exit 1; }
+      - name: Install PostgreSQL client for read-only verification
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      - id: boundary
+        name: Verify candidate migrations, live history and the reviewed authorization (read-only)
+        run: node scripts/production-migration-boundary.mjs preflight
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
-      - name: Prove the ephemeral apply workspace and Supabase CLI plan (dry run, no apply)
-        if: steps.drift.outputs.pending == 'true'
-        run: node scripts/production-migration-apply-workspace.mjs plan
-        env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
+          RELEASE_PR_NUMBER: ${{ needs.resolve-and-verify-eligibility.outputs.pr_number }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
           PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
           PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
           PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
           STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
           STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
 
+  # The ONLY job that can mutate the production database. Its credential exists only in the production-migration-approval
+  # environment (owner review required, branch main only, no administrator bypass), so it is released only after a human
+  # approves THIS run. First attempt only; every preflight fact, the recorded approval and freshness are re-proven by trusted
+  # code, and again immediately before the mutation (v5 F2), which pushes exactly the authorized files.
+  # Phase 0.2 Phase E (PR-A v5, F1): the same job also runs when nothing is pending but no current trusted schema verification
+  # exists (verify-schema mode: no mutation). In both modes trusted main's schema contracts run in a READ ONLY transaction and,
+  # only if they pass, the durable production-schema-verification record is written and uploaded.
   production-db-migrate:
-    name: Apply production migrations
+    # The record lookup finds this job by this exact display name (SCHEMA_PRODUCER_JOB): renaming it makes every earlier
+    # record unusable (fail closed: the next release asks for a fresh verification).
+    name: Apply production migrations or verify the production schema
     needs: [resolve-and-verify-eligibility, production-db-preflight, release-recording-preflight]
-    if: needs.production-db-preflight.outputs.pending == 'true' && needs.release-recording-preflight.result == 'success'
+    if: (needs.production-db-preflight.outputs.pending == 'true' || needs.production-db-preflight.outputs.schema_verification == 'missing') && needs.release-recording-preflight.result == 'success'
     runs-on: ubuntu-latest
-    environment: production
+    environment: production-migration-approval
+    outputs:
+      state: ${{ steps.boundary.outputs.state }}
+      mode: ${{ steps.boundary.outputs.mode }}
+      applied_fingerprint: ${{ steps.boundary.outputs.applied_fingerprint }}
+      post_history_fingerprint: ${{ steps.boundary.outputs.post_history_fingerprint }}
+      run_attempt: ${{ steps.boundary.outputs.run_attempt }}
+      authorization_id: ${{ steps.boundary.outputs.authorization_id }}
+      schema_state: ${{ steps.record.outputs.schema_state }}
+      schema_history_fingerprint: ${{ steps.record.outputs.schema_history_fingerprint }}
+      schema_contracts_sha256: ${{ steps.record.outputs.schema_contracts_sha256 }}
+      schema_database_identity: ${{ steps.record.outputs.schema_database_identity }}
+      schema_run_attempt: ${{ steps.record.outputs.schema_run_attempt }}
+    steps:
+      # Phase 0.2 Phase E (PR-A): only the repository owner's own dispatch may reach the migration mutation credential; an
+      # automated (App-started) run never does, even if the environment were approved.
+      - name: Require the repository owner for this attempt
+        env:
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" != "$OWNER" ]; then
+            echo "::error::Only the repository owner may start or re-run this workflow."
+            exit 1
+          fi
+      - name: Require trusted main and the first attempt of this run
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1 || { echo "::error::Production migrations are applied only in the first attempt of a run. Dispatch a new release."; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: supabase/setup-cli@v3
+        with:
+          version: 2.112.0
+      - name: Install PostgreSQL client for migration verification
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      - id: boundary
+        name: Re-prove the authorization and apply exactly the authorized migrations (or approve a schema-only verification)
+        run: node scripts/production-migration-boundary.mjs apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
+          RELEASE_PR_NUMBER: ${{ needs.resolve-and-verify-eligibility.outputs.pr_number }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          PREFLIGHT_STATE: ${{ needs.production-db-preflight.outputs.state }}
+          PREFLIGHT_RUN_ATTEMPT: ${{ needs.production-db-preflight.outputs.run_attempt }}
+          PREFLIGHT_CONTROL_PLANE_SHA: ${{ needs.production-db-preflight.outputs.control_plane_sha }}
+          PREFLIGHT_RELEASE_SHA: ${{ needs.production-db-preflight.outputs.release_sha }}
+          PREFLIGHT_HISTORY_FINGERPRINT: ${{ needs.production-db-preflight.outputs.history_fingerprint }}
+          PREFLIGHT_PENDING_FINGERPRINT: ${{ needs.production-db-preflight.outputs.pending_fingerprint }}
+          PREFLIGHT_AUTHORIZATION_ID: ${{ needs.production-db-preflight.outputs.authorization_id }}
+          PREFLIGHT_EVALUATED_AT: ${{ needs.production-db-preflight.outputs.evaluated_at }}
+          PREFLIGHT_SCHEMA_VERIFICATION: ${{ needs.production-db-preflight.outputs.schema_verification }}
+          PREFLIGHT_DATABASE_IDENTITY: ${{ needs.production-db-preflight.outputs.database_identity }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
+          PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
+          PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
+          STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
+          STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
+      # Trusted main's contracts only, inside ONE transaction that is READ ONLY from its first statement (psql runs every
+      # --command/--file of a --single-transaction invocation in that transaction).
+      - id: contracts
+        name: Verify production schema contracts (trusted copy, read-only transaction)
+        run: psql --set ON_ERROR_STOP=1 --single-transaction "$PRODUCTION_SUPABASE_DB_URL" --command 'SET TRANSACTION READ ONLY' --file scripts/schema-contracts.sql
+        env:
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+      - id: record
+        name: Record the passed schema verification for this database and history
+        run: node scripts/production-migration-boundary.mjs schema-record
+        env:
+          TARGET_SHA: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
+          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
+          SCHEMA_MODE: ${{ steps.boundary.outputs.mode }}
+          SCHEMA_EXPECTED_HISTORY_FINGERPRINT: ${{ steps.boundary.outputs.history_fingerprint }}
+          SCHEMA_CONTRACTS_OUTCOME: ${{ steps.contracts.outcome }}
+          PREFLIGHT_DATABASE_IDENTITY: ${{ needs.production-db-preflight.outputs.database_identity }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
+          PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
+          PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
+          STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
+          STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
+      - id: upload
+        name: Upload the durable schema verification record
+        uses: actions/upload-artifact@v7
+        with:
+          name: production-schema-verification
+          path: ${{ runner.temp }}/production-schema-verification/production-schema-verification.json
+          if-no-files-found: error
+          retention-days: 90
+      # Binds the uploaded artifact (id and digest) to THIS job's check run. Through documented channels only this job annotates
+      # its own check run (no workflow command reaches another job's; this workflow never grants checks: write), so a same-named
+      # artifact uploaded by any other job of the run is refused by the record lookup (production-schema-verification.mjs). Assumed,
+      # not documented (rehearsal E16): no other job can write this job's annotations through the runner's internal channel; a
+      # token with checks: write from another workflow could only ADD annotations, which the lookup refuses as ambiguous.
+      - name: Bind the record artifact to this job
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] && [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::The record upload returned no artifact id or digest."; exit 1; }
+          echo "::notice title=production-schema-verification::artifact=$ARTIFACT_ID digest=sha256:$ARTIFACT_DIGEST"
+
+  # The only migration input to the API deploy. A skipped migration job is never evidence: this job re-evaluates production
+  # with the read-only evidence role and passes only as applied_verified or none_pending_verified (production-migration-gate.mjs).
+  production-migration-gate:
+    name: Verify production migration state before deploy
+    needs: [resolve-and-verify-eligibility, production-db-preflight, production-db-migrate]
+    if: ${{ !cancelled() && needs.resolve-and-verify-eligibility.outputs.eligible == 'true' && needs.production-db-preflight.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: production-migration-evidence
+    outputs:
+      state: ${{ steps.boundary.outputs.state }}
+      run_attempt: ${{ steps.boundary.outputs.run_attempt }}
+      evaluated_at: ${{ steps.boundary.outputs.evaluated_at }}
+      schema_source: ${{ steps.boundary.outputs.schema_source }}
     steps:
       # Phase 0.2 Phase E (PR-B): a single-job re-run skips upstream jobs, so each credential-bearing job checks who started THIS attempt.
       - name: Require an authorized initiator for this attempt
@@ -451,60 +600,65 @@ jobs:
           if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
+      - name: Require trusted main
+        run: test "$GITHUB_REF" = refs/heads/main
+      # Trusted control plane only: the run's own commit on main. The release candidate is never checked out in this job; its
+      # migration files are read as git blobs (data) by the trusted boundary script.
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
-          fetch-depth: 1
-      - name: Prove exact release checkout
-        run: git checkout --detach "${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}" && test "$(git rev-parse HEAD)" = "${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}"
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: supabase/setup-cli@v3
-        with:
-          version: 2.112.0
-      - name: Refuse any non-production database target
-        run: node scripts/production-target-guard.mjs
+          package-manager-cache: false
+      - name: Refuse migration database credentials outside their own environments
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
-          PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
-          PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
-          PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
-          STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
-          STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
-      - name: Install PostgreSQL client for migration verification
+          MUTATION_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          LEGACY_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          test -z "$MUTATION_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_MIGRATION_DATABASE_URL is visible outside production-migration-approval (repository, organization or this environment). Remove it there."; exit 1; }
+          test -z "$LEGACY_CREDENTIAL_PROBE" || { echo "::error::The write-capable PRODUCTION_SUPABASE_DB_URL is visible outside the production environment (repository or organization secret). Remove it there."; exit 1; }
+      - name: Install PostgreSQL client for read-only verification
         run: sudo apt-get update && sudo apt-get install --yes postgresql-client
-      - name: Apply verified pending migrations through the ephemeral production workspace
-        run: node scripts/production-migration-apply-workspace.mjs apply
+      - id: boundary
+        name: Fresh read-only verification of the production migration state
+        run: node scripts/production-migration-boundary.mjs gate
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
+          PREFLIGHT_RESULT: ${{ needs.production-db-preflight.result }}
+          PREFLIGHT_STATE: ${{ needs.production-db-preflight.outputs.state }}
+          PREFLIGHT_PENDING: ${{ needs.production-db-preflight.outputs.pending }}
+          PREFLIGHT_HISTORY_FINGERPRINT: ${{ needs.production-db-preflight.outputs.history_fingerprint }}
+          PREFLIGHT_PENDING_FINGERPRINT: ${{ needs.production-db-preflight.outputs.pending_fingerprint }}
+          PREFLIGHT_RUN_ATTEMPT: ${{ needs.production-db-preflight.outputs.run_attempt }}
+          PREFLIGHT_CONTROL_PLANE_SHA: ${{ needs.production-db-preflight.outputs.control_plane_sha }}
+          PREFLIGHT_RELEASE_SHA: ${{ needs.production-db-preflight.outputs.release_sha }}
+          PREFLIGHT_SCHEMA_VERIFICATION: ${{ needs.production-db-preflight.outputs.schema_verification }}
+          PREFLIGHT_DATABASE_IDENTITY: ${{ needs.production-db-preflight.outputs.database_identity }}
+          MIGRATE_RESULT: ${{ needs.production-db-migrate.result }}
+          MIGRATE_STATE: ${{ needs.production-db-migrate.outputs.state }}
+          MIGRATE_APPLIED_FINGERPRINT: ${{ needs.production-db-migrate.outputs.applied_fingerprint }}
+          MIGRATE_POST_HISTORY_FINGERPRINT: ${{ needs.production-db-migrate.outputs.post_history_fingerprint }}
+          MIGRATE_RUN_ATTEMPT: ${{ needs.production-db-migrate.outputs.run_attempt }}
+          MIGRATE_SCHEMA_STATE: ${{ needs.production-db-migrate.outputs.schema_state }}
+          MIGRATE_SCHEMA_HISTORY_FINGERPRINT: ${{ needs.production-db-migrate.outputs.schema_history_fingerprint }}
+          MIGRATE_SCHEMA_CONTRACTS_SHA256: ${{ needs.production-db-migrate.outputs.schema_contracts_sha256 }}
+          MIGRATE_SCHEMA_DATABASE_IDENTITY: ${{ needs.production-db-migrate.outputs.schema_database_identity }}
+          MIGRATE_SCHEMA_RUN_ATTEMPT: ${{ needs.production-db-migrate.outputs.schema_run_attempt }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
           PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
           PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
           PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
           STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
           STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
-      - name: Verify production migration identifiers are clean
-        run: node scripts/check-db-drift.mjs --environment production
-        env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
-      - name: Verify attestations, forward repairs and duplicate coverage after apply
-        run: node scripts/production-migration-apply-workspace.mjs verify-applied
-        env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
-          PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
-          PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
-          PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
-          STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
-          STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
-      - name: Verify production schema contracts
-        run: psql --set ON_ERROR_STOP=1 "$PRODUCTION_SUPABASE_DB_URL" --file scripts/schema-contracts.sql
-        env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
 
   deploy-api:
     name: Deploy exact API release
-    needs: [resolve-and-verify-eligibility, compute-version, release-recording-preflight, production-db-preflight, production-db-migrate]
-    if: ${{ !cancelled() && needs.resolve-and-verify-eligibility.outputs.eligible == 'true' && needs.compute-version.result == 'success' && needs.release-recording-preflight.result == 'success' && needs.production-db-preflight.result == 'success' && (needs.production-db-migrate.result == 'success' || needs.production-db-migrate.result == 'skipped') }}
+    needs: [resolve-and-verify-eligibility, compute-version, release-recording-preflight, production-migration-gate]
+    if: ${{ !cancelled() && needs.resolve-and-verify-eligibility.outputs.eligible == 'true' && needs.compute-version.result == 'success' && needs.release-recording-preflight.result == 'success' && needs.production-migration-gate.result == 'success' && (needs.production-migration-gate.outputs.state == 'applied_verified' || needs.production-migration-gate.outputs.state == 'none_pending_verified') }}
     runs-on: ubuntu-latest
     environment: production
     steps:
@@ -521,6 +675,19 @@ jobs:
           if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
           echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
           exit 1
+      # Phase 0.2 Phase E (PR-A): the migration gate's fresh evidence must come from THIS attempt and be recent; a re-run of this
+      # job alone (which reuses an earlier attempt's gate result) or a long delay refuses.
+      - name: Require fresh production migration gate evidence from this attempt
+        env:
+          GATE_STATE: ${{ needs.production-migration-gate.outputs.state }}
+          GATE_RUN_ATTEMPT: ${{ needs.production-migration-gate.outputs.run_attempt }}
+          GATE_EVALUATED_AT: ${{ needs.production-migration-gate.outputs.evaluated_at }}
+        run: |
+          case "$GATE_STATE" in applied_verified|none_pending_verified) ;; *) echo "::error::No verified production migration state; the API is not deployed."; exit 1 ;; esac
+          test "$GATE_RUN_ATTEMPT" = "$GITHUB_RUN_ATTEMPT" || { echo "::error::The migration gate evidence comes from another run attempt. Dispatch a new release."; exit 1; }
+          [[ "$GATE_EVALUATED_AT" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || { echo "::error::The migration gate timestamp is malformed."; exit 1; }
+          age=$(( $(date -u +%s) - $(date -u -d "$GATE_EVALUATED_AT" +%s) ))
+          if [ "$age" -lt -60 ] || [ "$age" -gt 1800 ]; then echo "::error::The migration gate evidence is not from the last 30 minutes. Dispatch a new release."; exit 1; fi
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve-and-verify-eligibility.outputs.target_sha }}
@@ -754,6 +921,7 @@ jobs:
       - release-recording-preflight
       - production-db-preflight
       - production-db-migrate
+      - production-migration-gate
       - deploy-api
       - deploy-web
       - verify-production-release

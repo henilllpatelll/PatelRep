@@ -43,6 +43,8 @@ export const PRIVILEGED_STAGING_FILES = [
   'scripts/staging-reviewed-migration-preview.mjs',
   'scripts/staging-reviewed-migrations.mjs',
   'scripts/production-migration-apply-workspace.mjs',
+  // Phase 0.2 Phase E (PR-A): imported by production-migration-apply-workspace.mjs (pure helpers; staging never passes an allowance).
+  'scripts/production-migration-authorization.mjs',
   'scripts/check-db-drift.mjs',
   'scripts/check-migrations.mjs',
   'scripts/migration-statement-fingerprint.mjs',

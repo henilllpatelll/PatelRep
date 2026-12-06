@@ -16,15 +16,21 @@
  *
  * This script only ever reads migration history (fixed SELECT queries through check-db-drift.mjs) and never writes it.
  *
- * Usage: node scripts/production-migration-apply-workspace.mjs plan|apply|verify-applied
+ * Phase 0.2 Phase E (PR-A): the mutating apply runs ONLY with an authorization allowance (the exact ordered files and
+ * digests of one reviewed production authorization, plus the history fingerprint it was reviewed against), which only
+ * production-migration-boundary.mjs builds, inside the approval-gated job. Every build pass re-proves the allowance against
+ * the live pending set and the bytes actually copied into the workspace. There is no CLI entry point for apply here.
+ *
+ * Usage: node scripts/production-migration-apply-workspace.mjs plan|verify-applied
  */
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { evaluateLiveMigrationDrift, normalizeVersion } from './check-db-drift.mjs';
 import { loadMigrations } from './check-migrations.mjs';
+import { assertExactFiles, assertMigrationBlob, historyFingerprint } from './production-migration-authorization.mjs';
 import { assertProductionTarget } from './production-target-guard.mjs';
 
 export const PINNED_SUPABASE_CLI_VERSION = '2.112.0';
@@ -133,7 +139,7 @@ export function verifyFetchedMirror(directory, remoteRows) {
   return mirror;
 }
 
-function assertTrustedProductionEvidence(live, label) {
+export function assertTrustedProductionEvidence(live, label) {
   const { evaluation, knownHistory } = live;
   if (evaluation.unknownOnRemote.length) {
     throw new Error(`${label}: unknown production migrations present (${evaluation.unknownOnRemote.join(', ')}); stopping.`);
@@ -160,10 +166,15 @@ function sameSet(left, right) {
   return left.length === right.length && new Set(left).size === left.length && right.every((item) => left.includes(item));
 }
 
+/** The CLI never needs a GitHub credential (PR-A review LOW-4): strip every GitHub token from its environment. */
+export function cliEnvironment(environment = process.env) {
+  return Object.fromEntries(Object.entries(environment).filter(([key]) => !/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN)$/i.test(key)));
+}
+
 export function createSupabaseRunner(binary = 'supabase', secrets = []) {
   return (args, { cwd }) => {
     const result = spawnSync(binary, args, {
-      cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: process.env, maxBuffer: 64 * 1024 * 1024,
+      cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: cliEnvironment(), maxBuffer: 64 * 1024 * 1024,
     });
     if (result.error) throw new Error(`Unable to run the Supabase CLI: ${redact(result.error.message, secrets)}`);
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
@@ -208,6 +219,19 @@ function assertPinnedCli(context) {
   }
 }
 
+/** The allowance (when present) must equal the live pending set exactly, by order, name and raw-byte digest. */
+function assertAllowance(options, pendingFiles, remoteRows, directory, label) {
+  if (!options.allowance) return;
+  const observed = pendingFiles.map((file) => ({
+    filename: file.filename,
+    sha256: assertMigrationBlob(file.filename, readFileSync(resolve(directory, file.filename))),
+  }));
+  assertExactFiles(options.allowance.files, observed, `${label} pending production migrations`);
+  if (historyFingerprint(remoteRows) !== options.expectedHistoryFingerprint) {
+    throw new Error(`${label}: production migration history differs from the authorized history; stopping.`);
+  }
+}
+
 function removeWorkspace(workspace) {
   if (!workspace) return;
   rmSync(workspace, { recursive: true, force: true });
@@ -229,6 +253,7 @@ export function buildVerifiedApplyWorkspace(options, deps = {}) {
   assertTrustedProductionEvidence(initial, 'Initial production evidence');
   const pending = initial.evaluation.missingOnRemote;
   const pendingFiles = selectPendingMigrationFiles(pending, initial.migrations);
+  assertAllowance(options, pendingFiles, initial.remoteRows, options.migrationsDirectory, 'Initial');
 
   // Stage 2 -- fresh ephemeral workspace with only the trusted project configuration.
   const root = options.runnerTemp ?? process.env.RUNNER_TEMP ?? tmpdir();
@@ -261,6 +286,8 @@ export function buildVerifiedApplyWorkspace(options, deps = {}) {
       }
       copyFileSync(resolve(options.migrationsDirectory, file.filename), join(migrationsDirectory, file.filename));
     }
+    // The bytes the CLI will apply are the authorized bytes (re-hashed after the copy), against the re-read history.
+    assertAllowance(options, pendingFiles, live.remoteRows, migrationsDirectory, 'Workspace');
     const finalFiles = listWorkspaceMigrations(migrationsDirectory).map((file) => file.filename);
     const expectedFiles = [...mirror.map((file) => file.filename), ...pendingFiles.map((file) => file.filename)];
     if (!sameSet(finalFiles, expectedFiles)) throw new Error('Apply workspace contents differ from the verified plan; stopping.');
@@ -278,6 +305,10 @@ ${dryRun.stderr}`);
       throw new Error(
         `Supabase CLI dry run proposes ${JSON.stringify(proposed)} but the drift evaluator proved ${JSON.stringify(pendingFiles.map((file) => file.filename))}; stopping.`,
       );
+    }
+    // PR-A review: with an authorization, the CLI must also plan the exact authorized ORDER before anything is pushed.
+    if (options.allowance && JSON.stringify(proposed) !== JSON.stringify(options.allowance.files.map((file) => file.filename))) {
+      throw new Error(`Supabase CLI dry run would apply ${JSON.stringify(proposed)}, not the authorized order ${JSON.stringify(options.allowance.files.map((file) => file.filename))}; stopping.`);
     }
     log(`Verified production apply workspace: ${mirror.length} mirrored history versions, ${pendingFiles.length} pending migration(s).`);
     for (const file of pendingFiles) log(`  would apply ${file.filename}`);
@@ -299,10 +330,35 @@ export function runPlan(options, deps = {}) {
 }
 
 /**
+ * The exact migration files the verified workspace will hand to the CLI, as data: every `.sql` entry whose version is not in
+ * live history, in CLI order, with raw-byte digests. Used by the final pre-mutation check (Phase E PR-A v5, F2).
+ */
+export function workspacePendingFiles(workspace, remoteRows) {
+  const directory = join(workspace, 'supabase', 'migrations');
+  const recorded = new Set(remoteRows.map((row) => normalizeVersion(row.version)));
+  return listWorkspaceMigrations(directory)
+    .filter((file) => !recorded.has(normalizeVersion(file.version)))
+    .sort((left, right) => byNumericVersion(left.version, right.version) || (left.filename < right.filename ? -1 : 1))
+    .map((file) => ({ filename: file.filename, sha256: assertMigrationBlob(file.filename, readFileSync(join(directory, file.filename))) }));
+}
+
+/**
  * Stage 6: a verification pass, then (the TOCTOU boundary) a complete rebuild from scratch, re-read, re-verify and a
- * second dry run, and only then the real apply from that second workspace. The CLI records applied versions itself.
+ * second dry run, then the MANDATORY final pre-mutation check (`options.beforeMutation`, supplied only by the boundary),
+ * and only then the real apply from that second workspace. The CLI records applied versions itself.
+ *
+ * Residual race (documented, not hidden): GitHub, the authorization registry and the production database are separate
+ * systems with no shared transaction. beforeMutation narrows the window to the time between its return and the CLI's
+ * first statement; it cannot make the check and the push atomic. The pinned CLI takes no advisory lock either.
  */
 export function runApply(options, deps = {}) {
+  if (!options.allowance || !Array.isArray(options.allowance.files) || options.allowance.files.length === 0
+    || !/^[0-9a-f]{64}$/.test(options.expectedHistoryFingerprint ?? '')) {
+    throw new Error('Production migration apply requires a verified authorization allowance (production-migration-boundary.mjs); refusing.');
+  }
+  if (typeof options.beforeMutation !== 'function') {
+    throw new Error('Production migration apply requires the final pre-mutation verification (production-migration-boundary.mjs); refusing.');
+  }
   const first = buildVerifiedApplyWorkspace(options, deps);
   first.cleanup();
   const second = buildVerifiedApplyWorkspace(options, deps);
@@ -315,6 +371,9 @@ export function runApply(options, deps = {}) {
       second.context.log('No pending production migrations; nothing to apply.');
       return { applied: [] };
     }
+    // F2: the last thing before the mutation. It re-proves main, the authorization (fresh clock), the approval, live history and
+    // the exact workspace bytes; any throw leaves the database untouched (the finally removes the workspace).
+    options.beforeMutation({ workspace: second.workspace, pendingFiles: second.pendingFiles.map((file) => file.filename) });
     const result = runCli(
       second.context, 'db push',
       ['db', 'push', '--db-url', options.databaseUrl, '--workdir', second.workspace, '--include-all', '--yes'],
@@ -376,8 +435,9 @@ export function optionsFromEnvironment(environment = process.env) {
 
 function main() {
   const command = process.argv[2];
-  const commands = { plan: runPlan, apply: runApply, 'verify-applied': verifyApplied };
-  if (!commands[command]) throw new Error('Usage: production-migration-apply-workspace.mjs plan|apply|verify-applied');
+  // No `apply` command: the mutating apply is reachable only through the authorization boundary.
+  const commands = { plan: runPlan, 'verify-applied': verifyApplied };
+  if (!commands[command]) throw new Error('Usage: production-migration-apply-workspace.mjs plan|verify-applied (apply runs only through production-migration-boundary.mjs)');
   const options = optionsFromEnvironment();
   try {
     commands[command](options);

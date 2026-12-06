@@ -88,15 +88,26 @@ test('Phase 3D wires independent rollback-side revalidation before any productio
   assert.match(policy, /Phase 3D must land before auto-rollback requests can dispatch/)
 })
 
-test('automated rollback requires CLEAN DB drift while manual rollback keeps operator-reviewed compatibility behavior', () => {
+// Phase 0.2 Phase E (PR-A): manual and automated rollback both require CLEAN history against the exact rollback target, checked by
+// trusted main's boundary with the read-only evidence role. Previously manual mode only printed a notice for "Missing on production"
+// (the target needs a migration production lacks) and ran the TARGET's own scripts with the write-capable credential.
+test('rollback database compatibility: CLEAN in both modes, trusted tooling, read-only role, target migrations as data', () => {
   const compatibility = jobSection(rollback, 'compatibility-check')
+  assert.match(compatibility, /\n {4}environment: production-migration-evidence\n/)
   assert.match(compatibility, /AUTOMATION_SOURCE_RUN_ID: \$\{\{ inputs\.automation_source_run_id \}\}/)
+  assert.match(compatibility, /run: node scripts\/production-migration-boundary\.mjs rollback-compatibility/)
+  assert.match(compatibility, /PRODUCTION_SUPABASE_DB_URL: \$\{\{ secrets\.PRODUCTION_EVIDENCE_DATABASE_URL \}\}/)
+  assert.match(compatibility, /TARGET_SHA: \$\{\{ needs\.resolve-and-verify-target\.outputs\.target_sha \}\}/)
+  assert.match(compatibility, /ref: \$\{\{ github\.sha \}\}/)
+  assert.doesNotMatch(compatibility, /ref: \$\{\{ needs\.resolve-and-verify-target\.outputs\.target_sha \}\}|git checkout --detach|setup-cli|check-db-drift\.mjs/)
+  assert.doesNotMatch(compatibility, /PRODUCTION_SUPABASE_DB_URL: \$\{\{ secrets\.PRODUCTION_SUPABASE_DB_URL/)
   assert.match(compatibility, /if \[ -n "\$AUTOMATION_SOURCE_RUN_ID" \]; then/)
-  assert.match(compatibility, /grep -qx "Status: CLEAN" drift\.txt/)
-  assert.match(compatibility, /Automated rollback requires CLEAN production migration history/)
-  assert.match(compatibility, /if grep -q "Missing on production" drift\.txt/)
-  assert.match(compatibility, /if grep -q "Unknown on production" drift\.txt/)
   assert.doesNotMatch(compatibility, /migration repair|supabase migration repair/i)
+  const boundary = read('scripts/production-migration-boundary.mjs')
+  const fn = boundary.slice(boundary.indexOf('export function rollbackCompatibility'), boundary.indexOf('export function evidenceRoleCheck'))
+  assert.match(fn, /a rollback never applies migrations/)
+  assert.match(fn, /if \(facts\.status !== 'CLEAN'\) refuse/)
+  assert.doesNotMatch(fn, /runApply|verifyApplied|PRODUCTION_MIGRATION/)
 })
 
 test('manual rollback remains available with a blank automation source and no automation switch requirement', () => {

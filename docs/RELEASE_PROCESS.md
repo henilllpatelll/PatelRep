@@ -122,6 +122,113 @@ If the operator starts a release for one SHA and `main` advances before the run 
 
 For a compatible (expand-only) release: production DB drift pre-flight → apply pending migrations (only if any exist) → schema-contract verification → API deploy → hard-failing API health/readiness poll at the exact expected `release_sha`/`release_version` → web deploy → Web/API identity + deployment-drift verification. API always deploys before web. A destructive/CONTRACT migration still requires the `-- migration-safety: destructive-reviewed` marker from [DATABASE_MIGRATIONS.md](DATABASE_MIGRATIONS.md) — this workflow adds no new destructive-migration capability, only gates what already exists. Unknown drift on production (migrations present remotely but absent from the repository) stops the release before anything is touched; it is never auto-repaired.
 
+### Production migration approval boundary (Phase 0.2 Phase E, PR-A)
+
+A production migration is applied only through this boundary; there is no flag, input, variable or fallback that relaxes it.
+
+- **Authorization.** Pending migrations need exactly one live entry in `supabase/production-reviewed-migrations.json` on `main`
+  (added only through the separate, owner-controlled PR-C process). It binds the release commit, its tree and PR, the exact
+  ordered pending files with their SHA-256 digests (raw git blob bytes, never line-ending normalized; every pending file must be
+  non-empty UTF-8 without a BOM; for LF-only files this equals the repository's LF-normalized digest, while migration 255, which
+  is committed with CRLF, must be recorded with its raw-blob digest; already-applied historical files only have to be
+  byte-identical to `main`'s copies), the production migration-history fingerprint it was reviewed against, the reviewed
+  control-plane commit (main may differ from it only in the authorization records) and a validity window of at most 7 days whose
+  start lies between the reviewed control-plane commit and the `main` commit that first introduced the entry.
+  A replacement must revoke the entry it replaces. Without such an entry every pending migration is refused.
+- **Trusted execution.** Every database step runs trusted `main`'s `scripts/production-migration-boundary.mjs` from the run's own
+  commit; the release candidate is never checked out there. Its migration files are read as git blobs, must be regular
+  non-executable files directly under `supabase/migrations/`, and byte-identical to `main`'s copies.
+- **Credentials.** The preflight, the gate, the rollback compatibility check and the evidence audit use the read-only evidence
+  credential (`PRODUCTION_EVIDENCE_DATABASE_URL`, environment `production-migration-evidence`, `main` only) and verify its least
+  privilege first. The only job that can mutate the database is `production-db-migrate`; its credential
+  (`PRODUCTION_MIGRATION_DATABASE_URL`) exists only in the `production-migration-approval` environment (required owner review,
+  `main` only, no administrator bypass). It must be a different database role from the evidence role. No database credential
+  may be visible to a `production` job: the release and rollback probe for all three names and fail while the legacy
+  write-capable `PRODUCTION_SUPABASE_DB_URL` still exists, so deleting it (and rotating that role) is part of the PR-A cutover.
+- **Approval and freshness.** The apply runs only for the owner's own dispatch, only in the first attempt of a run, within 240
+  minutes of the preflight evidence the approver saw, after a recorded approval by a configured reviewer, and after re-proving
+  the authorization, main tip, candidate files and live history immediately before the push. Automated requests never apply
+  migrations. To retry, dispatch a new release. If `prevent self-review` is on and the dispatcher is the only reviewer, the
+  preflight refuses before the wait. While a run waits for this approval it holds the shared `production-deploy` lock:
+  before any emergency rollback, reject the approval (or cancel the run).
+- **Deploy gate.** `deploy-api` depends only on `production-migration-gate`, which re-evaluates production with the read-only role
+  and passes only as `applied_verified` or `none_pending_verified` from the same run attempt; a skipped migration job is never
+  evidence, and the gate verdict must be under 30 minutes old.
+- **Rollback.** Manual and automated rollback require CLEAN history against the exact target (a target that needs a migration
+  production lacks is refused), checked with the read-only role; a rollback never mutates the database. Rolling back across a
+  release that applied a migration is therefore refused (as before PR-A); recover with a feature flag or a forward fix. Targets
+  older than the immutable migration manifest (migration 129) are also refused.
+- **Retries and merges.** Every evidence handoff is bound to one run attempt: after any failed job (including a transient
+  deploy failure after a verified gate) dispatch a new release instead of re-running jobs. Any merge to `main` outside the
+  authorization records, or any change to a migration file, invalidates a pending authorization: do not merge during a
+  migration release. The solo-owner approval separates automation and App credentials from the human decision; it is not a
+  second person. Only an additional reviewer with `prevent self-review` enabled gives two-person review.
+- **Schema verification (v5, F1).** The API deploys only with proof that trusted `main`'s `scripts/schema-contracts.sql` passed
+  against this database at this migration history. `production-db-migrate` runs the contracts inside one transaction that is
+  `READ ONLY` from its first statement, after an apply or, when nothing is pending and no current proof exists, in
+  `verify-schema` mode (owner approval, first attempt, no migration applied). Only if they pass does `schema-record` write the
+  durable `production-schema-verification` artifact (90-day retention) binding the database identity (system identifier,
+  database name, guarded hosts), the history fingerprint, the contracts digest, the run and the control plane. A later release
+  with nothing pending may rely on such a record only if it was uploaded by that approval-gated job of an owner-dispatched
+  Production Release run on `main` (attempt 1, job succeeded, same producer code as `main` now, artifact created inside the job,
+  record consistent with the run), the producer job annotated its own check run with that artifact's id and digest, the
+  downloaded bytes match the digest, and it still matches the same database, history and contracts digest and is at most 14 days
+  old; the gate re-checks this immediately before the deploy. Uploads from other runs, branches, forks or jobs are discarded on
+  listing metadata or refused on the producer binding, before or without being used. Any history, contracts or producer-code
+  change invalidates every earlier record (producer code = the release workflow plus the boundary's full import closure, so every
+  change to those files costs one fresh, approval-gated verification). Authentication rests on GitHub's own run, job, annotation and artifact data; the record
+  is not cryptographically signed. Missing, failed, stale or unverifiable evidence never deploys; a GitHub API failure during the
+  lookup fails the preflight (retry) instead of asking for a verification. A record proves the contracts passed at its time; it does
+  not prove that nothing changed outside migration history since (dashboard, SQL editor, platform maintenance, restores), which is
+  why records expire. Automated recovery releases cannot run the owner-approved verification and stop at the preflight when no
+  current record exists, so the owner should re-verify at least every 14 days. Schema verification gates Production Release only:
+  Production Rollback still requires CLEAN history against the target and never mutates the database, but it does not require a
+  record (an emergency trade-off). The record and review-evidence artifacts are readable by anyone who can read this public
+  repository; they hold hashes, commit ids and pending filenames only.
+- **Final check before the mutation (v5, F2).** After the second dry run and immediately before `db push`, the boundary re-proves
+  at a fresh clock: approval-evidence age, the approval environment and this run's approval, the target, live history and pending
+  set, `main`'s tip and the authorization (expiry; a revocation lands as a new `main` commit), and the exact bytes and order of the
+  files in the workspace the CLI will apply. Residual race (not atomic): GitHub, the registry and the database share no
+  transaction, and the pinned CLI takes no advisory lock, so a change in the seconds between this check and the CLI's first
+  statement is not prevented; it is bounded by the exclusive approval-environment credential, the `production-deploy` group and
+  the post-apply verification, which detects but cannot undo a divergent result.
+- **Emergency recovery while an approval waits (F3, open, blocking).** GitHub's documented queue keeps at most one running and one
+  pending run per concurrency group and replaces a pending run with any newer one. A release waiting for migration (or schema)
+  approval therefore blocks a rollback, and a further dispatch silently cancels that pending rollback. Because a release with
+  nothing pending also waits whenever no record younger than 14 days exists, this is a routine situation, not a rare one. PR-A does not fix this;
+  it is assigned to PR-D, and production activation of the approval boundary stays NO-GO until PR-D's acceptance criteria hold.
+  Interim procedure: dispatch a migration or schema-verification release only when ready to approve or reject at once; for an
+  emergency, reject the pending approval (or cancel the run) first, then dispatch the rollback; never queue another
+  production run (release, rollback or release recording) while one waits; cancel any waiting run past its approval deadline.
+- **Review evidence (v5, F4).** `Production Migration Evidence Audit` with `candidate_sha` (and optionally `release_pr_number`)
+  collects read-only evidence for writing an authorization record: candidate commit and tree, control plane, ordered pending
+  files with raw digests, history fingerprint, database identity and run provenance. It is explicitly not an authorization:
+  nothing reads it back, and it cannot authorize a migration or satisfy the deploy gate. The reviewer who writes an
+  authorization record should derive the file digests independently (for example `git cat-file blob <commit>:<path> |
+  sha256sum`) rather than copy them from this evidence, which comes from the same tooling that later verifies them.
+- **Evidence role (v5, F5).** The evidence-role check returns a required set (enforced; effective privileges including grants to
+  PUBLIC and default ACLs: no elevated attribute or membership, owns no object (this database's catalogs and, through
+  `pg_shdepend`, the whole cluster) and defines no default privileges, no database or schema CREATE, no PostgreSQL 17 MAINTAIN
+  privilege on user-schema relations, no reachable write or structural privilege on them and no reachable reads beyond migration
+  history and `storage.buckets` (v5.1: a relation grant is reachable through schema USAGE, through planner statistics for tables,
+  partitioned tables, materialized and foreign tables without active row level security, or through a stored reference evaluated
+  with the caller's privileges: a SQL-standard routine body, another relation's policy, a `security_invoker` view rule), no sequence
+  USAGE or UPDATE in any schema, no reachable SECURITY DEFINER routine in any schema (v5.2, corrected in v5.3: callable by name,
+  trigger functions included because the role can attach one to its own temporary table; referenced by a stored object other
+  than a trigger or event trigger, in two tiers: a reference whose call PostgreSQL checks against the caller's EXECUTE (a policy,
+  a view or rule, a default or generated column, a constraint, an index or partition expression, a cast, a SQL-standard routine
+  body) counts only when the role holds EXECUTE, and every other reference counts whatever the EXECUTE privilege, including every
+  operator reference, because planner selectivity estimation and type-cache equality call an operator's implementation without
+  checking the caller's EXECUTE; or the function of an enabled event trigger), no large-object or parameter grant, no
+  foreign-data USAGE, read-only session default, table-level SELECT on migration history) and an observed set that is reported but
+  not enforced (TEMP via PUBLIC, callable invoker and C-language routines, the role setting, identity readability, enabled event
+  triggers, relation grants in schemas the role cannot use). Every catalog name in the query is schema-qualified. It is a contract
+  evaluated at each run, not a proof that the role can never write: large objects need no privilege and only a read-only
+  transaction stops them, the role can turn its read-only default off with `SET`, C-language routines are trusted platform code
+  that can act outside SQL privileges, system catalogs stay readable, and Supabase-managed capabilities must be confirmed on staging
+  first. The stricter check also gates Production Rollback's compatibility check, so the staging validation is a prerequisite for
+  rollback availability, not only for releases.
+
 ### Release identity and versioning
 
 Production releases use `vX.Y.Z` SemVer. **The first production release is `v1.8.0`**, a deliberate one-time bootstrap: with no completed production GitHub Release the next version is `v1.8.0` whatever the bump input. **This is a different thing from the pre-existing `v1.0`–`v1.7` tags**, which are historical GSD milestone labels (e.g. "complete v1.7 milestone") created before this release pipeline existed and unrelated to any specific deployed artifact — they are never read as `v1.7.0` or as prior production releases.

@@ -210,6 +210,15 @@
   "production-migration-evidence.yml",
   "audit",
   "upload",
+  "production-migration-review-evidence",
+  "${{ runner.temp }}/production-migration-review-evidence/production-migration-review-evidence.json",
+  "30",
+  "error"
+ ],
+ [
+  "production-migration-evidence.yml",
+  "audit",
+  "upload",
   "production-migration-evidence",
   "production-migration-evidence-report.json",
   "7",
@@ -286,6 +295,15 @@
   "${{ runner.temp }}/production-release-context/context.json",
   "3",
   "ignore"
+ ],
+ [
+  "production-release.yml",
+  "production-db-migrate",
+  "upload",
+  "production-schema-verification",
+  "${{ runner.temp }}/production-schema-verification/production-schema-verification.json",
+  "90",
+  "error"
  ],
  [
   "production-release.yml",

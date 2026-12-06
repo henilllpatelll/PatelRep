@@ -18,6 +18,9 @@ import test, { after, before } from 'node:test';
 
 import { sha256 } from './check-migrations.mjs';
 import { fingerprintStatements } from './migration-statement-fingerprint.mjs';
+import { historyFingerprint, sha256Hex } from './production-migration-authorization.mjs';
+import { EVIDENCE_ROLE_QUERY, assertEvidenceRole } from './production-migration-boundary.mjs';
+import { baselineRole, dropRole, runEvidenceRoleScenarios } from './production-evidence-role-scenarios.mjs';
 import {
   PINNED_SUPABASE_CLI_VERSION,
   buildVerifiedApplyWorkspace,
@@ -25,6 +28,7 @@ import {
   runApply,
   runPlan,
   verifyApplied,
+  workspacePendingFiles,
 } from './production-migration-apply-workspace.mjs';
 
 const REQUIRED = process.env.REQUIRE_SUPABASE_CLI_APPLY_CONTRACT === '1';
@@ -86,8 +90,11 @@ function recordingRunner() {
   return { calls, runSupabase };
 }
 
+/** Phase E PR-A v5 (F2): what the boundary's final pre-mutation check sees in the REAL CLI workspace, recorded per call. */
+const finalChecks = [];
 function options(overrides = {}) {
   return {
+    beforeMutation: ({ workspace }) => finalChecks.push(workspacePendingFiles(workspace, historySnapshot().map(({ version, name }) => ({ version, name })))),
     databaseUrl: fixture.databaseUrl,
     runnerTemp: fixture.runnerTemp,
     migrationsDirectory: join(fixture.repo, 'supabase', 'migrations'),
@@ -205,6 +212,10 @@ after(() => {
 });
 
 const EXPECTED_PENDING = ['004_new_feature.sql', '204_reconcile_dup_a.sql', '205_other_new.sql'];
+// Phase 0.2 Phase E (PR-A): the mutating apply needs an authorization allowance (exact ordered files, raw-byte digests, history).
+const rawDigest = (filename) => sha256Hex(readFileSync(join(fixture.repo, 'supabase', 'migrations', filename)));
+const liveHistoryFingerprint = () => historyFingerprint(historySnapshot().map(({ version, name }) => ({ version, name })));
+const allowanceFor = (files) => ({ id: 'prod-contract-r1', files: files.map((filename) => ({ filename, sha256: rawDigest(filename) })) });
 const noRepairOrPull = (calls) => calls.every((args) => !args.includes('repair') && !args.includes('pull') && !args.includes('reset'));
 
 test('the pinned CLI is exactly the version production uses', { skip }, () => {
@@ -265,11 +276,46 @@ test('plan: the CLI dry run proposes exactly the evaluator\'s pending set, with 
   assert.deepEqual(readdirSync(fixture.runnerTemp), []);
 });
 
+test('apply: the real CLI is never reached for mutation when an authorized digest or the history differs', { skip }, () => {
+  const before = historySnapshot();
+  const wrong = allowanceFor(EXPECTED_PENDING);
+  wrong.files[1] = { ...wrong.files[1], sha256: 'a'.repeat(64) };
+  for (const [overrides, pattern] of [
+    [{ allowance: wrong, expectedHistoryFingerprint: liveHistoryFingerprint() }, /204_reconcile_dup_a\.sql differs from its authorized digest/],
+    [{ allowance: allowanceFor(EXPECTED_PENDING.slice(0, 2)), expectedHistoryFingerprint: liveHistoryFingerprint() }, /unauthorized file\(s\): 205_other_new\.sql/],
+    [{ allowance: allowanceFor([...EXPECTED_PENDING].reverse()), expectedHistoryFingerprint: liveHistoryFingerprint() }, /not in the authorized order/],
+    [{ allowance: allowanceFor(EXPECTED_PENDING), expectedHistoryFingerprint: 'b'.repeat(64) }, /differs from the authorized history/],
+    [{ allowance: undefined }, /requires a verified authorization allowance/],
+  ]) {
+    const recorder = recordingRunner();
+    assert.throws(() => runApply(options(overrides), { runSupabase: recorder.runSupabase, log: () => {} }), pattern);
+    assert.ok(recorder.calls.every((args) => args[0] !== 'db' || args.includes('--dry-run')), 'no mutating push');
+    assert.deepEqual(historySnapshot(), before, 'history unchanged');
+    assert.deepEqual(readdirSync(fixture.runnerTemp), []);
+  }
+});
+
+test('apply (F2): a final pre-mutation refusal after the second real dry run leaves history untouched and pushes nothing', { skip }, () => {
+  const before = historySnapshot();
+  const recorder = recordingRunner();
+  const refused = options({ allowance: allowanceFor(EXPECTED_PENDING), expectedHistoryFingerprint: liveHistoryFingerprint(), beforeMutation: () => { throw new Error('main advanced since this run started'); } });
+  assert.throws(() => runApply(refused, { runSupabase: recorder.runSupabase, log: () => {} }), /main advanced since this run started/);
+  assert.equal(recorder.calls.filter((args) => args[0] === 'db' && args.includes('--dry-run')).length, 2, 'both real dry runs happened');
+  assert.ok(recorder.calls.every((args) => args[0] !== 'db' || args.includes('--dry-run')), 'no mutating push');
+  assert.deepEqual(historySnapshot(), before, 'history unchanged');
+  assert.deepEqual(readdirSync(fixture.runnerTemp), [], 'workspace removed');
+  const missing = options({ allowance: allowanceFor(EXPECTED_PENDING), expectedHistoryFingerprint: liveHistoryFingerprint(), beforeMutation: undefined });
+  assert.throws(() => runApply(missing, { runSupabase: recorder.runSupabase, log: () => {} }), /requires the final pre-mutation verification/);
+});
+
 test('apply: rebuilds from scratch, applies exactly the verified set, and records it through the CLI only', { skip }, () => {
   const before = historySnapshot();
   const recorder = recordingRunner();
-  const result = runApply(options(), { runSupabase: recorder.runSupabase, log: () => {} });
+  finalChecks.length = 0;
+  const result = runApply(options({ allowance: allowanceFor(EXPECTED_PENDING), expectedHistoryFingerprint: liveHistoryFingerprint() }), { runSupabase: recorder.runSupabase, log: () => {} });
   assert.deepEqual(result.applied, EXPECTED_PENDING);
+  // F2: the final check ran once, on the real fetched workspace, and saw exactly the authorized files and raw digests.
+  assert.deepEqual(finalChecks, [allowanceFor(EXPECTED_PENDING).files]);
 
   const verbs = recorder.calls.map((args) => `${args[0]} ${args[1] ?? ''}`.trim());
   assert.deepEqual(verbs, ['--version', 'migration fetch', 'db push', '--version', 'migration fetch', 'db push', 'db push']);
@@ -311,13 +357,32 @@ test('post-apply: drift is CLEAN, attestations are exact and 204 is recorded by 
   assert.match(drift.stdout, /Pending on production: <none>/);
 });
 
-test('a second apply finds nothing pending and performs no mutating CLI call', { skip }, () => {
+test('a second apply finds nothing pending, refuses the spent authorization and performs no mutating CLI call', { skip }, () => {
   const recorder = recordingRunner();
   const historyBefore = historySnapshot();
   assert.deepEqual(runPlan(options(), { runSupabase: recorder.runSupabase, log: () => {} }).pending, []);
-  assert.deepEqual(runApply(options(), { runSupabase: recorder.runSupabase, log: () => {} }).applied, []);
+  assert.throws(() => runApply(options({ allowance: allowanceFor(EXPECTED_PENDING), expectedHistoryFingerprint: liveHistoryFingerprint() }), { runSupabase: recorder.runSupabase, log: () => {} }), /omit authorized file\(s\)/);
   assert.ok(recorder.calls.every((args) => args[0] !== 'db' || args.includes('--dry-run')));
   assert.deepEqual(historySnapshot(), historyBefore);
+});
+
+// Phase 0.2 Phase E (PR-A, v5 F5): the evidence-role query is executed for real, over the role's own login, against every shared
+// widening scenario (and the negative controls that must NOT refuse). Same scenarios as the owner's isolated local check.
+test('the evidence-role query runs on real PostgreSQL: a least-privilege read-only role passes, every widening is caught', { skip }, () => {
+  const role = 'pr_a_evidence_ro';
+  for (const sql of baselineRole(role, 'ro-contract')) psql(sql);
+  try {
+    const url = fixture.databaseUrl.replace('postgres:postgres@', `${role}:ro-contract@`);
+    // roleSql (v5.2): statements run earlier in the SAME session (one --command each), e.g. a temporary catalog-name shadow.
+    const asRole = (roleSql = []) => JSON.parse(execFileSync('psql', ['--no-psqlrc', '--quiet', '--set', 'ON_ERROR_STOP=1', url, '--tuples-only', '--no-align',
+      ...roleSql.flatMap((sql) => ['--command', sql]), '--command', EVIDENCE_ROLE_QUERY], { encoding: 'utf8' }).trim().split('\n').pop());
+    assert.throws(() => assertEvidenceRole(JSON.parse(psql(EVIDENCE_ROLE_QUERY))), /no_elevated_attributes/, 'the superuser is never accepted');
+    const results = runEvidenceRoleScenarios({ role, superuser: psql, asRole, check: assertEvidenceRole, serverVersion: Number(psql('show server_version_num')) });
+    assert.deepEqual(results.filter((result) => !result.ok), [], 'every scenario behaves as specified');
+    assert.ok(results.length >= 25);
+  } finally {
+    for (const sql of dropRole(role)) psql(sql);
+  }
 });
 
 test('the CLI entry point runs plan and verify-applied through the real production target guard', { skip }, () => {
