@@ -352,6 +352,55 @@
         { "name": "deployment_identity_still_unstamped", "probe": "select not exists (select 1 from public.agent_deployment_identity)" },
         { "name": "no_live_agent_worker_or_running_run_after_apply", "probe": "select not exists (select 1 from public.agent_worker_heartbeats where status in ('starting', 'running', 'draining') and last_seen_at > now() - interval '1 hour') and not exists (select 1 from public.agent_runs where state in ('running', 'cancel_requested'))" }
       ]
+    },
+    {
+        "id":  "phase-e-definer-trigger-execute-263",
+        "repository":  "henilllpatelll/PatelRep",
+        "pr_number":  282,
+        "head_ref":  "security/phase-e-migration-263",
+        "head_sha":  "f4e7e21383e5a5775bde75093803d162bd5f828a",
+        "base_staging_version":  "262",
+        "approved_at":  "2026-12-06T18:22:45Z",
+        "expires_at":  "2026-12-13T18:22:45Z",
+        "review_document":  "docs/staging-previews/phase-e-definer-trigger-execute-263.md",
+        "files":  [
+                      {
+                          "filename":  "263_definer_trigger_function_execute_owner_only.sql",
+                          "sha256":  "1193d72f8bf951b9fe9698fe3552f4346b135f500fff20ecd5a6a74b8526067f"
+                      }
+                  ],
+        "preconditions":  [
+                              {
+                                  "name":  "staging_history_head_is_base_and_263_absent",
+                                  "probe":  "select (select max(history.version::numeric) from supabase_migrations.schema_migrations history where history.version ~ \u0027^[0-9]+$\u0027) = 262 and not exists (select 1 from supabase_migrations.schema_migrations where version = \u0027263\u0027 or name = \u0027definer_trigger_function_execute_owner_only\u0027)"
+                              },
+                              {
+                                  "name":  "known_definer_trigger_functions_present",
+                                  "probe":  "select (select count(*) from pg_proc p where p.oid in (to_regprocedure(\u0027public.sync_work_order_vendor_cost()\u0027), to_regprocedure(\u0027public.guard_inspection_room_state()\u0027)) and p.prosecdef and p.prorettype = \u0027pg_catalog.trigger\u0027::regtype) = 2"
+                              },
+                              {
+                                  "name":  "every_definer_trigger_function_owner_is_actable",
+                                  "probe":  "select not exists (select 1 from pg_proc p where p.pronamespace = \u0027public\u0027::regnamespace and p.prosecdef and p.prorettype = \u0027pg_catalog.trigger\u0027::regtype and not pg_has_role(current_user, p.proowner, \u0027USAGE\u0027))"
+                              },
+                              {
+                                  "name":  "no_grant_option_held_by_a_non_owner",
+                                  "probe":  "select not exists (select 1 from pg_proc p, aclexplode(p.proacl) a where p.pronamespace = \u0027public\u0027::regnamespace and p.prosecdef and p.prorettype = \u0027pg_catalog.trigger\u0027::regtype and a.is_grantable and a.grantee \u003c\u003e p.proowner)"
+                              }
+                          ],
+        "postconditions":  [
+                               {
+                                   "name":  "definer_trigger_functions_owner_only",
+                                   "probe":  "select not exists (select 1 from pg_proc p, aclexplode(coalesce(p.proacl, acldefault(\u0027f\u0027, p.proowner))) a where p.pronamespace = \u0027public\u0027::regnamespace and p.prosecdef and p.prorettype = \u0027pg_catalog.trigger\u0027::regtype and a.privilege_type = \u0027EXECUTE\u0027 and a.grantee \u003c\u003e p.proowner)"
+                               },
+                               {
+                                   "name":  "known_trigger_functions_attached_and_enabled",
+                                   "probe":  "select exists (select 1 from pg_trigger t where t.tgfoid = to_regprocedure(\u0027public.sync_work_order_vendor_cost()\u0027) and not t.tgisinternal and t.tgenabled \u003c\u003e \u0027D\u0027) and exists (select 1 from pg_trigger t where t.tgfoid = to_regprocedure(\u0027public.guard_inspection_room_state()\u0027) and not t.tgisinternal and t.tgenabled \u003c\u003e \u0027D\u0027)"
+                               },
+                               {
+                                   "name":  "known_trigger_function_bodies_unchanged",
+                                   "probe":  "select (select md5(replace(p.prosrc, chr(13), \u0027\u0027)) from pg_proc p where p.oid = to_regprocedure(\u0027public.sync_work_order_vendor_cost()\u0027)) = \u0027635f628675e094f7d8e188bb04dfd7eb\u0027 and (select md5(replace(p.prosrc, chr(13), \u0027\u0027)) from pg_proc p where p.oid = to_regprocedure(\u0027public.guard_inspection_room_state()\u0027)) = \u0027b2448a126e63ac59621fc5be1101bb3d\u0027"
+                               }
+                           ]
     }
   ]
 }
