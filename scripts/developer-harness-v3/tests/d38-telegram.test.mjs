@@ -26,11 +26,13 @@ test('identity: ONLY the numeric owner user id in the owner private chat is serv
     ['legacy forward', { from: owner, chat: { id: 1001, type: 'private' }, extra: { forward_from: { id: 5 }, forward_date: 1 } }, 'FORWARDED_OR_RELAYED'],
     ['via inline bot', { from: owner, chat: { id: 1001, type: 'private' }, extra: { via_bot: { id: 9 } } }, 'FORWARDED_OR_RELAYED'],
   ]
-  for (const [label, base, code] of cases) { const id = h.tg.message({ text: '/status', ...base }); await h.bot.pollOnce(); assert.equal(h.ledger.db.prepare("SELECT reject_code FROM inbound_updates WHERE update_id=?").get(id).reject_code, code, label) }
+  // D3.8 remediation (S-M4): a sender that is NOT the authenticated owner (another user, a bot) leaves NO inbound_updates row (fixed-cardinality counter instead); owner-id senders keep their durable row
+  const NOT_OWNER = new Set(['UNAUTHORIZED_USER', 'BOT_SENDER'])
+  for (const [label, base, code] of cases) { const id = h.tg.message({ text: '/status', ...base }); await h.bot.pollOnce(); const row = h.ledger.db.prepare("SELECT reject_code FROM inbound_updates WHERE update_id=?").get(id); if (NOT_OWNER.has(code)) assert.equal(row, undefined, `${label}: no per-update row`); else assert.equal(row.reject_code, code, label) }
   h.tg.pushUpdate({ edited_message: { message_id: 1, from: owner, chat: { id: 1001, type: 'private' }, text: '/status' } }); h.tg.pushUpdate({ channel_post: { message_id: 2, chat: { id: 1001, type: 'channel' }, text: '/status' } }); h.tg.pushUpdate({ message: { message_id: 3, from: owner, chat: { id: 1001, type: 'private' }, photo: [{ file_id: 'x' }] } })
   h.tg.message({ text: '/status ' + 'a'.repeat(5000) }); h.tg.message({ text: '' }); await h.bot.pollOnce()
-  assert.equal(sends(h), 0, 'unauthorized and malformed input gets NO reply at all (no oracle, no spam target)'); assert.equal(rejected(h).length, cases.length + 5)
-  assert.deepEqual(rejected(h).slice(cases.length).map((x) => x.reject_code), ['UNSUPPORTED_UPDATE_TYPE', 'UNSUPPORTED_UPDATE_TYPE', 'NOT_A_TEXT_COMMAND', 'NOT_A_TEXT_COMMAND', 'NOT_A_TEXT_COMMAND'])
+  assert.equal(sends(h), 0, 'unauthorized and malformed input gets NO reply at all (no oracle, no spam target)'); assert.equal(rejected(h).length, cases.length - 2 + 3, 'owner-id rejections keep their rows; the two unsupported update types and the two non-owner senders are counted only')
+  assert.deepEqual(rejected(h).slice(cases.length - 2).map((x) => x.reject_code), ['NOT_A_TEXT_COMMAND', 'NOT_A_TEXT_COMMAND', 'NOT_A_TEXT_COMMAND'])
   assert.ok(h.ledger.db.prepare("SELECT COUNT(*) c FROM ops_audit WHERE channel='telegram' AND outcome='denied'").get().c >= 1)
   const r = await h.say('/status'); assert.equal(r.replies.length, 1, 'the real owner is served'); assert.match(r.replies[0], /SIMULATED/); h.close()
 })
@@ -38,7 +40,7 @@ test('identity: ONLY the numeric owner user id in the owner private chat is serv
 test('audit cannot be flooded: a hostile sender produces at most one audit row per minute; past the rejected-update cap updates are dropped unrecorded and the offset still advances', async () => {
   const h = await botHarness({ bot: { maxRejectedPerHour: 5 } })
   for (let i = 0; i < 30; i += 1) h.tg.message({ text: '/status', from: { id: 2002, is_bot: false }, chat: { id: 2002, type: 'private' } })
-  await h.bot.pollOnce(); assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM ops_audit WHERE channel='telegram'").get().c <= 3, true, 'one audit row per sender per minute (+ the cap notice)'); assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM inbound_updates").get().c, 5, 'rows beyond the cap are not stored')
+  await h.bot.pollOnce(); assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM ops_audit WHERE channel='telegram'").get().c <= 3, true, 'one audit row per sender per minute (+ the cap notice)'); assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM inbound_updates").get().c, 0, 'unauthorized updates are never stored per update (S-M4: counters only)')
   assert.equal(h.ledger.db.prepare("SELECT next_offset n FROM transport_offsets").get().n, 5000 + 30, 'but every update was confirmed (offset advanced)'); assert.equal(sends(h), 0); h.close()
 })
 
@@ -120,7 +122,7 @@ test('decisions over Telegram are a CARRIER only: /decide prints a challenge for
   assert.match((await h.say('/submit')).replies[0], /not an envelope/); assert.match((await h.say('/submit AAAA')).replies[0], /not an envelope|refused/)
   const forged = { ...h.sign({ document: doc.envelope, challenge: { challenge_id: 'x' } }) }; void forged
   const { signOwnerDecision, encodeEnvelope } = await import('./d38-helpers.mjs').then(async (m) => ({ ...m, encodeEnvelope: (await import('../ops/owner/document.mjs')).encodeEnvelope }))
-  const signed = signOwnerDecision({ document: doc.envelope, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now() }); assert.ok(signed.ok)
+  const signed = signOwnerDecision({ document: doc.envelope, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }); assert.ok(signed.ok)
   const tampered = structuredClone(signed.envelope); tampered.payload.task_id = 'task-x'; assert.match((await h.say(`/submit ${encodeEnvelope(tampered)}`)).replies[0], /refused: OWNER\./)
   const ingress = signOwnerDecision({ document: doc.envelope, keyDir: h.dirs.keys, keyId: h.pol.keyIds.task_ingress, confirm: () => true, now: h.clock.now() }); assert.match((await h.say(`/submit ${encodeEnvelope(ingress.envelope)}`)).replies[0], /OWNER\.KEY_NOT_AN_OWNER_KEY/)
   assert.equal(st(h, a), 'blocked'); const ok = (await h.say(`/submit ${encodeEnvelope(signed.envelope)}`)).replies[0]; assert.match(ok, /applied: unblock/); assert.equal(st(h, a), 'submitted')
