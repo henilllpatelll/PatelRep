@@ -44,3 +44,12 @@ export function formatNotification({ row, cls, groupCount = 1, resend = false })
   const text = lines.filter((l) => l !== '').join('\n')
   return text.length > MAX ? `${text.slice(0, MAX - 1)}…` : text
 }
+
+// FIXED vocabulary for the safe fallback after a permanent HTTP 400 (C-H1): nothing from the payload, nothing task-specific — only a constant kind label, the event id and a pointer to the dashboard.
+const KIND_LABEL = Object.freeze({ completion: 'task completed', genuine_blocker: 'owner decision required', handoff_ready: 'handoff ready', production_incident: 'production incident', technical_suspension: 'automatic recovery exhausted',
+  maintenance_alert: 'maintenance needs attention', owner_decision: 'owner decision recorded', delivery_status: 'delivery status' })
+/** The minimal notice (fallback_level 1): constant text + event id + kind label. It cannot be rejected for its CONTENT and cannot carry a credential-shaped value. */
+export function formatMinimalNotice({ row }) {
+  const label = Object.hasOwn(KIND_LABEL, row.kind) ? KIND_LABEL[row.kind] : 'event'
+  return [`PatelRep engineering — ${label}`, '[SIMULATED · Developer Harness V3 is inactive]', 'The full message could not be delivered here. See the dashboard for the details and the required action.', `#ev${row.outbox_id}`].join('\n')
+}

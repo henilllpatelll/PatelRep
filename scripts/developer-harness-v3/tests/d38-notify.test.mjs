@@ -10,6 +10,7 @@ import { MILESTONES, classify, BILLING_GROUP } from '../ops/notify/policy.mjs'
 import { formatNotification } from '../ops/notify/format.mjs'
 import { createHttpsTransport, createLiveRequest, normalize, sanitizeUpdates, refuseNetwork } from '../ops/telegram/transport.mjs'
 import { FAKE_TOKEN } from '../ops/sim/fake-telegram.mjs'
+import { readHealth } from '../ops/notify/health.mjs'
 import { looksSensitive } from '../ops/redact.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'); const src = (rel) => readFileSync(path.join(V3, rel), 'utf8')
@@ -81,7 +82,7 @@ test('429: definitely NOT sent — honours retry_after, pauses the whole transpo
   const b = bareNotify({ delivery: { maxAttempts: 3 } }); b.emit('completion', { outcome: 'a' }); b.emit('completion', { outcome: 'b' })
   for (let i = 0; i < 30; i += 1) b.tg.inject('send', 'rate_limit', { retry_after: 30 })
   let r = await b.worker.tick(); assert.equal(r.sent, 0); assert.equal(r.retried, 1); assert.equal(b.tg.state.calls.filter((c) => c.op === 'send').length, 1, 'after the first 429 the second row was NOT even tried (transport paused)')
-  assert.ok(Number(b.L.meta('tg:paused_until')) >= b.clock.now() + 30_000)
+  assert.ok(readHealth(b.L).paused_until >= b.clock.now() + 30_000, 'the pause is durable in transport_health (D3.8 remediation: it used to be the meta flag tg:paused_until)'); assert.equal(readHealth(b.L).consecutive_failures, 0, 'a 429 is not a failure')
   for (let i = 0; i < 4; i += 1) { b.clock.advance(10_000); r = await b.worker.tick(); assert.equal(r.sent, 0) }
   b.clock.advance(60_000); r = await b.worker.tick(); assert.equal(r.retried, 1, 'second 429')
   for (let i = 0; i < 4; i += 1) { b.clock.advance(40_000); await b.worker.tick() }
@@ -90,11 +91,11 @@ test('429: definitely NOT sent — honours retry_after, pauses the whole transpo
   assert.equal(b.tg.state.delivered.length, 2); assert.equal(new Set(b.tg.sentTexts()).size, 2, 'each delivered exactly once'); b.close()
 })
 
-test('connect failures (never sent): capped jittered back-off, then a bounded number of attempts, then FAILED with a stated code (visible on the dashboard) — no unbounded retry', async () => {
+test('connect failures (never sent): capped jittered back-off, then a bounded number of attempts, then the TRANSPORT is declared down and the row is PARKED (never `failed`; no attempts consumed; D3.8 remediation C-H1) — no unbounded retry', async () => {
   const b = bareNotify({ delivery: { maxAttempts: 4, backoffBaseMs: 1000, backoffCapMs: 5000 } }); b.emit('completion', { outcome: 'a' }); const delays = []
   for (let i = 0; i < 12; i += 1) { b.tg.inject('send', 'connect_fail'); const before = b.clock.now(); await b.worker.tick(); const row = b.rows()[0]; if (row.state === 'pending') delays.push(row.next_attempt_at - before); b.clock.advance(6_000) }
-  const row = b.rows()[0]; assert.equal(row.state, 'failed'); assert.equal(row.last_code, 'RETRIES_EXHAUSTED'); assert.equal(row.attempts, 4); assert.ok(delays.every((d) => d <= 5000 * 1.2 + 1), `capped ${delays}`); assert.ok(delays[1] > delays[0], 'grows')
-  assert.equal(b.tg.state.calls.filter((c) => c.op === 'send').length, 4, 'exactly maxAttempts calls'); b.close()
+  const row = b.rows()[0]; assert.equal(row.state, 'parked', 'ORIGINAL defect: this row was `failed` forever after 4 attempts'); assert.equal(row.last_code, 'NET.ECONNREFUSED'); assert.equal(row.attempts, 0, 'parking consumes no attempt'); assert.equal(readHealth(b.L).state, 'down'); assert.ok(delays.every((d) => d <= 5000 * 1.2 + 1), `capped ${delays}`); assert.ok(delays[1] > delays[0], 'grows')
+  assert.equal(b.tg.state.calls.filter((c) => c.op === 'send').length, 4, 'exactly maxAttempts send calls; after that only the bounded getMe probe may touch the transport'); b.close()
 })
 
 test('ambiguity: a send that timed out AFTER the remote accepted it is `ambiguous`, held, re-sent at most ONCE with an explicit duplicate notice, never claimed exactly-once, never a loop', async () => {
@@ -134,21 +135,23 @@ test('stalled sends are reaped: a claim or send that outlives its deadline in a 
   assert.deepEqual(b.worker.reapExpired(), { claimed: 0, sending: 0 }, 'not yet expired'); b.clock.advance(5000); assert.deepEqual(b.worker.reapExpired(), { claimed: 1, sending: 1 }); assert.deepEqual(b.rows().map((x) => x.state), ['pending', 'ambiguous']); b.close()
 })
 
-test('auth and permanent rejection: 401 pauses the transport for hours WITHOUT failing the rows (they stay pending, the dashboard shows auth_failed); repeated 403 pauses; a rejected row is never retried', async () => {
+test('auth and configuration rejection: 401 -> transport auth_failed and 403 -> config_rejected: the rows are PARKED (never `failed`: the message was fine, the configuration is not), a low-frequency getMe probe replaces sending (D3.8 remediation C-H1)', async () => {
   const b = bareNotify(); b.emit('completion', { outcome: 'a' }, { key: 'a' }); b.emit('completion', { outcome: 'b' }, { key: 'b' }); b.tg.inject('send', 'unauthorized')
-  let r = await b.worker.tick(); assert.equal(r.failed, 1); assert.equal(b.worker.status().auth_failed, true); assert.ok(b.worker.status().paused_until > b.clock.now() + 5 * 3600_000)
-  b.clock.advance(MIN); r = await b.worker.tick(); assert.equal(r.paused, true); assert.equal(b.tg.state.calls.filter((c) => c.op === 'send').length, 1, 'paused: no more calls')
+  let r = await b.worker.tick(); assert.equal(r.failed, 0, 'ORIGINAL defect: the row was `failed` forever'); assert.deepEqual(b.rows().map((x) => x.state), ['parked', 'parked']); assert.equal(b.worker.status().auth_failed, true); assert.ok(b.worker.status().next_probe_at >= b.clock.now() + 3600_000, 'probe at a low flat frequency (1 h)')
+  b.clock.advance(MIN); r = await b.worker.tick(); assert.equal(r.paused, true); assert.equal(b.tg.state.calls.filter((c) => c.op === 'send').length, 1, 'paused: no more sends'); assert.equal(b.tg.state.calls.filter((c) => c.op === 'getme').length, 0, 'and no probe before its time')
   const b2 = bareNotify(); for (const k of ['a', 'b', 'c', 'd']) b2.emit('completion', { outcome: k }, { key: k }); for (let i = 0; i < 4; i += 1) b2.tg.inject('send', 'forbidden')
-  r = await b2.worker.tick(); assert.ok(r.failed >= 3); assert.ok(b2.worker.status().paused_until > b2.clock.now()); assert.equal(b2.rows().filter((x) => x.state === 'failed').every((x) => x.last_code === 'HTTP.403'), true); b.close(); b2.close()
+  r = await b2.worker.tick(); assert.equal(r.failed, 0); assert.equal(b2.worker.status().transport, 'config_rejected'); assert.ok(b2.worker.status().paused_until > b2.clock.now()); assert.equal(b2.rows().every((x) => x.state === 'parked'), true); assert.equal(b2.tg.state.calls.filter((c) => c.op === 'send').length, 1, 'a configuration rejection stops the batch at once'); b.close(); b2.close()
 })
 
-test('spam prevention: the same genuine blocker across many tasks is ONE message with a count; the controller-wide billing package is ONE item; a repeat after the window is a (single) reminder', async () => {
-  const b = bareNotify()
-  for (let i = 0; i < 4; i += 1) b.emit('genuine_blocker', { task_id: `t${i}`, reason: 'OWNER_AUTH_EXPIRED', codes: ['AUTH.LOGIN_EXPIRED'] }, { taskId: `t${i}`, key: `blk-${i}` })
-  assert.deepEqual(b.rows().map((x) => x.state), ['pending', 'suppressed', 'suppressed', 'suppressed']); assert.equal(b.rows()[0].group_count, 4); assert.ok(b.rows().slice(1).every((x) => x.suppressed_into === 1))
-  await b.worker.tick(); assert.equal(b.tg.state.delivered.length, 1); assert.match(b.tg.state.delivered[0].text, /\+3 similar events consolidated/)
-  b.clock.advance(10 * MIN); b.emit('genuine_blocker', { task_id: 't9', reason: 'OWNER_AUTH_EXPIRED', codes: ['AUTH.LOGIN_EXPIRED'] }, { key: 'blk-9' }); assert.equal(b.rows().at(-1).state, 'suppressed', 'inside the window (the first one already sent): consolidated, not re-sent')
-  b.clock.advance(40 * MIN); b.emit('genuine_blocker', { task_id: 't10', reason: 'OWNER_AUTH_EXPIRED', codes: ['AUTH.LOGIN_EXPIRED'] }, { key: 'blk-10' }); assert.equal(b.rows().at(-1).state, 'pending', 'after the window: one reminder')
+test('spam prevention (D3.8 remediation C-M1): a blocker is identified by TASK + blocker GENERATION — distinct tasks are never one message; the same actionable blocker repeated while its lead is still UNSENT is ONE counted message; a repeat after the lead was sent is a NEW message; the controller-wide billing package is ONE item', async () => {
+  const b = bareNotify(); const blk = (task, rev, key) => b.emit('genuine_blocker', { task_id: task, state_revision: rev, reason: 'OWNER_AUTH_EXPIRED', codes: ['AUTH.LOGIN_EXPIRED'] }, { taskId: task, key })
+  for (let i = 0; i < 4; i += 1) blk(`t${i}`, 3, `blk-${i}`)
+  assert.deepEqual(b.rows().map((x) => x.state), ['pending', 'pending', 'pending', 'pending'], 'ORIGINAL defect: t1..t3 were suppressed behind the message of t0 (the key omitted the task)'); assert.equal(new Set(b.rows().map((x) => x.group_key)).size, 4)
+  blk('t0', 3, 'blk-dup'); assert.equal(b.rows().at(-1).state, 'suppressed', 'the SAME task + generation while the lead is unsent: consolidated'); assert.equal(b.rows()[0].group_count, 2); assert.equal(b.rows().at(-1).suppressed_into, 1)
+  await b.worker.tick(); assert.equal(b.tg.state.delivered.length, 4, 'every blocked task is individually discoverable'); const texts = b.tg.sentTexts()
+  for (let i = 0; i < 4; i += 1) assert.ok(texts.some((t) => t.includes(`task: t${i}`)), `task t${i} has its own message`); assert.match(texts.find((t) => t.includes('task: t0')), /[+]1 similar event consolidated/, 'the message says how many it represents')
+  b.clock.advance(10 * MIN); blk('t0', 3, 'blk-again'); assert.equal(b.rows().at(-1).state, 'pending', 'ORIGINAL defect: absorbed into the already-SENT lead and never told; now a new message')
+  blk('t0', 4, 'blk-gen4'); assert.equal(b.rows().at(-1).state, 'pending', 'a new blocker GENERATION of the same task is never suppressed by an older one that used the same reason code')
   // the billing package: payload has no task id; the group never splits per task; the exact owner step survives
   const bill = (at) => b.emit('genuine_blocker', { scope: 'all AI work (tasks WAIT; none is blocked; nothing needs a per-task action)', reason: 'BILLING_REVERIFICATION_REQUIRED', codes: ['AUTH.EXTRA_USAGE_UNVERIFIED'], fact_verified_at: at, waiting_tasks: 7, owner_step: 'Re-verify that extra usage is OFF: `dh3 attest-extra-usage-off`, then `dh3 probe-subscription`.' }, { key: `billing-reverification:${at}` })
   bill(1); bill(2); bill(3); const billing = b.rows().filter((x) => x.group_key === BILLING_GROUP); assert.equal(billing.length, 3); assert.deepEqual(billing.map((x) => x.state), ['pending', 'suppressed', 'suppressed'])

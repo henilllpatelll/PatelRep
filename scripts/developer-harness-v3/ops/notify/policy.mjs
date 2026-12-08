@@ -31,6 +31,15 @@ const LEVELS = Object.freeze({
 })
 export const NOTIFY_LEVELS = Object.freeze(Object.keys(LEVELS))
 
+/** The suspension GENERATION the engine put in the outbox dedupe key (`suspension:<task>:g<gen>:<epoch>`): an owner resume starts a new generation, whose exhaustion is a NEW event. */
+const generationOf = (row) => /:g(\d{1,9}):/.exec(String(row.dedupe_key ?? ''))?.[1] ?? payloadGen(row)
+const payloadGen = (row) => (Number.isInteger(row.payload?.suspension_gen) ? String(row.payload.suspension_gen) : 'x')
+/** The two LIVE summaries the notification system itself raises (their text is computed at send time from the delivery table). */
+export const SUMMARY_JOBS = Object.freeze(['notification_storm_breaker', 'notification_recovery'])
+export const isSummaryRow = (row) => row.kind === 'maintenance_alert' && SUMMARY_JOBS.includes(row.payload?.job)
+/** ROUTINE = info / milestone (may be suppressed over budget); CRITICAL = attention / incident (never suppressed, never discarded). */
+export const isCritical = (severity) => severity === S.ATTENTION || severity === S.INCIDENT
+
 /**
  * @param {{kind:string, task_id?:string|null, payload:object}} row
  * @returns {{audience:string, severity:string, group_key:string|null, label:string, known:boolean}}
@@ -43,14 +52,17 @@ export function classify(row, { level = 'milestones' } = {}) {
     case 'genuine_blocker':
       [audience, severity, label] = [OWNER, S.ATTENTION, 'owner decision required']
       // the controller-wide billing package is ONE item for all AI work: it never splits per task and is re-sent at most once per window
-      group = p.reason === 'BILLING_REVERIFICATION_REQUIRED' || p.scope?.startsWith?.('all AI work') ? BILLING_GROUP : `blocker:${safeText(p.reason, 60)}:${(p.codes ?? []).slice(0, 4).map((c) => safeText(c, 60)).join(',')}`; break
+      // C-M1: a blocker is identified by its TASK and its blocker GENERATION (state_revision at the moment it blocked): two tasks, or two generations of one task, are never one message. A payload that carries no
+      // generation (legacy) gets a key unique to its outbox row, i.e. it is never absorbed into anything.
+      group = p.reason === 'BILLING_REVERIFICATION_REQUIRED' || p.scope?.startsWith?.('all AI work') ? BILLING_GROUP
+        : `blocker:${safeText(p.task_id ?? row.task_id, 80)}:${Number.isInteger(p.state_revision) ? p.state_revision : `ob${row.outbox_id ?? 'x'}`}:${safeText(p.reason, 60)}:${(p.codes ?? []).slice(0, 4).map((c) => safeText(c, 60)).join(',')}`; break
     case 'handoff_ready': [audience, severity, label] = [DASH, S.INFO, 'handoff ready']; break
     case 'production_incident': [audience, severity, label] = [OWNER, S.INCIDENT, 'production incident']; group = `incident:${safeText(p.release_id ?? p.task_id, 80)}:${safeText(p.code, 60)}`; break
     case 'technical_suspension':
       // cooling-down suspensions resume by themselves (routine); a TERMINAL one means automatic engineering stopped: that is exhausted recovery
-      if (p.disposition === 'terminal') { [audience, severity, label] = [OWNER, S.ATTENTION, 'automatic recovery exhausted']; group = `exhausted:${safeText(p.diagnostics?.cause ?? p.diagnostics?.codes?.[0], 60)}` } else label = 'technical suspension (auto-resume)'
+      if (p.disposition === 'terminal') { [audience, severity, label] = [OWNER, S.ATTENTION, 'automatic recovery exhausted']; group = `exhausted:${safeText(p.task_id ?? row.task_id, 80)}:g${generationOf(row)}:e${Number.isInteger(p.epoch) ? p.epoch : 'x'}:${safeText(p.diagnostics?.cause ?? p.diagnostics?.codes?.[0], 60)}` } else label = 'technical suspension (auto-resume)'
       break
-    case 'maintenance_alert': [audience, severity, label] = [OWNER, S.ATTENTION, 'maintenance needs attention']; group = `maintenance:${safeText(p.job, 60)}`; break
+    case 'maintenance_alert': [audience, severity, label] = [OWNER, S.ATTENTION, 'maintenance needs attention']; group = `maintenance:${safeText(p.job, 60)}:${Number.isInteger(p.opens) ? p.opens : 0}${p.bucket != null ? `:${safeText(p.bucket, 20)}` : ''}`; break
     case 'owner_decision': [audience, severity, label] = [OWNER, S.INFO, 'owner decision recorded']; break
     case 'delivery_status': {
       const m = MILESTONES[p.milestone]

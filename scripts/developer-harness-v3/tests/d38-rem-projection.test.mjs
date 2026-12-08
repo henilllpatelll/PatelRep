@@ -59,3 +59,21 @@ test('C-L7 owner_hold: a task that moved from blocked to another recoverable sta
   for (const t of [a, b]) { const c = h.ask(t, 'unblock'); assert.ok(c.ok, JSON.stringify(c.problems)); assert.match(c.text, /UNBLOCK/); const r = h.od.submit(h.sign(c).envelope); assert.equal(r.applied, true); assert.equal(L.getTask(t).lifecycle.owner_hold, false); assert.equal(st(h, t), 'submitted') }
   assert.deepEqual(h.projection.blockers().genuine_owner_blockers, []); h.close()
 })
+
+test('C-L1 release health: a RECOVERED (rolled-back) release is never shown as verified healthy and the task is not independently verified; a healthy release is; every release state maps to a distinct, honest production state', async () => {
+  const { RELEASE_HEALTH, releaseHealthOf } = await import('../ops/projection/delivery.mjs')
+  assert.deepEqual(Object.keys(RELEASE_HEALTH).sort(), ['failed', 'planned', 'recovered', 'recovering', 'recovery_required', 'refused', 'released', 'requested', 'stabilizing', 'suspended', 'unhealthy', 'verified_healthy'])
+  assert.equal(RELEASE_HEALTH.verified_healthy, 'released_verified_healthy'); assert.equal(Object.entries(RELEASE_HEALTH).filter(([, v]) => v === 'released_verified_healthy').length, 1, 'ONLY verified_healthy is verified healthy')
+  assert.notEqual(RELEASE_HEALTH.recovered, RELEASE_HEALTH.verified_healthy); assert.deepEqual([RELEASE_HEALTH.unhealthy, RELEASE_HEALTH.recovering, RELEASE_HEALTH.failed], ['incident_detected', 'recovery_requested', 'unknown_unverified'])
+  void releaseHealthOf
+  // a post-release regression with the existing automatic rollback: production is restored, the task never completes, the owner decides (d37-recovery scenario)
+  const bad = await opsHarness({ prod: { deployPlan: ['regression'] } }); const a = api(bad, 'reg')
+  await bad.drive({ until: () => st(bad, a) === 'blocked' || st(bad, a) === 'completed', maxRounds: 900 }); assert.equal(st(bad, a), 'blocked')
+  const rel = bad.projection.releases(); const r0 = (Array.isArray(rel) ? rel : rel.releases)[0]; assert.equal(r0.state, 'recovered'); assert.equal(r0.verification.healthy, false, 'recovery succeeded, but nothing verified the CHANGE healthy')
+  assert.ok(['recovered_rolled_back', 'forward_fix_pending'].includes(r0.verification.health), r0.verification.health)
+  const c = bad.projection.task(a).verification.completion; assert.equal(c.release_verified_healthy, false); assert.equal(c.release_recovered_not_verified, true); assert.equal(c.independently_verified, false); assert.ok(c.release_health.some((x) => /recovered_rolled_back|forward_fix_pending/.test(x.health)))
+  bad.close()
+  const good = await opsHarness({}); const b = api(good, 'ok'); await good.drive({ until: () => st(good, b) === 'completed', maxRounds: 900 }); assert.equal(st(good, b), 'completed')
+  const r1 = (() => { const x = good.projection.releases(); return (Array.isArray(x) ? x : x.releases)[0] })(); assert.deepEqual([r1.state, r1.verification.healthy, r1.verification.health], ['verified_healthy', true, 'released_verified_healthy'])
+  const c1 = good.projection.task(b).verification.completion; assert.deepEqual([c1.independently_verified, c1.release_verified_healthy, c1.release_recovered_not_verified], [true, true, false]); good.close()
+})

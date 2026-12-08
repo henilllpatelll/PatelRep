@@ -9,6 +9,8 @@ import { fact, latestObservation, DEFAULTS, clampLimit } from './core.mjs'
 import { contextOf } from './tasks.mjs'
 import { safeId, safeText, safeValue } from '../redact.mjs'
 import { procedureFor } from '../maintenance-procedures.mjs'
+import { transportOf, undeliveredOf } from './delivery.mjs'
+import { DISPOSITION } from '../notify/summary.mjs'
 
 const parse = (s, d = null) => { try { return JSON.parse(s) } catch { return d } }
 const count = (L, sql, ...a) => L.db.prepare(sql).get(...a).c
@@ -84,9 +86,11 @@ export function notificationsView(L, now, { cursor = null, limit = null } = {}) 
   const page = rows.slice(0, n)
   const total = (s) => count(L, 'SELECT COUNT(*) c FROM notification_deliveries WHERE transport=\'telegram\' AND state=?', s)
   return { events: page.map((o) => { const p = parse(o.payload_json, {}); return { outbox_id: o.outbox_id, task_id: safeId(o.task_id), kind: o.kind, milestone: safeText(p.milestone, 60) || null, created_at: o.created_at, outbox_status: o.status,
-    telegram: { state: o.dstate ?? 'not_classified', audience: o.audience ?? null, severity: o.severity ?? null, attempts: o.dattempts ?? 0, next_attempt_at: o.dstate === 'pending' ? o.next_attempt_at : null, last_code: safeText(o.last_code, 60) || null, grouped: (o.group_count ?? 1) > 1 ? o.group_count : null, suppressed: o.suppressed_into != null } } }),
+    telegram: { state: o.dstate ?? 'not_classified', audience: o.audience ?? null, severity: o.severity ?? null, attempts: o.dattempts ?? 0, next_attempt_at: o.dstate === 'pending' ? o.next_attempt_at : null, last_code: safeText(o.last_code, 60) || null, grouped: (o.group_count ?? 1) > 1 ? o.group_count : null, suppressed: o.suppressed_into != null,
+      disposition: DISPOSITION[o.dstate] ?? null, undelivered: ['parked', 'ambiguous', 'undeliverable', 'failed'].includes(o.dstate) } } }),
     next_cursor: rows.length > n ? String(page.at(-1).outbox_id) : null,
-    totals: { pending: total('pending'), claimed: total('claimed'), sending: total('sending'), sent: total('sent'), ambiguous: total('ambiguous'), failed: total('failed'), suppressed: total('suppressed'), dashboard_only: total('not_applicable') },
+    totals: { pending: total('pending'), claimed: total('claimed'), sending: total('sending'), sent: total('sent'), ambiguous: total('ambiguous'), failed: total('failed'), suppressed: total('suppressed'), dashboard_only: total('not_applicable'), parked: total('parked'), undeliverable: total('undeliverable') },
+    transport: transportOf(L, now), undelivered: undeliveredOf(L, now),
     note: 'Telegram delivery is at-least-once with explicit ambiguity; it is never claimed exactly-once. The dashboard only READS this table.' }
 }
 
@@ -117,6 +121,7 @@ export function healthOf(L, now, cfg = {}) {
     ledger: { schema_version: L.db.prepare('PRAGMA user_version').get().user_version, expected_schema_version: SCHEMA_VERSION, ledger_id: L.meta('ledger_id'), authority_seq: count(L, 'SELECT COALESCE(MAX(seq),0) c FROM authority_log'), tasks: count(L, 'SELECT COUNT(*) c FROM tasks') },
     backup: bk ? fact({ ok: bk.payload?.ok === true, authority_seq: bk.payload?.authority_seq ?? null, code: safeText(bk.payload?.code, 60) }, { asOf: bk.observed_at, freshUntil: bk.observed_at + (cfg.backupFreshMs ?? DEFAULTS.backupFreshMs), now, basis: 'last verified ledger backup (verification, not the file)' }) : fact(null, { now, basis: 'no ledger backup verification recorded' }),
     outbox: { pending: count(L, "SELECT COUNT(*) c FROM outbox WHERE status='pending'"), claimed: count(L, "SELECT COUNT(*) c FROM outbox WHERE status='claimed'"), oldest_unsent_age_ms: oldest == null ? null : Math.max(0, now - oldest) },
+    notification_delivery: { transport: transportOf(L, now), undelivered: undeliveredOf(L, now, { limit: 10 }) },
     transport: tr ? fact({ transport: 'telegram', ok: tr.payload?.ok === true, code: safeText(tr.payload?.code, 60), configured: tr.payload?.configured === true }, { asOf: tr.observed_at, freshUntil: tr.observed_at + 10 * 60_000, now, basis: 'last transport poll / send outcome' }) : fact(null, { now, basis: 'Telegram is not configured or has not been polled' }),
     leases: { live: L.liveLeases().length, termination_unverified: count(L, "SELECT COUNT(*) c FROM leases WHERE state='termination_unverified'") },
     maintenance: L.db.prepare('SELECT job, last_outcome, last_code, consecutive_failures, circuit, next_due_at, circuit_opens, circuit_opened_at, recovery_class, probes FROM maintenance_jobs ORDER BY job').all().map((j) => ({ job: j.job, last_outcome: j.last_outcome, last_code: safeText(j.last_code, 60), consecutive_failures: j.consecutive_failures, circuit: j.circuit, next_due_at: j.next_due_at, circuit_opens: j.circuit_opens, recovery_class: j.recovery_class, probes: j.probes,

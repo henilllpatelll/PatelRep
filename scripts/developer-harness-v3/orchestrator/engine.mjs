@@ -178,7 +178,7 @@ export class Engine {
   /** ONE actionable package per genuine blocker (and only for genuine blockers): what is blocked, why, the exact owner action, and what is preserved. */
   blockerPackage(taskId, reason, codes) {
     const L = this.ledger; const t = L.getTask(taskId)
-    enqueueOutbox(L, { taskId, kind: 'genuine_blocker', dedupeKey: `blocker:${taskId}:${t.state_revision}:${reason}:${codes.join(',')}`, payload: { task_id: taskId, reason, codes, state_when_blocked: t.lifecycle.resume_to, head_sha: t.head_sha,
+    enqueueOutbox(L, { taskId, kind: 'genuine_blocker', dedupeKey: `blocker:${taskId}:${t.state_revision}:${reason}:${codes.join(',')}`, payload: { task_id: taskId, state_revision: t.state_revision, reason, codes, state_when_blocked: t.lifecycle.resume_to, head_sha: t.head_sha,
       preserved: { ledger: 'all state, plan, checkpoints and evidence retained', resume: 'owner_action_id required to leave blocked' } } })
   }
 

@@ -26,12 +26,27 @@ export function releaseOfTask(L, taskId) {
   return { decisions, releases }
 }
 
+/**
+ * What the ledger actually KNOWS about production for one release (C-L1). A recovered release is NOT a healthy release: recovery restored the previous runtime, it did not verify the change. Distinct,
+ * never conflated: released_verified_healthy | released_unverified (stabilizing) | not_yet_released | incident_detected | recovery_requested | recovered_rolled_back | forward_fix_pending | unknown_unverified.
+ */
+export const RELEASE_HEALTH = Object.freeze({ verified_healthy: 'released_verified_healthy', released: 'released_unverified', stabilizing: 'released_unverified', planned: 'not_yet_released', requested: 'not_yet_released', refused: 'not_yet_released',
+  unhealthy: 'incident_detected', recovery_required: 'incident_detected', recovering: 'recovery_requested', recovered: 'recovered_rolled_back', failed: 'unknown_unverified', suspended: 'unknown_unverified' })
+export function releaseHealthOf(L, release) {
+  let h = RELEASE_HEALTH[release.state] ?? 'unknown_unverified'
+  if (h === 'recovered_rolled_back') { // a corrective forward-fix task that was derived for this release means the change is still owed: not merely "rolled back"
+    const fix = L.db.prepare("SELECT 1 FROM outbox WHERE kind='delivery_status' AND json_extract(payload_json,'$.milestone')='forward_fix_created' AND json_extract(payload_json,'$.release_id')=? LIMIT 1").get(release.release_id)
+    if (fix) h = 'forward_fix_pending'
+  }
+  return h
+}
+
 /** The ONE honest sentence about completion: independently verified means a recorded merge receipt AND (a no-release decision OR a release verified healthy); plan progress is never that. */
 export function completionOf(L, task) {
   const merged = !!mergeReceiptOf(L, task.task_id); const { decisions, releases } = releaseOfTask(L, task.task_id)
-  const noRelease = decisions.some((d) => d.decision === 'no_release_required'); const healthy = releases.some((r) => r.state === 'verified_healthy' || r.state === 'recovered')
+  const noRelease = decisions.some((d) => d.decision === 'no_release_required'); const healthy = releases.some((r) => r.state === 'verified_healthy'); const recovered = releases.some((r) => r.state === 'recovered') // INTENTIONAL (C-L1): a recovered (rolled-back) release is never 'verified healthy'
   const verified = task.state === 'completed' && merged && (noRelease || healthy)
-  return { independently_verified: verified, state: task.state, merge_receipt: merged, no_release_decision: noRelease, release_verified_healthy: healthy,
+  return { independently_verified: verified, state: task.state, merge_receipt: merged, no_release_decision: noRelease, release_verified_healthy: healthy, release_recovered_not_verified: recovered && !healthy, release_health: releases.map((r) => ({ release_id: safeId(r.release_id), health: RELEASE_HEALTH[r.state] ?? 'unknown_unverified' })),
     basis: verified ? (healthy ? 'merge receipt + release verified healthy' : 'merge receipt + recorded no-release decision') : task.state === 'completed' ? 'state says completed but the ledger holds no matching verified outcome' : 'not complete' }
 }
 
@@ -71,5 +86,44 @@ export function releasesView(L, { limit = 25 } = {}) {
   return rows.map((r) => ({ release_id: safeId(r.release_id), kind: r.kind, state: r.state, target_sha: r.target_sha, version: r.version, anchor_task_id: safeId(r.anchor_task_id), plan_digest: r.plan_digest, run_id: r.run_id, created_at: r.created_at, updated_at: r.updated_at,
     tasks: L.db.prepare('SELECT task_id FROM release_tasks WHERE release_id=? ORDER BY task_id LIMIT 50').all(r.release_id).map((t) => safeId(t.task_id)),
     recoveries: L.db.prepare('SELECT strategy, attempt, state, failure_class FROM production_recoveries WHERE release_id=? ORDER BY created_at LIMIT 20').all(r.release_id).map((x) => ({ strategy: x.strategy, attempt: x.attempt, state: x.state, failure_class: safeText(x.failure_class, 60) })),
-    verification: { healthy: r.state === 'verified_healthy' || r.state === 'recovered', state: r.state, outcome: outcomeOf(L, r.release_id) } }))
+    // `healthy` is ONLY a release the controller verified healthy; `health` says what is actually known (a recovered release is rolled back, not verified)
+    verification: { healthy: r.state === 'verified_healthy', health: releaseHealthOf(L, r), state: r.state, outcome: outcomeOf(L, r.release_id) } }))
+}
+
+// ---------------------------------------------------------------------------------------------------- notification delivery state (D3.8 remediation, C-H1 / C-M2)
+// A genuine owner blocker is derived from the ledger (blockersOf) and never depends on Telegram. This is the OTHER half: whether the owner was actually TOLD. Delivery uncertainty is shown, never hidden:
+//   parked        -> NOT delivered yet (the transport is down / unauthorized / misconfigured); it will be re-sent after recovery
+//   ambiguous     -> POSSIBLY delivered (the send may have reached the phone); never presented as delivered
+//   undeliverable -> NOT delivered and needs the owner (rejected by Telegram even as a minimal notice); use the dashboard
+//   a critical (attention / incident) row still queued after DELAYED_AFTER_MS is shown too (paced by the storm budget, or waiting out a pause)
+import { classify } from '../notify/policy.mjs'
+import { DISPOSITION } from '../notify/summary.mjs'
+import { readHealth } from '../notify/health.mjs'
+
+const DELAYED_AFTER_MS = 5 * 60_000
+const CERTAINTY = Object.freeze({ parked: 'not_delivered', undeliverable: 'not_delivered', failed: 'not_delivered', ambiguous: 'possibly_delivered', pending: 'queued', claimed: 'queued', sending: 'queued' })
+const RANK = "CASE d.severity WHEN 'incident' THEN 0 WHEN 'attention' THEN 1 WHEN 'milestone' THEN 2 ELSE 3 END"
+const UNDELIVERED = "d.transport='telegram' AND d.audience='owner' AND (d.state IN ('parked','ambiguous','undeliverable','failed') OR (d.state IN ('pending','claimed','sending') AND d.severity IN ('attention','incident') AND ?-d.created_at>?))"
+
+/** The durable transport health row, with ages (read-only; a ledger without a row reports `healthy`, since nothing has ever failed). */
+export function transportOf(L, now) {
+  const h = readHealth(L); const age = (t) => (Number.isFinite(t) ? Math.max(0, now - t) : null)
+  return { transport: 'telegram', state: h.state, since: h.since, in_state_ms: age(h.since), last_ok_at: h.last_ok_at ?? null, last_failure_at: h.last_failure_at ?? null, last_code: safeText(h.last_code, 40) || null, consecutive_failures: h.consecutive_failures,
+    outage_started_at: h.outage_started_at ?? null, outage_age_ms: age(h.outage_started_at), paused_until: h.paused_until ?? null, next_probe_at: h.next_probe_at ?? null, probe_attempts: h.probe_attempts, recovered_at: h.recovered_at ?? null, recovery_summary_due: h.summary_due === 1 }
+}
+/** Owner-level notices the owner may NOT have received, with age, severity and disposition (bounded; most important and oldest first). */
+export function undeliveredOf(L, now, { limit = 25 } = {}) {
+  const rows = L.db.prepare(`SELECT d.delivery_id, d.outbox_id, d.severity, d.state, d.attempts, d.last_code, d.created_at, d.group_count, d.fallback_level, d.surfaced_in, d.parked_at, o.kind, o.task_id, o.payload_json FROM notification_deliveries d JOIN outbox o ON o.outbox_id=d.outbox_id WHERE ${UNDELIVERED} ORDER BY ${RANK}, d.created_at, d.delivery_id LIMIT ?`).all(now, DELAYED_AFTER_MS, limit)
+  const tot = L.db.prepare(`SELECT d.severity, d.state, COUNT(*) c, MIN(d.created_at) oldest FROM notification_deliveries d WHERE ${UNDELIVERED} GROUP BY d.severity, d.state`).all(now, DELAYED_AFTER_MS)
+  const sum = (f) => tot.filter(f).reduce((a, x) => a + x.c, 0); const crit = (x) => x.severity === 'attention' || x.severity === 'incident'
+  const oldestCrit = Math.min(...tot.filter(crit).map((x) => x.oldest), Infinity)
+  return {
+    total: sum(() => true), critical: sum(crit), possibly_delivered: sum((x) => x.state === 'ambiguous'), not_delivered: sum((x) => ['parked', 'undeliverable', 'failed'].includes(x.state)),
+    oldest_critical_age_ms: Number.isFinite(oldestCrit) ? Math.max(0, now - oldestCrit) : null,
+    by_state: Object.fromEntries(tot.reduce((m, x) => m.set(x.state, (m.get(x.state) ?? 0) + x.c), new Map())), by_severity: Object.fromEntries(tot.reduce((m, x) => m.set(x.severity, (m.get(x.severity) ?? 0) + x.c), new Map())),
+    items: rows.map((r) => { let p = {}; try { p = JSON.parse(r.payload_json) } catch { p = {} }
+      return { outbox_id: r.outbox_id, event: `#ev${r.outbox_id}`, task_id: safeId(r.task_id), kind: r.kind, label: classify({ kind: r.kind, task_id: r.task_id, payload: p }).label, severity: r.severity, state: r.state, certainty: CERTAINTY[r.state] ?? 'queued',
+        disposition: DISPOSITION[r.state] ?? r.state, age_ms: Math.max(0, now - r.created_at), attempts: r.attempts, last_code: safeText(r.last_code, 40) || null, represents: r.group_count > 1 ? r.group_count : null,
+        fallback_notice: r.fallback_level === 1, listed_in_summary: r.surfaced_in !== null } }),
+    note: 'Telegram delivery never decides what is blocked: owner blockers come from the ledger. "possibly_delivered" means the send may have reached the owner; "not_delivered" means it did not (yet).' }
 }

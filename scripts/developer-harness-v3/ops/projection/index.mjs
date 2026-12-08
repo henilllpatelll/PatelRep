@@ -4,7 +4,7 @@
 // no model output, calls no adapter and no remote. Each method answers from one consistent snapshot. Results are bounded and paginated.
 import { Snapshotter, PAGE, clampLimit } from './core.mjs'
 import { taskList, taskDetail, taskSummaryRow, contextOf } from './tasks.mjs'
-import { deliveryOf, releasesView, completionOf } from './delivery.mjs'
+import { deliveryOf, releasesView, completionOf, transportOf, undeliveredOf } from './delivery.mjs'
 import { activationOf, governorsOf, contextSystem, recoverySystem, blockersOf, notificationsView, healthOf } from './system.mjs'
 import { safeId } from '../redact.mjs'
 
@@ -42,7 +42,9 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
         const rows = L.db.prepare(`SELECT task_id FROM tasks WHERE state IN (${ph}) OR task_id IN (SELECT task_id FROM deliveries) ORDER BY updated_at DESC, task_id LIMIT ?`).all(...DELIVERY_STATES, n)
         return { view: 'delivery', tasks: rows.map((r) => { const t = L.getTask(r.task_id); const d = deliveryOf(L, t, { policy, now: now(), cfg })
           return { task_id: safeId(t.task_id), state: t.state, head_sha: t.head_sha, branch: d.branch, pr_number: d.pr_number, milestones: d.milestones.filter((m) => m.status === 'current').map((m) => m.milestone), ci_basis: d.ci_basis, staging_basis: d.staging_basis,
-            merge_eligibility: d.merge_eligibility, withdrawal: d.withdrawal, merge_receipt: d.merge_receipt, release: d.release, unresolved_effects: d.unresolved_effects } }) }
+            merge_eligibility: d.merge_eligibility, withdrawal: d.withdrawal, merge_receipt: d.merge_receipt, release: d.release, unresolved_effects: d.unresolved_effects } }),
+          // whether the owner was actually TOLD (Telegram) is a separate fact from what is blocked: undelivered / possibly-delivered notices are listed with age, severity and disposition
+          notifications: { transport: transportOf(L, now()), undelivered: undeliveredOf(L, now(), { limit: n > 25 ? 25 : n }) } }
       })
     },
     /** CI / staging view: the identities the approvals rest on, the latest remote observation and failure classification for every task in delivery. */

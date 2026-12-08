@@ -82,6 +82,8 @@ export function createHttpsTransport({ token, request = refuseNetwork, apiBase =
       if (!r.ok) return r
       const s = sanitizeUpdates(r.result); return { ok: true, updates: s.updates, dropped: s.dropped }
     },
+    /** A cheap, side-effect-free liveness / credential probe (NOT a send): normalized like getUpdates, so a failed probe never reads as "possibly delivered". Returns only ok or a normalized failure — nothing about the bot is kept. */
+    async getMe({ timeoutMs = 10_000 } = {}) { const r = await call('getMe', {}, timeoutMs, false); return r.ok ? { ok: true } : r },
     async answerCallbackQuery({ callback_query_id, text = '' }) { const r = await call('answerCallbackQuery', { callback_query_id, text: String(text).slice(0, 180) }, 10_000, true); return r.ok ? { ok: true } : r },
   })
 }
