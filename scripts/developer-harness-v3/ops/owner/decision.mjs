@@ -15,10 +15,24 @@ import { audit } from '../audit.mjs'
 import { checkChallengeDoc, challengeIdOf } from './document.mjs'
 import { describeAction, restoreEpoch } from './challenge.mjs'
 import { safeId } from '../redact.mjs'
+import { OWNER_ENFORCEMENT_KEY } from '../../orchestrator/ledger/ledger.mjs'
 
 class Refuse extends Error { constructor(code, more = []) { super(code); this.code = code; this.more = more } }
 const ID = /^oa-[0-9a-f]{40}$/
-export const ENFORCEMENT_KEY = 'ops:owner_decision_enforced'
+export const ENFORCEMENT_KEY = OWNER_ENFORCEMENT_KEY
+const REVOKED = (k) => `ops:owner_key_revoked:${k}`
+
+/**
+ * DENY-ALL (S-M2): the durable, sticky enforcement state WITHOUT any ability to accept a decision. Installed whenever a controller starts without a usable decision verifier (missing configuration,
+ * missing signer registry, initialization failure): the verifier hook refuses every owner_action_id and the database itself refuses lifecycle events / budget resets that need one. It can only be
+ * left by starting with a real OwnerDecisions — it can never be switched off (the database refuses to clear the flag).
+ * @returns {{enforced:boolean, mode:'deny_all', reason:string}}
+ */
+export function installDenyAll(ledger, reason = 'NO_OWNER_DECISIONS_CONFIGURED') {
+  ledger.ownerActionVerifier = () => false
+  ledger.setMeta(ENFORCEMENT_KEY, '1')
+  return { enforced: ledger.meta(ENFORCEMENT_KEY) === '1', mode: 'deny_all', reason }
+}
 
 export class OwnerDecisions {
   #applying = null
@@ -31,8 +45,18 @@ export class OwnerDecisions {
   install() {
     this.L.ownerActionVerifier = (taskId, id) => this.#verifyBound(taskId, id)
     this.L.setMeta(ENFORCEMENT_KEY, '1')
-    return { enforced: this.L.meta(ENFORCEMENT_KEY) === '1', owner_keys: this.ownerKeyIds.size }
+    const enforced = this.L.meta(ENFORCEMENT_KEY) === '1'
+    if (!enforced) { installDenyAll(this.L, 'ENFORCEMENT_FLAG_NOT_PERSISTED'); throw new Error('OWNER.ENFORCEMENT_NOT_ESTABLISHED') }
+    // no usable owner key -> the controller runs in an explicit DENY-ALL state: every submission is refused (NO_OWNER_KEYS_CONFIGURED), nothing is ever accepted by default
+    return { enforced, owner_keys: this.#activeKeys().length, mode: this.#activeKeys().length ? 'enforcing' : 'deny_all', reason: this.#activeKeys().length ? null : 'NO_OWNER_KEYS_CONFIGURED' }
   }
+  #activeKeys() { return [...this.ownerKeyIds].filter((k) => !this.L.meta(REVOKED(k))) }
+  /**
+   * Controller-side revocation of an owner key id (S-I5). Effective IMMEDIATELY and durably (it survives a restart): an envelope already signed with the key — whose lifetime is at most
+   * OWNER_EVIDENCE_TTL (10 min) and never longer than its challenge (≤ 15 min) — is refused from this moment, including a replay acknowledgement. Revocation is a controller decision; the
+   * signer's own key custody (emergencyDeactivate) stops NEW signatures but cannot recall an envelope that was already issued.
+   */
+  revokeOwnerKey(keyId, reason = 'REVOKED') { this.L.setMeta(REVOKED(String(keyId)), `${this.L.now()}:${String(reason).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 40)}`); return { revoked: true, remaining_active_keys: this.#activeKeys().length } }
   #verifyBound(taskId, id) {
     const a = this.#applying; if (!a || a.taskId !== taskId || a.id !== id) return false // only the decision being applied right now, only for its own task
     const r = this.L.db.prepare('SELECT status, task_id FROM owner_challenges WHERE challenge_id=?').get(id)
@@ -42,9 +66,9 @@ export class OwnerDecisions {
   /** @returns {{ok:true, applied:boolean, duplicate?:boolean, action:string, task_id:string}|{ok:false, code:string, more:string[]}} */
   submit(envelope, { channel = 'dashboard', actor = 'owner-channel' } = {}) {
     let res
-    try { res = this.L.tx(() => this.#inTx(envelope)) } catch (e) { res = e instanceof Refuse ? { ok: false, code: e.code, more: e.more } : { ok: false, code: 'OWNER.INTERNAL_ERROR', more: [String(e.message).slice(0, 60)] } }
+    try { res = this.L.tx(() => this.#inTx(envelope)) } catch (e) { res = e instanceof Refuse ? { ok: false, code: e.code, more: e.more } : { ok: false, code: 'OWNER.INTERNAL_ERROR', more: [] } /* a raw exception message never leaves this module (S-I4): the code is fixed */ }
     const p = envelope?.payload
-    audit(this.L, { channel, actor, action: 'owner_decision_submit', outcome: res.ok ? 'ok' : 'denied', code: res.ok ? (res.duplicate ? 'DUPLICATE_NOOP' : null) : res.code, detail: { task_id: safeId(p?.task_id), action: p?.decision?.action, challenge: safeId(p?.decision?.owner_action_id), problems: res.more } })
+    audit(this.L, { channel, actor, action: 'owner_decision_submit', outcome: res.ok ? 'ok' : 'denied', code: res.ok ? (res.duplicate ? 'DUPLICATE_ACK_HISTORICAL' : null) : res.code, detail: { task_id: safeId(p?.task_id), action: p?.decision?.action, challenge: safeId(p?.decision?.owner_action_id), problems: res.more } })
     return res
   }
 
@@ -53,11 +77,19 @@ export class OwnerDecisions {
     if (!p || typeof p !== 'object' || p.evidence_type !== 'owner_decision') throw new Refuse('OWNER.NOT_AN_OWNER_DECISION')
     if (this.ownerKeyIds.size === 0) throw new Refuse('OWNER.NO_OWNER_KEYS_CONFIGURED') // no verifier -> fail closed
     if (!this.ownerKeyIds.has(env.signature?.key_id)) throw new Refuse('OWNER.KEY_NOT_AN_OWNER_KEY')
+    if (this.L.meta(REVOKED(env.signature.key_id))) throw new Refuse('OWNER.KEY_REVOKED')
     const id = p.decision?.owner_action_id; const action = p.decision?.action
     if (typeof id !== 'string' || !ID.test(id)) throw new Refuse('OWNER.BAD_OWNER_ACTION_ID')
     const ch = L.db.prepare('SELECT * FROM owner_challenges WHERE challenge_id=?').get(id)
     if (!ch) throw new Refuse('OWNER.UNKNOWN_CHALLENGE')
-    if (ch.status === 'applied' && ch.evidence_id === p.evidence_id) return { ok: true, applied: false, duplicate: true, action: ch.action, task_id: ch.task_id }
+    if (ch.status === 'applied' && ch.evidence_id === p.evidence_id) {
+      // HISTORICAL ACKNOWLEDGEMENT, never permission to act: "this exact envelope was authenticated and applied before". The envelope must be BYTE-FOR-BYTE (canonical digest) the one that was accepted: a forged,
+      // unsigned, re-signed or altered envelope that merely reuses a known evidence_id or challenge id is refused (C-L2 / S-L1). Nothing is re-applied either way.
+      const prior = L.db.prepare('SELECT envelope_json FROM evidence WHERE evidence_id=?').get(ch.evidence_id)
+      let same = false; try { same = !!prior && ch.evidence_id === p.evidence_id && digestOf(JSON.parse(prior.envelope_json)) === digestOf(env) } catch { same = false }
+      if (!same) throw new Refuse('OWNER.DUPLICATE_ENVELOPE_MISMATCH')
+      return { ok: true, applied: false, duplicate: true, historical: true, action: ch.action, task_id: ch.task_id }
+    }
     if (ch.status !== 'open') throw new Refuse(`OWNER.CHALLENGE_NOT_OPEN:${ch.status}`)
     let doc = null; try { doc = JSON.parse(ch.challenge_json) } catch { doc = null }
     if (!doc || checkChallengeDoc(doc).length || challengeIdOf(doc) !== ch.challenge_id || digestOf(doc) !== ch.challenge_digest) throw new Refuse('OWNER.CHALLENGE_TAMPERED')
@@ -91,6 +123,6 @@ export class OwnerDecisions {
     if (action === 'cancel') return this.L.cancel(taskId, { ownerActionId: id })
     if (!this.engine) throw new Refuse('OWNER.NO_ENGINE') // unblock / resume go through the engine's own paths, never around them
     if (action === 'unblock') return this.engine.ownerResolve(taskId, id)
-    return this.engine.resumeSuspended(taskId)
+    return this.engine.resumeSuspended(taskId, { ownerActionId: id })
   }
 }

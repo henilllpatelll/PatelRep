@@ -65,8 +65,8 @@ export class Engine {
   }
   /** The admission a stage needs (also used by the session runner to RE-admit at every unit boundary and before every fresh session). */
   needFor(stage) { return NEEDS[stage] ?? null }
-  /** Start a fresh budget for a technically suspended task (operator/test convenience — NOT a permission decision). */
-  resumeSuspended(taskId) { return resumeSuspended(this, taskId) }
+  /** Start a fresh budget for a technically suspended task — NOT a permission decision, but an owner-controlled reset: with owner-action enforcement on it needs `{ ownerActionId }` of a consumed resume_suspended challenge (D3.8 remediation S-M1). */
+  resumeSuspended(taskId, opts = {}) { return resumeSuspended(this, taskId, opts) }
 
   // ------------------------------------------------------------ admission
   /**

@@ -12,6 +12,8 @@ import { canonicalize, digestOf, checkShape, isPlainObject, v } from '../../lib/
 import { applyEvent, createTask, loadLifecycle } from '../../lifecycle/lifecycle.mjs'
 import { LEDGER_APPLICATION_ID, MIGRATIONS, SCHEMA_VERSION } from './schema.mjs'
 
+/** D3.8: the sticky meta flag that turns authenticated owner actions ON for a ledger (set by every controller start; the database itself refuses to clear it). */
+export const OWNER_ENFORCEMENT_KEY = 'ops:owner_decision_enforced'
 export const MAX_LEDGER_BYTES = 512 * 1024 * 1024
 export const MAX_JSON_BYTES = 1024 * 1024
 export const MAX_EVENTS_PER_TASK = 20000
