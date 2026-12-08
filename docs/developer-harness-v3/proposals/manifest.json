@@ -148,6 +148,45 @@
       "effects": "authority/** and the contract change the policy revision and the dh3 closure digests: re-pin once from the reviewed commit. Activating any delivery action is a SEPARATE owner ceremony.",
       "status": "integrated",
       "integration_order": 3
+    },
+    {
+      "id": "P8",
+      "file": "P8-d37-merge-release-recovery-authority.patch",
+      "sha256": "a87f9802d9fe40d860a35bf9da9f7ec8ffe9a2cd58ebf4b652bf87f817830e49",
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/contract.mjs",
+        "scripts/developer-harness-v3/authority/evaluator.mjs",
+        "scripts/developer-harness-v3/authority/evidence.mjs",
+        "scripts/developer-harness-v3/tests/helpers.mjs",
+        "scripts/developer-harness-v3/tests/evaluator.test.mjs",
+        "scripts/developer-harness-v3/tests/security.test.mjs"
+      ],
+      "protected_class": "V3 authority code and contract (owner-only; root of trust)",
+      "purpose": "D3.7 merge / release / recovery authority: merge_pull_request gains delivery_target with REQUIRED pr_number+head_sha+expected_base_sha+merge_method (R-31 precedent: never only in the controller); production_release / production_recovery require reader-issued release_admission / recovery_admission bound by subject_sha and the new release_target check (exact target, request id, trusted workflow, admission digest); merge_receipt issued by the READER (delivery_verifier); new evidence types release_decision, release_admission, release_receipt, recovery_admission, recovery_receipt; per-role production credential scopes; R-39 (delivery_target / release_target without a required-field definition fails closed), R-40 (absent security_review_required = required), R-41 (re-run attempt bound to the observed attempt); contract marker delivery_bindings=2. The D3.2 tests whose representative inputs became stricter are updated transparently in the same patch (doc 47 §3). Activates NOTHING.",
+      "activation_prerequisite": "G-MERGE-RELEASE-AUTHORITY",
+      "applies_to": "integrated main 62298d1677de48c034f66bc39b71c97bddd65921 (git apply -p1, after P1v2/P6v3/P7/P2/C1/C2)",
+      "verified": "disposable copy (P8, and P8+P9): evaluator 28/28, foundation 11/11, promotion 8/8, hardening 20/20, final-review 7/7, d36-authority 11/11, lifecycle 13/13, git-facts 8/8, subscription 12/12, security 16/17 (sec #2 lists the real tracked agent files with git and runs only in place; owner step). D3.7 suites exercise P8 end to end in the labelled P8_PROPOSAL_TEST_ACTIVATION configuration.",
+      "supersedes": null,
+      "status": "proposed",
+      "mandatory_for_d34_completion": false
+    },
+    {
+      "id": "P9",
+      "file": "P9-d37-no-release-completion-lifecycle.patch",
+      "sha256": "05017f434279a5a06f40af48978f2d5fad1868f82a784de2b7100c0e6b2d56d2",
+      "touches": [
+        "docs/developer-harness-v3/task-lifecycle.json",
+        "scripts/developer-harness-v3/lifecycle/lifecycle.mjs"
+      ],
+      "protected_class": "V3 lifecycle contract and reducer (owner-only; root of trust)",
+      "purpose": "A merged change that the reader-signed release decision classifies as needing NO production release completes through an explicit merged -> completed edge with reason NO_RELEASE_REQUIRED (no manufactured deployment evidence). The reason is refused anywhere else. Evidence is enforced by the release controller and the V5 ledger trigger no_false_completion.",
+      "activation_prerequisite": "G-LIFECYCLE-P9",
+      "applies_to": "integrated main 62298d16 (after P6v3)",
+      "verified": "disposable copy with P8+P9: lifecycle 13/13; d37-release no-release test under the labelled PROPOSAL_UNDER_TEST reducer",
+      "supersedes": null,
+      "status": "proposed",
+      "mandatory_for_d34_completion": false
     }
   ],
   "not_patches": [
@@ -164,6 +203,12 @@
       "mandatory_for_d34_completion": false,
       "status": "NOT FOUND in the baseline; this PR was built without one (see 21 §4)",
       "detail": "owner-controlled"
+    },
+    {
+      "id": "P10",
+      "status": "DESIGN ONLY (not a patch, not applied): production-release.yml / production-rollback.yml V3 request mode",
+      "file": "docs/developer-harness-v3/46-d37-protected-proposals.md §4",
+      "activation_prerequisite": "G-RELEASE-WORKFLOW-V3-MODE"
     }
   ],
   "d35_note": "D3.5 added P1v2 and P6 (each supersedes an earlier proposal that is kept byte-for-byte). base_main_sha stays the D3.4 baseline the original patches were cut from; every patch is re-checked to apply cleanly against the current tree by d34-proposals.test.mjs.",
@@ -233,5 +278,6 @@
       "scripts/developer-harness-v3/authority/trusted-git.mjs": "6de1eac874aadb3c455e56bceb3af2184497fd7e6f11969a1dc4fd07b273ad1c",
       "scripts/developer-harness-v3/lifecycle/lifecycle.mjs": "efff03ad26a2e02de1a0da9262db27768e7ce56b4560d27305463e5d52e431d3"
     }
-  }
+  },
+  "d37_note": "D3.7 (2026-11-27, offline, credential containment NO-GO): P8 and P9 proposed (digest-pinned, tested on disposable copies only, NOT applied); P10 design only. Predecessor entries and digests unchanged."
 }

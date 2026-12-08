@@ -34,8 +34,10 @@ function legacyLedger(file, version) {
 }
 
 test('schema: V1, V2 and (since D3.6) V3 are byte-for-byte the released SQL; V3 and V4 are additive (V4 drops only the outbox it rebuilds to widen a CHECK); the version is 4', () => {
-  assert.equal(SCHEMA_VERSION, 4) // D3.6: V4 added (intentional expectation change, doc 40)
-  assert.deepEqual(MIGRATIONS.map((m) => m.version), [1, 2, 3, 4])
+  assert.equal(SCHEMA_VERSION, 5) // D3.7: V5 added (intentional expectation change, doc 47 §3); D3.6: V4
+  assert.deepEqual(MIGRATIONS.map((m) => m.version), [1, 2, 3, 4, 5])
+  assert.equal(sha(MIGRATIONS[3].sql), 'bbc1d5c7e0d94e37a15ca2dd9f49bcae02f760fc313c15f8351a8f4087ccd1d9', 'V4 must never change (released in D3.6)') // D3.7: V4 is now pinned too (stronger)
+  assert.deepEqual([...MIGRATIONS[4].sql.matchAll(/DROP\s+(TABLE|INDEX|TRIGGER)\s+(\w+)/gi)].map((m) => m[2]), ['delivery_milestones_no_merged'], 'V5 drops ONLY the D3.6 placeholder that refused every merged milestone (replaced by the receipt-bound trigger)')
   assert.equal(sha(MIGRATIONS[2].sql), '6cb67c397e7ca6b321d954d9afe38ff74f5c2c754fa3fe7b15d0f47804932fd5', 'V3 must never change (released in D3.5)')
   assert.deepEqual([...MIGRATIONS[3].sql.matchAll(/DROP\s+(TABLE|INDEX|TRIGGER)\s+(\w+)/gi)].map((m) => m[2]), ['outbox'], 'V4 drops nothing but the outbox it rebuilds (rows kept)')
   assert.equal(sha(MIGRATIONS[0].sql), '071f80d1e563756cb80642463e4d62f955bb00966ae2cf3b7d73a3dfe2370ea8', 'V1 must never change')

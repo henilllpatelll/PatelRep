@@ -24,7 +24,7 @@ test('F2: direct-response success needs ACTION-SPECIFIC positive confirmation of
   assert.equal(confirmResponse('update_pull_request_metadata', P.update_pull_request_metadata, { number: 8 }).code, 'PUBLISHER.WRONG_REMOTE_OBJECT', 'another PR')
   assert.equal(confirmResponse('rerun_ci_jobs', P.rerun_ci_jobs, { run_id: 55, attempt: 3 }).code, 'PUBLISHER.WRONG_REMOTE_OBJECT', 'an attempt nobody asked for')
   assert.equal(confirmResponse('some_unknown_action', {}, { ok: true, anything: 1 }).ok, false, 'an action this module does not know can never be confirmed')
-  assert.equal(effectSubject('publish_candidate_branch', P.publish_candidate_branch), 'ref:dh3/t'); assert.equal(effectSubject('merge_pull_request', {}), null); assert.throws(() => effectSubject('mark_pull_request_ready', { pr: 1 }), /SUBJECT.UNDERIVABLE/)
+  assert.equal(effectSubject('publish_candidate_branch', P.publish_candidate_branch), 'ref:dh3/t'); assert.throws(() => effectSubject('merge_pull_request', {}), /SUBJECT.UNDERIVABLE/) /* D3.7: a merge IS a delivery effect now; without its recorded target it is never reconciled (stronger; before: null) */; assert.throws(() => effectSubject('mark_pull_request_ready', { pr: 1 }), /SUBJECT.UNDERIVABLE/)
 })
 
 test('F2 reproduction (fixed): an EMPTY response for a push that NEVER reached the remote is UNCERTAIN, reconciled from authenticated reads, retried once when proven absent — no phantom success', async () => {

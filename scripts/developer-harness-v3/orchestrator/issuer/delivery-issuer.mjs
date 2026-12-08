@@ -30,23 +30,37 @@ export const PACKAGE_DOMAIN = 'patelrep-developer-harness-v3-delivery-package\n'
 export const PUBLISHER_AUTHOR = 'patelrep-v3-publisher[bot]'
 const TTL_MS = { publication_receipt: 6 * 3600_000, ci_gate: 6 * 3600_000, staging_gate: 6 * 3600_000, delivery_verification: 3600_000, task_authority: 24 * 3600_000, ci_failure_diagnosis: 30 * 60_000, staging_admission: 15 * 60_000 }
 const refuse = (code, ...more) => ({ ok: false, code, more })
+/** D3.7: the ONLY signing domains an extension may use (signed release documents). Never the observation, evidence or delivery-package domains: those stay with this class's own ops. */
+export const EXTENSION_DOMAINS = Object.freeze(['merge-receipt', 'release-decision', 'release-admission', 'release-receipt', 'production-verification', 'recovery-admission', 'recovery-receipt'].map((d) => `patelrep-developer-harness-v3-${d}\n`))
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
 const h = (s) => createHash('sha256').update(s).digest('hex')
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 
 export class DeliveryIssuer {
   /** @param {{identity:string, keyId:string, keyDir:string, ledger:object, policy:object, reader:{view:Function, jobLog:Function}, facts:{candidate:Function}, clock?:Function, storeFile:string}} o  `ledger` MUST be read-only. */
-  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile }) {
+  /** `extensions` (D3.7): [{ops:{identity:[op]}, handle(op, params, capability)}] — further READER operations built on the SAME derivation, signing and emission rules (no sign-this operation). */
+  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [] }) {
     if (!DELIVERY_OPS[identity]) throw new Error('ISSUER.IDENTITY_HAS_NO_OPERATIONS')
-    Object.assign(this, { identity, keyId, keyDir, ledger, policy, reader, facts, clock })
+    Object.assign(this, { identity, keyId, keyDir, ledger, policy, reader, facts, clock, extensions: Object.freeze([...extensions]) })
     this.store = new DatabaseSync(storeFile)
     this.store.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS issued (subject_key TEXT PRIMARY KEY, evidence_id TEXT NOT NULL, envelope_json TEXT NOT NULL, issued_at INTEGER NOT NULL) STRICT')
   }
   close() { this.store.close() }
 
   async handle(op, params = {}) {
-    if (!DELIVERY_OPS[this.identity].includes(op)) return refuse('ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
-    try { const fn = this[`op_${op}`]; return fn ? await fn.call(this, params) : refuse('ISSUER.UNKNOWN_OPERATION') } catch (e) { return refuse(e?.rate_limited ? 'GITHUB.RATE_LIMITED' : 'ISSUER.INTERNAL_ERROR', String(e?.code ?? e?.message ?? '').slice(0, 60), e?.reset_at ?? null) }
+    const ext = this.extensions.find((e) => e.ops?.[this.identity]?.includes(op))
+    if (!DELIVERY_OPS[this.identity].includes(op) && !ext) return refuse('ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
+    try {
+      if (ext) return await ext.handle(op, params, this.#capability())
+      const fn = this[`op_${op}`]; return fn ? await fn.call(this, params) : refuse('ISSUER.UNKNOWN_OPERATION')
+    } catch (e) { return refuse(e?.rate_limited ? 'GITHUB.RATE_LIMITED' : 'ISSUER.INTERNAL_ERROR', String(e?.code ?? e?.message ?? '').slice(0, 60), e?.reset_at ?? null) }
+  }
+  /** What an extension may use: the issuer's own derivations, signing (domain-separated) and the single-emission rule. No raw key, no write handle on the controller's ledger. */
+  #capability() {
+    return Object.freeze({ identity: this.identity, keyId: this.keyId, policy: this.policy, ledger: this.ledger, reader: this.reader, facts: this.facts, clock: this.clock,
+      task: (id, o) => this.#task(id, o), remote: (x) => this.#remote(x), ownedPr: (x, r) => this.#ownedPr(x, r), binds: (x) => this.#binds(x), candidateAgrees: (t, c, b) => this.#candidateAgrees(t, c, b),
+      observation: (f) => this.#observation(f), emit: (type, key, t, fields) => this.#emit(type, key, t, fields),
+      signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
   }
 
   // ------------------------------------------------------------------ shared derivations
@@ -118,6 +132,7 @@ export class DeliveryIssuer {
     let pd = null; try { pd = digestOf(JSON.parse(i.params_json)) } catch { pd = null }
     if (pd !== i.params_digest) return refuse('ISSUER.INTENT_PARAMS_INCONSISTENT') // security review OPT-6: the reader never signs a digest it did not recompute
     const t = this.ledger.getTask(i.task_id); const view = this.reader.view()
+    if (['production_release', 'production_recovery'].includes(i.action) && view.production_unreachable !== false) return refuse('READER.PRODUCTION_UNREACHABLE') // never sign an 'absent' we could not see
     const o = observeEffect(i.action, JSON.parse(i.params_json), view, { dispatchedAt: i.dispatched_at })
     return this.#observation({ repository: t.repository, task_id: i.task_id, intent_id, params_digest: i.params_digest, candidate_sha: i.candidate_sha, ...o })
   }
@@ -129,7 +144,7 @@ export class DeliveryIssuer {
     const stagingRuns = r.view.runs.filter((y) => y.workflow === WORKFLOWS.staging && (y.pr_number === r.pr?.number || y.head_sha === head)).map((y) => ({ id: y.id, head_sha: y.head_sha, status: y.status, conclusion: y.conclusion, event: y.event, created_at: y.created_at, displaced: !!y.displaced, ineligible: !!y.ineligible }))
     const stagingBusy = r.view.runs.some((y) => y.workflow === WORKFLOWS.staging && ['pending', 'in_progress'].includes(y.status))
     return this.#observation({ repository: x.t.repository, task_id, subject: `delivery:${task_id}`, state: 'present', candidate_sha: head ?? undefined, remote_version: r.ref ?? 'none',
-      details: { branch: r.branch, ref: r.ref, main: r.main, pr: r.pr ? { number: r.pr.number, head_sha: r.pr.head_sha, base: r.pr.base_ref, draft: r.pr.draft, author: r.pr.author, state: r.pr.state, title: r.pr.title, body_digest: r.pr.body_digest } : null,
+      details: { branch: r.branch, ref: r.ref, main: r.main, pr: r.pr ? { number: r.pr.number, head_sha: r.pr.head_sha, base: r.pr.base_ref, draft: r.pr.draft, author: r.pr.author, state: r.pr.state, title: r.pr.title, body_digest: r.pr.body_digest, merged: r.pr.merged === true, merge_commit_sha: r.pr.merge_commit_sha ?? null } : null,
         owned_pr: this.#ownedPr(x, r), open_prs_for_branch: r.open_prs_for_branch, ci, staging, staging_runs: stagingRuns.slice(-10), staging_busy: stagingBusy } })
   }
   /** Bounded, REDACTED diagnoses of the failed required checks of the exact head (the controller never sees a raw log). */

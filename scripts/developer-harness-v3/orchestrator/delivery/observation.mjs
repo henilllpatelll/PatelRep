@@ -20,6 +20,13 @@ export const ABSENCE_RULE = Object.freeze({ minReads: 2, settleMs: 60_000, gapMs
 /** Actions the remote does NOT protect against a late duplicate (no compare-and-swap, not idempotent): a delayed server-side effect landing after a retry would duplicate it, so absence needs a much longer settle window. */
 export const ABSENCE_RULE_NO_CAS = Object.freeze({ minReads: 2, settleMs: 10 * 60_000, gapMs: 30_000 })
 export const NO_CAS_ACTIONS = Object.freeze(['update_pull_request_metadata', 'rerun_ci_jobs', 'dispatch_staging_candidate']) // GitHub's re-run API has no attempt precondition: the simulator's attempt check is NOT a guarantee a live remote gives
+/**
+ * D3.7: effects whose provider offers NO conclusive non-execution signal and NO idempotency guarantee (a production workflow_dispatch: no request key, no body, a duplicate run would
+ * redeploy production). For these, absence is NEVER concluded from time and reads alone: an uncertain intent stays uncertain until a `present` read (the run, found by its request id)
+ * or a `conflict`; an effect that cannot be settled is RETAINED (unresolved_effect) and nothing is re-dispatched. A merge is NOT listed: the PR merge API pins the head (`sha`) and a PR
+ * merges at most once, so the D3.6 absence rule (settle window after the end of OUR request, spaced reads) is safe for it.
+ */
+export const NO_TIME_ABSENCE_ACTIONS = Object.freeze(['production_release', 'production_recovery'])
 const STATES = ['present', 'absent', 'conflict', 'rejected']
 const SUBJECT = (x) => typeof x === 'string' && /^[a-z_]{2,40}:[A-Za-z0-9._:/#@+-]{1,200}$/.test(x)
 const detailOk = (d) => { try { return isPlainObject(d) && Buffer.byteLength(canonicalize(d)) <= 32768 } catch { return false } }

@@ -24,6 +24,14 @@ export const ACTION_IDENTITY = Object.freeze({
   publish_candidate_branch: 'trusted_publisher', open_draft_pull_request: 'trusted_publisher', update_pull_request_metadata: 'trusted_publisher', mark_pull_request_ready: 'trusted_publisher',
   rerun_ci_jobs: 'trusted_publisher', dispatch_staging_candidate: 'trusted_publisher', verify_delivery_eligibility: 'delivery_verifier',
 })
+// (imported AFTER the D3.6 map on purpose: the D3.6 boundary test reads the text that follows the FIRST mention of ACTION_IDENTITY, which must stay the D3.6 definition)
+import { RELEASE_ACTION_IDENTITY } from '../release/release-contract.mjs'
+/**
+ * D3.7: the merge / release / recovery identities live in their OWN frozen map (release/release-contract.mjs), never in ACTION_IDENTITY, so the D3.6 publisher path still has no merge or
+ * release authority. A caller may select ONLY one of these two trusted maps (identity is fixed by trusted code, never by a requester); anything else is refused.
+ */
+const IDENTITY_MAPS = new Set([ACTION_IDENTITY, RELEASE_ACTION_IDENTITY])
+const identityMapOf = (ctx) => { const m = ctx.actionIdentity ?? ACTION_IDENTITY; return IDENTITY_MAPS.has(m) ? m : null }
 /** Evidence the DELIVERY path requires in addition to the contract (strengthening only; proposals P7/P8 move these into the authority contract and evaluator). */
 export const DELIVERY_EXTRA = Object.freeze({ publish_candidate_branch: ['independent_review'], open_draft_pull_request: ['independent_review'] })
 
@@ -55,15 +63,19 @@ export const riskRequiredEvidence = (task) => (task.lifecycle.security_review_re
 export async function trustedFacts(L, taskId, identity, facts) {
   const t = L.getTask(taskId)
   if (!t) return { ok: false, code: 'TASK.UNKNOWN' }
-  let candidate; let environment; let tip; let delivery
-  try { candidate = await facts.candidate(t); environment = await facts.environment(t); tip = await facts.targetTip(t); delivery = facts.delivery ? await facts.delivery(t) : undefined } catch { return { ok: false, code: 'FACTS.SOURCE_ERROR' } }
+  let candidate; let environment; let tip; let delivery; let release; let recovery
+  try { candidate = await facts.candidate(t); environment = await facts.environment(t); tip = await facts.targetTip(t); delivery = facts.delivery ? await facts.delivery(t) : undefined
+    release = facts.release ? await facts.release(t) : undefined; recovery = facts.recovery ? await facts.recovery(t) : undefined } catch { return { ok: false, code: 'FACTS.SOURCE_ERROR' } }
   if (!candidate?.ok) return { ok: false, code: candidate?.code ?? 'FACTS.CANDIDATE_UNAVAILABLE' }
   if (tip && !tip.ok) return { ok: false, code: tip.code ?? 'FACTS.TARGET_TIP_UNAVAILABLE' }
+  if (release && !release.ok) return { ok: false, code: release.code ?? 'FACTS.RELEASE_TARGET_UNAVAILABLE' }
+  if (recovery && !recovery.ok) return { ok: false, code: recovery.code ?? 'FACTS.RECOVERY_TARGET_UNAVAILABLE' }
   const ctx = L.implementerContextIds(taskId).at(-1)
   // `security_review_required` (P7, integrated in D3.6): ALWAYS passed — the authoritative evaluator then requires a security review for every candidate-bound safeguarded action
   const task = { task_id: t.task_id, fencing_token: t.fencing_token, state_revision: t.state_revision, authority: authorityOf(t), ...(ctx ? { author_context_id: ctx } : {}),
     security_review_required: riskRequiredEvidence(t).length > 0 }
-  return { ok: true, trusted: { identity, task, candidate: candidate.facts, environment, target_tip_sha: tip?.sha ?? null, ...(delivery ? { delivery } : {}) } }
+  // D3.7: the verified release / recovery TARGET (from a signed admission the reader issued, never from the requester); evaluators without the P8 `release_target` check ignore it
+  return { ok: true, trusted: { identity, task, candidate: candidate.facts, environment, target_tip_sha: tip?.sha ?? null, ...(delivery ? { delivery } : {}), ...(release ? { release: release.facts } : {}), ...(recovery ? { recovery: recovery.facts } : {}) } }
 }
 
 const envelopesOf = (L, ids) => ids.map((id) => L.db.prepare('SELECT envelope_json FROM evidence WHERE evidence_id=?').get(id)).filter(Boolean).map((r) => JSON.parse(r.envelope_json))
@@ -78,11 +90,12 @@ const requestOf = (action, taskId, evaluatorParams) => ({ action, task_id: taskI
  */
 export async function authorizeIntent(ctx, { taskId, action, idempotencyKey, params, evaluatorParams = undefined, validateParams = null, lease = null, supersedes = null }) {
   const { ledger: L, policy, facts, evaluateFn = authoritativeEvaluate, View = DurableEvidenceView } = ctx
-  if (!Object.hasOwn(ACTION_IDENTITY, action)) return { ok: false, code: 'DELIVERY.ACTION_NOT_A_DELIVERY_ACTION' }
+  const IDS = identityMapOf(ctx); if (!IDS) return { ok: false, code: 'AUTHORITY.IDENTITY_MAP_UNTRUSTED' }
+  if (!Object.hasOwn(IDS, action)) return { ok: false, code: 'DELIVERY.ACTION_NOT_A_DELIVERY_ACTION' }
   const t0 = L.getTask(taskId); if (!t0) return { ok: false, code: 'TASK.UNKNOWN' }
   if (L.db.prepare('SELECT 1 FROM action_intents WHERE idempotency_key=?').get(idempotencyKey)) return beginIntent(L, { taskId, action, idempotencyKey, params, policy, candidateSha: t0.head_sha }) // a replay: duplicate or conflict, never new authority
   if (validateParams) { const pv = await validateParams(params, t0); if (!pv.ok) return { ok: false, code: pv.code } }
-  const tf = await trustedFacts(L, taskId, ACTION_IDENTITY[action], facts); if (!tf.ok) return tf
+  const tf = await trustedFacts(L, taskId, IDS[action], facts); if (!tf.ok) return tf
   return atomically(L, () => {
     const t = L.getTask(taskId)
     if (t.fencing_token !== tf.trusted.task.fencing_token || t.state_revision !== tf.trusted.task.state_revision || t.fencing_token !== t0.fencing_token || t.state_revision !== t0.state_revision || t.head_sha !== t0.head_sha) return { ok: false, code: 'AUTHORITY.FACTS_STALE' } // the task moved while params were validated or facts derived (security review OPT-4)
@@ -113,9 +126,10 @@ export async function authorizeIntent(ctx, { taskId, action, idempotencyKey, par
 export async function reauthorize(ctx, intentId, { mode = 'dispatch', lease = null, validateParams = null, evaluatorParams = undefined } = {}) {
   const { ledger: L, policy, facts, evaluateFn = authoritativeEvaluate, View = DurableEvidenceView } = ctx
   const i = getIntent(L, intentId); if (!i) return { ok: false, code: 'INTENT.UNKNOWN' }
-  if (!Object.hasOwn(ACTION_IDENTITY, i.action)) return { ok: false, code: 'DELIVERY.ACTION_NOT_A_DELIVERY_ACTION' }
+  const IDS = identityMapOf(ctx); if (!IDS) return { ok: false, code: 'AUTHORITY.IDENTITY_MAP_UNTRUSTED' }
+  if (!Object.hasOwn(IDS, i.action)) return { ok: false, code: 'DELIVERY.ACTION_NOT_A_DELIVERY_ACTION' }
   if (validateParams) { const pv = await validateParams(JSON.parse(i.params_json ?? 'null'), L.getTask(i.task_id)); if (!pv.ok) return { ok: false, code: pv.code } }
-  const tf = await trustedFacts(L, i.task_id, ACTION_IDENTITY[i.action], facts); if (!tf.ok) return tf // re-derived NOW
+  const tf = await trustedFacts(L, i.task_id, IDS[i.action], facts); if (!tf.ok) return tf // re-derived NOW
   return atomically(L, () => {
     const t = L.getTask(i.task_id)
     if (t.fencing_token !== tf.trusted.task.fencing_token || t.state_revision !== tf.trusted.task.state_revision) return { ok: false, code: 'AUTHORITY.FACTS_STALE' }

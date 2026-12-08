@@ -1,0 +1,311 @@
+diff --git a/docs/developer-harness-v3/authority-contract.json b/docs/developer-harness-v3/authority-contract.json
+index 556337b..26e5454 100644
+--- a/docs/developer-harness-v3/authority-contract.json
++++ b/docs/developer-harness-v3/authority-contract.json
+@@ -45,9 +45,9 @@
+     "rerun_ci_jobs": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["publication_receipt", "ci_failure_diagnosis"], "checks": ["candidate_binding", "delivery_target"], "requires_activation": true },
+     "dispatch_staging_candidate": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["publication_receipt", "ci_gate", "staging_admission"], "checks": ["candidate_binding", "migrations", "customer_agent", "delivery_target"], "requires_activation": true },
+     "verify_delivery_eligibility": { "class": "safeguarded", "identities": ["delivery_verifier"], "required_evidence": ["task_authority", "test_results", "independent_review", "publication_receipt", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change"], "requires_activation": true },
+-    "merge_pull_request": { "class": "safeguarded", "identities": ["merger"], "required_evidence": ["delivery_verification", "independent_review", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "protected_paths", "migrations", "customer_agent", "control_plane_self_change"], "requires_activation": true },
+-    "production_release": { "class": "safeguarded", "identities": ["production_releaser"], "required_evidence": ["merge_receipt", "delivery_verification"], "checks": ["candidate_binding", "credential_scope"], "requires_activation": true },
+-    "production_recovery": { "class": "safeguarded", "identities": ["recovery"], "required_evidence": ["delivery_verification"], "checks": ["candidate_binding", "credential_scope"], "requires_activation": true },
++    "merge_pull_request": { "class": "safeguarded", "identities": ["merger"], "required_evidence": ["delivery_verification", "independent_review", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "protected_paths", "migrations", "customer_agent", "control_plane_self_change", "delivery_target"], "requires_activation": true },
++    "production_release": { "class": "safeguarded", "identities": ["production_releaser"], "required_evidence": ["release_admission"], "checks": ["candidate_binding", "credential_scope", "release_target"], "requires_activation": true },
++    "production_recovery": { "class": "safeguarded", "identities": ["recovery"], "required_evidence": ["recovery_admission"], "checks": ["candidate_binding", "credential_scope", "release_target"], "requires_activation": true },
+     "access_credential": { "class": "safeguarded", "identities": ["trusted_publisher", "merger", "production_releaser", "recovery", "delivery_verifier"], "required_evidence": ["task_authority"], "checks": ["credential_scope"], "requires_activation": true },
+     "promote_policy": { "class": "safeguarded", "identities": ["policy_promoter"], "required_evidence": ["independent_review", "security_review", "test_results", "policy_promotion_approval"], "checks": ["promotion"], "requires_activation": true },
+ 
+@@ -83,7 +83,12 @@
+     "ci_gate": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 43200, "single_use": false },
+     "staging_gate": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 43200, "single_use": false },
+     "delivery_verification": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
+-    "merge_receipt": { "issuers": ["merger"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
++    "merge_receipt": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
++    "release_decision": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
++    "release_admission": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 900, "single_use": true, "approval": true },
++    "release_receipt": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
++    "recovery_admission": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 900, "single_use": true, "approval": true },
++    "recovery_receipt": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
+     "production_verification": { "issuers": ["delivery_verifier"], "binds": ["repository", "candidate_sha", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true },
+     "isolation_attestation": { "issuers": ["delivery_verifier"], "binds": ["repository", "policy_revision", "environment_id"], "max_ttl_seconds": 3600, "single_use": false, "approval": true },
+     "policy_promotion_approval": { "issuers": ["delivery_verifier"], "binds": ["repository", "policy_revision", "subject_policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
+@@ -137,6 +142,8 @@
+     "publisher": { "identities": ["trusted_publisher"], "required_evidence": ["test_results"] },
+     "merge": { "identities": ["merger"], "required_evidence": ["delivery_verification"] },
+     "production": { "identities": ["production_releaser", "recovery"], "required_evidence": ["delivery_verification"] },
++    "production_release": { "identities": ["production_releaser"], "required_evidence": ["release_admission"] },
++    "production_recovery": { "identities": ["recovery"], "required_evidence": ["recovery_admission"] },
+     "staging": { "identities": ["delivery_verifier"], "required_evidence": ["publication_receipt"] }
+   },
+   "customer_agent": {
+@@ -144,6 +151,8 @@
+     "path_globs": ["apps/api/**/agent_*/**", "apps/api/**/agent_*", "apps/api/**/agent*/**", "supabase/migrations/**", "supabase/seed*/**", "supabase/seed*", "supabase/staging-reviewed-migrations.json"],
+     "tripwire_all": ["agent", "execution|runtime|worker|billing|autonomy|grant|decide"]
+   },
++  "delivery_bindings": 2,
++  "delivery_bindings_comment": "P8 (D3.7): version 2 of the exact delivery-target bindings. The trusted controller sends the current attempt of every owned CI run (R-41) and the merge forms the repository allows; the evaluator fails closed without them. Data only: it activates nothing.",
+   "activation": {
+     "$comment": "No action is active in D3.2. Activation is a root-of-trust change performed by the owner ceremony in a later phase.",
+     "active_actions": []
+diff --git a/scripts/developer-harness-v3/authority/contract.mjs b/scripts/developer-harness-v3/authority/contract.mjs
+index fc16016..c669868 100644
+--- a/scripts/developer-harness-v3/authority/contract.mjs
++++ b/scripts/developer-harness-v3/authority/contract.mjs
+@@ -18,7 +18,7 @@ export const IDENTITIES = Object.freeze(['task_ingress', 'orchestrator', 'implem
+   'delivery_verifier', 'merger', 'production_releaser', 'recovery', 'notifier', 'policy_promoter'])
+ export const CLASSES = Object.freeze(['allowed', 'safeguarded', 'prohibited'])
+ export const CHECKS = Object.freeze(['path_validity', 'scope', 'resource_ownership', 'evidence_validity', 'spend', 'launch_environment', 'environment_isolation',
+-  'candidate_binding', 'protected_paths', 'migrations', 'customer_agent', 'control_plane_self_change', 'credentials_env', 'credential_scope', 'promotion', 'delivery_target'])
++  'candidate_binding', 'protected_paths', 'migrations', 'customer_agent', 'control_plane_self_change', 'credentials_env', 'credential_scope', 'promotion', 'delivery_target', 'release_target'])
+ export const BINDINGS = Object.freeze(['repository', 'base_sha', 'candidate_sha', 'tree_digest', 'policy_revision', 'environment_id', 'subject_policy_revision', 'authority_digest'])
+ /** Actions that MUST stay prohibited in every contract version; a contract that downgrades one is invalid, not merely "weaker". */
+ export const REQUIRED_PROHIBITED = Object.freeze(['push_to_main_directly', 'force_push_protected_branch', 'modify_historical_migration', 'supabase_migration_repair',
+@@ -102,6 +102,7 @@ export function validateContract(c) {
+   }
+   if (!v.arrayOf((x) => typeof x === 'string' && /^[A-Z][A-Z0-9_]{1,60}$/.test(x), 50)(c.launcher_controlled_environment) || !c.launcher_controlled_environment.length) p.push('contract.launcher_controlled_environment: invalid')
+   if (!v.arrayOf(v.id, 20)(c.activation_prerequisites) || !c.activation_prerequisites.length) p.push('contract.activation_prerequisites: invalid')
++  if (c.delivery_bindings !== undefined && c.delivery_bindings !== 2) p.push('contract.delivery_bindings: invalid') // P8
+   if (!isPlainObject(c.activation) || !Array.isArray(c.activation.active_actions)) p.push('contract.activation: invalid')
+   else for (const a of c.activation.active_actions) if (c.actions[a]?.class !== 'safeguarded') p.push(`contract.activation: ${a} is not a safeguarded action`)
+   if (!isPlainObject(c.credential_scopes)) p.push('contract.credential_scopes: invalid')
+diff --git a/scripts/developer-harness-v3/authority/evaluator.mjs b/scripts/developer-harness-v3/authority/evaluator.mjs
+index c71bcda..3223369 100644
+--- a/scripts/developer-harness-v3/authority/evaluator.mjs
++++ b/scripts/developer-harness-v3/authority/evaluator.mjs
+@@ -31,13 +31,25 @@ const PARAMS_SPEC = {
+     credential_scope: v.str, customer_agent_effect: v.bool,
+     resource_id: v.id,
+     // the exact remote target of a delivery effect (a NAME of a target; ownership is judged from trusted.delivery by the delivery_target check)
+-    delivery: (d) => isPlainObject(d) && checkShape(d, { required: { repository: v.repo, branch: v.str }, optional: { base: v.str, pr_number: v.int, run_id: v.int, attempt: v.int, head_sha: v.sha40 } }, 'delivery').length === 0 },
++    delivery: (d) => isPlainObject(d) && checkShape(d, { required: { repository: v.repo, branch: v.str }, optional: { base: v.str, pr_number: v.int, run_id: v.int, attempt: v.int, head_sha: v.sha40, expected_base_sha: v.sha40, merge_method: v.oneOf('merge', 'squash') } }, 'delivery').length === 0,
++    // P8 (D3.7): the exact production target of a release / recovery effect (a NAME of a target; the trusted release facts decide whether it is the admitted one)
++    release: (r) => isPlainObject(r) && checkShape(r, { required: { repository: v.repo, kind: v.oneOf('release', 'recovery'), target_sha: v.sha40, request_id: v.id, workflow: v.str, admission_digest: v.sha64 }, optional: { version_bump: v.oneOf('patch'), target_version: v.str } }, 'release').length === 0 },
+ }
+-const TRUSTED_DELIVERY_SPEC = { required: { repository: v.repo, task_branch: v.str }, optional: { owned_pr_number: (x) => x === null || v.int(x), owned_run_ids: v.arrayOf(v.int, 200) } }
++const TRUSTED_DELIVERY_SPEC = { required: { repository: v.repo, task_branch: v.str }, optional: { owned_pr_number: (x) => x === null || v.int(x), owned_run_ids: v.arrayOf(v.int, 200),
++  // P8: R-41 (the attempt of an owned run, from the authenticated observation) and the merge forms the repository contract allows
++  owned_run_attempts: (x) => isPlainObject(x) && Object.values(x).every(v.int), allowed_merge_methods: v.arrayOf(v.oneOf('merge', 'squash'), 2) } }
++const TRUSTED_RELEASE_SPEC = { required: { repository: v.repo, target_sha: v.sha40, request_id: v.id, workflow: v.str, admission_digest: v.sha64 }, optional: { release_id: v.id, recovery_id: v.id, version_bump: v.oneOf('patch'), target_version: v.str } }
++/** P8: the ONLY workflows a release / recovery may dispatch (the existing trusted production workflows; never another deployment path). */
++const RELEASE_WORKFLOWS = Object.freeze({ release: '.github/workflows/production-release.yml', recovery: '.github/workflows/production-rollback.yml' })
++const RELEASE_TARGET_REQUIRES = Object.freeze({ release: Object.freeze(['target_sha', 'request_id', 'workflow', 'admission_digest', 'version_bump']), recovery: Object.freeze(['target_sha', 'request_id', 'workflow', 'admission_digest', 'target_version']) })
++const RELEASE_ACTION_KIND = Object.freeze({ production_release: 'release', production_recovery: 'recovery' })
++const ADMISSION_OF = Object.freeze({ release: 'release_admission', recovery: 'recovery_admission' })
+ // D3.6 integration (R-25, exact delivery bindings): the target fields each delivery effect MUST name at the authorization boundary. An omitted field is a refusal, never a
+ // wildcard — in particular a staging dispatch is always bound to the exact candidate head and PR it intends (the workflow re-checks that head before any staging work).
+ const DELIVERY_TARGET_REQUIRES = Object.freeze({ open_draft_pull_request: Object.freeze(['base', 'head_sha']), update_pull_request_metadata: Object.freeze(['pr_number']),
+-  rerun_ci_jobs: Object.freeze(['run_id', 'attempt', 'head_sha']), dispatch_staging_candidate: Object.freeze(['pr_number', 'head_sha']) })
++  rerun_ci_jobs: Object.freeze(['run_id', 'attempt', 'head_sha']), dispatch_staging_candidate: Object.freeze(['pr_number', 'head_sha']),
++  // P8 (D3.7, R-31 precedent): a merge names its PR, the EXACT head, the expected base and the merge form AT THE AUTHORITY BOUNDARY, never only in the controller
++  merge_pull_request: Object.freeze(['pr_number', 'head_sha', 'expected_base_sha', 'merge_method']) })
+ const TRUSTED_ENV_SPEC = { required: { id: v.id, kind: v.oneOf('isolated_vm', 'windows_host', 'github_hosted', 'unknown'), worker_env_names: v.arrayOf(v.str, 2000) },
+   optional: { env_value_origins: isPlainObject, ...Object.fromEntries(Object.keys(ISOLATION_PROPERTIES).map((k) => [k, v.bool])) } }
+ const CANDIDATE_SPEC = { required: { source: v.oneOf('git'), repository: v.repo, base_sha: v.sha40, candidate_sha: v.sha40, tree_digest: v.sha40, patch_digest: v.sha64,
+@@ -46,7 +58,7 @@ const CANDIDATE_SPEC = { required: { source: v.oneOf('git'), repository: v.repo,
+ const TRUSTED_LAUNCH_SPEC = { required: { env_names: v.arrayOf((x) => typeof x === 'string', 2000), settings: isPlainObject },
+   optional: { auth: (x) => x === null || isPlainObject(x), env_value_origins: (x) => isPlainObject(x) && Object.values(x).every((o) => typeof o === 'string') } }
+ const RESOURCE_SPEC = (r) => isPlainObject(r) && v.id(r.owner_task_id) && v.oneOf('process', 'container', 'cache', 'migration')(r.kind) && v.oneOf('idle', 'stale', 'exited', 'running')(r.lifecycle)
+-const TASK_SPEC = { required: { task_id: v.id, fencing_token: v.int, state_revision: v.int, authority: isPlainObject }, optional: { author_context_id: v.id, security_review_required: v.bool } }
++const TASK_SPEC = { required: { task_id: v.id, fencing_token: v.int, state_revision: v.int, authority: isPlainObject }, optional: { author_context_id: v.id, security_review_required: v.bool } } // P8: R-40 — an ABSENT flag now means `true` (below)
+ 
+ const deny = (codes, extra = {}) => decision('deny', codes, extra)
+ function decision(kind, codes, extra = {}) {
+@@ -76,6 +88,7 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger =
+   if (trusted.launch !== undefined && (checkShape(trusted.launch, TRUSTED_LAUNCH_SPEC, 'launch').length || (trusted.launch.settings.env !== undefined && !isPlainObject(trusted.launch.settings.env)))) return bad(['INPUT.MALFORMED:launch'])
+   if (trusted.resources !== undefined && !(isPlainObject(trusted.resources) && Object.values(trusted.resources).every(RESOURCE_SPEC))) return bad(['INPUT.MALFORMED:resources'])
+   if (trusted.delivery !== undefined && checkShape(trusted.delivery, TRUSTED_DELIVERY_SPEC, 'delivery').length) return bad(['INPUT.MALFORMED:delivery'])
++  for (const k of ['release', 'recovery']) if (trusted[k] !== undefined && checkShape(trusted[k], TRUSTED_RELEASE_SPEC, k).length) return bad([`INPUT.MALFORMED:${k}`])
+   if (!Array.isArray(evidence) || evidence.length > 64) return bad(['INPUT.MALFORMED:evidence'])
+   const codes = []
+   const requestDigest = digestOf(request)
+@@ -107,6 +120,7 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger =
+   const authority = trusted.task.authority
+   const paths = []
+   let subject = null
++  let releaseSubject = null // P8: the target sha the admission evidence must name
+ 
+   let pathsLoaded = false
+   const ensurePaths = () => { if (!pathsLoaded) { pathsLoaded = true; loadPaths() } }
+@@ -245,13 +259,34 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger =
+         // The requester can only NAME the remote target; ownership comes from the controller's trusted delivery record and the trusted candidate facts.
+         const want = trusted.delivery; const got = params.delivery
+         if (!want || !got) { codes.push('DELIVERY.TARGET_FACTS_MISSING'); break }
+-        for (const k of (Object.hasOwn(DELIVERY_TARGET_REQUIRES, request.action) ? DELIVERY_TARGET_REQUIRES[request.action] : [])) if (got[k] === undefined) codes.push(`DELIVERY.TARGET_FIELD_MISSING:${k}`)
++        // P8, R-39: an action that declares `delivery_target` but has NO required-field definition fails CLOSED (before: it required nothing)
++        if (!Object.hasOwn(DELIVERY_TARGET_REQUIRES, request.action)) { codes.push('DELIVERY.TARGET_REQUIREMENTS_UNDEFINED'); break }
++        for (const k of DELIVERY_TARGET_REQUIRES[request.action]) if (got[k] === undefined) codes.push(`DELIVERY.TARGET_FIELD_MISSING:${k}`)
+         if (got.repository !== want.repository || (candidate && got.repository !== candidate.repository)) codes.push('DELIVERY.WRONG_REPOSITORY')
+         if (got.branch !== want.task_branch || !/^dh3\/[a-z0-9-]{1,80}$/.test(got.branch)) codes.push('DELIVERY.BRANCH_NOT_TASK_OWNED')
+         if (got.base !== undefined && got.base !== 'main') codes.push('DELIVERY.BASE_NOT_MAIN')
+         if (got.pr_number !== undefined && got.pr_number !== want.owned_pr_number) codes.push('DELIVERY.PR_NOT_OWNED')
+         if (got.run_id !== undefined && !(want.owned_run_ids ?? []).includes(got.run_id)) codes.push('DELIVERY.RUN_NOT_OWNED')
+         if (got.head_sha !== undefined && got.head_sha !== candidate?.candidate_sha) codes.push('DELIVERY.HEAD_NOT_CANDIDATE')
++        // P8: a merge is bound to the base the candidate was verified on AND to the current main (strict up-to-date), and to a merge form the repository contract allows
++        if (got.expected_base_sha !== undefined && (got.expected_base_sha !== candidate?.base_sha || got.expected_base_sha !== trusted.target_tip_sha)) codes.push('DELIVERY.BASE_NOT_EXPECTED')
++        if (got.merge_method !== undefined && !(want.allowed_merge_methods ?? []).includes(got.merge_method)) codes.push('DELIVERY.MERGE_METHOD_NOT_ALLOWED')
++        // P8, R-41: a re-run names the attempt the authenticated observation shows for THAT owned run (no longer only a delivery-layer check)
++        if (got.attempt !== undefined && (!want.owned_run_attempts || want.owned_run_attempts[String(got.run_id)] !== got.attempt)) codes.push('DELIVERY.RUN_ATTEMPT_NOT_CURRENT')
++        break
++      }
++      case 'release_target': {
++        // P8 (D3.7): the requester NAMES the production target; the trusted release / recovery facts (derived by the controller from a reader-signed admission) decide whether it is the admitted one
++        const kind = Object.hasOwn(RELEASE_ACTION_KIND, request.action) ? RELEASE_ACTION_KIND[request.action] : null
++        if (!kind) { codes.push('RELEASE.TARGET_REQUIREMENTS_UNDEFINED'); break } // fail closed for any other action that lists the check
++        const got = params.release; const want = trusted[kind]
++        if (!got || !want) { codes.push('RELEASE.TARGET_FACTS_MISSING'); break }
++        for (const k of RELEASE_TARGET_REQUIRES[kind]) if (got[k] === undefined) codes.push(`RELEASE.TARGET_FIELD_MISSING:${k}`)
++        if (got.kind !== kind) codes.push('RELEASE.KIND_MISMATCH')
++        if (got.repository !== want.repository || (candidate && got.repository !== candidate.repository)) codes.push('RELEASE.WRONG_REPOSITORY')
++        for (const k of RELEASE_TARGET_REQUIRES[kind]) if (got[k] !== undefined && got[k] !== want[k]) codes.push(`RELEASE.TARGET_MISMATCH:${k}`)
++        if (got.workflow !== RELEASE_WORKFLOWS[kind] || want.workflow !== RELEASE_WORKFLOWS[kind]) codes.push('RELEASE.WORKFLOW_NOT_TRUSTED')
++        releaseSubject = { type: ADMISSION_OF[kind], sha: want.target_sha }
+         break
+       }
+       case 'evidence_validity': break
+@@ -259,7 +294,8 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger =
+     }
+   }
+   // A task whose risk class requires a security review never has a candidate-bound safeguarded action authorized without one (in addition to the per-check rules above).
+-  if (trusted.task.security_review_required === true && action.class === 'safeguarded' && (action.checks ?? []).includes('candidate_binding')) extraEvidence.add('security_review')
++  // P8, R-40: ABSENT means required (fail closed): only an explicit `false` from the trusted controller waives the risk-specific security review
++  if (trusted.task.security_review_required !== false && action.class === 'safeguarded' && (action.checks ?? []).includes('candidate_binding')) extraEvidence.add('security_review')
+ 
+   // ── evidence ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   const required = [...new Set([...(action.required_evidence ?? []), ...extraEvidence])]
+@@ -296,7 +332,7 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger =
+     for (const g of good) { if (!byType.has(g.payload.evidence_type)) byType.set(g.payload.evidence_type, []); byType.get(g.payload.evidence_type).push(g) }
+     for (const type of required) {
+       const have = byType.get(type) ?? []
+-      const ok = have.filter((g) => isSatisfying(g.payload))
++      const ok = have.filter((g) => isSatisfying(g.payload) && (releaseSubject === null || type !== releaseSubject.type || g.payload.subject_sha === releaseSubject.sha)) // P8: an admission for ANOTHER target never authorizes this one
+       if (!ok.length) { codes.push(have.length ? `EVIDENCE.NOT_PASSING:${type}` : `EVIDENCE.MISSING:${type}`); missing.push(type); continue }
+       for (const g of ok) { accepted.push(g.id); if (g.single) consumes.push(g.id) }
+     }
+diff --git a/scripts/developer-harness-v3/authority/evidence.mjs b/scripts/developer-harness-v3/authority/evidence.mjs
+index 5fe9f33..efcc25d 100644
+--- a/scripts/developer-harness-v3/authority/evidence.mjs
++++ b/scripts/developer-harness-v3/authority/evidence.mjs
+@@ -20,6 +20,8 @@ const PAYLOAD_SPEC = {
+   optional: {
+     base_sha: v.sha40, candidate_sha: v.sha40, tree_digest: v.sha40, patch_digest: v.sha64, environment_id: v.id, subject_policy_revision: v.sha64, authority_digest: v.sha64,
+     context_id: v.id,
++    // P8 (D3.7): the exact production target a release / recovery admission or receipt is about (the release target sha, or the known-good rollback sha)
++    subject_sha: v.sha40,
+     findings: v.arrayOf((f) => isPlainObject(f) && v.id(f.id) && v.oneOf('critical', 'high', 'medium', 'low', 'info')(f.severity) && typeof f.resolved === 'boolean', 200),
+     results: (r) => isPlainObject(r) && Object.values(r).every((n) => Number.isSafeInteger(n) && n >= 0),
+     // an AUTHENTICATED owner decision (evidence type owner_decision): the exact disposition and the owner_action_id it authorizes; a bare owner_action_id string authorizes nothing
+diff --git a/scripts/developer-harness-v3/tests/evaluator.test.mjs b/scripts/developer-harness-v3/tests/evaluator.test.mjs
+index 4c042a9..9e617bd 100644
+--- a/scripts/developer-harness-v3/tests/evaluator.test.mjs
++++ b/scripts/developer-harness-v3/tests/evaluator.test.mjs
+@@ -13,6 +13,10 @@ const ACTIVE = buildPolicy({ keys: KEYS, activate: ['publish_candidate_branch',
+ const ev = (type, o = {}, p = ACTIVE) => evidence(type, { policy: p.policy, keys: KEYS, ...o })
+ const run = (p, req, trusted, evidenceList = [], extra = {}) => evaluate({ policy: p.policy, request: req, trusted, evidence: evidenceList, now: NOW, ledger: new EvidenceLedger(), ...extra })
+ const publishTrusted = (over = {}) => trustedFor('trusted_publisher', over)
++// P8: a merge request names its exact target (PR, head, expected base, merge form) and the trusted delivery facts name what the task owns
++const MERGE_TARGET = { repository: 'henilllpatelll/PatelRep', branch: 'dh3/task-1', pr_number: 7, head_sha: HEAD, expected_base_sha: BASE, merge_method: 'merge' }
++const mergeRequest = (target = MERGE_TARGET) => request('merge_pull_request', { params: { delivery: target } })
++const mergeTrusted = (id = 'merger', over = {}) => trustedFor(id, { delivery: { repository: 'henilllpatelll/PatelRep', task_branch: 'dh3/task-1', owned_pr_number: 7, allowed_merge_methods: ['merge'] }, ...over })
+ const publishEvidence = (p = ACTIVE, o = {}) => [ev('task_authority', o.task_authority ?? {}, p), ev('test_results', o.test_results ?? {}, p)]
+ const codes = (d) => d.reason_codes
+ /** task_authority evidence signed over exactly this task authority, as the trusted ingress would issue it */
+@@ -168,16 +172,16 @@ test('malformed envelopes never throw and never get accepted', () => {
+ 
+ test('replay: nonce reuse with different content and re-presented single-use evidence are rejected; identical duplicates are idempotent', () => {
+   const a = ev('delivery_verification'); const b = ev('delivery_verification', { over: { nonce: a.payload.nonce, evidence_id: 'ev-other' } })
+-  const t = trustedFor('merger'); const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
+-  const dup = run(ACTIVE, request('merge_pull_request'), t, [a, a, ...need])
++  const t = mergeTrusted(); const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
++  const dup = run(ACTIVE, mergeRequest(), t, [a, a, ...need])
+   assert.equal(dup.decision, 'allow', JSON.stringify(dup))
+   assert.deepEqual(dup.consumes, [a.payload.evidence_id])
+-  const clash = run(ACTIVE, request('merge_pull_request'), t, [a, b, ...need])
++  const clash = run(ACTIVE, mergeRequest(), t, [a, b, ...need])
+   assert.equal(clash.decision, 'deny')
+   assert.ok(clash.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.NONCE_REUSE')))
+   const ledger = new EvidenceLedger()
+   ledger.consume(a.payload.evidence_id)
+-  const replay = run(ACTIVE, request('merge_pull_request'), t, [a, ...need], { ledger })
++  const replay = run(ACTIVE, mergeRequest(), t, [a, ...need], { ledger })
+   assert.equal(replay.decision, 'deny')
+   assert.ok(replay.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.REPLAYED')))
+   ledger.recordNonce(a.payload.nonce, 'f'.repeat(64))
+@@ -329,16 +333,25 @@ test('resource cleanup only touches task-owned, idle resources and never a migra
+ })
+ 
+ test('delivery eligibility and merge need the full gate evidence on the exact candidate', () => {
+-  const merge = (evd) => run(ACTIVE, request('merge_pull_request'), trustedFor('merger'), evd)
++  const merge = (evd) => run(ACTIVE, mergeRequest(), mergeTrusted(), evd)
+   const full = [ev('delivery_verification'), ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
+   assert.equal(merge(full).decision, 'allow', JSON.stringify(merge(full)))
+   for (const drop of ['delivery_verification', 'independent_review', 'ci_gate', 'staging_gate']) assert.ok(codes(merge(full.filter((e) => e.payload.evidence_type !== drop))).includes(`EVIDENCE.MISSING:${drop}`), drop)
+   const stale = [ev('delivery_verification'), ev('independent_review'), ev('ci_gate', { over: { candidate_sha: 'a'.repeat(40) } }), ev('staging_gate')]
+   assert.deepEqual(codes(merge(stale)), ['EVIDENCE.MISSING:ci_gate'], 'CI evidence from an older head must not count')
+-  assert.ok(codes(run(SHIPPED, request('merge_pull_request'), trustedFor('merger'), full.map((e) => ev(e.payload.evidence_type, {}, SHIPPED)))).includes('ACTIVATION.NOT_ACTIVE:merge_pull_request'))
+-  assert.ok(codes(run(ACTIVE, request('merge_pull_request'), trustedFor('trusted_publisher'), full)).includes('IDENTITY.NOT_PERMITTED:trusted_publisher'))
++  assert.ok(codes(run(SHIPPED, mergeRequest(), mergeTrusted(), full.map((e) => ev(e.payload.evidence_type, {}, SHIPPED)))).includes('ACTIVATION.NOT_ACTIVE:merge_pull_request'))
++  assert.ok(codes(run(ACTIVE, mergeRequest(), mergeTrusted('trusted_publisher'), full)).includes('IDENTITY.NOT_PERMITTED:trusted_publisher'))
++  // P8 (R-31 precedent): the merge's exact target is checked AT THE AUTHORITY BOUNDARY — a bare request, another PR, another head, a stale base or a disallowed form is denied
++  assert.ok(codes(run(ACTIVE, request('merge_pull_request'), mergeTrusted(), full)).includes('DELIVERY.TARGET_FACTS_MISSING'), 'no target named')
++  for (const [k, bad, code] of [['pr_number', 8, 'DELIVERY.PR_NOT_OWNED'], ['head_sha', 'a'.repeat(40), 'DELIVERY.HEAD_NOT_CANDIDATE'], ['expected_base_sha', 'b'.repeat(40), 'DELIVERY.BASE_NOT_EXPECTED'], ['merge_method', 'squash', 'DELIVERY.MERGE_METHOD_NOT_ALLOWED']]) assert.ok(codes(run(ACTIVE, mergeRequest({ ...MERGE_TARGET, [k]: bad }), mergeTrusted(), full)).includes(code), `${k} -> ${code}`)
++  for (const k of ['pr_number', 'head_sha', 'expected_base_sha', 'merge_method']) { const t = { ...MERGE_TARGET }; delete t[k]; assert.ok(codes(run(ACTIVE, mergeRequest(t), mergeTrusted(), full)).includes(`DELIVERY.TARGET_FIELD_MISSING:${k}`), `missing ${k}`) }
++  assert.ok(codes(run(ACTIVE, mergeRequest(), mergeTrusted('merger', { target_tip_sha: 'f'.repeat(40) }), full)).includes('DELIVERY.BASE_NOT_EXPECTED'), 'main advanced: the expected base is no longer the tip')
++  // P8 (R-40): without an explicit `false`, the risk-specific security review is REQUIRED
++  const risky = mergeTrusted(); delete risky.task.security_review_required
++  assert.ok(codes(run(ACTIVE, mergeRequest(), risky, full)).includes('EVIDENCE.MISSING:security_review'), 'absent flag = required')
++  assert.equal(run(ACTIVE, mergeRequest(), risky, [...full, ev('security_review')]).decision, 'allow')
+   // the gate evidence must come from the verifier identity, not from whoever holds some key
+-  const imposter = ev('ci_gate', { over: { issuer_identity: 'merger' }, keyId: 'k-merger' })
++  const imposter = ev('ci_gate', { over: { issuer_identity: 'trusted_publisher' }, keyId: 'k-trusted_publisher' }) // P8: was the merger's key (the merger no longer issues anything)
+   assert.ok(codes(merge([full[0], full[1], imposter, full[3]])).includes('EVIDENCE.MISSING:ci_gate'))
+ })
+ 
+@@ -401,8 +414,8 @@ test('task scope is bound to the signed task_authority: widening the scope witho
+ 
+ test('single-use evidence needs a replay ledger: no ledger means no decision', () => {
+   const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate'), ev('delivery_verification')]
+-  const d = evaluate({ policy: ACTIVE.policy, request: request('merge_pull_request'), trusted: trustedFor('merger'), evidence: need, now: NOW })
++  const d = evaluate({ policy: ACTIVE.policy, request: mergeRequest(), trusted: mergeTrusted(), evidence: need, now: NOW })
+   assert.equal(d.decision, 'deny')
+   assert.ok(codes(d).includes('LEDGER.REQUIRED'))
+-  assert.equal(run(ACTIVE, request('merge_pull_request'), trustedFor('merger'), need).decision, 'allow')
++  assert.equal(run(ACTIVE, mergeRequest(), mergeTrusted(), need).decision, 'allow')
+ })
+diff --git a/scripts/developer-harness-v3/tests/helpers.mjs b/scripts/developer-harness-v3/tests/helpers.mjs
+index 1d80fcd..ddcf263 100644
+--- a/scripts/developer-harness-v3/tests/helpers.mjs
++++ b/scripts/developer-harness-v3/tests/helpers.mjs
+@@ -52,7 +52,8 @@ export const AUTHORITY = Object.freeze({ repository: REPO, base_sha: BASE, allow
+ export const authorityDigest = (a = AUTHORITY) => digestOf(a)
+ 
+ export function trustedFor(identity, over = {}) {
+-  return { identity, task: { task_id: 'task-1', fencing_token: 7, state_revision: 3, author_context_id: 'ctx-author',
++  // P8 (R-40): an ABSENT security_review_required now means REQUIRED; these fixtures are not about risk, so they say `false` explicitly (a dedicated test covers the default)
++  return { identity, task: { task_id: 'task-1', fencing_token: 7, state_revision: 3, author_context_id: 'ctx-author', security_review_required: false,
+     authority: structuredClone(AUTHORITY) },
+   environment: structuredClone(ISOLATED_ENV), candidate: candidate(), target_tip_sha: BASE,
+   resources: { 'res-own-stale': { owner_task_id: 'task-1', kind: 'container', lifecycle: 'stale' }, 'res-other': { owner_task_id: 'task-2', kind: 'container', lifecycle: 'stale' },
+@@ -61,7 +62,8 @@ export function trustedFor(identity, over = {}) {
+ }
+ 
+ const ISSUER = { task_authority: 'task_ingress', test_results: 'orchestrator', independent_review: 'independent_reviewer', security_review: 'security_reviewer',
+-  publication_receipt: 'trusted_publisher', ci_gate: 'delivery_verifier', staging_gate: 'delivery_verifier', delivery_verification: 'delivery_verifier', merge_receipt: 'merger',
++  publication_receipt: 'trusted_publisher', ci_gate: 'delivery_verifier', staging_gate: 'delivery_verifier', delivery_verification: 'delivery_verifier', merge_receipt: 'delivery_verifier', // P8: the READER issues merge receipts
++  release_decision: 'delivery_verifier', release_admission: 'delivery_verifier', release_receipt: 'delivery_verifier', recovery_admission: 'delivery_verifier', recovery_receipt: 'delivery_verifier', // P8 types
+   production_verification: 'delivery_verifier', isolation_attestation: 'delivery_verifier', policy_promotion_approval: 'delivery_verifier',
+   ci_failure_diagnosis: 'delivery_verifier', staging_admission: 'delivery_verifier', owner_decision: 'task_ingress' } // D3.6 (proposal P7 types; unused until P7 is applied)
+ let counter = 0
+diff --git a/scripts/developer-harness-v3/tests/security.test.mjs b/scripts/developer-harness-v3/tests/security.test.mjs
+index 5921b83..e8edc41 100644
+--- a/scripts/developer-harness-v3/tests/security.test.mjs
++++ b/scripts/developer-harness-v3/tests/security.test.mjs
+@@ -54,7 +54,8 @@ test('sec #1 and #5: no safeguarded action can be approved by evidence its own r
+     'promoter approves its own promotion': (c) => { c.evidence_types.policy_promotion_approval.issuers = ['policy_promoter'] },
+     'orchestrator attests its own isolation': (c) => { c.evidence_types.isolation_attestation.issuers = ['orchestrator'] },
+     'merger issues delivery verification': (c) => { c.evidence_types.delivery_verification.issuers = ['merger'] },
+-    'releaser issues the merge receipt': (c) => { c.evidence_types.merge_receipt.issuers = ['production_releaser'] },
++    'releaser issues its own release admission': (c) => { c.evidence_types.release_admission.issuers = ['production_releaser'] }, // P8: was merge_receipt (no longer the release approval)
++    'recovery issues its own recovery admission': (c) => { c.evidence_types.recovery_admission.issuers = ['recovery'] }, // P8
+   }
+   for (const [n, m] of Object.entries(bad)) { const c = structuredClone(C); m(c); assert.ok(validateContract(c).some((p) => p.includes('can be issued by the identity that requests')), n) }
+   // evaluator level: an orchestrator-signed isolation attestation is not accepted

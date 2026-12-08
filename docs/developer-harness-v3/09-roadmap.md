@@ -38,3 +38,5 @@ C1 (exact delivery-target bindings) and C2 (exact-head staging dispatch, R-25), 
 fail-closed handling of the Windows-only recovery paths; the `dh3-d33` pins are refreshed by the OWNER from the independently reviewed commit (doc 40 §7 records whether and
 from which sha). Evidence: doc 40 §7. D3.6 completes only when #258 is merged
 by the owner and the post-merge verification in doc 40 §7 is recorded; the activation gates it advances stay `prepared` until then. D3.7 has not started.
+
+**D3.7 status (2026-11-27):** merge, release planning, trusted production release, production verification, bounded recovery and production ownership implemented OFFLINE in a sanitized workspace, SIMULATED and INACTIVE (docs 42-48). Protected changes are an OWNER package only: P8 (authority), P9 (lifecycle) digest-pinned and NOT applied; P10 (production workflow V3 mode) design only. Credential containment was NO-GO: nothing was pushed, published, dispatched, merged or deployed. No activation gate closed (41 gates: 30 open, 11 prepared). D3.8 not started.
