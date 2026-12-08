@@ -1,0 +1,75 @@
+// Developer Harness V3 (D3.8) — owner-decision CHALLENGES (controller side).
+//
+// A challenge is the controller's exact, bounded statement of what ONE owner decision would do, bound to everything that could make a decision mean something else later: the authenticated-to-be
+// action (unblock | cancel | resume_suspended), repository, task, the applicable blocker, the CURRENT state revision and fencing token, the policy revision, the ledger's restore epoch, a fresh nonce
+// and an expiry. The challenge id IS the `owner_action_id` and is a COMMITMENT to the digest of that whole document ('oa-' + 40 hex of its sha-256): a signature over the owner_action_id therefore
+// binds every field without widening the evidence payload (no protected contract change). A challenge authorizes NOTHING by itself; it is the thing an independent owner key signs (owner/signer.mjs).
+import { randomBytes } from 'node:crypto'
+import { digestOf } from '../../lib/canonical.mjs'
+import { ACTIONS, CHALLENGE_SCHEMA, CHALLENGE_TTL_MS, MAX_CHALLENGE_TTL_MS, challengeIdOf, checkChallengeDoc, renderChallenge } from './document.mjs'
+import { safeId, safeText } from '../redact.mjs'
+
+export { CHALLENGE_SCHEMA, ACTIONS, CHALLENGE_TTL_MS, MAX_CHALLENGE_TTL_MS, challengeIdOf, checkChallengeDoc, renderChallenge }
+export const restoreEpoch = (L) => L.meta('restored_from') ?? 'none'
+
+const isRecoverable = (L, state) => Object.hasOwn(L.lc.recoverable_states ?? {}, state)
+export const effectiveState = (L, t) => (isRecoverable(L, t.state) ? t.lifecycle.resume_to ?? t.state : t.state)
+
+/** What would this action do to this task RIGHT NOW? Also the re-verification used at application time. @returns {{ok:boolean, problems:string[], blocker_ref?:string, summary?:string}} */
+export function describeAction(L, t, action) {
+  const problems = []
+  if (!ACTIONS.includes(action)) return { ok: false, problems: ['OWNER.UNKNOWN_ACTION'] }
+  if (!t) return { ok: false, problems: ['OWNER.UNKNOWN_TASK'] }
+  if (action === 'unblock') {
+    if (t.state !== 'blocked') problems.push(`OWNER.TASK_NOT_BLOCKED:${t.state}`)
+    if (t.cancelled) problems.push('OWNER.TASK_CANCELLED')
+    const w = L.getWait(t.task_id)
+    const ref = `blk:${digestOf({ reason: t.lifecycle.blocker_reason ?? null, codes: w?.detail?.codes ?? [], since: w?.since ?? null }).slice(0, 24)}`
+    return { ok: problems.length === 0, problems, blocker_ref: ref, summary: `UNBLOCK task ${t.task_id}: it is blocked (${safeText(t.lifecycle.blocker_reason, 60)}; ${(w?.detail?.codes ?? []).slice(0, 4).map((c) => safeText(c, 60)).join(', ') || 'no codes'}). It resumes at "${t.lifecycle.resume_to}". This decision does NOT merge, release, change policy or fix the cause: if the cause persists the task blocks again.` }
+  }
+  if (action === 'cancel') {
+    if (['completed', 'cancelled'].includes(t.state)) problems.push(`OWNER.TASK_FINAL:${t.state}`)
+    if (t.cancelled) problems.push('OWNER.TASK_CANCELLED')
+    const eff = effectiveState(L, t)
+    if ((L.lc.cancellation?.not_from_effective ?? []).includes(eff)) problems.push(`OWNER.CANCEL_AFTER_MERGE:${eff}`)
+    if (!L.lc.terminal_states?.includes('cancelled')) problems.push('OWNER.LIFECYCLE_HAS_NO_CANCELLATION')
+    return { ok: problems.length === 0, problems, blocker_ref: `state:${t.state}:${t.state_revision}`, summary: `CANCEL task ${t.task_id} (currently ${t.state}): PERMANENT and terminal; the task is never scheduled again and its work is not merged. Already-merged work is never undone by this.` }
+  }
+  const s = L.getSuspension(t.task_id)
+  if (!s) problems.push('OWNER.NO_SUSPENSION')
+  if (t.cancelled) problems.push('OWNER.TASK_CANCELLED')
+  return { ok: problems.length === 0, problems, blocker_ref: s ? `susp:${digestOf({ epoch: s.epoch, cause: s.cause, disposition: s.disposition, since: s.since }).slice(0, 24)}` : 'susp:none', summary: `RESUME suspended task ${t.task_id}: automatic engineering stopped (${s ? safeText(s.cause, 60) : '?'}, ${s?.disposition ?? '?'}). Resuming starts a FRESH engineering budget; it is not a permission decision and does not bypass any gate.` }
+}
+
+/**
+ * Issue (or return the still-valid existing) challenge. Deterministic apart from the nonce. Never signs, never applies.
+ * @returns {{ok:true, existing:boolean, challenge:object, document:object, text:string}|{ok:false, problems:string[]}}
+ */
+export function issueChallenge(L, policy, { taskId, action, channel, ttlMs = CHALLENGE_TTL_MS }) {
+  if (!['dashboard', 'telegram', 'cli'].includes(channel)) return { ok: false, problems: ['CHALLENGE.BAD_CHANNEL'] }
+  return L.tx(() => {
+    const t = L.getTask(taskId); const d = describeAction(L, t, action)
+    if (!d.ok) return { ok: false, problems: d.problems }
+    if (!t.policy_revision || t.policy_revision !== policy.revision) return { ok: false, problems: ['OWNER.TASK_POLICY_MISMATCH'] }
+    const now = L.now()
+    const live = L.db.prepare("SELECT * FROM owner_challenges WHERE task_id=? AND action=? AND status IN ('open','consumed')").get(taskId, action)
+    if (live) {
+      if (live.status === 'open' && live.expires_at > now && live.state_revision === t.state_revision && live.blocker_ref === d.blocker_ref && live.restore_epoch === restoreEpoch(L)) { const doc = JSON.parse(live.challenge_json); return { ok: true, existing: true, challenge: rowOf(live), document: doc, text: renderChallenge(doc, d.summary) } }
+      if (live.status === 'consumed') return { ok: false, problems: ['CHALLENGE.DECISION_IN_PROGRESS'] }
+      L.db.prepare("UPDATE owner_challenges SET status='withdrawn', withdrawn_reason=? WHERE challenge_id=? AND status='open'").run(live.expires_at <= now ? 'EXPIRED' : 'SUPERSEDED_BY_NEW_STATE', live.challenge_id)
+    }
+    const ttl = Math.min(Math.max(1000, ttlMs), MAX_CHALLENGE_TTL_MS)
+    const doc = { schema: CHALLENGE_SCHEMA, version: 1, task_id: t.task_id, repository: t.repository, action, blocker_ref: d.blocker_ref, state_revision: t.state_revision, fencing_token: t.fencing_token, policy_revision: policy.revision, restore_epoch: restoreEpoch(L),
+      nonce: randomBytes(16).toString('hex'), issued_at: now, expires_at: now + ttl }
+    const bad = checkChallengeDoc(doc); if (bad.length) return { ok: false, problems: bad }
+    const id = challengeIdOf(doc)
+    L.db.prepare('INSERT INTO owner_challenges(challenge_id,task_id,action,repository,policy_revision,state_revision,fencing_token,blocker_ref,restore_epoch,nonce,challenge_digest,challenge_json,channel,issued_at,expires_at,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,\'open\')')
+      .run(id, doc.task_id, action, doc.repository, doc.policy_revision, doc.state_revision, doc.fencing_token, doc.blocker_ref, doc.restore_epoch, doc.nonce, digestOf(doc), JSON.stringify(doc), channel, doc.issued_at, doc.expires_at)
+    return { ok: true, existing: false, challenge: rowOf(L.db.prepare('SELECT * FROM owner_challenges WHERE challenge_id=?').get(id)), document: doc, text: renderChallenge(doc, d.summary) }
+  })
+}
+const rowOf = (r) => ({ challenge_id: safeId(r.challenge_id), task_id: safeId(r.task_id), action: r.action, status: r.status, issued_at: r.issued_at, expires_at: r.expires_at, channel: r.channel })
+
+export function withdrawChallenge(L, challengeId, reason) {
+  return L.db.prepare("UPDATE owner_challenges SET status='withdrawn', withdrawn_reason=? WHERE challenge_id=? AND status='open'").run(String(reason).slice(0, 80), challengeId).changes === 1
+}

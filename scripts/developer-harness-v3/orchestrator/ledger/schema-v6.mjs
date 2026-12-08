@@ -120,6 +120,15 @@ CREATE TRIGGER al_owner_challenge_issued AFTER INSERT ON owner_challenges BEGIN 
 CREATE TRIGGER al_owner_challenge_consumed AFTER UPDATE OF status ON owner_challenges WHEN NEW.status = 'consumed' AND OLD.status <> 'consumed' BEGIN INSERT INTO authority_log(kind,ref,at) VALUES ('owner_challenge_consumed', NEW.challenge_id, COALESCE(NEW.consumed_at, 0)); END;
 CREATE TRIGGER al_owner_challenge_applied AFTER UPDATE OF status ON owner_challenges WHEN NEW.status = 'applied' AND OLD.status <> 'applied' BEGIN INSERT INTO authority_log(kind,ref,at) VALUES ('owner_challenge_applied', NEW.challenge_id, COALESCE(NEW.applied_at, 0)); END;
 
+-- DEFENCE IN DEPTH BELOW THE CONTROLLER (G-OWNER-ACTION-EVIDENCE): once the controller has switched enforcement on (meta ops:owner_decision_enforced = 1, set by OwnerDecisions.install on every
+-- controller start and sticky afterwards), NO lifecycle event may carry an owner_action_id unless it names a challenge of THAT task that is 'consumed' (an authenticated, single-use owner decision being
+-- applied in this very transaction). A bare id is refused by the database itself, whichever process or code path wrote the event.
+CREATE TRIGGER task_events_owner_action_authenticated BEFORE INSERT ON task_events WHEN json_extract(NEW.event_json, '$.owner_action_id') IS NOT NULL AND (SELECT value FROM meta WHERE key = 'ops:owner_decision_enforced') = '1'
+  AND NOT EXISTS (SELECT 1 FROM owner_challenges c WHERE c.challenge_id = json_extract(NEW.event_json, '$.owner_action_id') AND c.task_id = NEW.task_id AND c.status = 'consumed') BEGIN SELECT RAISE(ABORT, 'LEDGER.OWNER_ACTION_UNAUTHENTICATED'); END;
+CREATE TRIGGER meta_owner_enforcement_sticky_i BEFORE INSERT ON meta WHEN NEW.key = 'ops:owner_decision_enforced' AND NEW.value <> '1' AND EXISTS (SELECT 1 FROM meta WHERE key = 'ops:owner_decision_enforced' AND value = '1') BEGIN SELECT RAISE(ABORT, 'LEDGER.OWNER_ENFORCEMENT_IS_STICKY'); END;
+CREATE TRIGGER meta_owner_enforcement_sticky_u BEFORE UPDATE ON meta WHEN OLD.key = 'ops:owner_decision_enforced' AND OLD.value = '1' AND (NEW.value <> '1' OR NEW.key <> OLD.key) BEGIN SELECT RAISE(ABORT, 'LEDGER.OWNER_ENFORCEMENT_IS_STICKY'); END;
+CREATE TRIGGER meta_owner_enforcement_sticky_d BEFORE DELETE ON meta WHEN OLD.key = 'ops:owner_decision_enforced' AND OLD.value = '1' BEGIN SELECT RAISE(ABORT, 'LEDGER.OWNER_ENFORCEMENT_IS_STICKY'); END;
+
 -- append-only audit of authentication outcomes and every mutation request on the operations interface (reads are not audited; denials and mutations always are)
 CREATE TABLE ops_audit (
   audit_id INTEGER PRIMARY KEY AUTOINCREMENT,

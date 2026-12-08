@@ -78,7 +78,7 @@ export async function proposalReducer(patches = [], { preIntegration = false } =
 }
 
 /** Test keys for every delivery role + a policy over `authority`'s contract, persisted so a restarted controller reloads the SAME pinned revision. */
-function policyMaker({ authority, activate }) {
+function policyMaker({ authority, activate, extraKeys = [] }) {
   return (dirs) => {
     const file = path.join(dirs.root, 'delivery-policy.json')
     const load = authority?.loadPolicy ?? realLoad
@@ -88,6 +88,12 @@ function policyMaker({ authority, activate }) {
       const keyId = `test-${identity.replace(/_/g, '-')}`
       const g = generateIssuerKey({ identity, keyId, keyDir: dirs.keys, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(`test key: ${g.code}`)
       const { key_id, ...rest } = g.entry; trusted_keys[key_id] = rest; keyIds[identity] = keyId
+    }
+    // D3.8: extra TEST keys {name, identity} (e.g. an isolated OWNER signing key registered under the task_ingress identity); keyIds[name] = the key id
+    for (const x of extraKeys) {
+      const keyId = `test-${x.name.replace(/_/g, '-')}`
+      const g = generateIssuerKey({ identity: x.identity, keyId, keyDir: dirs.keys, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(`test key: ${g.code}`)
+      const { key_id, ...rest } = g.entry; trusted_keys[key_id] = rest; keyIds[x.name] = keyId
     }
     const contract = structuredClone(authority?.contract ?? loadContractFile()); contract.activation = { ...contract.activation, active_actions: activate.filter((a) => Object.hasOwn(contract.actions, a)) }
     const bundle = (authority?.buildPolicyBundle ?? realBundle)({ contract, trusted_keys, parent_revision: null }); const revision = (authority?.policyRevision ?? realRevision)(bundle)
@@ -104,7 +110,7 @@ function policyMaker({ authority, activate }) {
  */
 // D3.7 (additive, used by release-harness.mjs): `ancestry` for the simulated merge API, reader `issuerExtensions`, a labelled `proposalLifecycle` reducer (PROPOSAL_UNDER_TEST, temp-only).
 export async function createDeliveryHarness({ root, testActivation = false, historicalLifecycle = null, activate = testActivation ? DELIVERY_ACTIONS : [], scenario = {}, gh = {}, facts = {}, cfg = {}, dcfg = {}, clock = new FixtureClock(), authority = null,
-  ancestry = null, issuerExtensions = [], proposalLifecycle = null, ...rest }) {
+  ancestry = null, issuerExtensions = [], proposalLifecycle = null, extraKeys = [], ...rest }) {
   // D3.6 integration: P6v2/P6v3 and P7 are the repository's own lifecycle and authority now. Asking for a patched proposal copy is a mistake, not a configuration.
   if (Object.hasOwn(rest, 'proposal') || Object.hasOwn(rest, 'reducer') || (rest.lifecycle !== undefined && rest.lifecycle !== 'authoritative')) throw new Error('DELIVERY_HARNESS.PROPOSAL_INTEGRATED')
   if (historicalLifecycle !== null && historicalLifecycle !== 'pre-integration') throw new Error('DELIVERY_HARNESS.UNKNOWN_HISTORICAL_LIFECYCLE')
@@ -113,7 +119,7 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const auth = testActivation ? (authority ?? await testActivationAuthority()) : null
   if (proposalLifecycle && (historicalLifecycle || proposalLifecycle.label !== 'PROPOSAL_UNDER_TEST')) throw new Error('DELIVERY_HARNESS.PROPOSAL_LIFECYCLE_INVALID')
   const red = historicalLifecycle ? await proposalReducer([], { preIntegration: true }) : proposalLifecycle
-  const h = createHarness({ root, scenario, clock, cfg, makePolicy: policyMaker({ authority: auth, activate }), ledgerOptions: red ? { proposalReducer: red } : {} })
+  const h = createHarness({ root, scenario, clock, cfg, makePolicy: policyMaker({ authority: auth, activate, extraKeys }), ledgerOptions: red ? { proposalReducer: red } : {} })
   const github = new SimGitHub({ dir: h.dirs.world, clock: clock.now, mainSha: BASE, scenario: gh, ancestry })
   const dfacts = createDeliveryFacts({ dir: h.dirs.world, ledger: h.ledger, contract: h.policy.contract, scenario: facts })
   const simFacts = createFacts({ sim_world_dir: h.dirs.world })
