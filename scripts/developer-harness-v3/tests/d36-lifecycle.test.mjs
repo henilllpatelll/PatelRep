@@ -23,7 +23,8 @@ test('milestones are explicit and candidate-bound: built < locally_verified < pu
   const m = h.ledger.db.prepare('SELECT milestone, reached_at FROM delivery_milestones WHERE task_id=? AND invalidated_at IS NULL ORDER BY reached_at, rowid').all(id).map((r) => r.milestone)
   assert.deepEqual(m, ['built', 'locally_verified', 'published', 'ci_verified', 'staging_verified', 'merge_eligible'])
   assert.equal(reach(h.ledger, id, 'merged').code, 'MILESTONE.UNKNOWN_OR_NOT_D36')
-  assert.throws(() => h.ledger.db.prepare("INSERT INTO delivery_milestones(task_id,milestone,candidate_sha,tree_digest,base_sha,reached_at) VALUES (?,'merged','x','x','x',1)").run(id), /MERGED_REQUIRES_D37/)
+  // D3.7 (intentional expectation change, doc 47 §3): a merged milestone is admitted ONLY with a recorded, verified merge receipt (before: never) — without one it is still refused
+  assert.throws(() => h.ledger.db.prepare("INSERT INTO delivery_milestones(task_id,milestone,candidate_sha,tree_digest,base_sha,reached_at) VALUES (?,'merged','x','x','x',1)").run(id), /MERGED_REQUIRES_VERIFIED_MERGE_RECEIPT/)
   assert.equal(state(h, id), 'merge_eligible'); assert.ok(!['merged', 'completed', 'production_release'].includes(state(h, id)))
   assert.equal(ops(h).filter((o) => /merge|release/.test(o.op)).length, 0, 'no merge, no release'); h.close()
 })

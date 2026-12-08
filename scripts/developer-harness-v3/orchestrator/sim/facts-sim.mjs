@@ -11,7 +11,7 @@ export function createFacts(config) {
       for (const [task, max] of Object.entries(w.versions)) for (let v = 1; v <= max; v += 1) {
         if (candidateShaFor(task, v) !== candidate_sha || !existsSync(commitDir(dir, task, v))) continue
         const files = readTree(commitDir(dir, task, v))
-        return { ok: true, candidate_sha, tree_digest: treeOf(files), patch_digest: patchOf(files) }
+        return { ok: true, candidate_sha, tree_digest: treeOf(files), patch_digest: patchOf(files), paths: files.map((f) => f.path).sort() } // D3.7: the changed paths (release decision)
       }
       return { ok: false, code: 'FACTS.UNKNOWN_CANDIDATE' }
     },

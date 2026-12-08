@@ -1,0 +1,46 @@
+// Developer Harness V3 (D3.7) — the TRUSTED repository facts the merge, release and recovery controllers bind to. Fixed by trusted code; never chosen by a requester or a worker.
+//
+// Derived from the EXISTING repository control plane (audited in doc 42 §2), not invented:
+//   * merge strategy — the Release Engineer auto-merge policy (scripts/release-engineer-auto-merge-policy.mjs) merges the exact sha and requires the merge commit's parents to be
+//     [base_main, candidate]; production-release.yml eligibility requires tree(release_sha) == tree(PR head). Together: a MERGE COMMIT ('merge') on a strict, up-to-date branch.
+//     'squash' is understood by the lineage verifier (merge-lineage.mjs) but NOT allowed by this contract; 'rebase' is never supported (no single verifiable commit).
+//   * release — production-release.yml (workflow_dispatch: release_sha, version_bump, automation_source_run_id, reentry_source_run_id; concurrency production-deploy; API before web;
+//     run-name embeds the sha). Automated dispatch is accepted today ONLY from the Release Engineer bot (production-release-request-policy.mjs): a V3 release request is REFUSED by
+//     the current workflow. Proposal P10 (design) adds a V3 mode; until then the simulated workflow refuses V3 provenance exactly like the real one.
+//   * recovery — production-rollback.yml (target_version; automated mode only with a verified automation source) and the existing automatic path
+//     production-auto-rollback-request.yml (workflow_run on stabilization). V3 PREFERS observing the existing automatic rollback over dispatching anything.
+//   * stabilization — production-release-stabilization.yml (3 probes, 60 s apart; 2 consecutive failures = post_release_regression).
+export const RELEASE_ACTION_IDENTITY = Object.freeze({ merge_pull_request: 'merger', production_release: 'production_releaser', production_recovery: 'recovery' })
+export const RELEASE_ACTIONS = Object.freeze(Object.keys(RELEASE_ACTION_IDENTITY))
+
+export const WORKFLOWS = Object.freeze({ release: '.github/workflows/production-release.yml', rollback: '.github/workflows/production-rollback.yml', stabilization: '.github/workflows/production-release-stabilization.yml',
+  auto_rollback_request: '.github/workflows/production-auto-rollback-request.yml', deploy_health: '.github/workflows/deploy-check.yml' })
+
+export const REPOSITORY_RELEASE_CONTRACT = Object.freeze({
+  repository: 'henilllpatelll/PatelRep',
+  allowed_merge_methods: Object.freeze(['merge']),
+  strict_up_to_date: true,
+  automated_version_bump: 'patch', // the only bump any automation dispatches today; minor/major is an owner decision
+  // Paths whose change requires a production release (API + web are deployed by production-release.yml; migrations are applied by it).
+  deployable_globs: Object.freeze(['apps/api/**', 'apps/web/**', 'supabase/migrations/**', 'railway.toml', 'vercel.json', 'package.json', 'package-lock.json']),
+  // Shipped by EAS, not by production-release.yml: V3 has no mobile distribution authority (an owner decision, never a silent "done").
+  mobile_globs: Object.freeze(['apps/mobile/**']),
+  // Paths that are NEVER part of a production runtime. Anything matching neither list is treated as deployable (fail safe: release rather than miss one).
+  non_deployable_globs: Object.freeze(['docs/**', '*.md', 'scripts/developer-harness-v3/**', 'scripts/developer-harness-v2/**', '.wolf/**', 'design_handoff_frontend_rework/**', 'design_handoff_gm_dashboard/**', 'design_handoff_mobile/**', 'figmaDesigns/**', 'e2e/**', 'spec/**']),
+})
+
+/** The GitHub App actor of each V3 delivery role (one App per role; G-PUBLISHER-CREDENTIAL / G-MERGER-CREDENTIAL / G-RELEASER-CREDENTIAL). A merge by any other actor is "independent". */
+export const V3_APP_ACTORS = Object.freeze({ merger: 'patelrep-v3-merger[bot]', production_releaser: 'patelrep-v3-releaser[bot]', recovery: 'patelrep-v3-recovery[bot]' })
+/** The public production API URL the web build must point at (CLAUDE.md infrastructure table; deploy-check.yml drift job). */
+export const EXPECTED_API_URL = 'https://noble-cooperation-production.up.railway.app'
+/** Signed release documents (merge receipt, admissions, receipts): document <-> evidence link = `<prefix>-<first 48 hex of the document digest>` in the evidence idempotency_id. */
+export const DOCUMENT_PREFIX = Object.freeze({ merge_receipt: 'mrc', release_decision: 'rdc', release_admission: 'rad', release_receipt: 'rrc', production_verification: 'pvf', recovery_admission: 'cad', recovery_receipt: 'crc' })
+export const DOCUMENT_DOMAIN = Object.freeze(Object.fromEntries(Object.keys(DOCUMENT_PREFIX).map((k) => [k, `patelrep-developer-harness-v3-${k.replace(/_/g, '-')}\n`])))
+
+export const RELEASE_DEFAULTS = Object.freeze({
+  pollBaseMs: 60_000, pollMaxMs: 15 * 60_000,
+  stabilizationWindowMs: 15 * 60_000, // after the release receipt: the existing stabilization workflow (≈2.5 min) plus at least one Deploy Health cycle (15 min cron)
+  minHealthReads: 2, healthReadGapMs: 5 * 60_000, // never "healthy" from one request: two independent runtime reads, spaced
+  maxReleaseRequestsPerTarget: 2, maxRecoveryAttemptsPerRelease: 2, maxRollbacksPerTargetPerDay: 1, maxForwardFixesPerIncident: 1,
+  releaseRunMaxMs: 3 * 3600_000, unresolvedEffectAfterMs: 6 * 3600_000, providerWaitMaxMs: 6 * 3600_000,
+})

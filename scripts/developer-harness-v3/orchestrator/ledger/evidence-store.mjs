@@ -18,14 +18,15 @@ export function bindingFor(ledger, taskId, policy) {
  * Verify and durably accept one envelope. All checks and the insert run in ONE immediate transaction, so a concurrent acceptance of the same nonce cannot
  * interleave. Same nonce + same payload digest is an idempotent no-op; same nonce + different payload is a conflict and is refused.
  */
-export function acceptEvidence(ledger, envelope, { policy }) {
+/** `validate` (D3.7, TEST configurations only): the verifier of the authority in use — a labelled disposable PROPOSAL copy verifies with its own evidence.mjs; default = the repository's. */
+export function acceptEvidence(ledger, envelope, { policy, validate = validateEvidence }) {
   return ledger.tx(() => {
     const p = envelope?.payload
     if (!p || typeof p.task_id !== 'string') return { ok: false, problems: ['EVIDENCE.MALFORMED'] }
     const t = ledger.getTask(p.task_id)
     if (!t) return { ok: false, problems: ['EVIDENCE.UNKNOWN_TASK'] }
     const implContexts = ledger.implementerContextIds(t.task_id)
-    const v = validateEvidence(envelope, { policy, now: ledger.now(), binding: bindingFor(ledger, t.task_id, policy), task: { task_id: t.task_id, fencing_token: t.fencing_token }, authorContextId: implContexts.at(-1) ?? null })
+    const v = validate(envelope, { policy, now: ledger.now(), binding: bindingFor(ledger, t.task_id, policy), task: { task_id: t.task_id, fencing_token: t.fencing_token }, authorContextId: implContexts.at(-1) ?? null })
     if (!v.ok) return { ok: false, problems: v.problems }
     const problems = []
     if (t.policy_revision && t.policy_revision !== policy.revision) problems.push('EVIDENCE.TASK_POLICY_REVISION_MISMATCH')

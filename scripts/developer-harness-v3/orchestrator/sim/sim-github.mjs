@@ -18,15 +18,22 @@ export const MOBILE_CHECKS = Object.freeze(['Mobile CI Workflow Contract', 'Mobi
 export class SimCrash extends Error { constructor(op) { super(`SIM.CRASH_AFTER_EFFECT:${op}`); this.code = 'SIM_CRASH' } }
 const err = (status, code, extra = {}) => Object.assign(new Error(code), { status, code, ...extra })
 
-const DEFAULTS = Object.freeze({ ciMs: 8 * 60_000, stagingMs: 20 * 60_000, readLagMs: 0, rate: { limit: 5000, windowMs: 3600_000 } })
+const DEFAULTS = Object.freeze({ ciMs: 8 * 60_000, stagingMs: 20 * 60_000, readLagMs: 0, rate: { limit: 5000, windowMs: 3600_000 }, allowedMergeMethods: Object.freeze(['merge']) })
+// D3.7: each write operation needs the credential of ITS role: the publisher's credential can never merge, the merger's can never release, and so on (credential separation)
+export const OP_SCOPE = Object.freeze({ push_ref: 'publisher', create_pull: 'publisher', update_pull: 'publisher', mark_ready: 'publisher', rerun_failed_jobs: 'publisher', dispatch_staging: 'publisher', merge_pull: 'merge' })
+export const WORKFLOW_SCOPE = Object.freeze({ '.github/workflows/production-release.yml': 'production_release', '.github/workflows/production-rollback.yml': 'production_recovery' })
+export const SCOPE_ACTOR = Object.freeze({ merge: 'patelrep-v3-merger[bot]', production_release: 'patelrep-v3-releaser[bot]', production_recovery: 'patelrep-v3-recovery[bot]' })
 
 export class SimGitHub {
-  constructor({ dir, clock, repository = 'henilllpatelll/PatelRep', mainSha, scenario = {} }) {
-    this.file = path.join(dir, 'github.json'); this.clock = clock; this.repository = repository; this.sc = { ...DEFAULTS, ...scenario }
+  /** `ancestry(sha)` -> {base, tree}|null: the simulator's model of git ancestry for candidate heads (what the git graph would show); `attachProduction(p)`: a SimProduction (D3.7). */
+  constructor({ dir, clock, repository = 'henilllpatelll/PatelRep', mainSha, scenario = {}, ancestry = null }) {
+    this.file = path.join(dir, 'github.json'); this.clock = clock; this.repository = repository; this.sc = { ...DEFAULTS, ...scenario }; this.ancestry = ancestry; this.production = null
     const r = readJsonState(this.file)
     this.s = r.ok ? r.value : { simulated: true, n: { pr: 100, run: 5000, check: 9000 }, main: mainSha, refs: {}, refLog: {}, prs: [], runs: [], checks: [], rate: { used: 0, window_start: clock() }, faults: {}, ops: [], counters: {} }
+    this.s.commits ??= { [this.s.main]: { parents: [], tree: sha1(`tree:${this.s.main}`) } }
     this.save()
   }
+  attachProduction(p) { this.production = p }
   save() { atomicWriteJson(this.file, this.s) }
   // ------------------------------------------------------------- fault injection (tests)
   inject(op, fault, times = 1) { this.s.faults[op] = { fault, times }; this.save() }
@@ -37,7 +44,9 @@ export class SimGitHub {
     R.used += 1
     if (R.used > this.sc.rate.limit) throw err(403, 'GITHUB.RATE_LIMITED', { rate_limited: true, reset_at: R.window_start + this.sc.rate.windowMs })
   }
-  advanceMain(sha) { this.s.main = sha; this.s.refLog.main = [...(this.s.refLog.main ?? []), { sha, at: this.clock() }]; this.save() }
+  advanceMain(sha) { (this.s.commits ??= {})[sha] ??= { parents: [this.s.main], tree: sha1(`tree:${sha}`) }; this.s.main = sha; this.s.refLog.main = [...(this.s.refLog.main ?? []), { sha, at: this.clock() }]; this.save() }
+  /** D3.7: an independently authorized actor merges the PR (e.g. the owner in the GitHub UI). The same remote checks apply; the actor is recorded. */
+  foreignMerge(number, { actor = 'owner', method = 'merge' } = {}) { this.#tick(); const pr = this.s.prs.find((p) => p.number === number); const r = this.#apply('merge_pull', { number, sha: pr?.head_sha, merge_method: method, actor }); this.s.ops.push({ op: 'merge_pull', at: this.clock(), foreign: true, args: { number, actor } }); this.save(); return r }
   /** Another actor (e.g. the Release Engineer) pushes onto a branch: the delivery path must detect a foreign head before any mutation. */
   foreignPush(branch, sha) { this.#setRef(branch, sha); this.save() }
   /** Another PR occupies shared staging for `ms` (a foreign Staging Candidate run). */
@@ -45,7 +54,9 @@ export class SimGitHub {
 
   // ------------------------------------------------------------- the trusted publisher's write path (credential held by the publisher adapter only)
   async call(op, args, { signal, credential } = {}) {
-    if (credential?.scope !== 'publisher' || credential?.simulated !== true) throw err(401, 'GITHUB.UNAUTHENTICATED')
+    if (credential?.simulated !== true || typeof credential?.scope !== 'string') throw err(401, 'GITHUB.UNAUTHENTICATED')
+    const need = op === 'dispatch_workflow' ? WORKFLOW_SCOPE[args?.workflow] : OP_SCOPE[op]
+    if (credential.scope !== (need ?? 'publisher')) throw err(403, 'GITHUB.CREDENTIAL_SCOPE_DENIED') // a credential of another role is refused BEFORE any effect
     this.#rate(); this.#tick()
     const fault = this.#fault(op)
     if (fault === 'reject') { this.save(); throw err(422, 'GITHUB.VALIDATION_FAILED', { before_effect: true }) }
@@ -90,6 +101,33 @@ export class SimGitHub {
       if (a.head_sha !== undefined && (typeof a.head_sha !== 'string' || !/^[0-9a-f]{40}$/.test(a.head_sha))) throw err(422, 'GITHUB.DISPATCH_INPUT_INVALID')
       this.#queueStaging({ pr_number: pr.number, head_sha: a.head_sha ?? pr.head_sha, dispatched: true, requested_head: a.head_sha ?? null }); return { accepted: true }
     }
+    if (op === 'merge_pull') {
+      // the PR merge API (PUT /pulls/{n}/merge with sha= and merge_method): head pin, required checks, strict up-to-date, no draft; the RESPONSE carries {sha, merged, message} only
+      const pr = this.s.prs.find((p) => p.number === a.number); if (!pr) throw err(404, 'GITHUB.PULL_NOT_FOUND')
+      if (pr.merged) throw err(405, 'GITHUB.ALREADY_MERGED')
+      if (pr.state !== 'open') throw err(405, 'GITHUB.PULL_CLOSED')
+      if (pr.draft) throw err(405, 'GITHUB.PULL_IS_DRAFT')
+      if (a.sha !== pr.head_sha) throw err(409, 'GITHUB.HEAD_MODIFIED')
+      if (!this.sc.allowedMergeMethods.includes(a.merge_method)) throw err(405, 'GITHUB.MERGE_METHOD_NOT_ALLOWED')
+      const ok = (name) => this.s.checks.some((c) => c.name === name && c.head_sha === pr.head_sha && c.app_id === ACTIONS_APP_ID && c.conclusion === 'success')
+      if (!ok('CI Gate') || !ok('Staging Gate')) throw err(405, 'GITHUB.REQUIRED_CHECKS_NOT_PASSING')
+      if ((this.sc.mergeConflicts ?? []).includes(pr.number)) throw err(405, 'GITHUB.MERGE_CONFLICT')
+      const anc = this.ancestry?.(pr.head_sha); if (!anc) throw err(422, 'GITHUB.HEAD_UNKNOWN')
+      if (anc.base !== this.s.main) throw err(405, 'GITHUB.BRANCH_NOT_UP_TO_DATE') // the strict main ruleset
+      this.s.commits[pr.head_sha] ??= { parents: [anc.base], tree: anc.tree }
+      const parents = a.merge_method === 'squash' ? [this.s.main] : [this.s.main, pr.head_sha]
+      const sha = sha1(`merge:${a.merge_method}:${pr.number}:${this.s.main}:${pr.head_sha}`)
+      this.s.commits[sha] = { parents, tree: anc.tree, pr_number: pr.number }
+      Object.assign(pr, { state: 'closed', merged: true, merge_commit_sha: sha, merged_by: a.actor ?? SCOPE_ACTOR.merge, merged_at: this.clock(), updated_at: this.clock() })
+      this.s.main = sha; this.s.refLog.main = [...(this.s.refLog.main ?? []), { sha, at: this.clock() }]
+      if (!this.sc.ciDisabled) this.s.runs.push({ id: (this.s.n.run += 1), workflow: CI_WORKFLOW, event: 'push', head_sha: sha, head_branch: 'main', pr_number: null, attempt: 1, status: 'in_progress', conclusion: null, created_at: this.clock(), started_at: this.clock(), completes_at: this.clock() + this.sc.ciMs })
+      return { sha, merged: true, message: 'Pull Request successfully merged' }
+    }
+    if (op === 'dispatch_workflow') {
+      if (!this.production) throw err(404, 'GITHUB.WORKFLOW_NOT_FOUND')
+      if (a.ref !== 'main') throw err(422, 'GITHUB.DISPATCH_REF_INVALID')
+      this.production.dispatch(a.workflow, a.inputs ?? {}, { actor: SCOPE_ACTOR[WORKFLOW_SCOPE[a.workflow]] }); return {} // 204 No Content
+    }
     throw err(404, 'GITHUB.UNKNOWN_OPERATION')
   }
   #pr(n) { const pr = this.s.prs.find((p) => p.number === n && p.state === 'open'); if (!pr) throw err(404, 'GITHUB.PULL_NOT_FOUND'); return pr }
@@ -123,7 +161,7 @@ export class SimGitHub {
     const now = this.clock()
     for (const p of (this.s.pending ?? []).filter((x) => x.at <= now)) { this.s.pending = this.s.pending.filter((x) => x !== p); try { this.#apply(p.op, p.args); this.s.ops.push({ op: p.op, at: p.at, delayed: true, args: { ...p.args, body: undefined } }) } catch { /* the remote rejected the late request (e.g. not fast-forward): no effect */ } }
     for (const r of this.s.runs.filter((x) => x.workflow !== STAGING_WORKFLOW && x.status === 'in_progress' && x.completes_at <= now)) {
-      const o = this.#outcome(r.workflow === CI_WORKFLOW ? 'ci' : 'mobile', r.head_sha, r.attempt)
+      const o = this.#outcome(r.event === 'push' ? 'mainCi' : r.workflow === CI_WORKFLOW ? 'ci' : 'mobile', r.head_sha, r.attempt)
       r.status = 'completed'; r.completed_at = r.completes_at; r.conclusion = o === 'pass' ? 'success' : o === 'cancel' ? 'cancelled' : 'failure'; r.outcome = o
       this.#checksFor(r)
       const pr = this.s.prs.find((p) => p.number === r.pr_number && p.state === 'open')
@@ -158,7 +196,11 @@ export class SimGitHub {
     const refAt = (b) => [...(this.s.refLog[b] ?? [])].reverse().find((e) => vis(e.at))?.sha ?? null
     const refs = Object.fromEntries(Object.keys(this.s.refLog).filter((b) => b !== 'main').map((b) => [b, refAt(b)]).filter(([, s]) => s))
     const s = structuredClone(this.s)
-    return { simulated: true, at: now, repository: this.repository, main: refAt('main') ?? this.s.main, refs, prs: s.prs.filter((p) => vis(p.created_at)), runs: s.runs, checks: [...s.checks, ...(this.s.spoofed ?? [])] }
+    // D3.7: the read-only production workflow listing and public endpoints join the same read (unreachable is said so, never an empty "nothing happened")
+    let prod = null; let unreachable = false
+    if (this.production) { try { prod = this.production.view() } catch { unreachable = true } }
+    return { simulated: true, at: now, repository: this.repository, main: refAt('main') ?? this.s.main, refs, prs: s.prs.filter((p) => vis(p.created_at)), runs: [...s.runs, ...(prod?.runs ?? [])], checks: [...s.checks, ...(this.s.spoofed ?? [])],
+      commits: s.commits ?? {}, ...(this.production ? { production: prod, production_unreachable: unreachable } : {}) }
   }
   /** Bounded job log of a failed run (scenario text; may contain credential-shaped strings, to prove the redaction). */
   jobLog(runId, attempt) { this.#rate(); const r = this.s.runs.find((x) => x.id === runId); if (!r) return null; return (this.sc.logs?.[r.outcome] ?? `job failed (${r.outcome})`).slice(0, 65536) + `\n[attempt ${attempt}]` }

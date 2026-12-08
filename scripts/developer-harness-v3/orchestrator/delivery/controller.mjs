@@ -33,8 +33,8 @@ export class DeliveryController {
    * @param {{engine:object, verifier:object, publisherIssuer:object, ingress:object, publisher:{call:Function}, credential:object, facts:object, evaluateFn?:Function, cfg?:object}} o
    *   `publisher` + `credential`: the trusted publisher's write adapter and its credential. Neither is ever given to the implementer or to a worker.
    */
-  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {} }) {
-    Object.assign(this, { e: engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View, cfg: { ...DELIVERY_DEFAULTS, ...cfg } })
+  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {}, validateEvidence = undefined }) {
+    Object.assign(this, { e: engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View, validateEvidence, cfg: { ...DELIVERY_DEFAULTS, ...cfg } })
     this.busy = false; this.started = false
   }
   get L() { return this.e.ledger }
@@ -52,8 +52,10 @@ export class DeliveryController {
     const self = this
     return { ...this.facts,
       async targetTip() { const o = await self.observe('observe_main', {}, { subject: 'ref:main' }); return o.ok ? { ok: true, sha: o.observation.details.sha } : { ok: false, code: o.code } },
-      async delivery(t) { const d = self.L.delivery(t.task_id); const runs = self.obsCache?.get(t.task_id)?.details?.ci?.checks?.map((c) => c.run_id).filter(Number.isInteger) ?? []
-        return d ? { repository: t.repository, task_branch: d.branch, owned_pr_number: d.pr_number, owned_run_ids: [...new Set(runs)] } : undefined } }
+      async delivery(t) { const d = self.L.delivery(t.task_id); const checks = self.obsCache?.get(t.task_id)?.details?.ci?.checks ?? []; const runs = checks.map((c) => c.run_id).filter(Number.isInteger)
+        // D3.7 / proposal P8 (R-41): the CURRENT attempt of every owned run, from the authenticated observation — sent only to an evaluator whose contract declares the P8 bindings
+        const attempts = {}; for (const c of checks) if (Number.isInteger(c.run_id) && Number.isInteger(c.attempt)) attempts[String(c.run_id)] = Math.max(attempts[String(c.run_id)] ?? 0, c.attempt)
+        return d ? { repository: t.repository, task_branch: d.branch, owned_pr_number: d.pr_number, owned_run_ids: [...new Set(runs)], ...(self.policy.contract.delivery_bindings === 2 ? { owned_run_attempts: attempts } : {}) } : undefined } }
   }
   async observeDelivery(taskId) {
     const o = await this.observe('observe_delivery', { task_id: taskId }, { task_id: taskId, subject: `delivery:${taskId}` })
@@ -63,7 +65,7 @@ export class DeliveryController {
   async accept(issuer, op, params) {
     let r; try { r = await issuer.handle(op, params) } catch { r = { ok: false, code: 'ISSUER.UNAVAILABLE' } }
     if (!r?.ok) return { ok: false, code: r?.code ?? 'ISSUER.UNAVAILABLE', more: r?.more, reset_at: r?.more?.[1] ?? null }
-    const a = acceptEvidence(this.L, r.envelope, { policy: this.policy })
+    const a = acceptEvidence(this.L, r.envelope, { policy: this.policy, ...(this.validateEvidence ? { validate: this.validateEvidence } : {}) }) // D3.7: a labelled proposal configuration verifies with ITS verifier
     if (!a.ok) return { ok: false, code: a.problems[0] }
     // an issuer may return the SAME unexpired envelope; if the ledger already invalidated it, it is not usable and is never revived — say so instead of looping on "ok"
     const row = this.L.db.prepare('SELECT invalidated_at, consumed_at FROM evidence WHERE evidence_id=?').get(a.evidence_id)
@@ -208,6 +210,9 @@ export class DeliveryController {
 
   async step(taskId) {
     const L = this.L; const t = L.getTask(taskId)
+    // D3.7 hand-over: from its first merge intent that is not PROVEN absent, the task belongs to the merge controller (release/merge-controller.mjs); delivery never acts around it
+    // (an `intended` merge was never dispatched — no remote effect exists — so delivery may still withdraw / restore around it; the merge controller re-validates before any dispatch)
+    if (L.db.prepare("SELECT 1 FROM action_intents WHERE task_id=? AND action='merge_pull_request' AND status IN ('dispatched','uncertain','succeeded','reconciled_succeeded')").get(taskId)) return this.wait(taskId, 'MERGE_IN_PROGRESS')
     if (!dependencyCurrent(L, taskId)) return this.wait(taskId, 'DEPENDENCY_NOT_CURRENT') // the dependency sweep withdraws the handoff; the engine then rebuilds or fails closed
     invalidateStaleMilestones(L, taskId)
     // the LOCAL approvals (tests, reviews) can expire during a long CI or staging wait: hand the task back so the engine re-attests the SAME candidate (bounded by the issuers' 24 h rule;
@@ -218,6 +223,8 @@ export class DeliveryController {
     const d = o.observation.details
     // a head on OUR branch that we never pushed (e.g. another automation pushed onto it) is reconciled before ANY mutation: never adopted, never overwritten
     if (d.ref && d.ref !== t.head_sha && !this.ownShas(taskId).includes(d.ref)) return this.ownerBlock(taskId, 'DELIVERY_FOREIGN_HEAD')
+    // D3.7: a MERGED PR is not a foreign PR. Merge-eligible: the merge controller verifies it through a receipt. Any earlier state: a candidate V3 had not verified was merged — owner.
+    if (d.pr?.merged === true) return t.state === 'merge_eligible' ? this.wait(taskId, 'PR_MERGED_RECEIPT_PENDING') : this.ownerBlock(taskId, 'PR_MERGED_BEFORE_MERGE_ELIGIBILITY')
     if (d.pr && !d.owned_pr) return this.ownerBlock(taskId, 'DELIVERY_PR_NOT_OWNED')
     if (t.state === 'publishing') return this.publishing(t, d)
     if (d.ref !== t.head_sha || (d.pr && d.pr.head_sha !== t.head_sha)) return this.wait(taskId, 'REMOTE_HEAD_NOT_YET_VISIBLE') // eventual consistency: the push is ours (checked above); wait
@@ -245,6 +252,7 @@ export class DeliveryController {
       const d = o.observation.details; this.withdrawIfSuperseded(t, d)
       const remote = []
       if (d.ref !== t.head_sha || d.pr?.head_sha !== t.head_sha) remote.push('REMOTE_HEAD_NOT_CANDIDATE')
+      if (d.pr?.merged === true) remote.push('PR_ALREADY_MERGED') // D3.7: never authorize a second merge; the merge controller records the existing one from a receipt
       if (!d.owned_pr) remote.push('PR_NOT_OWNED'); else if (d.pr.draft) remote.push('PR_DRAFT')
       if (d.main !== this.L.currentBase(taskId)) remote.push('MAIN_ADVANCED') // strict main ruleset; a MISSING main is not eligible either
       const r = deliveryEligibility(this.L, this.policy, taskId); const observed = { candidate_sha: t.head_sha, pr_head_sha: d.pr?.head_sha ?? null, main: d.main ?? null, observed_at: o.observation.observed_at } // D3.7 pins its merge to THESE (the merge API's sha=)

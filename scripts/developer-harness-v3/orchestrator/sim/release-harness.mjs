@@ -1,0 +1,81 @@
+// Developer Harness V3 (D3.7) — SIMULATION harness for merge, release and recovery. Everything is labelled SIMULATED; keys are generated TEST keys under the OS temp directory.
+//
+// Configurations (never mixed, always labelled in SIMULATED.txt):
+//   * AUTHORITATIVE: the repository authority, evaluator and lifecycle, nothing activated -> every merge / release / recovery effect is REFUSED.
+//   * AUTHORITATIVE_TEST_ACTIVATION: the repository authority with the delivery + merge/release/recovery actions activated in a temp-only TEST policy. Shows exactly what the
+//     integrated contract would and would not allow WITHOUT the D3.7 proposals (e.g. no reader-issued merge receipt, no release admission).
+//   * P8_PROPOSAL_TEST_ACTIVATION (default for the D3.7 suites): a DISPOSABLE copy of the authority with proposal P8 applied (and, with `p9`, a labelled PROPOSAL_UNDER_TEST lifecycle
+//     reducer with P9) and the same activation. The repository's authority, lifecycle and contracts are never modified; the copy lives only under the OS temp directory.
+// The simulated production workflows refuse a V3 request exactly like the real ones unless `prod.v3Mode` (= proposal P10, design only, labelled).
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { writeFileSync } from 'node:fs'
+import { Ledger } from '../ledger/ledger.mjs'
+import { createReleaseReaderExtension } from '../issuer/release-reader.mjs'
+import { MergeController } from '../release/merge-controller.mjs'
+import { ReleaseController } from '../release/release-controller.mjs'
+import { RELEASE_ACTIONS } from '../release/release-contract.mjs'
+import { DELIVERY_ACTIONS, createDeliveryHarness, disposableCopy, proposalReducer, testActivationAuthority } from './delivery-harness.mjs'
+import { SimProduction } from './sim-production.mjs'
+import { FixtureClock } from './harness.mjs'
+
+export const P8 = 'P8-d37-merge-release-recovery-authority.patch'
+export const P9 = 'P9-d37-no-release-completion-lifecycle.patch'
+const AUTH_FILES = ['scripts/developer-harness-v3/authority/contract.mjs', 'scripts/developer-harness-v3/authority/evaluator.mjs', 'scripts/developer-harness-v3/authority/evidence.mjs', 'scripts/developer-harness-v3/authority/migration-facts.mjs',
+  'scripts/developer-harness-v3/authority/policy-version.mjs', 'scripts/developer-harness-v3/authority/spend.mjs', 'scripts/developer-harness-v3/lib/canonical.mjs', 'scripts/developer-harness-v3/lib/paths.mjs', 'docs/developer-harness-v3/authority-contract.json',
+  // P8 also carries its (transparent) D3.2 test-expectation updates; they are copied so the patch applies, and are not imported here
+  'scripts/developer-harness-v3/tests/helpers.mjs', 'scripts/developer-harness-v3/tests/evaluator.test.mjs', 'scripts/developer-harness-v3/tests/security.test.mjs']
+
+let P8_AUTH = null
+/** The P8 authority from a DISPOSABLE patched copy (labelled). Its loadPolicy brands policies for ITS evaluator only; the repository evaluator refuses them. */
+export async function p8Authority() {
+  if (P8_AUTH) return P8_AUTH
+  const t = disposableCopy([P8], AUTH_FILES, 'dh37-p8-authority-')
+  const m = async (rel) => import(pathToFileURL(path.join(t, rel)).href)
+  const contract = await m('scripts/developer-harness-v3/authority/contract.mjs'); const evaluator = await m('scripts/developer-harness-v3/authority/evaluator.mjs'); const evidence = await m('scripts/developer-harness-v3/authority/evidence.mjs')
+  P8_AUTH = Object.freeze({ label: 'P8_PROPOSAL_TEST_ACTIVATION', root: t, loadPolicy: contract.loadPolicy, buildPolicyBundle: contract.buildPolicyBundle, policyRevision: contract.policyRevision,
+    contract: contract.loadContractFile(path.join(t, 'docs/developer-harness-v3/authority-contract.json')), evaluate: evaluator.evaluate, evidence })
+  return P8_AUTH
+}
+let P9_RED = null
+export const p9Reducer = async () => (P9_RED ??= await proposalReducer([P9]))
+
+/** R-32: a SIMULATED single-controller exclusion. It is NOT OS-enforced and is accepted only by a controller configured `simulated: true`. */
+export const simulatedExclusion = () => Object.freeze({ kind: 'simulated', label: 'SIMULATED single-controller exclusion (NOT OS-enforced, R-32 / R-44 remain)', verify: () => true })
+
+/**
+ * @param {{root:string, config?:'p8'|'authoritative_test'|'authoritative', p9?:boolean, prod?:object, gh?:object, scenario?:object, facts?:object, dcfg?:object, mcfg?:object, rcfg?:object,
+ *   clock?:FixtureClock, forwardFix?:object, exclusion?:object, allowedMergeMethods?:string[]}} o
+ */
+export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract = undefined }) {
+  if (config !== 'authoritative' && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('RELEASE_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
+  const authority = config === 'p8' ? await p8Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
+  const activate = config === 'authoritative' ? [] : [...DELIVERY_ACTIONS, ...RELEASE_ACTIONS]
+  let L = null
+  const ancestry = (sha) => { const r = L?.db.prepare('SELECT base_sha, tree_digest FROM candidates WHERE candidate_sha=? ORDER BY candidate_id DESC LIMIT 1').get(sha); return r ? { base: r.base_sha, tree: r.tree_digest } : null }
+  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})],
+    ...(p9 ? { proposalLifecycle: await p9Reducer() } : {}) })
+  L = h.ledger
+  const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: prod }); h.github.attachProduction(production)
+  const credentials = Object.freeze({ merge: Object.freeze({ scope: 'merge', simulated: true }), production_release: Object.freeze({ scope: 'production_release', simulated: true }), production_recovery: Object.freeze({ scope: 'production_recovery', simulated: true }) })
+  const merge = new MergeController({ delivery: h.delivery, merger: h.github, credential: credentials.merge, cfg: mcfg, ...(contract ? { contract } : {}) })
+  const release = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials, exclusion, cfg: { simulated: true, ...rcfg }, forwardFix, ...(contract ? { contract } : {}) })
+  /** engine -> delivery -> merge -> release, deterministically; the fixture clock jumps to the next persisted wake-up when nothing is runnable. */
+  async function drive({ until = () => false, maxRounds = 600, stepMs = 60_000, onRound = null } = {}) {
+    const log = []
+    for (let i = 0; i < maxRounds; i += 1) {
+      if (until()) return { done: true, rounds: i, log }
+      const a = await h.engine.tick(); const b = await h.delivery.tick(); const c = await merge.tick(); const d = await release.tick()
+      log.push({ e: a.action ?? null, d: b.steps.filter((s) => s.progressed).map((s) => `${s.task_id}:${s.action}`), m: c.steps?.filter((s) => s.progressed).map((s) => `${s.task_id}:${s.action}`) ?? [], r: d.steps?.filter((s) => s.progressed).map((s) => `${s.task_id}:${s.action}`) ?? [] })
+      if (onRound) await onRound(i, { a, b, c, d })
+      if (!a.progressed && !b.progressed && !c.progressed && !d.progressed) {
+        const next = [h.engine.nextWakeup(), h.delivery.nextWakeup()].filter((x) => Number.isFinite(x) && x > clock.now())
+        clock.advance(next.length ? Math.min(Math.min(...next) - clock.now() + 1, 10 * 60_000) : stepMs)
+      }
+    }
+    return { done: until(), rounds: maxRounds, log }
+  }
+  const label = { p8: `P8_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, authoritative_test: 'AUTHORITATIVE_TEST_ACTIVATION', authoritative: 'AUTHORITATIVE' }[config] + (prod.v3Mode ? '+P10_WORKFLOW_MODE_SIMULATED' : '')
+  writeFileSync(path.join(root, 'SIMULATED.txt'), `Produced by the D3.7 merge/release/recovery simulation (${label}). No network, GitHub, production, model or real key was involved; proposals were applied to disposable temp copies only.\n`)
+  return { ...h, production, merge, release, credentials, drive, label }
+}

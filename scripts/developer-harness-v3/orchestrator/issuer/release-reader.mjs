@@ -1,0 +1,176 @@
+// Developer Harness V3 (D3.7) — READER operations of the delivery_verifier for merge, release and recovery (an extension of DeliveryIssuer: same key custody, same single-emission rule,
+// no "sign this" operation). Every signed fact is derived from the reader's OWN read of the remote (GitHub + the production workflow listing + the public endpoints) and the trusted
+// candidate facts; ledger rows are used only to know WHICH object to look at (the G-ISSUER-INDEPENDENT-FACTS residual, unchanged). Evidence types merge_receipt (issuer changed),
+// release_decision, release_admission, release_receipt, recovery_admission, recovery_receipt and the subject_sha binding are proposal P8: under the AUTHORITATIVE contract every
+// emission below is refused (ISSUER.NOT_AN_ISSUER_OF_TYPE / ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY) — nothing here can produce merge or release authority today.
+import { digestOf } from '../../lib/canonical.mjs'
+import { isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
+import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
+import { classifyChange } from '../release/release-planner.mjs'
+
+const refuse = (code, ...more) => ({ ok: false, code, more })
+const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
+export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
+
+const prodOf = (view) => (view.production_unreachable === false && view.production ? view.production : null)
+const runtimeOf = (p) => { const a = p.runtime.api; const w = p.runtime.web; const r = p.runtime.ready
+  return { sha: a.release_sha, version: a.release_version, web_sha: w.release_sha, web_version: w.release_version, consistent: a.release_sha === w.release_sha && a.release_version === w.release_version,
+    healthy: a.status === 'ok' && a.db === 'ok' && a.environment === 'production' && r.status === 'ready' && r.database === 'compatible' && r.release_sha === a.release_sha, api_url_ok: (w.api_url ?? EXPECTED_API_URL) === EXPECTED_API_URL } }
+const busyOf = (p) => p.runs.some((r) => [WORKFLOWS.release, WORKFLOWS.rollback].includes(r.workflow) && ['queued', 'in_progress'].includes(r.status))
+const artifact = (p, runId, name) => p.artifacts?.[runId]?.[name] ?? null
+/** Review M1: the CURRENT request id of a release = the latest retry_release recovery row, else the first request id (the same function the controller uses: currentRequestId). */
+export const currentRequestId = (ledger, rel) => ledger.db.prepare("SELECT json_extract(detail_json,'$.request_id') r FROM production_recoveries WHERE release_id=? AND strategy='retry_release' ORDER BY attempt DESC LIMIT 1").get(rel.release_id)?.r ?? rel.request_id
+const releaseRunOf = (p, rel, cap) => { const req = currentRequestId(cap.ledger, rel); return (rel.run_id ? p.runs.find((r) => r.id === rel.run_id && r.inputs?.automation_source_run_id === req) : p.runs.filter((r) => r.workflow === WORKFLOWS.release && r.inputs?.automation_source_run_id === req && r.inputs?.release_sha === rel.target_sha).sort((a, b) => b.id - a.id)[0]) ?? null }
+const stabilizationOf = (p, runId) => { const st = p.runs.filter((r) => r.workflow === WORKFLOWS.stabilization && r.source_run_id === runId).sort((a, b) => b.id - a.id)[0]; return st ? { run: st, art: artifact(p, st.id, 'production-release-stabilization') } : null }
+const incidentOf = (p, runId) => p.incidents.find((i) => i.release_run_id === runId) ?? null
+const openIncident = (p) => p.incidents.find((i) => i.state === 'open') ?? null
+
+async function document(cap, kind, fields, x, subjectKey, extra = {}) {
+  const doc = { schema: `patelrep.developer-harness-v3.${kind.replace(/_/g, '-')}`, version: 1, simulated: true, kind, task_id: x.t.task_id, repository: x.t.repository, policy_revision: cap.policy.revision, observed_at: cap.clock(), ...fields }
+  const s = cap.signDocument(DOCUMENT_DOMAIN[kind], doc); if (!s.ok) return s
+  const digest = digestOf(doc)
+  const e = cap.emit(kind, subjectKey, x.t, { ...extra, idempotency_id: `${DOCUMENT_PREFIX[kind]}-${digest.slice(0, 48)}` })
+  return e.ok ? { ...e, document: doc, document_signature: { alg: 'ed25519', key_id: cap.keyId, value: s.value }, document_digest: digest } : e
+}
+const releaseRow = (cap, id) => (idOf(id) ? cap.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(id) ?? null : null)
+
+/** The reader is configured with the SAME trusted repository contract as the controllers (never from a request). */
+export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CONTRACT } = {}) => Object.freeze({
+  ops: Object.freeze({ delivery_verifier: RELEASE_READER_OPS }),
+  async handle(op, params, cap) {
+    const x = cap.task(params.task_id, { observeOnly: op === 'observe_production' }); if (!x.ok) return x
+    switch (op) {
+      // ---------------------------------------------------------------- merge receipt: PR merged, exact candidate, expected base, permitted form, permitted content, fresh read
+      case 'issue_merge_receipt': {
+        if (!x.c || !x.d?.pr_number) return refuse('ISSUER.NO_CURRENT_CANDIDATE')
+        if (!cap.candidateAgrees(x.t, x.c, x.base)) return refuse('ISSUER.CANDIDATE_FACTS_DISAGREE')
+        const r = cap.remote(x); const pr = r.view.prs.find((p) => p.number === x.d.pr_number)
+        if (!pr || pr.merged !== true) return refuse('ISSUER.PR_NOT_MERGED')
+        if (pr.head_sha !== x.c.candidate_sha || pr.head_ref !== x.d.branch || pr.base_ref !== 'main' || pr.author !== 'patelrep-v3-publisher[bot]') return refuse('ISSUER.MERGED_PR_NOT_THE_CANDIDATE')
+        const c = r.view.commits?.[pr.merge_commit_sha] ? { sha: pr.merge_commit_sha, ...r.view.commits[pr.merge_commit_sha] } : null
+        const tried = contract.allowed_merge_methods.map((m) => verifyMergeLineage({ method: m, expectedBase: x.base, candidate: x.c.candidate_sha, candidateTree: x.c.tree_digest, commit: c }))
+        const l = tried.find((t) => t.ok); if (!l) return refuse('ISSUER.MERGE_LINEAGE_REFUSED', tried.map((t) => t.code).join('|'))
+        if (!isAncestor(r.view.commits, pr.merge_commit_sha, r.view.main)) return refuse('ISSUER.MERGE_COMMIT_NOT_ON_MAIN')
+        return document(cap, 'merge_receipt', { pr_number: pr.number, candidate_sha: x.c.candidate_sha, candidate_tree: x.c.tree_digest, base_sha: x.base, merge_commit_sha: pr.merge_commit_sha, method: l.method, parents: c.parents, tree: c.tree,
+          merged_by: pr.merged_by ?? 'unknown', independent_actor: pr.merged_by !== V3_APP_ACTORS.merger, merged_at: pr.merged_at ?? null, observed_main: r.view.main }, x, `merge_receipt:${x.t.task_id}:${x.c.candidate_sha}:${pr.merge_commit_sha}`, cap.binds(x))
+      }
+      // ---------------------------------------------------------------- release decision: from the trusted change set of the VERIFIED merge (tree(merge) == tree(candidate), parent == base)
+      case 'issue_release_decision': {
+        const rc = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND candidate_sha=?').get(x.t.task_id, x.t.head_sha); if (!rc) return refuse('ISSUER.NO_MERGE_RECEIPT')
+        const f = cap.facts.candidate({ repository: x.t.repository, base_sha: rc.base_sha, candidate_sha: rc.candidate_sha }); if (!f?.ok || !Array.isArray(f.paths) || f.tree_digest !== rc.candidate_tree) return refuse('ISSUER.CHANGE_SET_UNAVAILABLE')
+        const k = classifyChange(f.paths)
+        return document(cap, 'release_decision', { merge_commit_sha: rc.merge_commit_sha, decision: k.decision, deployable: k.deployable.slice(0, 50), mobile: k.mobile.slice(0, 50), unclassified: k.unclassified.slice(0, 50), non_deployable_count: k.non_deployable.length, paths_digest: digestOf(f.paths) },
+          x, `release_decision:${x.t.task_id}:${rc.merge_commit_sha}`, cap.binds(x))
+      }
+      // ---------------------------------------------------------------- the compact signed production observation the deterministic controller and classifier act on
+      case 'observe_production': {
+        const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
+        const rel = params.release_id ? releaseRow(cap, params.release_id) : null
+        const run = rel ? releaseRunOf(p, rel, cap) : null; const ev = run ? artifact(p, run.id, 'production-release-evidence') : null; const st = run ? stabilizationOf(p, run.id) : null
+        const inc = run ? incidentOf(p, run.id) : openIncident(p); const rb = inc?.rollback_run_id ? p.runs.find((y) => y.id === inc.rollback_run_id) : null
+        const v3rb = rel ? p.runs.filter((y) => y.workflow === WORKFLOWS.rollback && /^v3-rec-/.test(y.inputs?.automation_source_run_id ?? '') && cap.ledger.db.prepare('SELECT 1 FROM production_recoveries WHERE release_id=? AND json_extract(detail_json,\'$.request_id\')=?').get(rel.release_id, y.inputs.automation_source_run_id)) : []
+        const rbe = (y) => (y ? { run_id: y.id, status: y.status, conclusion: y.conclusion, disposition: artifact(p, y.id, 'production-rollback-evidence')?.disposition ?? null, target: y.inputs?.target_version ?? null, by: y.actor } : null)
+        return cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: `production:${rel?.release_id ?? 'current'}`, state: 'present', remote_version: `${runtimeOf(p).sha.slice(0, 12)}:${p.runs.length}`,
+          details: { release: run ? { run_id: run.id, release_sha: run.inputs?.release_sha ?? null, status: run.status, conclusion: run.conclusion, completed_at: run.completed_at ?? null, disposition: ev?.disposition ?? null, refusal: ev?.refusal ?? null, mutations: ev?.mutations ?? null, production_verified: ev?.production_verified ?? null, version: ev?.candidate?.version ?? null } : null,
+            stabilization: st?.art ? { run_id: st.run.id, classification: st.art.classification, outcome: st.art.stabilization.outcome, probes_failed: st.art.stabilization.probes.filter((q) => !q.ok).length } : null,
+            incident: inc ? { id: inc.id, class: inc.class, state: inc.state, rollback_run_id: inc.rollback_run_id, quarantined: inc.quarantined === true, failed_sha: inc.failed_sha } : null,
+            rollback: rbe(rb), v3_rollbacks: v3rb.map(rbe).slice(0, 5), runtime: runtimeOf(p), busy: busyOf(p), managed_release: p.releases.at(-1), deploy_health: p.deploy_health.slice(-6) } })
+      }
+      // ---------------------------------------------------------------- release admission: exact target, complete verified range, production compatible, nothing else running
+      case 'issue_release_admission': {
+        const rel = releaseRow(cap, params.release_id); if (!rel || rel.anchor_task_id !== x.t.task_id || rel.kind !== 'release' || rel.state !== 'planned') return refuse('ISSUER.RELEASE_NOT_PLANNED_FOR_TASK')
+        const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
+        const anchor = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND merge_commit_sha=?').get(x.t.task_id, rel.target_sha); if (!anchor) return refuse('ISSUER.TARGET_NOT_A_VERIFIED_MERGE')
+        if (!isAncestor(r.view.commits, rel.target_sha, r.view.main)) return refuse('ISSUER.TARGET_NOT_ON_MAIN')
+        if (!r.view.checks.some((k) => k.name === 'CI Gate' && k.head_sha === rel.target_sha && k.conclusion === 'success')) return refuse('ISSUER.TARGET_CI_NOT_GREEN')
+        if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
+        const rt = runtimeOf(p); if (!rt.consistent) return refuse('ISSUER.RUNTIME_INCONSISTENT')
+        const inc = openIncident(p)
+        if (inc && !(inc.quarantined && isAncestor(r.view.commits, inc.failed_sha, rel.target_sha))) return refuse('ISSUER.INCIDENT_OPEN_NOT_REENTRY') // only a forward fix that descends from the failed sha re-enters
+        if (!inc && p.releases.at(-1).sha !== rt.sha) return refuse('ISSUER.RUNTIME_NOT_THE_MANAGED_RELEASE')
+        const range = releaseRange(r.view.commits, rt.sha, rel.target_sha); if (!range || !range.length) return refuse('ISSUER.TARGET_NOT_FORWARD_OF_PRODUCTION')
+        const listed = cap.ledger.db.prepare('SELECT * FROM release_tasks WHERE release_id=?').all(rel.release_id)
+        const included = []; const external = []
+        for (const m of range) {
+          const rc = cap.ledger.db.prepare('SELECT task_id FROM merge_receipts WHERE merge_commit_sha=?').get(m)
+          if (rc) { const d = cap.ledger.db.prepare("SELECT decision FROM release_decisions WHERE merge_commit_sha=?").get(m); if (!d) return refuse('ISSUER.INCLUDED_DECISION_MISSING'); included.push({ task_id: rc.task_id, merge_commit_sha: m, decision: d.decision }); continue }
+          const pr = r.view.prs.find((q) => q.merged && q.merge_commit_sha === m)
+          const gate = (n, sha) => r.view.checks.some((k) => k.name === n && k.head_sha === sha && k.conclusion === 'success')
+          // Opus review M1: a change V3 did not merge (even a gated human PR) is never deployed on V3's authority — its paths (migrations, auth, billing) were never classified by V3. Owner decision until P10 defines it.
+          if (pr && gate('Staging Gate', pr.head_sha) && gate('CI Gate', pr.head_sha) && r.view.commits[m]?.tree === r.view.commits[pr.head_sha]?.tree) return refuse('ISSUER.EXTERNAL_CHANGE_NOT_AUTHORIZED', `pr-${pr.number}`)
+          return refuse('ISSUER.UNVERIFIED_INCLUDED_CHANGE', m.slice(0, 12))
+        }
+        // complete: every V3 change in the range that needs a release is listed; anything else listed must already be contained in the running production (e.g. a task whose earlier release failed)
+        const needed = included.filter((y) => y.decision === 'release_required').map((y) => y.task_id)
+        if (needed.some((tid) => !listed.some((y) => y.task_id === tid))) return refuse('ISSUER.RELEASE_TASKS_INCOMPLETE')
+        if (listed.some((y) => !range.includes(y.merge_commit_sha) && !isAncestor(r.view.commits, y.merge_commit_sha, rt.sha))) return refuse('ISSUER.RELEASE_TASK_NOT_IN_RANGE')
+        const fields = { release_id: rel.release_id, request_id: currentRequestId(cap.ledger, rel), target_sha: rel.target_sha, workflow: WORKFLOWS.release, version_bump: REPOSITORY_RELEASE_CONTRACT.automated_version_bump, tasks: included, external,
+          range, production_before: { sha: rt.sha, version: rt.version }, previous_release: p.releases.at(-1), reentry_source_run_id: inc?.rollback_run_id != null ? String(inc.rollback_run_id) : null } // review O3: never the string 'null'
+        return document(cap, 'release_admission', fields, x, `release_admission:${rel.release_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: rel.target_sha })
+      }
+      // ---------------------------------------------------------------- release receipt: the trusted workflow run of OUR request, released, the exact runtime, the managed record
+      case 'issue_release_receipt': {
+        const rel = releaseRow(cap, params.release_id); if (!rel || rel.anchor_task_id !== x.t.task_id) return refuse('ISSUER.RELEASE_UNKNOWN')
+        const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
+        const run = releaseRunOf(p, rel, cap); if (!run || run.workflow !== WORKFLOWS.release) return refuse('ISSUER.RELEASE_RUN_NOT_FOUND')
+        if (run.status !== 'completed') return refuse('ISSUER.RELEASE_RUN_NOT_COMPLETED')
+        const ev = artifact(p, run.id, 'production-release-evidence')
+        if (!ev || ev.disposition !== 'released' || ev.production_verified !== true || ev.candidate.release_sha !== rel.target_sha || ev.mutations.api !== 'deployed_and_verified' || ev.mutations.web !== 'deployed_and_verified' || ev.mutations.release_record !== 'created') return refuse('ISSUER.RELEASE_NOT_RELEASED', ev?.disposition ?? 'none')
+        const rt = runtimeOf(p); if (rt.sha !== rel.target_sha || rt.version !== ev.candidate.version || !rt.consistent) return refuse('ISSUER.RUNTIME_NOT_THE_RELEASE')
+        if (!p.releases.some((y) => y.tag === ev.candidate.version && y.sha === rel.target_sha && !y.draft)) return refuse('ISSUER.RELEASE_RECORD_MISSING')
+        return document(cap, 'release_receipt', { release_id: rel.release_id, target_sha: rel.target_sha, run_id: run.id, version: ev.candidate.version, completed_at: run.completed_at, mutations: ev.mutations }, x, `release_receipt:${rel.release_id}:${run.id}`, { ...cap.binds(x), subject_sha: rel.target_sha })
+      }
+      // ---------------------------------------------------------------- production verification: NEVER one request — stabilization outcome + spaced health reads + identity + no incident
+      case 'issue_production_verification': {
+        const rel = releaseRow(cap, params.release_id); if (!rel || rel.anchor_task_id !== x.t.task_id || !['released', 'stabilizing'].includes(rel.state) || !rel.version) return refuse('ISSUER.RELEASE_NOT_RELEASED')
+        const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
+        const run = releaseRunOf(p, rel, cap); const st = run ? stabilizationOf(p, run.id) : null
+        if (!st?.art) return refuse('ISSUER.STABILIZATION_PENDING')
+        const reads = p.deploy_health.filter((h) => h.at > run.completed_at)
+        const outcome = st.art.stabilization.outcome
+        if (st.art.classification !== 'stabilize_released' || !['stable', 'transient_unconfirmed'].includes(outcome)) return refuse('ISSUER.STABILIZATION_FAILED', outcome ?? st.art.classification)
+        const need = RELEASE_DEFAULTS.minHealthReads + (outcome === 'transient_unconfirmed' ? 1 : 0) // an unconfirmed probe failure needs one more clean independent read
+        if (reads.some((h) => !h.ok || h.sha !== rel.target_sha)) return refuse('ISSUER.HEALTH_READ_FAILED')
+        if (reads.length < need || reads.at(-1).at - reads[0].at < RELEASE_DEFAULTS.healthReadGapMs || cap.clock() - run.completed_at < RELEASE_DEFAULTS.stabilizationWindowMs) return refuse('ISSUER.STABILIZATION_WINDOW_OPEN')
+        const rt = runtimeOf(p)
+        if (rt.sha !== rel.target_sha || rt.version !== rel.version || !rt.consistent) return refuse('ISSUER.RUNTIME_NOT_THE_RELEASE')
+        if (!rt.healthy) return refuse('ISSUER.RUNTIME_UNHEALTHY')
+        if (!rt.api_url_ok) return refuse('ISSUER.API_URL_DRIFT')
+        if (openIncident(p)) return refuse('ISSUER.INCIDENT_OPEN')
+        return document(cap, 'production_verification', { release_id: rel.release_id, target_sha: rel.target_sha, version: rel.version, stabilization: { run_id: st.run.id, outcome }, health_reads: reads.slice(-6), runtime: rt }, x, `production_verification:${rel.release_id}:e${x.t.fencing_token}`, { candidate_sha: x.t.head_sha, subject_sha: rel.target_sha })
+      }
+      // ---------------------------------------------------------------- recovery admission: a V3 rollback ONLY when the existing automation will not do it and it is SAFE
+      case 'issue_recovery_admission': {
+        const rel = releaseRow(cap, params.release_id); const rec = idOf(params.recovery_id) ? cap.ledger.db.prepare('SELECT * FROM production_recoveries WHERE recovery_id=? AND release_id=?').get(params.recovery_id, params.release_id) : null
+        if (!rel || !rec || rel.anchor_task_id !== x.t.task_id || rec.strategy !== 'dispatch_rollback') return refuse('ISSUER.RECOVERY_NOT_PLANNED')
+        const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
+        const run = releaseRunOf(p, rel, cap); const ev = run ? artifact(p, run.id, 'production-release-evidence') : null; const inc = run ? incidentOf(p, run.id) : null
+        if (!ev || !inc || inc.state !== 'open') return refuse('ISSUER.NO_OPEN_INCIDENT_FOR_RELEASE')
+        if (inc.rollback_run_id) return refuse('ISSUER.EXISTING_ROLLBACK_PRESENT') // the existing automation already acts: observe it, never a second rollback
+        if (ev.mutations.database !== 'no_change') return refuse('ISSUER.ROLLBACK_UNSAFE_DATABASE') // never a reverse migration, never an automatic rollback over a schema change
+        const target = p.releases.find((y) => y.tag === ev.previous_release.tag && y.sha === ev.previous_release.sha && !y.draft); if (!target) return refuse('ISSUER.KNOWN_GOOD_TARGET_UNVERIFIED')
+        if (!isAncestor(r.view.commits, target.sha, r.view.main)) return refuse('ISSUER.KNOWN_GOOD_TARGET_NOT_ON_MAIN')
+        const day = p.runs.filter((y) => y.workflow === WORKFLOWS.rollback && y.inputs?.target_version === target.tag && cap.clock() - y.created_at < 24 * 3600_000)
+        if (day.length >= RELEASE_DEFAULTS.maxRollbacksPerTargetPerDay) return refuse('ISSUER.ROLLBACK_CIRCUIT_OPEN') // the loop guard: one automated rollback to a target per day
+        if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
+        const req = JSON.parse(rec.detail_json).request_id
+        return document(cap, 'recovery_admission', { release_id: rel.release_id, recovery_id: rec.recovery_id, request_id: req, workflow: WORKFLOWS.rollback, target_version: target.tag, target_sha: target.sha, failed_sha: rel.target_sha, incident_id: inc.id }, x, `recovery_admission:${rec.recovery_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: target.sha })
+      }
+      // ---------------------------------------------------------------- recovery receipt: a rollback (ours or the existing automation's) restored the known-good runtime
+      case 'issue_recovery_receipt': {
+        const rel = releaseRow(cap, params.release_id); const rec = idOf(params.recovery_id) ? cap.ledger.db.prepare('SELECT * FROM production_recoveries WHERE recovery_id=? AND release_id=?').get(params.recovery_id, params.release_id) : null
+        if (!rel || !rec || rel.anchor_task_id !== x.t.task_id) return refuse('ISSUER.RECOVERY_UNKNOWN')
+        const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
+        const run = releaseRunOf(p, rel, cap); const inc = run ? incidentOf(p, run.id) : null; const req = JSON.parse(rec.detail_json).request_id ?? null
+        const rb = p.runs.find((y) => y.workflow === WORKFLOWS.rollback && (req ? y.inputs?.automation_source_run_id === req : y.id === inc?.rollback_run_id))
+        if (!rb || rb.status !== 'completed') return refuse('ISSUER.ROLLBACK_NOT_COMPLETED')
+        const ev = artifact(p, rb.id, 'production-rollback-evidence'); if (!ev || ev.disposition !== 'restored' || ev.after_runtime?.state !== 'verified_target') return refuse('ISSUER.ROLLBACK_NOT_RESTORED', ev?.disposition ?? 'none')
+        if (rec.target_sha && ev.target.sha !== rec.target_sha) return refuse('ISSUER.ROLLBACK_NOT_THE_ADMITTED_TARGET')
+        const rt = runtimeOf(p); if (rt.sha !== ev.target.sha || rt.version !== ev.target.version || !rt.consistent || !rt.healthy) return refuse('ISSUER.RUNTIME_NOT_RESTORED')
+        return document(cap, 'recovery_receipt', { release_id: rel.release_id, recovery_id: rec.recovery_id, rollback_run_id: rb.id, by: req ? 'v3_request' : 'existing_automation', restored_sha: rt.sha, restored_version: rt.version, incident_id: inc?.id ?? null, quarantined: inc?.quarantined === true }, x, `recovery_receipt:${rec.recovery_id}:${rb.id}`, { ...cap.binds(x), subject_sha: rt.sha })
+      }
+      default: return refuse('ISSUER.UNKNOWN_OPERATION')
+    }
+  },
+})
+export const RELEASE_READER_EXTENSION = createReleaseReaderExtension()

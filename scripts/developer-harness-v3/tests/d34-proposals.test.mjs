@@ -43,7 +43,8 @@ test('D3.6 integration status is exact: four proposals integrated in order, the 
   assert.deepEqual(manifest.integration.integrated_chain, ['P1v2', 'P6v3', 'P7', 'P2']); assert.equal(manifest.integration.base_main_sha, 'c557c5b05d480f0e2f29a2a2a1701842300b58aa')
   for (const [i, id] of manifest.integration.integrated_chain.entries()) { assert.equal(by[id].status, 'integrated', id); assert.equal(by[id].integration_order, i + 1, id); assert.equal(by[id].superseded_by, undefined, `${id} is not superseded`) }
   for (const [old, next] of Object.entries(SUPERSEDED)) { assert.equal(by[old].status, 'superseded', old); assert.equal(by[old].superseded_by, next, old); assert.equal(by[old].integration_order, undefined, `${old} was never integrated`) }
-  assert.deepEqual(manifest.proposals.map((p) => p.id).sort(), [...Object.keys(SUPERSEDED), ...manifest.integration.integrated_chain].sort(), 'every proposal is either integrated or superseded')
+  assert.deepEqual(manifest.proposals.map((p) => p.id).sort(), [...Object.keys(SUPERSEDED), ...manifest.integration.integrated_chain, ...manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id)].sort(), 'every proposal is integrated, superseded or (D3.7) proposed and NOT applied')
+  assert.deepEqual(manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id), ['P8', 'P9']) // D3.7: intentional expectation change (doc 47 §3)
   assert.deepEqual(manifest.integration.corrections.map((c) => c.id), ['C1', 'C2', 'C3']); for (const c of manifest.integration.corrections) assert.equal(c.status, 'integrated_correction')
   assert.deepEqual(Object.fromEntries(manifest.integration.corrections.map((c) => [c.id, c.applies_after])), { C1: 'P2', C2: 'P2', C3: 'C2' }, 'C1 and C2 apply after P2 (D3.6); C3 after C2 (Phase E)')
   assert.deepEqual(integratedChain().map((c) => c.id), CHAIN, 'the applied chain, in order: no member removed, reordered or added')
@@ -119,7 +120,7 @@ test('proposal content: P1 removes every bare `git` call from authority/git-fact
 test('classification: nothing here is mandatory for D3.4 completion; every proposal maps to a registered activation gate; the not-a-patch items are declared', () => {
   const ids = new Set(GATES.map((g) => g.id))
   for (const p of manifest.proposals) { assert.equal(p.mandatory_for_d34_completion, false); for (const g of p.activation_prerequisite.split(/ and /)) assert.ok(ids.has(`G-${g.replace(/^G-/, '')}`), g) }
-  assert.deepEqual(manifest.not_patches.map((n) => n.id), ['P3', 'P4']); assert.ok(existsSync(path.join(ROOT, 'docs/developer-harness-v3/21-d34-protected-changes.md')))
+  assert.deepEqual(manifest.not_patches.map((n) => n.id), ['P3', 'P4', 'P10']) /* D3.7: P10 is design only */; assert.ok(existsSync(path.join(ROOT, 'docs/developer-harness-v3/21-d34-protected-changes.md')))
 })
 
 test('P5 (historical) still applies to the pre-integration contract; its technical_suspension safety properties now hold in the AUTHORITATIVE (P6v3) lifecycle', () => {

@@ -102,26 +102,29 @@ function policyMaker({ authority, activate }) {
  * it exists ONLY to keep regression coverage of the controller's fail-closed paths for a lifecycle WITHOUT the P6v3 edges. It is never the authoritative lifecycle.
  * @param {{root:string, testActivation?:boolean, historicalLifecycle?:null|'pre-integration', activate?:string[], scenario?:object, gh?:object, facts?:object, cfg?:object, dcfg?:object, clock?:FixtureClock, authority?:object}} o
  */
-export async function createDeliveryHarness({ root, testActivation = false, historicalLifecycle = null, activate = testActivation ? DELIVERY_ACTIONS : [], scenario = {}, gh = {}, facts = {}, cfg = {}, dcfg = {}, clock = new FixtureClock(), authority = null, ...rest }) {
+// D3.7 (additive, used by release-harness.mjs): `ancestry` for the simulated merge API, reader `issuerExtensions`, a labelled `proposalLifecycle` reducer (PROPOSAL_UNDER_TEST, temp-only).
+export async function createDeliveryHarness({ root, testActivation = false, historicalLifecycle = null, activate = testActivation ? DELIVERY_ACTIONS : [], scenario = {}, gh = {}, facts = {}, cfg = {}, dcfg = {}, clock = new FixtureClock(), authority = null,
+  ancestry = null, issuerExtensions = [], proposalLifecycle = null, ...rest }) {
   // D3.6 integration: P6v2/P6v3 and P7 are the repository's own lifecycle and authority now. Asking for a patched proposal copy is a mistake, not a configuration.
   if (Object.hasOwn(rest, 'proposal') || Object.hasOwn(rest, 'reducer') || (rest.lifecycle !== undefined && rest.lifecycle !== 'authoritative')) throw new Error('DELIVERY_HARNESS.PROPOSAL_INTEGRATED')
   if (historicalLifecycle !== null && historicalLifecycle !== 'pre-integration') throw new Error('DELIVERY_HARNESS.UNKNOWN_HISTORICAL_LIFECYCLE')
   // security review OPT-3: an ACTIVATED test policy (test activation or explicit activation) and its ledger may live ONLY under the OS temp directory
   if ((testActivation || activate.length) && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('DELIVERY_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
   const auth = testActivation ? (authority ?? await testActivationAuthority()) : null
-  const red = historicalLifecycle ? await proposalReducer([], { preIntegration: true }) : null
+  if (proposalLifecycle && (historicalLifecycle || proposalLifecycle.label !== 'PROPOSAL_UNDER_TEST')) throw new Error('DELIVERY_HARNESS.PROPOSAL_LIFECYCLE_INVALID')
+  const red = historicalLifecycle ? await proposalReducer([], { preIntegration: true }) : proposalLifecycle
   const h = createHarness({ root, scenario, clock, cfg, makePolicy: policyMaker({ authority: auth, activate }), ledgerOptions: red ? { proposalReducer: red } : {} })
-  const github = new SimGitHub({ dir: h.dirs.world, clock: clock.now, mainSha: BASE, scenario: gh })
+  const github = new SimGitHub({ dir: h.dirs.world, clock: clock.now, mainSha: BASE, scenario: gh, ancestry })
   const dfacts = createDeliveryFacts({ dir: h.dirs.world, ledger: h.ledger, contract: h.policy.contract, scenario: facts })
   const simFacts = createFacts({ sim_world_dir: h.dirs.world })
   const issuers = {}; const ro = []
   for (const identity of ['delivery_verifier', 'trusted_publisher', 'task_ingress']) {
     const l = Ledger.openReadOnly(h.dirs.ledger, { clock: clock.now }); ro.push(l)
-    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`) })
+    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: issuerExtensions })
   }
   const credential = Object.freeze({ scope: 'publisher', simulated: true }) // held by the publisher adapter ONLY; never placed in a worker, a session or the environment
   const delivery = new DeliveryController({ engine: h.engine, verifier: issuers.delivery_verifier, publisherIssuer: issuers.trusted_publisher, ingress: issuers.task_ingress, publisher: github, credential, facts: dfacts,
-    evaluateFn: auth ? auth.evaluate : realEvaluate, ...(auth ? { View: durableViewClass(auth.evidence.EvidenceLedger) } : {}), cfg: dcfg })
+    evaluateFn: auth ? auth.evaluate : realEvaluate, ...(auth ? { View: durableViewClass(auth.evidence.EvidenceLedger), validateEvidence: auth.evidence.validateEvidence } : {}), cfg: dcfg })
   const close = () => { for (const i of Object.values(issuers)) i.close(); for (const l of ro) l.close(); h.close() }
   /** Drive engine + delivery deterministically, advancing the fixture clock to the next wake-up when nothing is runnable. Stops when `until()` holds or nothing is scheduled. */
   async function drive({ until = () => false, maxRounds = 400, stepMs = 60_000, onRound = null } = {}) {
