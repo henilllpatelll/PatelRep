@@ -158,3 +158,12 @@ test('activation indicator: every view carries the simulated / inactive banner; 
   const h = await opsHarness(); const ov = h.projection.overview(); assert.equal(ov.activation.mode, 'SIMULATED'); assert.equal(ov.activation.v3_active, false); assert.equal(ov.activation.live_execution_allowed, false)
   assert.match(ov.activation.banner, /SIMULATED and INACTIVE/); assert.equal(ov.activation.gates.closed, 0); assert.ok(ov.activation.gates.open > 10); assert.equal(h.projection.health().activation.v3_active, false); h.close()
 })
+
+test('redaction pattern layer (independent of the repository scanner): auth URLs, bearer headers, bot tokens, URL userinfo, callback tokens and secret-named keys never reach a view', async () => {
+  const { safeText, safeValue, looksSensitive } = await import('../ops/redact.mjs')
+  const cases = ['open https://claude.ai/oauth/authorize?code_challenge=abcdefghijklmnop&state=zzzz now', 'Authorization: Bearer abcdefghijklmnop12345', 'bot 123456789:AAFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE12 here', 'https://user:hunter2hunter2@example.com/x', 'cb1.blockers.AbCdEfGhIjKl', 'device_code=ABCD1234EFGH']
+  for (const c of cases) { const out = safeText(c); assert.ok(!looksSensitive(out), `${c} -> ${out}`); assert.match(out, /\[REDACTED\]/) }
+  const v = safeValue({ access_token: 'x'.repeat(20), refresh_token: 'y', nested: { Authorization: 'z', used_tokens: 5, window_tokens: 200000 } }); assert.equal(v.access_token, '[REDACTED]'); assert.equal(v.nested.Authorization, '[REDACTED]'); assert.equal(v.nested.used_tokens, 5, 'measurements are not credentials')
+  const h = await opsHarness(); const r = h.ledger.submitTask({ repository: 'henilllpatelll/PatelRep', base_sha: '5ced4d309cf3532a490a48dbd06c575994822eac', requirements: { text: 'login via https://claude.ai/oauth/authorize?code_challenge=abcdefghijklmnop&state=zzzz' }, scope: { allowed_paths: ['a/**'], denied_paths: [] }, acceptance: { criteria: ['c'], production_required: false }, risk_class: 'routine', policy_revision: h.policy.revision, environment_id: 'vm-isolated-sim' })
+  assert.ok(!/code_challenge=/.test(JSON.stringify(h.projection.task(r.task.task_id)))); h.close()
+})

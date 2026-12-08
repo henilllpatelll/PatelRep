@@ -1,5 +1,5 @@
 // D3.8 Workstream 3 — the loopback dashboard (SIMULATED data, REAL HTTP on 127.0.0.1 with an ephemeral port). Raw http.request so Host, Origin, cookies and bodies are fully controlled.
-import { test } from 'node:test'
+import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import net from 'node:net'
@@ -15,11 +15,13 @@ import { buildQemuArgs, validateQemuArgs } from '../runtime/qemu-args.mjs'
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'); const src = (rel) => readFileSync(path.join(V3, rel), 'utf8')
 const XSS = '<script>alert(1)</script><img src=x onerror=alert(2)>"\'`'
 
+const live = new Set() // every booted dashboard is closed when the file ends, even if a test failed half-way (a failing test must FAIL, not hang the process)
+after(async () => { for (const c of [...live]) await c().catch(() => {}) })
 async function boot(o = {}) {
   const h = await ownerHarness(o); const d = createDashboard({ projection: h.projection, ledger: h.ledger, decisions: h.od, policy: h.policy, clock: h.clock.now, cfg: o.dash })
   const bind = await d.listen({ port: 0 }); const port = bind.port
   const req = (method, p, { headers = {}, body = null, host = `127.0.0.1:${port}`, raw = false } = {}) => new Promise((resolve) => {
-    const r = http.request({ host: '127.0.0.1', port, method, path: p, headers: { host, ...Object.fromEntries(Object.entries(headers).filter(([, v]) => v !== undefined)) }, setHost: false }, (res) => { const ch = []; res.on('data', (c) => ch.push(c)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(ch).toString('utf8') })) })
+    const r = http.request({ host: '127.0.0.1', port, method, path: p, agent: false, headers: { host, ...Object.fromEntries(Object.entries(headers).filter(([, v]) => v !== undefined)) }, setHost: false }, (res) => { const ch = []; res.on('data', (c) => ch.push(c)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(ch).toString('utf8') })) })
     r.on('error', () => resolve({ status: 'closed', headers: {}, body: '' })); if (body !== null) r.write(body); r.end() // the server may cut the connection (413 / timeout): that is a refusal too
   })
   const origin = `http://127.0.0.1:${port}`
@@ -27,7 +29,8 @@ async function boot(o = {}) {
   const get = (p, cookie, headers = {}) => req('GET', p, { headers: { cookie, ...headers } })
   const csrfOf = (html) => /name="csrf" value="([0-9a-f]{64})"/.exec(html)?.[1]
   const post = (p, cookie, form, headers = {}) => req('POST', p, { headers: { cookie, origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/x-www-form-urlencoded', ...headers }, body: new URLSearchParams(form).toString() })
-  return { h, d, port, origin, req, login, get, post, csrfOf, close: async () => { await d.close(); h.close() } }
+  const close = async () => { live.delete(close); await d.close(); h.close() }; live.add(close)
+  return { h, d, port, origin, req, login, get, post, csrfOf, close }
 }
 
 test('loopback only: any non-loopback bind is refused BEFORE a socket exists; the live socket is 127.0.0.1; the dashboard shares nothing with the worker network (no hostfwd, no import of runtime code)', async () => {

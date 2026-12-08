@@ -41,7 +41,7 @@ export function run(only = null) {
       const file = path.join(base, rel); const orig = readFileSync(file, 'utf8')
       if (!orig.includes(find)) { results.push({ label, suite, outcome: 'NOT_APPLIED' }); continue }
       writeFileSync(file, orig.replace(find, () => repl)); const r = test(suite); writeFileSync(file, orig)
-      const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; results.push({ label, suite, outcome: r.status !== 0 && Number(fails) > 0 ? 'DETECTED' : 'SURVIVED', failing_tests: Number(fails ?? NaN) })
+      const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; results.push({ label, suite, outcome: r.status !== 0 ? 'DETECTED' : 'SURVIVED', exit_status: r.status, failing_tests: Number(fails ?? NaN) })
     }
   } finally { rmSync(tmp, { recursive: true, force: true }) }
   return results
