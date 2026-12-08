@@ -17,11 +17,14 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 const refuse = (code, ...more) => ({ ok: false, code, more })
 
 /**
- * @param {{document:object, claimedId?:string, keyDir:string, keyId:string, confirm:(text:string)=>boolean, now?:number}} i
+ * `issuerIdentity` is the identity the evidence is issued under. Today the controller pins the owner key under `task_ingress` (R-D38-1); the protected proposal P11 moves it to `owner`: the signer
+ * is parametric so that move needs no signer change. It is a plain, validated label, never taken from the document (the requester cannot choose it).
+ * @param {{document:object, claimedId?:string, keyDir:string, keyId:string, confirm:(text:string)=>boolean, now?:number, issuerIdentity?:string}} i
  * @returns {{ok:true, envelope:object, owner_action_id:string}|{ok:false, code:string}}
  */
-export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, confirm, now = Date.now() }) {
+export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, confirm, now = Date.now(), issuerIdentity = 'task_ingress' }) {
   if (typeof confirm !== 'function') return refuse('SIGNER.NO_HUMAN_CONFIRMATION_CHANNEL') // unattended signing does not exist
+  if (typeof issuerIdentity !== 'string' || !/^[a-z][a-z_]{2,39}$/.test(issuerIdentity)) return refuse('SIGNER.BAD_ISSUER_IDENTITY')
   const bad = checkChallengeDoc(document); if (bad.length) return refuse('SIGNER.CHALLENGE_INVALID', ...bad)
   const id = challengeIdOf(document)
   if (claimedId !== null && claimedId !== id) return refuse('SIGNER.ID_DOES_NOT_COMMIT_TO_DOCUMENT') // the id the sender names must be the digest of the document shown
@@ -33,7 +36,7 @@ export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, c
   const k = loadSigningKey(keyDir, keyId); if (!k.ok) return refuse(k.code)
   const stamp = digestOf({ id, now })
   const payload = {
-    evidence_id: `ev-owner_decision-${stamp.slice(0, 24)}`, evidence_type: 'owner_decision', issuer_identity: 'task_ingress', task_id: document.task_id, repository: document.repository, policy_revision: document.policy_revision,
+    evidence_id: `ev-owner_decision-${stamp.slice(0, 24)}`, evidence_type: 'owner_decision', issuer_identity: issuerIdentity, task_id: document.task_id, repository: document.repository, policy_revision: document.policy_revision,
     issued_at: iso(now), expires_at: iso(Math.min(now + OWNER_EVIDENCE_TTL_MS, document.expires_at)), nonce: `n-${randomBytes(16).toString('hex')}`, idempotency_id: `i-${digestOf({ id }).slice(0, 32)}`,
     fencing_token: document.fencing_token, verdict: 'pass', decision: { action: document.action, owner_action_id: id },
   }
