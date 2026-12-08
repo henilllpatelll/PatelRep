@@ -5,6 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { RELEASE_DEFAULTS } from '../orchestrator/release/release-contract.mjs'
+import { sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { rh, api, docs, st, until, prodDispatches, tmp } from './d37-helpers.mjs'
 
 const count = (h, sql, ...a) => h.ledger.db.prepare(sql).get(...a).c
@@ -24,8 +25,56 @@ test('F-3 atomicity: a failure inside the follow-up ROLLS BACK the decision row 
   assert.ok(h.ledger.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'release_decision_signed:%'").get(), 'the reader-signed document is KEPT across the rollback (re-verified on use)'); const tFail = h.clock.now()
   assert.ok((await h.drive({ until: until(h, d, 'completed'), maxRounds: 600 })).done && st(h, d) === 'completed', st(h, d))
   assert.equal(decisions(h, d), 1); assert.equal(completions(h, d), 1, 'completed and announced exactly once'); assert.equal(h.ledger.meta(`release_failures:release_decision:${d}`), null, 'the failure counter resets on success')
+  assert.equal(count(h, "SELECT COUNT(*) c FROM evidence WHERE task_id=? AND evidence_type='release_decision'", d), 1, 'a VALID retry reuses the kept signed document: no second evidence was issued')
   assert.ok(h.clock.now() - tFail < 30 * 60_000, 'recovered within the poll back-off, NOT after the evidence TTL expired (the kept signed document is reused)'); assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM meta WHERE key LIKE 'release_decision_signed:%'").get().c, 0, 'and the kept document is removed in the committing transaction')
   assert.equal(prodDispatches(h).length, 0, 'no production effect at any point'); h.close()
+})
+
+test('F-3 freshness: a kept signed document whose evidence the ledger INVALIDATED (e.g. a disaster-recovery restore) is never revived: the decision is re-issued from a fresh reader read and the row names the successor evidence', async () => {
+  const h = await rh({ p9: true }); const d = docs(h)
+  const real = h.release.completeWithoutRelease.bind(h.release); let n = 0
+  h.release.completeWithoutRelease = (...a) => { n += 1; if (n === 1) throw boom(); return real(...a) }
+  await h.drive({ until: () => n >= 1, maxRounds: 900 }); await h.drive({ maxRounds: 1 }); assert.equal(decisions(h, d), 0)
+  const kept = JSON.parse(h.ledger.db.prepare("SELECT value FROM meta WHERE key LIKE 'release_decision_signed:%'").get().value)
+  h.ledger.db.prepare('UPDATE evidence SET invalidated_at=? WHERE evidence_id=?').run(h.clock.now(), kept.evidence_id)
+  assert.ok((await h.drive({ until: until(h, d, 'completed'), maxRounds: 600 })).done && st(h, d) === 'completed', st(h, d))
+  const row = h.ledger.db.prepare('SELECT evidence_id FROM release_decisions WHERE task_id=?').get(d)
+  assert.notEqual(row.evidence_id, kept.evidence_id, 'the invalidated evidence was not reused'); assert.equal(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(row.evidence_id).invalidated_at, null)
+  assert.equal(count(h, "SELECT COUNT(*) c FROM evidence WHERE task_id=? AND evidence_type='release_decision'", d), 2, 'a successor was issued; the invalidated row stays invalidated'); assert.equal(completions(h, d), 1); h.close()
+})
+
+const keptRow = (h) => h.ledger.db.prepare("SELECT value FROM meta WHERE key LIKE 'release_decision_signed:%'").get()
+const DR = { manifest: { sha256: 'd'.repeat(64), file: 'simulated-backup', authority_seq: 0 } }
+
+test('K-1 disaster recovery: after a rollback AND a process restart, the real post-restore seal (sealAfterRestore) invalidates the evidence; the kept decision is never reused, the decision is re-issued from a fresh read, completes once, and a re-decide is idempotent', async () => {
+  const root = tmp('dh37-k1-dr-'); let h = await rh({ root, p9: true }); const d = docs(h)
+  h.release.completeWithoutRelease = () => { throw boom('SIM_CRASH') }
+  let crashed = false; try { await h.drive({ until: () => false, maxRounds: 900 }) } catch (e) { crashed = e?.code === 'SIM_CRASH' }
+  assert.ok(crashed); assert.equal(decisions(h, d), 0); assert.ok(keptRow(h), 'the signed document survived the rolled-back transaction'); const clock = h.clock; h.close()
+  h = await rh({ root, clock, p9: true }) // restart on the persisted ledger
+  const keptBefore = JSON.parse(keptRow(h).value); assert.equal(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(keptBefore.evidence_id).invalidated_at, null)
+  const sealed = sealAfterRestore(h.ledger, DR); assert.ok(sealed.evidence_withdrawn >= 1, 'the REAL disaster-recovery seal withdrew the unconsumed evidence'); assert.notEqual(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(keptBefore.evidence_id).invalidated_at, null)
+  assert.ok((await h.drive({ until: until(h, d, 'completed'), maxRounds: 900 })).done && st(h, d) === 'completed', `${st(h, d)} ${h.ledger.getSuspension(d)?.cause}`)
+  const row = h.ledger.db.prepare('SELECT evidence_id FROM release_decisions WHERE task_id=?').get(d)
+  assert.notEqual(row.evidence_id, keptBefore.evidence_id, 'the decision names the SUCCESSOR evidence, never the invalidated one'); assert.equal(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(row.evidence_id).invalidated_at, null)
+  assert.equal(count(h, "SELECT COUNT(*) c FROM evidence WHERE task_id=? AND evidence_type='release_decision'", d), 2); assert.equal(decisions(h, d), 1); assert.equal(completions(h, d), 1); assert.equal(keptRow(h), undefined, 'the kept document is removed in the committing transaction')
+  const before = [decisions(h, d), completions(h, d), count(h, 'SELECT COUNT(*) c FROM task_events WHERE task_id=?', d), count(h, "SELECT COUNT(*) c FROM evidence WHERE task_id=? AND evidence_type='release_decision'", d)]
+  await h.release.decide(d); await h.drive({ maxRounds: 20 }); assert.deepEqual([decisions(h, d), completions(h, d), count(h, 'SELECT COUNT(*) c FROM task_events WHERE task_id=?', d), count(h, "SELECT COUNT(*) c FROM evidence WHERE task_id=? AND evidence_type='release_decision'", d)], before, 'a second decide changes nothing')
+  assert.equal(prodDispatches(h).length, 0); h.close()
+})
+
+test('K-1 fail closed: with the evidence invalidated and NO fresh reader document available, the stale signed decision is NOT used (no row, no completion); it is dropped and the decision waits, then completes from a fresh read once the reader answers', async () => {
+  const h = await rh({ p9: true }); const d = docs(h)
+  const real = h.release.completeWithoutRelease.bind(h.release); let n = 0
+  h.release.completeWithoutRelease = (...a) => { n += 1; if (n === 1) throw boom(); return real(...a) }
+  await h.drive({ until: () => n >= 1, maxRounds: 900 }); await h.drive({ maxRounds: 1 })
+  const kept = JSON.parse(keptRow(h).value); sealAfterRestore(h.ledger, DR)
+  const realAccept = h.delivery.accept.bind(h.delivery); h.delivery.accept = async () => ({ ok: false, code: 'ISSUER.UNAVAILABLE' }) // the reader cannot answer
+  await h.drive({ maxRounds: 30 })
+  assert.equal(decisions(h, d), 0, 'no decision row from an invalidated document'); assert.equal(st(h, d), 'merged'); assert.equal(completions(h, d), 0); assert.equal(keptRow(h), undefined, 'the stale signed document was dropped, not kept for later')
+  h.delivery.accept = realAccept
+  assert.ok((await h.drive({ until: until(h, d, 'completed'), maxRounds: 900 })).done && st(h, d) === 'completed', st(h, d))
+  assert.notEqual(h.ledger.db.prepare('SELECT evidence_id FROM release_decisions WHERE task_id=?').get(d).evidence_id, kept.evidence_id); assert.equal(completions(h, d), 1); h.close()
 })
 
 test('F-3 mobile: an owner-block failure inside the follow-up also rolls back; the owner then sees ONE block with the precise code and the decision row exists exactly once', async () => {
