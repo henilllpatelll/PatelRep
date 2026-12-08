@@ -201,6 +201,18 @@
       "purpose": "A dedicated `owner` identity, issuer of owner_decision evidence, so that owner authority is a property of the AUTHORITY CONTRACT instead of controller configuration: today owner_decision is issued by task_ingress, an identity the controller-side ingress issuer also holds, so D3.8 pins owner key ids in the controller (residual R-D38-1). After P11 a controller-held key can never be an owner key by identity.",
       "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
       "applies_to": "main 77ed5363 (D3.7 merged)",
+      "applies_after": ["P8", "P9"],
+      "integration_changes": [
+        "PROTECTED (this patch): docs/developer-harness-v3/authority-contract.json: add identity `owner`; owner_decision issuers [task_ingress] -> [owner]",
+        "PROTECTED (this patch): scripts/developer-harness-v3/authority/contract.mjs: IDENTITIES gains `owner` (contract validation, policy trusted_keys identity checks)",
+        "PROTECTED (this patch): scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs: ISSUING_IDENTITIES gains `owner` (so a key can be GENERATED / registered under it)",
+        "OWNER CEREMONY (not code): generate the owner signing key on a SEPARATE device, never in controller reach; register its public key in the policy trusted_keys under identity `owner` (a new policy revision) and re-pin: 14-v2 §4",
+        "OWNER CEREMONY: re-pin the dh3 closure digests (authority/** and the contract change) and the policy revision; re-run the V2 / V3 pin refresh as the owner control-plane procedure requires",
+        "ORDINARY CODE (follows integration): the signer (ops/owner-signer/signer.mjs and cli.mjs) default `issuerIdentity` task_ingress -> owner; the controller's OwnerDecisions.ownerKeyIds must be the key ids of the policy entries under `owner`",
+        "ORDINARY TEST CONFIGURATION (follows integration): sim/delivery-harness extraKeys identity, tests/d38-helpers OWNER_IDENTITY, the forged-envelope helper in d38-owner-decision, e2e / dashboard / Telegram signing calls: all driven by DH3_P11 mode today (tests/d38-rem-p11 runs the real suites on the disposable P11 configuration)",
+        "CHAIN ORDER: P8 -> P9 -> P11 (P10 workflow integration is separate); P11 also applies alone and before P8 (tested); a P8 / P9 re-cut that touches the same hunks must be re-verified against P11",
+        "RESIDUALS REMAIN until live: owner key custody on a real separate device (G-OWNER-SIGNER-IDENTITY), the authenticated owner-action evidence on the real channel (G-OWNER-ACTION-EVIDENCE), the real Telegram bot (G-TELEGRAM-LIVE), the controller pinning only owner key ids from the policy (R-D38-1 closes only with all of them)"
+      ],
       "verified": "applies cleanly to a disposable copy (tests/d38-proposal); the D3.8 flows are unchanged except the signer / test policy identity (task_ingress -> owner)",
       "supersedes": null,
       "status": "proposed",

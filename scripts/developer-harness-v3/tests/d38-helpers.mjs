@@ -46,13 +46,21 @@ import { issueChallenge } from '../ops/owner/challenge.mjs'
 import { signOwnerDecision } from '../ops/owner-signer/signer.mjs'
 export { OwnerDecisions, issueChallenge, signOwnerDecision, Ledger }
 
-/** The repository authority + an ISOLATED TEST owner key (identity task_ingress, its own key id) pinned in a temp-only policy; the controller side gets only the key id. */
+/**
+ * P11 MODE (D3.8 remediation H): with `DH3_P11=1` the SAME suites run on the DISPOSABLE P11 configuration — the repository authority (or P8) with the protected proposal P11 applied on a temp copy, the owner key registered
+ * under the dedicated `owner` identity and the signer issuing as `owner`. The repository itself is never patched. `d38-rem-p11.test.mjs` spawns those suites with this variable set.
+ */
+export const P11_MODE = process.env.DH3_P11 === '1'
+export const OWNER_IDENTITY = P11_MODE ? 'owner' : 'task_ingress'
+const cfgFor = (c) => (P11_MODE ? ({ p8: 'p8p11', authoritative_test: 'p11' })[c] ?? c : c)
+/** The repository authority + an ISOLATED TEST owner key (identity task_ingress today, `owner` in P11 mode; its own key id) pinned in a temp-only policy; the controller side gets only the key id. */
 export async function ownerHarness(o = {}) {
-  const h = await opsHarness({ config: 'authoritative_test', extraKeys: [{ name: 'owner_decision', identity: 'task_ingress' }], ...o })
+  const h = await opsHarness({ extraKeys: [{ name: 'owner_decision', identity: OWNER_IDENTITY }], ...o, config: cfgFor(o.config ?? 'authoritative_test') })
+  h.ownerIdentity = OWNER_IDENTITY
   const ownerKeyId = h.pol.keyIds.owner_decision
   const od = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: [ownerKeyId], validate: h.authority?.evidence?.validateEvidence }); od.install()
   const ask = (taskId, action, channel = 'dashboard', extra = {}) => issueChallenge(h.ledger, h.policy, { taskId, action, channel, ...extra })
-  const sign = (ch, over = {}) => signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: ownerKeyId, confirm: () => true, now: h.clock.now(), ...over })
+  const sign = (ch, over = {}) => signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: OWNER_IDENTITY, ...over })
   const block = (taskId, reason = 'OWNER_AUTH_EXPIRED', codes = ['AUTH.LOGIN_EXPIRED']) => h.engine.applyWait(taskId, { kind: 'blocked', reason, codes })
   return { ...h, od, ownerKeyId, ask, sign, block }
 }

@@ -21,7 +21,7 @@ test('E2E: progress -> delivery -> genuine owner blocker -> authenticated resolu
   assert.equal((await h.say(`/unblock ${a}`)).replies[0].includes('read-only'), true, 'there is no unblock command')
   const d = (await h.say(`/decide ${a} unblock`)).replies[0]; const doc = decodeEnvelope(d.trim().split('\n').at(-1)).envelope; assert.equal(st(h, a), 'blocked', 'asking authorizes nothing')
   h.adapters.subscription.save(gov(h, {})) // the owner logs in again out of band (the governor's own fact, not the decision)
-  const signed = signOwnerDecision({ document: doc, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now() }); assert.match((await h.say(`/submit ${encodeEnvelope(signed.envelope)}`)).replies[0], /applied: unblock/)
+  const signed = signOwnerDecision({ document: doc, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }); assert.match((await h.say(`/submit ${encodeEnvelope(signed.envelope)}`)).replies[0], /applied: unblock/)
   const r = await run(h, () => st(h, a) === 'completed', 3000); assert.ok(r.done, st(h, a)); for (let i = 0; i < 6; i += 1) { await h.engine.tick(); await worker.tick(); h.clock.advance(1000) }
   await h.observe(); const texts = h.tg.sentTexts().join('\n'); for (const m of [/merged/, /released/, /production verified healthy/, /completed/, /owner decision recorded/]) assert.match(texts, m)
   const t = h.projection.task(a); assert.equal(t.verification.completion.independently_verified, true); assert.equal(t.delivery.merge_receipt.method, 'merge'); assert.ok(h.projection.overview().tasks.by_state.completed === 1)

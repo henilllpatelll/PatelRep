@@ -24,7 +24,7 @@ const evRows = (h) => h.ledger.db.prepare("SELECT COUNT(*) c FROM evidence WHERE
 /** A hand-forged owner_decision envelope signed by the TEST owner key, bypassing the signer (to prove the CONTROLLER refuses what the signer would never produce). */
 function forge(h, ch, over = {}, { keyId = h.ownerKeyId, key = null } = {}) {
   const d = ch.document; const now = h.clock.now()
-  const payload = { evidence_id: `ev-forged-${Math.random().toString(16).slice(2, 12)}`, evidence_type: 'owner_decision', issuer_identity: 'task_ingress', task_id: d.task_id, repository: d.repository, policy_revision: d.policy_revision, issued_at: iso(now), expires_at: iso(Math.min(now + 10 * MIN, d.expires_at)),
+  const payload = { evidence_id: `ev-forged-${Math.random().toString(16).slice(2, 12)}`, evidence_type: 'owner_decision', issuer_identity: h.ownerIdentity, task_id: d.task_id, repository: d.repository, policy_revision: d.policy_revision, issued_at: iso(now), expires_at: iso(Math.min(now + 10 * MIN, d.expires_at)),
     nonce: `n-${Math.random().toString(16).slice(2, 18)}${Math.random().toString(16).slice(2, 18)}`, idempotency_id: `i-${Math.random().toString(16).slice(2, 14)}`, fencing_token: d.fencing_token, verdict: 'pass', decision: { action: d.action, owner_action_id: ch.challenge.challenge_id }, ...over }
   const k = key ?? loadSigningKey(h.dirs.keys, keyId).key
   return { schema: 'patelrep.developer-harness-v3.evidence', version: 1, payload, signature: { alg: 'ed25519', key_id: keyId, value: edSign(null, signingMessage(payload), k).toString('base64') } }
@@ -76,7 +76,7 @@ test('no owner key configured / the controller-held task_ingress key / a key the
   const wrongIssuer = forge(h, ch, { issuer_identity: 'orchestrator' }); assert.equal(h.od.submit(wrongIssuer).code, 'OWNER.EVIDENCE_REJECTED'); assert.ok(h.od.submit(wrongIssuer).more.some((p) => /UNAUTHORIZED_ISSUER|KEY_IDENTITY_MISMATCH/.test(p)))
   const { generateKeyPairSync } = await import('node:crypto'); const stranger = generateKeyPairSync('ed25519').privateKey
   const unknown = forge(h, ch, {}, { keyId: 'test-not-in-policy', key: stranger }); assert.equal(h.od.submit(unknown).code, 'OWNER.KEY_NOT_AN_OWNER_KEY')
-  const od2 = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: ['test-not-in-policy'] }); const r = od2.submit(unknown); assert.equal(r.code, 'OWNER.EVIDENCE_REJECTED'); assert.ok(r.more.includes('EVIDENCE.UNKNOWN_KEY'), 'even if somebody lists it as an owner key, the POLICY must pin it')
+  const od2 = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: ['test-not-in-policy'], validate: h.authority?.evidence?.validateEvidence }); const r = od2.submit(unknown); assert.equal(r.code, 'OWNER.EVIDENCE_REJECTED'); assert.ok(r.more.includes('EVIDENCE.UNKNOWN_KEY'), 'even if somebody lists it as an owner key, the POLICY must pin it')
   assert.equal(st(h, a), 'blocked'); assert.equal(evRows(h), 0, 'nothing was accepted'); assert.equal(h.od.submit(good).applied, true, 'the genuine decision still works'); h.close()
 })
 
@@ -150,7 +150,7 @@ test('single use and replay: the same envelope twice is an idempotent no-op; a s
 test('concurrent double consumption across REAL processes: the same signed decision submitted by 5 OS processes at once applies exactly ONCE', async () => {
   const h = await ownerHarness(); const a = api(h, 'race'); h.block(a); const ch = h.ask(a, 'cancel'); const env = h.sign(ch).envelope
   const dir = tmp('dh38-race-'); const envFile = path.join(dir, 'env.json'); const go = path.join(dir, 'go'); writeFileSync(envFile, JSON.stringify(env)); const before = events(h, a); const fixedNow = String(h.clock.now())
-  const CHILD_ENV = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' }
+  const CHILD_ENV = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1', ...(process.env.DH3_P11 === '1' ? { DH3_P11: '1' } : {}) }
   const spawnOne = (i) => new Promise((res) => { const p = spawn(process.execPath, [path.join(HERE, 'd38-owner-race-worker.mjs'), h.dirs.ledger, h.dirs.root, envFile, h.ownerKeyId, `p${i}`, go, fixedNow], { env: CHILD_ENV, stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''; p.stdout.on('data', (d) => { out += d }); p.on('close', () => res(out)) })
   const procs = [0, 1, 2, 3, 4].map(spawnOne); await new Promise((r) => setTimeout(r, 1500)); writeFileSync(go, 'go'); const outs = (await Promise.all(procs)).map((o) => JSON.parse(o))
   const applied = outs.filter((o) => o.applied === true); assert.equal(applied.length, 1, JSON.stringify(outs)); assert.ok(outs.every((o) => o.ok === true || /CHALLENGE_NOT_OPEN|CONCURRENT|OPEN_FAILED|BUSY|locked/i.test(String(o.code))), JSON.stringify(outs))
@@ -173,12 +173,12 @@ test('disaster recovery: a restored ledger can neither resurrect a consumed deci
   // restore the OLDER backup (in simulation: freshness witness not required to demonstrate the SEAL): the cancelled task, the consumed evidence and the applied challenge are "gone"
   const m = listBackups(dir).manifests[0]; assert.ok(verifyBackup(dir, m).ok); const restoredFile = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), restoredFile)
   const R = Ledger.open(restoredFile, { clock: h.clock.now }); assert.equal(R.getTask(a).cancelled, 0); assert.equal(R.db.prepare("SELECT status FROM owner_challenges WHERE challenge_id=?").get(ch.challenge.challenge_id).status, 'open', 'the restored file really does contain the OPEN challenge')
-  sealAfterRestore(R, { manifest: m }); const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId] }); od.install()
+  sealAfterRestore(R, { manifest: m }); const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence }); od.install()
   const r = od.submit(env); assert.equal(r.ok, false); assert.equal(r.code, 'OWNER.CHALLENGE_PREDATES_RESTORE', 'the pre-restore envelope / challenge is dead'); assert.equal(R.getTask(a).cancelled, 0); assert.equal(R.meta(ENFORCEMENT_KEY), '1', 'enforcement re-asserted on controller start')
   const R2 = Ledger.open(restoredFile, { clock: h.clock.now }); assert.equal(R2.ownerActionVerifier, null); assert.throws(() => R2.transition(a, R2.resumeTarget(a), { owner_action_id: 'bare' }), /LEDGER.OWNER_ACTION_UNAUTHENTICATED/, 'the restored ledger enforces at the database level too'); R2.close()
   // the task's fencing token advanced with the restore, so even a challenge replayed with the old token is stale; a NEW challenge + signature after the restore works
   const ch2 = issueChallenge(R, h.policy, { taskId: a, action: 'cancel', channel: 'cli' }); assert.ok(ch2.ok); assert.notEqual(ch2.document.restore_epoch, ch.document.restore_epoch); assert.ok(ch2.document.fencing_token > ch.document.fencing_token)
-  const env2 = signOwnerDecision({ document: ch2.document, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now() }); assert.equal(od.submit(env2.envelope).applied, true); assert.equal(R.getTask(a).cancelled, 1)
+  const env2 = signOwnerDecision({ document: ch2.document, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }); assert.equal(od.submit(env2.envelope).applied, true); assert.equal(R.getTask(a).cancelled, 1)
   R.close(); rmSync(dir, { recursive: true, force: true }); h.close()
 })
 

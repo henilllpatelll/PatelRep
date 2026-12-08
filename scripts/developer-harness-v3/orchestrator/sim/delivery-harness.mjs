@@ -86,13 +86,13 @@ function policyMaker({ authority, activate, extraKeys = [] }) {
     const trusted_keys = {}; const keyIds = {}
     for (const identity of DELIVERY_ROLES) {
       const keyId = `test-${identity.replace(/_/g, '-')}`
-      const g = generateIssuerKey({ identity, keyId, keyDir: dirs.keys, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(`test key: ${g.code}`)
+      const g = (authority?.generateKey ?? generateIssuerKey)({ identity, keyId, keyDir: dirs.keys, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(`test key: ${g.code}`)
       const { key_id, ...rest } = g.entry; trusted_keys[key_id] = rest; keyIds[identity] = keyId
     }
     // D3.8: extra TEST keys {name, identity} (e.g. an isolated OWNER signing key registered under the task_ingress identity); keyIds[name] = the key id
     for (const x of extraKeys) {
       const keyId = `test-${x.name.replace(/_/g, '-')}`
-      const g = generateIssuerKey({ identity: x.identity, keyId, keyDir: dirs.keys, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(`test key: ${g.code}`)
+      const g = (authority?.generateKey ?? generateIssuerKey)({ identity: x.identity, keyId, keyDir: dirs.keys, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(`test key: ${g.code}`)
       const { key_id, ...rest } = g.entry; trusted_keys[key_id] = rest; keyIds[x.name] = keyId
     }
     const contract = structuredClone(authority?.contract ?? loadContractFile()); contract.activation = { ...contract.activation, active_actions: activate.filter((a) => Object.hasOwn(contract.actions, a)) }
