@@ -17,7 +17,7 @@ import { pollDue, schedulePoll } from '../delivery/state.mjs'
 import { verifyDocument } from './documents.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
 import { RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, WORKFLOWS } from './release-contract.mjs'
-import { planRelease } from './release-planner.mjs'
+import { planRelease, releaseMembers } from './release-planner.mjs'
 import { currentRequestId } from '../issuer/release-reader.mjs'
 import { installRecovery } from './release-recovery.mjs'
 
@@ -119,9 +119,13 @@ export class ReleaseController {
       else if (r.status === 'conflict') out.push({ task_id: i.task_id, ...this.ownerBlock([i.task_id], 'PRODUCTION_REMOTE_CONFLICT') })
       out.push({ task_id: i.task_id, action: `release_reconcile:${r.status}` })
     }
-    for (const t of L.db.prepare("SELECT m.task_id FROM merge_receipts m JOIN tasks t ON t.task_id=m.task_id WHERE t.state='merged' AND t.cancelled=0 AND NOT EXISTS (SELECT 1 FROM release_decisions d WHERE d.task_id=m.task_id AND d.merge_commit_sha=m.merge_commit_sha) ORDER BY m.recorded_at").all()) {
+    // F-3: undecided merges AND decided merges whose follow-up was never applied (completion without a release / mobile owner block: the task is still `merged` although the decision needs no release —
+    // a pre-atomic row, or a held suspension that ended). Both re-run decide(), which RE-DERIVES the decision from the reader's own read and acts on the freshly verified document, never on the row.
+    for (const t of L.db.prepare(`SELECT m.task_id FROM merge_receipts m JOIN tasks t ON t.task_id=m.task_id WHERE t.state='merged' AND t.cancelled=0 AND (
+        NOT EXISTS (SELECT 1 FROM release_decisions d WHERE d.task_id=m.task_id AND d.merge_commit_sha=m.merge_commit_sha) OR
+        EXISTS (SELECT 1 FROM release_decisions d WHERE d.task_id=m.task_id AND d.merge_commit_sha=m.merge_commit_sha AND (d.decision<>'release_required' OR json_extract(t.lifecycle_json,'$.production_required')=0))) ORDER BY m.recorded_at, m.rowid`).all()) {
       if (!pollDue(L, t.task_id, 'release_decision') || !suspensionAllowsRun(this.e, t.task_id)) continue
-      out.push({ task_id: t.task_id, ...(await this.decide(t.task_id)) })
+      out.push({ task_id: t.task_id, ...(await this.guarded(t.task_id, 'release_decision', () => this.decide(t.task_id))) })
     }
     if (!this.active().length) { const r = await this.plan(); if (r) out.push(r) }
     for (const rel of this.active()) {
@@ -148,16 +152,44 @@ export class ReleaseController {
   // ------------------------------------------------------------------ D3.7-C: the release decision of each merged change
   async decide(taskId) {
     const L = this.L; const t = L.getTask(taskId); const rc = L.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND candidate_sha=?').get(taskId, t.head_sha)
-    const a = await this.d.accept(this.d.verifier, 'issue_release_decision', { task_id: taskId })
-    if (!a.ok) return /NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(a.code) ? this.suspend([taskId], 'RELEASE_DECISION_AUTHORITY_MISSING', [a.code], true, 'The active policy has no release_decision evidence (proposal P8).') : this.wait(taskId, 'release_decision', a.code)
-    const v = verifyDocument(this.policy, 'release_decision', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id)); if (!v.ok || v.document.merge_commit_sha !== rc.merge_commit_sha) return this.wait(taskId, 'release_decision', v.code ?? 'RELEASE.DECISION_NOT_THIS_MERGE')
+    // F-3 recovery: the reader-SIGNED document is kept (meta) the moment it is verified, BEFORE the transaction, and RE-VERIFIED on every use (signature, digest, evidence link, this merge). A retry after a
+    // rolled-back follow-up therefore never depends on the issuer re-serving the same envelope (it re-serves the OLD envelope for a NEW document, which cannot be linked) and never waits out an evidence TTL.
+    const mkey = `release_decision_signed:${taskId}:${rc.merge_commit_sha}`; let a = null; let v = null
+    try { const kept = JSON.parse(L.meta(mkey) ?? 'null'); if (kept) { const ev = L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(kept.evidence_id); const w = ev ? verifyDocument(this.policy, 'release_decision', kept.issued, ev) : { ok: false }; if (w.ok && w.document.merge_commit_sha === rc.merge_commit_sha) { v = w; a = { ok: true, evidence_id: kept.evidence_id } } else L.db.prepare('DELETE FROM meta WHERE key=?').run(mkey) } } catch { L.db.prepare('DELETE FROM meta WHERE key=?').run(mkey) }
+    if (!v) {
+      a = await this.d.accept(this.d.verifier, 'issue_release_decision', { task_id: taskId })
+      if (!a.ok) return /NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(a.code) ? this.suspend([taskId], 'RELEASE_DECISION_AUTHORITY_MISSING', [a.code], true, 'The active policy has no release_decision evidence (proposal P8).') : this.wait(taskId, 'release_decision', a.code)
+      v = verifyDocument(this.policy, 'release_decision', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id)); if (!v.ok || v.document.merge_commit_sha !== rc.merge_commit_sha) return this.wait(taskId, 'release_decision', v.code ?? 'RELEASE.DECISION_NOT_THIS_MERGE')
+      L.setMeta(mkey, JSON.stringify({ evidence_id: a.evidence_id, issued: { document: a.issued.document, document_signature: a.issued.document_signature, document_digest: a.issued.document_digest } }))
+    }
     const doc = v.document
-    L.db.prepare('INSERT OR IGNORE INTO release_decisions(task_id,merge_commit_sha,decision,classification_json,evidence_id,decided_at) VALUES (?,?,?,?,?,?)').run(taskId, doc.merge_commit_sha, doc.decision, JSON.stringify({ deployable: doc.deployable, mobile: doc.mobile, unclassified: doc.unclassified, non_deployable_count: doc.non_deployable_count }), a.evidence_id, L.now())
-    this.status(taskId, 'release_decision', { decision: doc.decision, merge_commit_sha: doc.merge_commit_sha })
+    const prior = L.db.prepare('SELECT decision FROM release_decisions WHERE task_id=? AND merge_commit_sha=?').get(taskId, doc.merge_commit_sha)
+    if (prior && prior.decision !== doc.decision) { L.recordRecovery(taskId, 'release_decision_row_mismatch', { recorded: prior.decision, verified: doc.decision }); return this.suspend([taskId], 'RELEASE_DECISION_ROW_MISMATCH', [prior.decision, doc.decision], true, 'The ledger row disagrees with the reader-verified release decision for this merge; never acted on. Inspect the ledger (G-ISSUER-INDEPENDENT-FACTS) before resuming.') }
+    // F-3: the decision row and its follow-up commit TOGETHER or not at all. A failure inside the follow-up rolls the row back, so the task is simply decided again (the issuer re-serves the same
+    // unexpired envelope for the same subject: idempotent); a row can never exist without its follow-up having been applied or deliberately held (suspension / owner block, themselves in the same transaction).
+    return L.tx(() => {
+      L.db.prepare('INSERT OR IGNORE INTO release_decisions(task_id,merge_commit_sha,decision,classification_json,evidence_id,decided_at) VALUES (?,?,?,?,?,?)').run(taskId, doc.merge_commit_sha, doc.decision, JSON.stringify({ deployable: doc.deployable, mobile: doc.mobile, unclassified: doc.unclassified, non_deployable_count: doc.non_deployable_count }), a.evidence_id, L.now())
+      this.status(taskId, 'release_decision', { decision: doc.decision, merge_commit_sha: doc.merge_commit_sha })
+      const r = this.followUp(taskId, doc); L.db.prepare('DELETE FROM meta WHERE key=?').run(mkey); return r // the kept document goes in the SAME commit; a rollback keeps it for the retry
+    })
+  }
+  /** The follow-up of a recorded release decision (idempotent: it acts only on a task still in `merged`). */
+  followUp(taskId, doc) {
+    const t = this.L.getTask(taskId); if (t.state !== 'merged') return NONE
     const pr = t.lifecycle.production_required
     if (doc.decision === 'release_required' && pr) return P('release_required') // the planner takes it from here
     if (doc.decision === 'mobile_distribution_required' && pr) return this.ownerBlock([taskId], 'MOBILE_DISTRIBUTION_NOT_AUTOMATED')
     return this.completeWithoutRelease(taskId, doc)
+  }
+  /** One task's decision / follow-up must never take the whole tick (and every other task) down: a failure is recorded, backs off, and after a bound becomes an OBSERVABLE technical suspension. */
+  async guarded(taskId, subject, fn) {
+    const L = this.L; const key = `release_failures:${subject}:${taskId}`
+    try { const r = await fn(); if (r?.progressed === true) L.db.prepare('DELETE FROM meta WHERE key=?').run(key); return r } catch (e) {
+      if (e?.code === 'SIM_CRASH') throw e
+      const code = String(e?.code ?? e?.message ?? 'ERROR').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60); const n = Number(L.meta(key) ?? 0) + 1; L.setMeta(key, n)
+      L.recordRecovery(taskId, 'release_followup_error', { subject, code, attempt: n })
+      return n >= this.cfg.maxFollowUpFailures ? this.suspend([taskId], 'RELEASE_FOLLOWUP_FAILING', [subject, code]) : this.wait(taskId, subject, code)
+    }
   }
   completeWithoutRelease(taskId, doc) {
     const L = this.L; const t = L.getTask(taskId)
@@ -171,15 +203,14 @@ export class ReleaseController {
   // ------------------------------------------------------------------ D3.7-C/G: planning and production ownership
   async plan() {
     const L = this.L
-    const receipts = L.db.prepare('SELECT * FROM merge_receipts ORDER BY recorded_at, rowid').all(); if (!receipts.length) return null
-    const tasks = L.db.prepare('SELECT task_id, state, cancelled, lifecycle_json FROM tasks').all().map((t) => ({ task_id: t.task_id, state: t.state, cancelled: t.cancelled === 1, production_required: JSON.parse(t.lifecycle_json).production_required }))
-    const pending = receipts.filter((r) => ['merged', 'production_incident'].includes(tasks.find((t) => t.task_id === r.task_id)?.state)); if (!pending.length) return null
+    const { receipts, tasks } = this.planInputs(); if (!receipts.length) return null
+    const pending = receipts.filter((r) => ['merged', 'production_incident'].includes(tasks.find((t) => t.task_id === r.task_id)?.state)); if (!pending.length) { this.clearStall(); return null }
     const anchor = pending.at(-1).task_id; if (!pollDue(L, anchor, 'release_plan')) return null
     const o = await this.observeProduction(anchor)
-    const plan = planRelease({ receipts, decisions: L.db.prepare('SELECT * FROM release_decisions').all(), releases: L.db.prepare('SELECT * FROM releases').all(), releaseTasks: L.db.prepare('SELECT * FROM release_tasks').all(), tasks,
-      production: o.ok ? o.details : null, mergesInFlight: L.db.prepare("SELECT COUNT(*) c FROM action_intents WHERE action='merge_pull_request' AND status IN ('intended','dispatched','uncertain')").get().c })
-    if (plan.action === 'none') return null
-    if (plan.action === 'wait') return { task_id: anchor, ...this.wait(anchor, 'release_plan', plan.code) }
+    const plan = planRelease({ ...this.planInputs(), production: o.ok ? o.details : null, mergesInFlight: L.db.prepare("SELECT COUNT(*) c FROM action_intents WHERE action='merge_pull_request' AND status IN ('intended','dispatched','uncertain')").get().c })
+    if (plan.action === 'none') { this.clearStall(); return null }
+    if (plan.action === 'wait') return { task_id: anchor, ...this.stallCheck(anchor, plan, tasks), ...this.wait(anchor, 'release_plan', plan.code) }
+    this.clearStall()
     if (plan.action === 'blocked') return { task_id: anchor, ...this.suspend(plan.include?.map((x) => x.task_id) ?? [anchor], 'RELEASE_PLAN_BLOCKED', [plan.code], true, 'The release planner found no coherent target that has not already been attempted. A fix must merge a newer change.') }
     const id = `rel-${digestOf({ target: plan.target.sha, anchor: plan.target.anchor_task_id }).slice(0, 20)}`; const req = `v3-rel-${hex(`${id}:1`).slice(0, 24)}`; const now = L.now()
     try {
@@ -192,6 +223,26 @@ export class ReleaseController {
     } catch (e) { return { task_id: anchor, ...this.wait(anchor, 'release_plan', /UNIQUE|constraint/i.test(String(e?.message)) ? 'RELEASE.PRODUCTION_OWNED_OR_TARGET_USED' : 'RELEASE.PLAN_WRITE_FAILED') } }
     this.status(anchor, 'release_planned', { release_id: id, target_sha: plan.target.sha, tasks: plan.include.map((x) => x.task_id), reentry: plan.reentry })
     return { task_id: anchor, ...P('release_planned') }
+  }
+  /** The ledger facts the planner (and the F-2 amendment) read. */
+  planInputs() {
+    const L = this.L
+    return { receipts: L.db.prepare('SELECT * FROM merge_receipts ORDER BY recorded_at, rowid').all(), decisions: L.db.prepare('SELECT * FROM release_decisions').all(), releases: L.db.prepare('SELECT * FROM releases').all(), releaseTasks: L.db.prepare('SELECT * FROM release_tasks').all(),
+      tasks: L.db.prepare('SELECT task_id, state, cancelled, lifecycle_json FROM tasks').all().map((t) => ({ task_id: t.task_id, state: t.state, cancelled: t.cancelled === 1, production_required: JSON.parse(t.lifecycle_json).production_required })) }
+  }
+  clearStall() { this.L.db.prepare("DELETE FROM meta WHERE key LIKE 'release_stall:%' OR key LIKE 'release_stall_escalated:%'").run() }
+  /** F-2: a planner WAIT that outlives `releaseStallEscalationMs` is never silent: the pending tasks get an owner block naming the code (once per stall), and the stall is recorded. A forward fix in
+   *  flight is a legitimate wait for a newer target and is not escalated. Returns {} (the caller still waits; the block removes the pending tasks from the plan). */
+  stallCheck(anchor, plan, tasks) {
+    const L = this.L; if (plan.code === 'RELEASE.IN_PROGRESS') return {} // an active release has its own bounded timers
+    if (plan.code === 'RELEASE.AWAITING_NEWER_TARGET' && L.db.prepare("SELECT 1 FROM production_recoveries WHERE strategy='forward_fix' AND state='started'").get()) return {}
+    const key = `release_stall:${plan.code}`; let since = Number(L.meta(key) ?? 0); if (!since) { since = L.now(); L.setMeta(key, since) }
+    if (L.now() - since < this.cfg.releaseStallEscalationMs || L.meta(`release_stall_escalated:${plan.code}`)) return {}
+    L.setMeta(`release_stall_escalated:${plan.code}`, L.now())
+    const ids = tasks.filter((t) => t.production_required && !t.cancelled && ['merged', 'production_incident'].includes(t.state)).map((t) => t.task_id)
+    L.recordRecovery(anchor, 'release_plan_stalled', { code: plan.code, since, tasks: ids.slice(0, 20) }); this.status(anchor, 'release_plan_stalled', { code: plan.code })
+    try { this.ownerBlock(ids, `RELEASE_PLAN_STALLED:${plan.code.replace(/^RELEASE\./, '')}`) } catch { this.suspend(ids, 'RELEASE_PLAN_STALLED', [plan.code], false, 'The release plan has been waiting beyond its bound; inspect the recorded stall and resume.') }
+    return {}
   }
   async maybeReleaseOwnership(r) {
     const rel = this.L.db.prepare('SELECT * FROM releases WHERE release_id=?').get(r.release_id)
@@ -206,7 +257,9 @@ export class ReleaseController {
   }
 
   // ------------------------------------------------------------------ D3.7-D/E: one release, step by step
-  tasksOf(rel) { return this.L.db.prepare('SELECT task_id FROM release_tasks WHERE release_id=?').all(rel.release_id).map((r) => r.task_id) }
+  /** The release's LIVE tasks: the ones this controller moves, completes, blocks or suspends. CARRIED members (completed without a release, cancelled — F-2) are listed in release_tasks for the reader's
+   *  completeness rule but are never touched here. */
+  tasksOf(rel) { return this.L.db.prepare("SELECT rt.task_id FROM release_tasks rt JOIN tasks t ON t.task_id=rt.task_id WHERE rt.release_id=? AND t.state<>'completed' AND t.cancelled=0 ORDER BY rt.rowid").all(rel.release_id).map((r) => r.task_id) }
   setState(rel, state, outcome = null) { this.L.db.prepare('UPDATE releases SET state=?, updated_at=?, outcome_json=COALESCE(?,outcome_json) WHERE release_id=?').run(state, this.L.now(), outcome ? JSON.stringify(outcome) : null, rel.release_id) }
   async step(rel) {
     const L = this.L; const id = rel.anchor_task_id; const sub = `release:${rel.release_id}`
@@ -268,7 +321,7 @@ export class ReleaseController {
   }
   /** One task of a verified-healthy release -> completed (resuming from an incident wait). Skipped while an owner hold or a suspension stands; the tick sweep retries. @returns {boolean} */
   completeTask(rel, tid, digest) {
-    const L = this.L; const t = L.getTask(tid); if (t.state === 'completed' || t.lifecycle.owner_hold || t.state === 'blocked' || L.getSuspension(tid)) return false
+    const L = this.L; const t = L.getTask(tid); if (t.state === 'completed' || t.cancelled === 1 || t.lifecycle.owner_hold || t.state === 'blocked' || L.getSuspension(tid)) return false
     return L.tx(() => {
       if (t.state === 'production_incident') { const back = L.transition(tid, L.resumeTarget(tid)); if (!back.ok) return false }
       if (L.getTask(tid).state === 'merged') L.transition(tid, 'production_release')
@@ -281,7 +334,7 @@ export class ReleaseController {
   }
   moveTasks(rel, to) {
     const L = this.L
-    for (const tid of this.tasksOf(rel)) { const t = L.getTask(tid); if (t.state === to || L.getSuspension(tid) || t.lifecycle.owner_hold) continue
+    for (const tid of this.tasksOf(rel)) { const t = L.getTask(tid); if (t.state === to || t.cancelled === 1 || L.getSuspension(tid) || t.lifecycle.owner_hold) continue
       if (to === 'production_release' && t.state === 'merged') L.transition(tid, 'production_release')
       if (to === 'production_verification') { if (L.getTask(tid).state === 'merged') L.transition(tid, 'production_release'); if (L.getTask(tid).state === 'production_release') L.transition(tid, 'production_verification') }
       if (to === 'production_incident' && ['merged', 'production_release', 'production_verification'].includes(t.state)) L.transition(tid, 'production_incident', { reason_code: 'PRODUCTION_HEALTH_FAILED' }) }
@@ -290,9 +343,29 @@ export class ReleaseController {
     const id = rel.anchor_task_id; const sub = `release:${rel.release_id}`
     if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(code)) { this.setState(rel, 'refused', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_AUTHORITY_MISSING', [code], true, 'The active policy has no reader-issued release_admission (proposal P8): no production release can be admitted.') }
     if (/UNVERIFIED_INCLUDED_CHANGE|EXTERNAL_CHANGE_NOT_AUTHORIZED|RELEASE_TASK_NOT_IN_RANGE|RUNTIME_NOT_THE_MANAGED_RELEASE|TARGET_NOT_FORWARD_OF_PRODUCTION/.test(code)) { this.setState(rel, 'refused', { code }); return this.ownerBlock(this.tasksOf(rel), `RELEASE_RANGE_NOT_VERIFIABLE:${code}`) }
-    if (/RELEASE_TASKS_INCOMPLETE|NOT_PLANNED/.test(code)) { this.setState(rel, 'refused', { code }); return P('release_replanned') } // the plan is stale: a fresh plan is made from current facts
+    if (/RELEASE_TASKS_INCOMPLETE/.test(code)) return this.amendPlan(rel, code) // F-2: the listing is stale -> amended from current ledger facts within a durable budget, else an OBSERVABLE owner block
+    if (/NOT_PLANNED/.test(code)) return this.planUnresolvable(rel, code)
     const since = rel.created_at; if (this.L.now() - since > this.cfg.providerWaitMaxMs) { this.setState(rel, 'suspended', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_NOT_RECOVERED', [code]) }
     return this.wait(id, sub, code)
+  }
+  /** F-2 bounded replanning. The reader's completeness rule is untouched: this only re-lists, from the ledger's OWN current facts, the release_required merges up to the SAME target that the plan
+   *  missed (append-only insert; no effect has happened, no identity is re-used), at most `maxPlanAmendments` times per release. Nothing missing, or the budget spent: the release is refused and the
+   *  owner sees a precise block — the planner never re-uses a target, so a silent re-plan would be a permanent stall. */
+  amendPlan(rel, code) {
+    const L = this.L; const key = `release_amend:${rel.release_id}`; const n = Number(L.meta(key) ?? 0)
+    const listed = new Set(L.db.prepare('SELECT task_id FROM release_tasks WHERE release_id=?').all(rel.release_id).map((r) => r.task_id))
+    const missing = releaseMembers(this.planInputs(), rel.target_sha).include.filter((x) => !listed.has(x.task_id))
+    if (!missing.length || n >= this.cfg.maxPlanAmendments) return this.planUnresolvable(rel, code, { amendments: n, missing: missing.map((x) => x.task_id) })
+    L.tx(() => { for (const x of missing) L.db.prepare('INSERT INTO release_tasks(release_id,task_id,merge_commit_sha) VALUES (?,?,?)').run(rel.release_id, x.task_id, x.merge_commit_sha); L.setMeta(key, n + 1); L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`) })
+    L.recordRecovery(rel.anchor_task_id, 'release_plan_amended', { release_id: rel.release_id, added: missing.map((x) => x.task_id), attempt: n + 1 })
+    this.status(rel.anchor_task_id, 'release_plan_amended', { release_id: rel.release_id, code: `attempt${n + 1}` })
+    return P('release_plan_amended')
+  }
+  planUnresolvable(rel, code, detail = {}) {
+    this.setState(rel, 'refused', { code, ...detail })
+    this.L.recordRecovery(rel.anchor_task_id, 'release_plan_unresolvable', { release_id: rel.release_id, code, ...detail })
+    this.status(rel.anchor_task_id, 'release_plan_unresolvable', { release_id: rel.release_id, code })
+    return this.ownerBlock(this.tasksOf(rel).length ? this.tasksOf(rel) : [rel.anchor_task_id], `RELEASE_PLAN_INCOMPLETE_UNRESOLVABLE:${code}`)
   }
   effectRefused(rel, r) {
     const codes = r.decision?.reason_codes ?? []

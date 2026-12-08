@@ -43,4 +43,5 @@ export const RELEASE_DEFAULTS = Object.freeze({
   minHealthReads: 2, healthReadGapMs: 5 * 60_000, // never "healthy" from one request: two independent runtime reads, spaced
   maxReleaseRequestsPerTarget: 2, maxRecoveryAttemptsPerRelease: 2, maxRollbacksPerTargetPerDay: 1, maxForwardFixesPerIncident: 1,
   releaseRunMaxMs: 3 * 3600_000, unresolvedEffectAfterMs: 6 * 3600_000, providerWaitMaxMs: 6 * 3600_000,
+  releaseStallEscalationMs: 24 * 3600_000, maxPlanAmendments: 2, maxFollowUpFailures: 5, // F-2/F-3: a planner wait longer than a day, a plan that stays incomplete after 2 amendments, a decision follow-up that fails 5 times in a row -> an OBSERVABLE owner block / suspension
 })

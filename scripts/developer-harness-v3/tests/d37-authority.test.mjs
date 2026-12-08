@@ -28,11 +28,15 @@ test('AUTHORITATIVE: merge, release and recovery are impossible (nothing active)
   assert.equal(prodDispatches(g).length, 0, 'and no release'); g.close()
 })
 
+// Independent review F-9: the C3 post-chain contract digest is pinned HERE as a literal (reviewed C3 `to_sha256`; also pinned in d34-proposals), so this test never reads its expectation from the unprotected manifest.
+const C3_CONTRACT_SHA256 = '9de91ee11e48c3c62328afebced92c8aac632912e1d0d482f06b4e16eaebd903'
+
 test('repository root of trust untouched: authority, lifecycle and contracts equal the dh3 pinned digests; no workflow edited; P8/P9 are digest-pinned, LF-only, recorded, NOT applied; predecessor proposal digests preserved', () => {
   const pins = JSON.parse(readFileSync(path.join(ROOT, 'docs/developer-harness-v2/bypass-scopes.json'), 'utf8')).scopes.find((s) => s.id === 'dh3-d33').trusted_executions.find((e) => e.id === 'dh3-cli').digests
   for (const f of ['docs/developer-harness-v3/authority-contract.json', 'docs/developer-harness-v3/task-lifecycle.json', ...['contract', 'evaluator', 'evidence', 'git-facts', 'migration-facts', 'policy-version', 'spend', 'trusted-git'].map((n) => `scripts/developer-harness-v3/authority/${n}.mjs`), 'scripts/developer-harness-v3/lifecycle/lifecycle.mjs'])
     // Phase E C3 (reviewed, on main) appended six protected paths to the contract, so the D3.3 bypass-scope pin for it is stale by design; the contract is pinned to the manifest C3 post-chain digest instead (D3.7 rebase onto 765d7df3).
-    assert.equal(sha(f), f === "docs/developer-harness-v3/authority-contract.json" ? MAN.integration.post_chain_sha256[f] : pins[f], `${f} is byte-identical to the reviewed pin`)
+    assert.equal(sha(f), f === "docs/developer-harness-v3/authority-contract.json" ? C3_CONTRACT_SHA256 : pins[f], `${f} is byte-identical to the reviewed pin`)
+  assert.equal(MAN.integration.post_chain_sha256['docs/developer-harness-v3/authority-contract.json'], C3_CONTRACT_SHA256, 'the manifest agrees with the literal pin')
   const by = Object.fromEntries(MAN.proposals.map((p) => [p.id, p]))
   for (const [id, d] of [['P1v2', 'd12edfdd6fc56bbaafa920870ae2be718a53dd2026e6090508fdd0ca2c20bac2'], ['P2', 'c42ca081049c5b3e8144634c866ad6a014e568795490183196add56eea6c52ec'], ['P6v3', '57679d68a39291a5a5976d8e3e30a900c195b6d7d7cd32b18f762c002cc1a1cb'], ['P7', 'c0f997a0f8c3ed2f4f0c5881629b031c6590f911c2678aec7f027ab25117a065']]) assert.equal(by[id].sha256, d, `${id} digest preserved`)
   for (const id of ['P8', 'P9']) { const buf = readFileSync(path.join(ROOT, 'docs/developer-harness-v3/proposals', by[id].file)); assert.equal(createHash('sha256').update(buf).digest('hex'), by[id].sha256); assert.ok(!buf.includes(13), `${id} LF only`); assert.equal(by[id].status, 'proposed'); assert.ok(GATES.some((x) => x.id === by[id].activation_prerequisite)) }

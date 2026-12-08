@@ -26,10 +26,31 @@ export function classifyChange(paths, contract = REPOSITORY_RELEASE_CONTRACT) {
 }
 
 /**
+ * The MEMBERS of a release whose newest merge is `targetSha`: every V3 merge up to and including the target whose decision is `release_required` and that is not already inside a
+ * VERIFIED-HEALTHY release. It is the planner's mirror of the reader's completeness rule (release-reader.mjs: every release_required V3 merge in the range must be listed) — F-2.
+ * `pending` members are the tasks the release carries to `completed`; `carried` members (completed without a release because acceptance.production_required=false, cancelled, blocked, ...)
+ * are LISTED ONLY: the change is on main, inside the range, and ships with it; the release never transitions or completes such a task.
+ * Receipts are in merge order (recorded order, as the planner has always assumed); a merge AFTER the target is never a member (the reader would refuse it as outside the range).
+ */
+export function releaseMembers({ receipts, decisions, releases, releaseTasks, tasks }, targetSha) {
+  const released = new Set(releaseTasks.filter((rt) => releases.some((r) => r.release_id === rt.release_id && r.state === 'verified_healthy')).map((rt) => rt.task_id))
+  const decisionOf = new Map(decisions.map((d) => [`${d.task_id}:${d.merge_commit_sha}`, d.decision]))
+  const byTask = new Map(tasks.map((t) => [t.task_id, t]))
+  const end = receipts.findIndex((r) => r.merge_commit_sha === targetSha)
+  const include = []; const carried = []
+  for (const r of end < 0 ? [] : receipts.slice(0, end + 1)) {
+    if (decisionOf.get(`${r.task_id}:${r.merge_commit_sha}`) !== 'release_required' || released.has(r.task_id)) continue
+    const t = byTask.get(r.task_id); const x = { task_id: r.task_id, merge_commit_sha: r.merge_commit_sha }
+    include.push(x); if (!(t && !t.cancelled && t.production_required && ['merged', 'production_incident'].includes(t.state))) carried.push(x)
+  }
+  return { include, carried }
+}
+
+/**
  * @param {{receipts:object[], decisions:object[], releases:object[], releaseTasks:object[], tasks:object[], production:object|null, mergesInFlight:number}} s
  *   receipts: merge_receipts rows (recorded order); decisions: release_decisions rows; releases/releaseTasks: ledger rows; tasks: {task_id, state, production_required, cancelled};
  *   production: the reader's latest signed production observation details (null = unknown); mergesInFlight: our merge intents not yet settled.
- * @returns {{action:'none'|'wait'|'release'|'blocked', code:string, target?:object, include?:object[]}}
+ * @returns {{action:'none'|'wait'|'release'|'blocked', code:string, target?:object, include?:object[], carried?:object[]}}
  */
 export function planRelease({ receipts, decisions, releases, releaseTasks, tasks, production, mergesInFlight }) {
   const active = releases.filter((r) => ACTIVE_RELEASE_STATES.includes(r.state))
@@ -49,6 +70,7 @@ export function planRelease({ receipts, decisions, releases, releaseTasks, tasks
   const target = newest.merge_commit_sha
   const failed = releases.filter((r) => r.target_sha === target && r.kind === 'release')
   if (failed.length) return { action: 'wait', code: 'RELEASE.AWAITING_NEWER_TARGET', release_id: failed[0].release_id } // a release identity is used ONCE: only a NEWER merge (the forward fix) can carry these changes
-  return { action: 'release', code: 'RELEASE.TARGET_SELECTED', target: { sha: target, anchor_task_id: newest.task_id }, include: pending.map((r) => ({ task_id: r.task_id, merge_commit_sha: r.merge_commit_sha })),
+  const m = releaseMembers({ receipts, decisions, releases, releaseTasks, tasks }, target) // F-2: pending AND carried (the reader requires every release_required merge in the range to be listed)
+  return { action: 'release', code: 'RELEASE.TARGET_SELECTED', target: { sha: target, anchor_task_id: newest.task_id }, include: m.include, carried: m.carried,
     reentry: production.incident?.state === 'open' ? { rollback_run_id: production.incident.rollback_run_id ?? null, failed_sha: production.incident.failed_sha } : null }
 }

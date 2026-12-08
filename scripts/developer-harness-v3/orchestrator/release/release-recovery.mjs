@@ -131,8 +131,10 @@ export function installRecovery(C) {
       return P('forward_fix_created')
     },
 
-    suspend(ids, cause, codes = [], terminal = false, howToResume = null) { for (const tid of ids) if (!this.L.getSuspension(tid)) suspendTechnically(this.e, tid, { cause, stage: this.L.getTask(tid).state, codes, terminal, ...(howToResume ? { howToResume } : {}) }); return P('technically_suspended') },
-    ownerBlock(ids, code) { for (const tid of ids) if (this.L.getTask(tid).state !== 'blocked') this.e.applyWait(tid, { kind: 'blocked', reason: 'OWNER_DECISION_REQUIRED', codes: [`OWNER_DECISION_REQUIRED:${code}`] }); return P('owner_blocked') },
+    suspend(ids, cause, codes = [], terminal = false, howToResume = null) { for (const tid of ids) if (!this.isSettled(tid) && !this.L.getSuspension(tid)) suspendTechnically(this.e, tid, { cause, stage: this.L.getTask(tid).state, codes, terminal, ...(howToResume ? { howToResume } : {}) }); return P('technically_suspended') },
+    ownerBlock(ids, code) { for (const tid of ids) if (!this.isSettled(tid) && this.L.getTask(tid).state !== 'blocked') this.e.applyWait(tid, { kind: 'blocked', reason: 'OWNER_DECISION_REQUIRED', codes: [`OWNER_DECISION_REQUIRED:${code}`] }); return P('owner_blocked') },
+    /** A completed or cancelled task is never blocked or suspended (F-2: carried members of a release may be in such states; a block would also be an illegal transition). */
+    isSettled(tid) { const t = this.L.getTask(tid); return t.state === 'completed' || t.cancelled === 1 },
     status(taskId, milestone, payload) { enqueueOutbox(this.L, { taskId, kind: 'delivery_status', dedupeKey: `release:${taskId}:${milestone}:${payload.release_id ?? ''}:${payload.recovery_id ?? payload.corrective_task ?? payload.code ?? ''}`, payload: { task_id: taskId, milestone, simulated: true, ...payload } }) },
   })
   return C
