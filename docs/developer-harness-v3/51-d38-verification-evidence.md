@@ -1,5 +1,7 @@
 # Developer Harness V3 — 51 D3.8 verification evidence and execution provenance
 
+> **Superseded for the remediated candidate.** This document records the verification of the REVIEWED candidate `f22fde35` only (834 tests, Windows Node 24.19; 20/20 mutations). It is prior-candidate evidence and must not be read as evidence for the remediated candidate: see doc 56 (exact-candidate provenance) and doc 55 (findings register).
+
 **SIMULATED. Not formal acceptance. Not independent review.** The implementing session cannot approve itself; independent security and correctness review must run in separate top-level sessions (doc 53 §2).
 
 ## 1. Candidate

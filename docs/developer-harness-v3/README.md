@@ -45,3 +45,6 @@ node --max-old-space-size=1024 --test --test-concurrency=1 scripts/developer-har
 
 ## D3.6 — delivery (SIMULATED, INACTIVE)
 31 infrastructure audit · 32 authority at every effect boundary + authenticated reconciliation · 33 publication, exact-candidate CI, staging, base advancement · 34 lifecycle, milestones, dependencies, watchdog, monitoring, issuers · 39 consolidated protected integration (owner action package) · 40 verification evidence, reviews, residuals · 41 D3.7 handoff. Proposals: P6v2 (supersedes P6), P7 (delivery authority).
+
+## D3.8 - operations interface and its consolidated remediation (SIMULATED, INACTIVE)
+49 plan (original) - 50 architecture - 51 verification evidence (reviewed candidate f22fde35) - 52 security, residuals, proposals, gates - 53 owner actions and D3.9 handoff - 54 remediation plan and checkpoint - 55 findings register (C-/S- findings) - 56 remediation verification evidence. Schema V7, the assembled simulated controller and the disposable P11 configuration are described there. **Runtime activation: NO-GO.**

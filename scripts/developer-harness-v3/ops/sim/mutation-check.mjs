@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { captureProvenance, sealArtifact } from './provenance.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 export const MUTATIONS = [
@@ -22,15 +23,31 @@ export const MUTATIONS = [
   ['M11 HTML escaping removed', 'ops/redact.mjs', "export const escapeHtml = (x) => String(x ?? '').replace(", "export const escapeHtml = (x) => String(x ?? '').replace(/^$/, '').replace(/a^/g, ''); const _unused = (x) => String(x ?? '').replace(", 'd38-dashboard'],
   ['M12 ambiguous resend cap raised', 'ops/notify/delivery.mjs', "maxAmbiguousResends: 1", "maxAmbiguousResends: 100", 'd38-notify'],
   ['M13 restart treats `sending` as unsent', 'ops/notify/delivery.mjs', "SET state='ambiguous', last_code='RESTART_DURING_SEND', next_attempt_at=?, updated_at=? WHERE transport='telegram' AND state='sending'\").run(now + this.cfg.ambiguousHoldMs, now)", "SET state='pending', last_code='RESTART', next_attempt_at=?, updated_at=? WHERE transport='telegram' AND state='sending'\").run(now, now)", 'd38-notify'],
-  ['M14 429 does not pause the batch', 'ops/notify/delivery.mjs', "if (Number(L.meta('tg:paused_until') ?? 0) > now) {", "if (false) {", 'd38-notify'],
+  ['M14 an unusable (paused / down) transport still sends', 'ops/notify/delivery.mjs', "if (!usable(readHealth(L), now)) {", "if (false) {", 'd38-notify'],
   ['M15 fan-out idempotence removed', 'ops/notify/fanout.mjs', "if (prior) return { ok: true, duplicate: true, state: prior.state, audience: prior.audience }", "", 'd38-notify'],
   ['M16 invalidated evidence shown as current', 'ops/projection/tasks.mjs', "if (row.invalidated_at !== null) return 'invalidated'", "", 'd38-projection'],
   ['M17 unmeasured utilization leaks', 'ops/projection/tasks.mjs', "utilization: measured ? d.utilization : null, renew", "utilization: d.utilization, renew", 'd38-projection'],
   ['M18 secret redaction disabled', 'ops/redact.mjs', "for (const re of VALUE_PATTERNS) s = s.replace(re, REDACTED)", "", 'd38-projection'],
   ['M19 crash mid-job not counted', 'ops/maintenance.mjs', "this.#finish(j, s, { ok: false, code: 'JOB.INTERRUPTED' }, false); n += 1", "n += 1", 'd38-maintenance'],
   ['M20 job error message kept', 'ops/maintenance.mjs', "`JOB.THREW:${clean(e?.code ?? 'ERROR')}`", "`JOB.THREW:${clean(e?.message)}`", 'd38-maintenance'],
+  // ---- D3.8 remediation controls (numbered after the original 20; each defect makes the NAMED remediation suite fail)
+  ['M21 V7 database owner-authorization triggers disabled', 'orchestrator/ledger/schema-v7.mjs', "const ENF = \"(SELECT value FROM meta WHERE key = 'ops:owner_decision_enforced') = '1'\"", "const ENF = \"(SELECT value FROM meta WHERE key = 'ops:owner_decision_enforced') = '2'\"", 'd38-rem-owner'],
+  ['M22 engine resume needs no authenticated owner action', 'orchestrator/suspension.mjs', "if (typeof ownerActionId !== 'string' || !ownerActionId || typeof L.ownerActionVerifier !== 'function' || L.ownerActionVerifier(taskId, ownerActionId) !== true) return { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] }", "", 'd38-rem-owner'],
+  ['M23 start-up fails OPEN without a decision verifier', 'ops/controller-start.mjs', ": installDenyAll(L, 'NO_OWNER_DECISIONS_CONFIGURED')", ": { enforced: true, mode: 'enforcing' }", 'd38-rem-owner'],
+  ['M24 duplicate acknowledgement ignores the envelope digest', 'ops/owner/decision.mjs', "if (!same) throw new Refuse('OWNER.DUPLICATE_ENVELOPE_MISMATCH')", "", 'd38-rem-owner'],
+  ['M25 owner-key revocation not enforced', 'ops/owner/decision.mjs', "if (this.L.meta(REVOKED(env.signature.key_id))) throw new Refuse('OWNER.KEY_REVOKED')", "", 'd38-rem-owner'],
+  ['M26 challenge consumable without real evidence', 'orchestrator/ledger/schema-v7.mjs', 'AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.evidence_id = NEW.evidence_id', 'AND NOT EXISTS (SELECT 1 FROM evidence e WHERE 1 = 1 OR e.evidence_id = NEW.evidence_id', 'd38-rem-owner'],
+  ['M27 maintenance circuit terminal again', 'ops/maintenance.mjs', "      if (now < s.circuit_opened_at + this.#cooldown(s.circuit_opens)) return { run: false, why: 'CIRCUIT_OPEN' }", "      if (s.circuit_opens > 5) return { run: false, why: 'CIRCUIT_TERMINAL' }\n      if (now < s.circuit_opened_at + this.#cooldown(s.circuit_opens)) return { run: false, why: 'CIRCUIT_OPEN' }", 'd38-rem-maintenance'],
+  ['M28 a failing verdict counts as approval', 'ops/projection/tasks.mjs', "counts_as_approval: status === 'usable' && applicability !== 'other_candidate' && outcome === 'satisfying'", "counts_as_approval: status === 'usable' && applicability !== 'other_candidate'", 'd38-rem-projection'],
+  ['M29 owner-held task not resolvable', 'ops/owner/challenge.mjs', "export const isOwnerBlocked = (t) => t.state === 'blocked' || t.lifecycle?.owner_hold === true", "export const isOwnerBlocked = (t) => t.state === 'blocked'", 'd38-rem-projection'],
+  ['M30 maintenance pass reported as engine progression', 'ops/projection/system.mjs', "const e = comp.engine; const bad", "const e = comp.engine.status === 'unknown' ? comp.maintenance : comp.engine; const bad", 'd38-rem-maintenance'],
+  ['M31 a transport never declared down after repeated failures', 'ops/notify/health.mjs', "const down = trial || failures >= maxAttempts || now - started >= cfg.outageWindowMs || DOWNISH.includes(h.state)", "const down = trial || DOWNISH.includes(h.state)", 'd38-rem-notify'],
+  ['M32 consolidation absorbs into already-SENT leads', 'ops/notify/fanout.mjs', "const live = cls.group_key === BILLING_GROUP ? BILLING_LIVE : UNSENT", "const live = BILLING_LIVE", 'd38-rem-notify'],
+  ['M33 a critical event is suppressed over budget', 'ops/notify/fanout.mjs', "if (!isCritical(cls.severity)) {", "if (true) {", 'd38-rem-notify'],
+  ['M34 recovery summary never produced', 'ops/notify/recovery.mjs', "if (h.summary_due === 1) {", "if (false) {", 'd38-rem-notify'],
 ]
 
+/** @param {string[]|null} only labels' first three characters (e.g. ['M21']); null runs EVERY mutation */
 export function run(only = null) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'dh38-mut-')); const base = path.join(tmp, 'scripts/developer-harness-v3'); const results = []
   try {
@@ -47,6 +64,8 @@ export function run(only = null) {
   return results
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const res = run(process.argv[3] ? process.argv[3].split(',') : null); const out = { generated_by: 'D3.8 mutation check (SIMULATED evidence)', results: res, detected: res.filter((r) => r.outcome === 'DETECTED').length, total: res.length }
+  const only = process.argv[3] ? process.argv[3].split(',') : null; const startedAt = new Date().toISOString()
+  const prov = captureProvenance({ command: ['node', 'scripts/developer-harness-v3/ops/sim/mutation-check.mjs', ...process.argv.slice(2)], kind: only ? 'incremental_mutation_run' : 'full_mutation_run', mutations_run: only ? MUTATIONS.filter(([l]) => only.includes(l.slice(0, 3))).map(([l]) => l) : MUTATIONS.map(([l]) => l), startedAt })
+  const res = run(only); const out = sealArtifact(prov, { generated_by: 'D3.8 mutation check (SIMULATED evidence)', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS', results: res, detected: res.filter((r) => r.outcome === 'DETECTED').length, total: res.length })
   if (process.argv[2]) writeFileSync(process.argv[2], JSON.stringify(out, null, 1)); process.stdout.write(`${JSON.stringify(out, null, 1)}\n`); process.exit(res.every((r) => r.outcome === 'DETECTED') ? 0 : 1)
 }

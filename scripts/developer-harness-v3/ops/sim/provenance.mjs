@@ -1,0 +1,43 @@
+// Developer Harness V3 (D3.8 remediation, C-L6 / S-I1) — EXECUTION PROVENANCE for retained evidence. NOT production code, NOT part of CI.
+//
+// Every retained regression or mutation artifact must say exactly WHAT was run against WHAT: the candidate identity (commit, tree, and whether the working tree was clean — an artifact produced from a
+// dirty tree is labelled so and can never be an "exact candidate" result), the runtime (node version, platform, architecture, OS release), the exact command, the execution environment (the rebuilt
+// minimal environment's key names, never values), timestamps and the outcome. Results from different commits are never merged into one exact-candidate result; a partial / incremental mutation run is
+// labelled incremental and carries only the mutations it ran.
+import os from 'node:os'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { resolveGit, trustedGit } from '../../authority/trusted-git.mjs'
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
+export const PROVENANCE_SCHEMA = 'patelrep.developer-harness-v3.execution-provenance'
+
+/** @returns {{ok:true, head:string, tree:string, branch:string|null, clean:boolean, dirty_paths:string[]}|{ok:false, code:string}} */
+export function candidateIdentity(root = ROOT) {
+  const g = resolveGit({ forbiddenRoots: [] }); if (!g.ok) return { ok: false, code: g.code }
+  try {
+    const head = trustedGit(g.exe, root, ['rev-parse', 'HEAD']).toString().trim(); const tree = trustedGit(g.exe, root, ['rev-parse', 'HEAD^{tree}']).toString().trim()
+    let branch = null; try { branch = trustedGit(g.exe, root, ['rev-parse', '--abbrev-ref', 'HEAD']).toString().trim() } catch { branch = null }
+    const dirty = trustedGit(g.exe, root, ['status', '--porcelain', '--untracked-files=all']).toString().split('\n').filter(Boolean).map((l) => l.slice(3).trim()).slice(0, 50)
+    return { ok: true, head, tree, branch, clean: dirty.length === 0, dirty_paths: dirty }
+  } catch (e) { return { ok: false, code: String(e.message).slice(0, 60) } }
+}
+
+/**
+ * @param {{command:string[], kind:'full_regression'|'full_mutation_run'|'incremental_mutation_run'|'focused_tests', mutations_run?:string[], env?:object, root?:string, startedAt?:string}} o
+ */
+export function captureProvenance({ command, kind, mutations_run = undefined, env = {}, root = ROOT, startedAt = new Date().toISOString() }) {
+  const id = candidateIdentity(root)
+  return { schema: PROVENANCE_SCHEMA, version: 1, kind, simulated: true,
+    candidate: id.ok ? { head: id.head, tree: id.tree, branch: id.branch, working_tree_clean: id.clean, ...(id.clean ? {} : { dirty_paths: id.dirty_paths }), exact_candidate: id.clean } : { error: id.code, exact_candidate: false },
+    runtime: { node: process.version, platform: process.platform, arch: process.arch, os_release: os.release(), cpus: os.cpus().length, linux_ci_node22: false, note: 'Local Windows run. NOT the protected Linux Node 22 CI.' },
+    command: command.map((c) => String(c)), environment: { variables: Object.keys(env).sort(), values_recorded: false },
+    started_at: startedAt, ...(mutations_run ? { mutations_run } : {}) }
+}
+
+/** Wrap a result so the artifact is self-describing; `finished_at` and a digest of the result make later tampering with a retained artifact detectable. */
+export function sealArtifact(provenance, result) {
+  const body = { provenance: { ...provenance, finished_at: new Date().toISOString() }, result }
+  return { ...body, result_sha256: createHash('sha256').update(JSON.stringify(result)).digest('hex') }
+}
