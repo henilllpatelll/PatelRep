@@ -48,7 +48,7 @@ test('protected files change ONLY through the reviewed, digest-pinned integratio
   }
 })
 
-test('inactive: live execution is refused; 31 activation gates (D3.6 added 3), none closed; the D3.5 and D3.6 gates exist; simulation alone closes nothing', () => {
+test('inactive: live execution is refused; 43 activation gates (D3.6 added 3, D3.7 10, D3.8 2), none closed; the D3.5 and D3.6 gates exist; simulation alone closes nothing', () => {
   const g = liveExecutionAllowed(); assert.equal(g.allowed, false); assert.equal(g.open.length, GATES.length); assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */ // D3.7: +10 (intentional, doc 47 §3; none closed); D3.6: +G-DELIVERY-AUTHORITY, G-REMOTE-READER, G-PUBLISHER-CREDENTIAL (doc 40)
   assert.equal(GATES.filter((x) => x.status === 'closed').length, 0)
   for (const id of ['G-LIFECYCLE-P6', 'G-OWNER-ACTION-EVIDENCE', 'G-LEDGER-FRESHNESS-WITNESS', 'G-PARALLEL-REASONING', 'G-LIVE-RECOVERY-ADAPTERS', 'G-INTENT-EVALUATOR', 'G-ISSUER-INDEPENDENT-FACTS', 'G-LIVE-ADAPTER', 'G-TECH-SUSPENSION-STATE', 'G-UNATTENDED-LONG-WAIT', 'G-FULL-WORKER', 'G-WORKER-ACCOUNT', 'G-CRED-ISOLATION', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH', 'G-OWNER-AUTH', 'G-ISSUER-ACCOUNTS', 'G-ISSUER-KEYS', 'G-V3-CI', 'G-NEIGHBOR-TEST']) assert.ok(GATES.some((x) => x.id === id), id)
