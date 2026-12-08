@@ -60,5 +60,87 @@ CREATE TRIGGER retry_budgets_reset_needs_authority BEFORE DELETE ON retry_budget
 -- a task becomes cancelled (terminal, permanent) only through an authenticated cancel decision
 CREATE TRIGGER tasks_cancel_needs_authority BEFORE UPDATE OF cancelled ON tasks WHEN NEW.cancelled = 1 AND OLD.cancelled = 0 AND ${ENF} AND NOT ${consumed('OLD.task_id', 'cancel')}
   BEGIN SELECT RAISE(ABORT, 'LEDGER.OWNER_CANCEL_UNAUTHENTICATED'); END;
+
+-- ============================================================ 2. NOTIFICATION DELIVERY: parked / undeliverable states (C-H1)
+-- notification_deliveries is rebuilt (rows, ids and links kept) ONLY to widen state: 'parked' = the transport is down, the message waits for a health probe WITHOUT consuming attempts; 'undeliverable' = a
+-- permanent rejection that the bounded safe fallback could not fix: a persistent, ACTIONABLE undelivered status (shown on the dashboard), never retried unchanged. Columns added: parked_at, first_failure_at,
+-- fallback_level (0 = full text, 1 = minimal notice), surfaced_in (the recovery-summary delivery that re-surfaced it).
+CREATE TABLE notification_deliveries_v7 (
+  delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  outbox_id INTEGER NOT NULL REFERENCES outbox(outbox_id),
+  transport TEXT NOT NULL CHECK (transport IN ('telegram')),
+  audience TEXT NOT NULL CHECK (audience IN ('dashboard_only','owner')),
+  severity TEXT NOT NULL CHECK (severity IN ('info','milestone','attention','incident')),
+  group_key TEXT,
+  group_count INTEGER NOT NULL DEFAULT 1,
+  state TEXT NOT NULL CHECK (state IN ('not_applicable','pending','claimed','sending','sent','ambiguous','failed','suppressed','parked','undeliverable')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  ambiguous_resends INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  claimed_at INTEGER,
+  claim_expires_at INTEGER,
+  send_started_at INTEGER,
+  remote_ref TEXT,
+  last_code TEXT,
+  suppressed_into INTEGER REFERENCES notification_deliveries_v7(delivery_id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  parked_at INTEGER,
+  first_failure_at INTEGER,
+  fallback_level INTEGER NOT NULL DEFAULT 0 CHECK (fallback_level IN (0,1)),
+  surfaced_in INTEGER REFERENCES notification_deliveries_v7(delivery_id),
+  UNIQUE (outbox_id, transport)
+) STRICT;
+INSERT INTO notification_deliveries_v7(delivery_id,outbox_id,transport,audience,severity,group_key,group_count,state,attempts,ambiguous_resends,next_attempt_at,claimed_at,claim_expires_at,send_started_at,remote_ref,last_code,suppressed_into,created_at,updated_at)
+  SELECT delivery_id,outbox_id,transport,audience,severity,group_key,group_count,state,attempts,ambiguous_resends,next_attempt_at,claimed_at,claim_expires_at,send_started_at,remote_ref,last_code,suppressed_into,created_at,updated_at FROM notification_deliveries;
+DROP TABLE notification_deliveries;
+ALTER TABLE notification_deliveries_v7 RENAME TO notification_deliveries;
+UPDATE sqlite_sequence SET name = 'notification_deliveries' WHERE name = 'notification_deliveries_v7';
+CREATE INDEX notification_deliveries_due ON notification_deliveries(transport, state, next_attempt_at);
+CREATE INDEX notification_deliveries_group ON notification_deliveries(transport, group_key, state);
+CREATE INDEX notification_deliveries_budget ON notification_deliveries(transport, audience, severity, created_at);
+CREATE TRIGGER notification_deliveries_identity BEFORE UPDATE OF outbox_id, transport, created_at ON notification_deliveries BEGIN SELECT RAISE(ABORT, 'LEDGER.DELIVERY_IDENTITY_IMMUTABLE'); END;
+CREATE TRIGGER notification_deliveries_no_delete BEFORE DELETE ON notification_deliveries BEGIN SELECT RAISE(ABORT, 'LEDGER.NO_DELETE'); END;
+CREATE TRIGGER notification_deliveries_final BEFORE UPDATE OF state ON notification_deliveries WHEN OLD.state IN ('sent','failed','suppressed','not_applicable') AND NEW.state <> OLD.state BEGIN SELECT RAISE(ABORT, 'LEDGER.DELIVERY_FINAL'); END;
+
+-- durable transport health: one row per transport. Outage, probe schedule and the pending recovery summary survive a restart (the old in-meta pause flags did not describe WHY or since when).
+CREATE TABLE transport_health (
+  transport TEXT PRIMARY KEY CHECK (transport IN ('telegram')),
+  state TEXT NOT NULL CHECK (state IN ('healthy','degraded','down','auth_failed','rate_limited','config_rejected','half_open')),
+  since INTEGER NOT NULL,
+  last_ok_at INTEGER,
+  last_failure_at INTEGER,
+  last_code TEXT,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  outage_started_at INTEGER,
+  paused_until INTEGER,
+  next_probe_at INTEGER,
+  probe_attempts INTEGER NOT NULL DEFAULT 0,
+  recovered_at INTEGER,
+  summary_due INTEGER NOT NULL DEFAULT 0 CHECK (summary_due IN (0,1)),
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TRIGGER transport_health_no_delete BEFORE DELETE ON transport_health BEGIN SELECT RAISE(ABORT, 'LEDGER.NO_DELETE'); END;
+
+-- ============================================================ 3. REJECTED / UNAUTHORIZED INPUT: FIXED-CARDINALITY COUNTERS (S-M4)
+-- Transport diagnostics for input that did NOT come from the authenticated owner are not security evidence and must not grow with attacker input. They are aggregated into counters whose KEYS come from a
+-- fixed vocabulary (reject code, one of 64 hashed sender buckets, one of 168 hour-of-week slots) and the database itself caps the table at 512 rows, whatever the application does.
+CREATE TABLE rejected_input_counters (
+  transport TEXT NOT NULL CHECK (transport IN ('telegram')),
+  kind TEXT NOT NULL CHECK (kind IN ('code','sender_bucket','hour_of_week','total')),
+  slot TEXT NOT NULL CHECK (length(slot) <= 40),
+  n INTEGER NOT NULL DEFAULT 0,
+  window_start INTEGER NOT NULL DEFAULT 0,
+  first_at INTEGER,
+  last_at INTEGER NOT NULL,
+  PRIMARY KEY (transport, kind, slot)
+) STRICT;
+CREATE TRIGGER rejected_input_counters_bounded BEFORE INSERT ON rejected_input_counters WHEN (SELECT COUNT(*) FROM rejected_input_counters) >= 512 BEGIN SELECT RAISE(ABORT, 'LEDGER.COUNTER_TABLE_FULL'); END;
+CREATE TRIGGER rejected_input_counters_no_delete BEFORE DELETE ON rejected_input_counters BEGIN SELECT RAISE(ABORT, 'LEDGER.NO_DELETE'); END;
+
+-- ============================================================ 4. MAINTENANCE: recoverable dependencies are probed, not abandoned (C-M4)
+ALTER TABLE maintenance_jobs ADD COLUMN recovery_class TEXT NOT NULL DEFAULT 'probe' CHECK (recovery_class IN ('probe','owner'));
+ALTER TABLE maintenance_jobs ADD COLUMN last_alert_at INTEGER;
+ALTER TABLE maintenance_jobs ADD COLUMN probes INTEGER NOT NULL DEFAULT 0;
 INSERT INTO authority_log(kind,ref,at) VALUES ('schema_v7_baseline', 'migration', 0);
 `
