@@ -18,7 +18,7 @@ test('snapshot: every number in one answer comes from ONE ledger snapshot (a con
   assert.ok(wrote, 'the concurrent write really happened inside the snapshot')
   assert.equal(v.tasks.total, 2, 'the snapshot does not see the task committed after it began')
   assert.equal(p.overview().tasks.total, 3, 'a new snapshot sees it')
-  assert.equal(v.snapshot.ledger_id, h.ledger.meta('ledger_id')); assert.equal(v.snapshot.schema_version, 6); assert.ok(v.snapshot.authority_seq > 0)
+  assert.equal(v.snapshot.ledger_id, h.ledger.meta('ledger_id')); assert.equal(v.snapshot.schema_version, 7) /* INTENTIONAL: schema V7 (D3.8 remediation) */; assert.ok(v.snapshot.authority_seq > 0)
   assert.equal(v.generated_at, h.clock.now())
   h.close()
 })
@@ -84,7 +84,7 @@ test('freshness: unknown stays unknown, current becomes stale (last-known value 
   recordObservation(L, { kind: 'subscription_governor', observedAt: h.clock.now() + 1, freshUntil: null, payload: { state: null, absent: true }, minIntervalMs: 0 })
   assert.equal(h.projection.governors().subscription.state.value, null); void now
   // heartbeat
-  recordObservation(L, { kind: 'controller_heartbeat', observedAt: h.clock.now(), freshUntil: h.clock.now() + 180_000, payload: { pid_known: true, mode: 'simulated', tick_outcome: 'ok' } })
+  recordObservation(L, { kind: 'controller_heartbeat', subject: 'engine', observedAt: h.clock.now(), freshUntil: h.clock.now() + 180_000, payload: { component: 'engine', ok: true, outcome: 'idle', mode: 'simulated' } }) // INTENTIONAL CHANGE (C-L4): the controller's health is the ENGINE component's own report
   assert.equal(h.projection.health().controller.status, 'current'); h.clock.advance(181_000); assert.equal(h.projection.health().controller.status, 'stale')
   h.close()
 })

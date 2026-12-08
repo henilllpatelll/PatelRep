@@ -8,6 +8,7 @@ import { GOVERNOR_DEFAULTS } from '../../runtime/subscription-governor.mjs'
 import { fact, latestObservation, DEFAULTS, clampLimit } from './core.mjs'
 import { contextOf } from './tasks.mjs'
 import { safeId, safeText, safeValue } from '../redact.mjs'
+import { procedureFor } from '../maintenance-procedures.mjs'
 
 const parse = (s, d = null) => { try { return JSON.parse(s) } catch { return d } }
 const count = (L, sql, ...a) => L.db.prepare(sql).get(...a).c
@@ -89,16 +90,36 @@ export function notificationsView(L, now, { cursor = null, limit = null } = {}) 
     note: 'Telegram delivery is at-least-once with explicit ambiguity; it is never claimed exactly-once. The dashboard only READS this table.' }
 }
 
+/**
+ * CONTROLLER HEALTH from what the components actually REPORTED (C-L4): the engine (progression, written by the driver after each tick), maintenance and the observers each carry their own freshness.
+ * 'state' is derived, never assumed: no engine report => engine_unknown (a healthy observer pass says nothing about engine progression); a stale engine report => engine_stale (controller inactivity);
+ * a fresh engine report with a failed engine / failing maintenance / failing observer => degraded; otherwise healthy. The returned fact's freshness is the ENGINE report's.
+ */
+export function controllerHealth(L, now, cfg = {}) {
+  const fresh = cfg.heartbeatFreshMs ?? DEFAULTS.heartbeatFreshMs; const comp = {}
+  for (const c of ['engine', 'maintenance', 'observers']) {
+    const o = latestObservation(L, 'controller_heartbeat', c); const p = o?.payload ?? {}
+    comp[c] = o ? fact({ ok: p.ok === true, outcome: safeText(p.outcome, 20) || null, code: safeText(p.code, 60) || null, failed: Array.isArray(p.failed) ? p.failed.slice(0, 8).map((x) => safeText(x, 30)) : undefined, open_circuits: Array.isArray(p.open_circuits) ? p.open_circuits.slice(0, 8).map((x) => safeText(x, 40)) : undefined },
+      { asOf: o.observed_at, freshUntil: o.observed_at + fresh, now, basis: `${c} component report` }) : fact(null, { now, basis: `no ${c} report has ever been recorded` })
+  }
+  const e = comp.engine; const bad = (f) => f.status === 'current' && f.value?.ok === false
+  const state = e.status === 'unknown' ? 'engine_unknown' : e.status === 'stale' ? 'engine_stale' : (bad(e) || bad(comp.maintenance) || bad(comp.observers)) ? 'degraded' : 'healthy'
+  const note = { engine_unknown: 'no engine progression has been reported: nothing else proves the controller is running', engine_stale: 'the engine has not reported recently: the controller may be inactive', degraded: 'a component reports a failure', healthy: 'engine, maintenance and observers report ok' }[state]
+  const value = { mode: 'simulated', state, note, tick_outcome: e.value?.outcome ?? null, engine: e.value ?? null, maintenance: comp.maintenance.value ?? null, observers: comp.observers.value ?? null }
+  return { ...fact(value, { asOf: e.as_of, freshUntil: e.fresh_until ?? null, now, basis: 'engine component report (maintenance and observers are separate, own-freshness reports)' }), components: comp }
+}
+
 export function healthOf(L, now, cfg = {}) {
-  const hb = latestObservation(L, 'controller_heartbeat'); const bk = latestObservation(L, 'ledger_backup'); const tr = latestObservation(L, 'notification_transport', 'telegram')
+  const bk = latestObservation(L, 'ledger_backup'); const tr = latestObservation(L, 'notification_transport', 'telegram')
   const oldest = L.db.prepare("SELECT MIN(created_at) m FROM outbox WHERE status<>'sent'").get().m
   return {
-    controller: hb ? fact({ pid_known: hb.payload?.pid_known === true, mode: safeText(hb.payload?.mode, 20), tick_outcome: safeText(hb.payload?.tick_outcome, 40) }, { asOf: hb.observed_at, freshUntil: hb.observed_at + (cfg.heartbeatFreshMs ?? DEFAULTS.heartbeatFreshMs), now, basis: 'controller heartbeat observation' }) : fact(null, { now, basis: 'no controller heartbeat has ever been recorded' }),
+    controller: controllerHealth(L, now, cfg),
     ledger: { schema_version: L.db.prepare('PRAGMA user_version').get().user_version, expected_schema_version: SCHEMA_VERSION, ledger_id: L.meta('ledger_id'), authority_seq: count(L, 'SELECT COALESCE(MAX(seq),0) c FROM authority_log'), tasks: count(L, 'SELECT COUNT(*) c FROM tasks') },
     backup: bk ? fact({ ok: bk.payload?.ok === true, authority_seq: bk.payload?.authority_seq ?? null, code: safeText(bk.payload?.code, 60) }, { asOf: bk.observed_at, freshUntil: bk.observed_at + (cfg.backupFreshMs ?? DEFAULTS.backupFreshMs), now, basis: 'last verified ledger backup (verification, not the file)' }) : fact(null, { now, basis: 'no ledger backup verification recorded' }),
     outbox: { pending: count(L, "SELECT COUNT(*) c FROM outbox WHERE status='pending'"), claimed: count(L, "SELECT COUNT(*) c FROM outbox WHERE status='claimed'"), oldest_unsent_age_ms: oldest == null ? null : Math.max(0, now - oldest) },
     transport: tr ? fact({ transport: 'telegram', ok: tr.payload?.ok === true, code: safeText(tr.payload?.code, 60), configured: tr.payload?.configured === true }, { asOf: tr.observed_at, freshUntil: tr.observed_at + 10 * 60_000, now, basis: 'last transport poll / send outcome' }) : fact(null, { now, basis: 'Telegram is not configured or has not been polled' }),
     leases: { live: L.liveLeases().length, termination_unverified: count(L, "SELECT COUNT(*) c FROM leases WHERE state='termination_unverified'") },
-    maintenance: L.db.prepare('SELECT job, last_outcome, last_code, consecutive_failures, circuit, next_due_at, circuit_opens FROM maintenance_jobs ORDER BY job').all().map((j) => ({ job: j.job, last_outcome: j.last_outcome, last_code: safeText(j.last_code, 60), consecutive_failures: j.consecutive_failures, circuit: j.circuit, next_due_at: j.next_due_at, circuit_opens: j.circuit_opens })),
+    maintenance: L.db.prepare('SELECT job, last_outcome, last_code, consecutive_failures, circuit, next_due_at, circuit_opens, circuit_opened_at, recovery_class, probes FROM maintenance_jobs ORDER BY job').all().map((j) => ({ job: j.job, last_outcome: j.last_outcome, last_code: safeText(j.last_code, 60), consecutive_failures: j.consecutive_failures, circuit: j.circuit, next_due_at: j.next_due_at, circuit_opens: j.circuit_opens, recovery_class: j.recovery_class, probes: j.probes,
+      ...(j.circuit === 'open' ? { circuit_opened_at: j.circuit_opened_at, procedure: procedureFor(j.last_code, j.recovery_class === 'owner').procedure, note: 'an open circuit is probed again after its capped cool-down and closes by itself; there is no reset command' } : {}) })),
   }
 }

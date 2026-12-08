@@ -44,13 +44,28 @@ export async function observeResources(L, adapters, { now = L.now(), freshMs = 1
       guest: { complete: g.complete === true, mem_available_mb: num(g.mem_available_mb), disk_free_gb: num(g.disk_free_gb) }, active: L.activeCounts(), reservations_mb: pending, calibrated: D33_THRESHOLDS.calibrated === true, accel: String(s.accel ?? 'unknown').slice(0, 12) } })
 }
 
-export const observeHeartbeat = (L, { mode = 'simulated', tickOutcome = 'ok', now = L.now(), freshMs = 3 * 60_000 } = {}) => recordObservation(L, { kind: 'controller_heartbeat', observedAt: now, freshUntil: now + freshMs, minIntervalMs: 10_000, payload: { pid_known: true, mode, tick_outcome: tickOutcome } })
+/**
+ * COMPONENT HEALTH (C-L4). The controller's health is what its components actually reported, never an assumption: each component records its OWN outcome under its own subject —
+ * 'engine' (the driver, after each engine tick: progressed / idle / held / error), 'maintenance' (after each maintenance pass: failing jobs, open circuits), 'observers' (after each observation pass:
+ * which governor observers failed). A successful observer or maintenance pass says NOTHING about engine progression, and a failed observation never fabricates a successful engine result.
+ */
+export const COMPONENTS = Object.freeze(['engine', 'maintenance', 'observers'])
+export function observeComponent(L, { component, ok, code = null, detail = {}, now = L.now(), freshMs = 3 * 60_000 }) {
+  if (!COMPONENTS.includes(component)) throw new Error('OBSERVER.UNKNOWN_COMPONENT')
+  return recordObservation(L, { kind: 'controller_heartbeat', subject: component, observedAt: now, freshUntil: now + freshMs, minIntervalMs: 10_000,
+    payload: { component, ok: ok === true, code: code ? String(code).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 60) : null, mode: 'simulated', ...detail } })
+}
+/** The engine reports one tick: progressed | idle | held | busy | error. 'error' is a failure; everything else is a live engine. */
+export const observeEngineTick = (L, result, { now = L.now() } = {}) => observeComponent(L, { component: 'engine', ok: result?.error !== true, code: result?.error ? (result.code ?? 'ENGINE.TICK_ERROR') : null, now,
+  detail: { outcome: result?.error ? 'error' : result?.held ? 'held' : result?.busy ? 'busy' : result?.progressed ? 'progressed' : 'idle', action: result?.action ? String(result.action).slice(0, 40) : null, next_wakeup: Number.isFinite(result?.next_wakeup) ? result.next_wakeup : null } })
 export const observeBackup = (L, result, { now = L.now() } = {}) => recordObservation(L, { kind: 'ledger_backup', observedAt: now, freshUntil: null, minIntervalMs: 0, payload: { ok: result?.ok === true, authority_seq: result?.manifest?.authority_seq ?? null, code: result?.ok === true ? null : String(result?.code ?? 'UNKNOWN').slice(0, 60) } })
 export const observeTransport = (L, { ok, code = null, configured = false, now = L.now() }) => recordObservation(L, { kind: 'notification_transport', subject: 'telegram', observedAt: now, freshUntil: null, minIntervalMs: 30_000, payload: { ok: ok === true, code: code ? String(code).slice(0, 60) : null, configured: configured === true } })
 
-/** One observation pass (called by the maintenance scheduler). Never throws: an observer failure must not stop the controller. */
+/** One observation pass (called by the maintenance scheduler). Never throws: an observer failure must not stop the controller. Records the observers' OWN health (which observer failed), nothing about the engine. */
 export async function observeAll(L, adapters, o = {}) {
   const out = {}
-  for (const [k, f] of [['subscription', observeSubscription], ['resources', observeResources]]) { try { out[k] = await f(L, adapters, o) } catch (e) { out[k] = { ok: false, code: String(e.message).slice(0, 60) } } }
+  for (const [k, f] of [['subscription', observeSubscription], ['resources', observeResources]]) { try { out[k] = await f(L, adapters, o) } catch (e) { out[k] = { ok: false, code: e?.code ? String(e.code).slice(0, 40) : 'OBSERVER.THREW' } } }
+  const failed = Object.entries(out).filter(([, v]) => v?.ok === false).map(([k]) => k)
+  try { observeComponent(L, { component: 'observers', ok: failed.length === 0, code: failed.length ? 'OBSERVER_FAILED' : null, now: o.now ?? L.now(), detail: { failed } }) } catch { /* observation must never stop the controller */ }
   return out
 }
