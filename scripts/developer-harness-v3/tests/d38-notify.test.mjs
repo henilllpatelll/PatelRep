@@ -206,5 +206,5 @@ test('HTTPS transport mapping: ok / 429 / rejected / connect failure / reset aft
 test('fake Telegram keeps real semantics: updates stay queued until a later offset confirms them (a crash before the offset save re-delivers); replays carry the same update id', async () => {
   const tg = createFakeTelegram(); const id = tg.message({ text: '/status' }); let r = await tg.transport.getUpdates({ offset: 0 }); assert.equal(r.updates.length, 1)
   r = await tg.transport.getUpdates({ offset: 0 }); assert.equal(r.updates.length, 1, 'not confirmed: delivered again'); r = await tg.transport.getUpdates({ offset: id + 1 }); assert.equal(r.updates.length, 0, 'confirmed by the offset')
-  tg.replay(id); r = await tg.transport.getUpdates({ offset: 0 }); assert.equal(r.updates[0].update_id, id, 'a replay carries the SAME update id')
+  tg.replay(id); r = await tg.transport.getUpdates({ offset: id + 1 }); assert.equal(r.updates[0].update_id, id, 'a replay carries the SAME update id even after the offset confirmed it')
 })

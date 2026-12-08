@@ -4,7 +4,7 @@
 export const FAKE_TOKEN = '123456789:AAFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE12'
 
 export function createFakeTelegram({ clock = Date.now, ownerId = 1001, ownerChat = 1001 } = {}) {
-  const s = { updates: [], nextUpdate: 5000, nextMessage: 100, delivered: [], calls: [], injections: [], answered: [], pollWaits: 0 }
+  const s = { updates: [], forced: [], nextUpdate: 5000, nextMessage: 100, delivered: [], calls: [], injections: [], answered: [], pollWaits: 0 }
   const take = (op) => { const i = s.injections.findIndex((x) => x.op === op); return i >= 0 ? s.injections.splice(i, 1)[0] : null }
   const api = {
     state: s, ownerId, ownerChat,
@@ -13,8 +13,10 @@ export function createFakeTelegram({ clock = Date.now, ownerId = 1001, ownerChat
     pushUpdate(u) { const id = s.nextUpdate; s.nextUpdate += 1; s.updates.push({ update_id: id, ...u }); return id },
     message({ text, from = { id: ownerId, is_bot: false, first_name: 'Owner', username: 'owner' }, chat = { id: ownerChat, type: 'private' }, extra = {} }) { return api.pushUpdate({ message: { message_id: s.nextMessage++, date: Math.floor(clock() / 1000), from, chat, text, ...extra } }) },
     callback({ data, from = { id: ownerId, is_bot: false }, chat = { id: ownerChat, type: 'private' }, messageId = 1 }) { return api.pushUpdate({ callback_query: { id: `cb-${s.nextUpdate}`, from, data, message: { message_id: messageId, chat } } }) },
-    /** Re-deliver an already-confirmed update verbatim (a replay: same update_id). */
-    replay(updateId, mutate = (u) => u) { const u = s.updates.find((x) => x.update_id === updateId) ?? s.confirmedCopies?.get(updateId); if (!u) throw new Error('no such update'); s.updates.push(mutate(structuredClone(u))); s.updates.sort((a, b) => a.update_id - b.update_id) },
+    /** A REPLAY: the next poll returns this update (same update_id, optionally altered content) even though the offset already confirmed it — what a relay, a proxy or an attacker could inject. */
+    replay(updateId, mutate = (u) => u) { const u = s.confirmedCopies?.get(updateId) ?? s.updates.find((x) => x.update_id === updateId); if (!u) throw new Error('no such update'); s.forced.push(mutate(structuredClone(u))) },
+    /** Deliver an arbitrary raw update on the next poll regardless of the offset (e.g. an id BELOW it). */
+    deliverRaw(u) { s.forced.push(structuredClone(u)) },
     sentTexts: () => s.delivered.map((d) => d.text),
     transport: {
       kind: 'fake-telegram',
@@ -37,10 +39,11 @@ export function createFakeTelegram({ clock = Date.now, ownerId = 1001, ownerChat
         if (inj?.mode === 'http5xx') return { ok: false, kind: 'not_sent', code: 'HTTP.502' }
         if (inj?.mode === 'rate_limit') return { ok: false, kind: 'rate_limited', code: 'HTTP.429', retry_after: inj.retry_after ?? 2 }
         // confirm (drop) everything below the offset, exactly as the real API does; keep copies so tests can REPLAY them
-        s.confirmedCopies ??= new Map(); for (const u of s.updates) if (u.update_id < offset) s.confirmedCopies.set(u.update_id, structuredClone(u))
+        s.confirmedCopies ??= new Map(); for (const u of s.updates) s.confirmedCopies.set(u.update_id, structuredClone(u))
         s.updates = s.updates.filter((u) => u.update_id >= offset)
         if (inj?.mode === 'malformed') return { ok: true, updates: [{ update_id: 'x' }, null, 7, { nope: 1 }], dropped: 0 }
-        return { ok: true, updates: structuredClone(s.updates), dropped: 0 }
+        const out = [...structuredClone(s.updates), ...s.forced]; s.forced = []
+        return { ok: true, updates: out, dropped: 0 }
       },
       async answerCallbackQuery({ callback_query_id, text }) { s.answered.push({ callback_query_id, text }); return { ok: true } },
     },

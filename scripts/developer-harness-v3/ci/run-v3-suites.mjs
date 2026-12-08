@@ -27,7 +27,7 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
   // D3.7 merge / release / recovery (deliberate registry additions)
   'd37-authority', 'd37-boundaries', 'd37-e2e', 'd37-merge', 'd37-recovery', 'd37-release', 'd37-rem-f2-liveness', 'd37-rem-f3-decision-atomicity',
   // D3.8 operations interface (deliberate registry additions)
-  'd38-notify', 'd38-owner-decision', 'd38-projection',
+  'd38-notify', 'd38-owner-decision', 'd38-projection', 'd38-telegram',
   'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
 
 export const discover = (root = ROOT) => readdirSync(path.join(root, TEST_DIR)).filter((f) => f.endsWith('.test.mjs')).sort()

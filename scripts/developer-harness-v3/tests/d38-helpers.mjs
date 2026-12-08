@@ -56,3 +56,16 @@ export async function ownerHarness(o = {}) {
   const block = (taskId, reason = 'OWNER_AUTH_EXPIRED', codes = ['AUTH.LOGIN_EXPIRED']) => h.engine.applyWait(taskId, { kind: 'blocked', reason, codes })
   return { ...h, od, ownerKeyId, ask, sign, block }
 }
+
+// ---- Telegram bot helpers (D3.8 Workstream 4) ----
+import { TelegramBot } from '../ops/telegram/bot.mjs'
+export { TelegramBot, createProjection }
+/** Owner harness + fake Telegram + a REMOTE-sensitivity projection + the bot. The bot holds the controller's WRITE handle; the projection reads through the read-only handle. */
+export async function botHarness(o = {}) {
+  const h = await ownerHarness(o); const tg = createFakeTelegram({ clock: h.clock.now })
+  const remote = createProjection({ ledger: h.ro, policy: h.policy, clock: h.clock.now, sensitivity: 'remote' })
+  const mk = (extra = {}) => new TelegramBot({ ledger: h.ledger, projection: remote, transport: tg.transport, ownerUserId: tg.ownerId, ownerChatId: tg.ownerChat, decisions: h.od, policy: h.policy, cfg: { pollTimeoutMs: 80, replyTimeoutMs: 80, ...(o.bot ?? {}), ...extra } })
+  const bot = mk()
+  const say = async (text, over = {}) => { tg.message({ text, ...over }); const before = tg.state.delivered.length; const r = await bot.pollOnce(); return { r, replies: tg.state.delivered.slice(before).map((m) => m.text) } }
+  return { ...h, tg, bot, mk, remote, say }
+}
