@@ -45,3 +45,10 @@ Legend — **Stage**: R = needs independent re-verification of the remediation; 
 
 ## Disposition rules
 No finding is relabelled as passed. Residuals R-D38-9…R-D38-12 are added in doc 52; R-D38-1…R-D38-8 and all 43 activation gates are unchanged. P11 stays UNAPPLIED (doc 52 §5, manifest `integration_changes`).
+
+## Additional residuals reported by the implementing workstreams (recorded, not closed)
+* **Bot polling and transport health:** inbound `getUpdates` failures are recorded as `notification_transport` observations but do not feed the `transport_health` state machine (only sends and probes do). A long inbound-only outage is therefore visible in health, not parked / probed through the delivery model.
+* **Telegram text surface:** the Telegram renderers show undelivered notices only via the dashboard; `/health` text does not list them.
+* **Probe path mutation coverage:** the `getMe` probe path added late in the notification workstream is covered by its regression tests and by M31, but not by a dedicated mutation.
+* **At-least-once replies:** after a crash between a Telegram reply and its close, the reply may repeat; state effects never repeat (`/decide` returns the existing challenge, `/submit` is acknowledged as already applied).
+* **Final-ambiguous critical rows** are covered by a labelled summary, never blindly re-sent individually (by design, R-D38-12).
