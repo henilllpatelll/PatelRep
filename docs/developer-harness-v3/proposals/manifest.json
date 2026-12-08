@@ -187,6 +187,24 @@
       "supersedes": null,
       "status": "proposed",
       "mandatory_for_d34_completion": false
+    },
+    {
+      "id": "P11",
+      "file": "P11-d38-owner-identity.patch",
+      "sha256": "1f91a9678315295457b29539cb33f26259f86ac04fef719eccd48ab01ede22d2",
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/contract.mjs",
+        "scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs"
+      ],
+      "protected_class": "V3 authority contract and identity registry (owner-only; root of trust)",
+      "purpose": "A dedicated `owner` identity, issuer of owner_decision evidence, so that owner authority is a property of the AUTHORITY CONTRACT instead of controller configuration: today owner_decision is issued by task_ingress, an identity the controller-side ingress issuer also holds, so D3.8 pins owner key ids in the controller (residual R-D38-1). After P11 a controller-held key can never be an owner key by identity.",
+      "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
+      "applies_to": "main 77ed5363 (D3.7 merged)",
+      "verified": "applies cleanly to a disposable copy (tests/d38-proposal); the D3.8 flows are unchanged except the signer / test policy identity (task_ingress -> owner)",
+      "supersedes": null,
+      "status": "proposed",
+      "mandatory_for_d34_completion": false
     }
   ],
   "not_patches": [
@@ -279,5 +297,6 @@
       "scripts/developer-harness-v3/lifecycle/lifecycle.mjs": "efff03ad26a2e02de1a0da9262db27768e7ce56b4560d27305463e5d52e431d3"
     }
   },
-  "d37_note": "D3.7 (2026-11-27, offline, credential containment NO-GO): P8 and P9 proposed (digest-pinned, tested on disposable copies only, NOT applied); P10 design only. Predecessor entries and digests unchanged."
+  "d37_note": "D3.7 (2026-11-27, offline, credential containment NO-GO): P8 and P9 proposed (digest-pinned, tested on disposable copies only, NOT applied); P10 design only. Predecessor entries and digests unchanged.",
+  "d38_note": "D3.8 (2026-12-08): P11 proposed (owner identity), digest-pinned, tested on a disposable copy only, NOT applied. Predecessor entries and digests unchanged."
 }

@@ -1,6 +1,6 @@
 # Developer Harness V3 — 49 D3.8 plan and requirements-preserving checkpoint
 
-**Status: IN PROGRESS (2026-12-08). SIMULATED and INACTIVE.** Branch `feat/developer-harness-v3-d38`, base `main` = `77ed536370a6c7e5cd080bfb80b1ab094acc6fc1` (PR #286 merged; reviewed D3.7 candidate `137f08031a768fc9e269da1d867a86dcba14ca7d`). V2 stays authoritative; nothing here activates V3, closes a gate, formally accepts D3.7, or integrates a protected proposal.
+**Status: ENGINEERING CANDIDATE COMPLETE for independent review (2026-12-08); verification evidence in doc 51. SIMULATED and INACTIVE.** Branch `feat/developer-harness-v3-d38`, base `main` = `77ed536370a6c7e5cd080bfb80b1ab094acc6fc1` (PR #286 merged; reviewed D3.7 candidate `137f08031a768fc9e269da1d867a86dcba14ca7d`). V2 stays authoritative; nothing here activates V3, closes a gate, formally accepts D3.7, or integrates a protected proposal.
 
 This file is the durable copy of the D3.8 requirements. After any context renewal, re-read it BEFORE continuing; nothing below may be silently dropped.
 
@@ -36,16 +36,16 @@ This file is the durable copy of the D3.8 requirements. After any context renewa
 | # | Step | Status |
 |---|---|---|
 | 0 | Baseline verification, this checkpoint, private evidence directory | done |
-| 1 | Schema V6 + pins + upgrade / interrupted-migration tests | pending |
-| 2 | Redaction + audit core | pending |
-| 3 | Projection (+ tests) | pending |
-| 4 | Notification fan-out, policy, consolidation, Telegram delivery worker (+ tests) | pending |
-| 5 | Telegram transport, bot, durable offsets (+ tests) | pending |
-| 6 | Owner decision: challenge, signer, verifier, application (+ tests) + proposal P11 (separate) | pending |
-| 7 | Dashboard (+ tests) | pending |
-| 8 | Maintenance (+ tests) | pending |
-| 9 | End-to-end simulation, evidence, mutation checks | pending |
-| 10 | Docs 50-53, gate tracking, registry, full sequential regression | pending |
+| 1 | Schema V6 + pins + upgrade tests | done (d35-slots pins V5/V6) |
+| 2 | Redaction + audit core | done |
+| 3 | Projection (+ tests) | done (`d38-projection`) |
+| 4 | Notification fan-out, policy, consolidation, delivery worker (+ tests) | done (`d38-notify`) |
+| 5 | Telegram transport, bot, durable offsets (+ tests) | done (`d38-telegram`) |
+| 6 | Owner decision + proposal P11 (separate, not applied) | done (`d38-owner-decision`, `d38-proposal`) |
+| 7 | Dashboard (+ tests) | done (`d38-dashboard`) |
+| 8 | Maintenance (+ tests) | done (`d38-maintenance`) |
+| 9 | End-to-end simulation, mutation checks | done (`d38-e2e`, `ops/sim/mutation-check.mjs`) |
+| 10 | Docs 50-53, gate tracking, registry, full sequential regression | docs / gates / registry done; regression result in doc 51 |
 
 ## 5. Protected-change inventory (identified BEFORE implementation)
 | Need | Why it is protected | Handling |

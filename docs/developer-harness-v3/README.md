@@ -35,8 +35,8 @@ node --max-old-space-size=1024 --test --test-concurrency=1 scripts/developer-har
 | Issuer services, key custody, durable ledger, pinned trusted checkout, schedulers, Telegram, dashboard, automatic merge/release | **design only / not implemented** |
 | D3.3: QEMU worker VM + provisioning, egress proxy, samplers, Resource/Subscription Governors, trusted launcher (dry-run), lifecycle/recovery primitives, `bin/dh3.mjs` | **implemented; V3 still inactive** (see 12, 15, 17) |
 
-## D3.4 � persistent orchestration (implemented, INACTIVE)
-* [18 architecture and trust boundaries](18-d34-orchestration.md) � [19 issuers and key custody](19-d34-issuers-and-key-custody.md) � [20 provider eligibility](20-d34-provider-eligibility.md) � [21 protected-change proposals, owner procedure, gate register](21-d34-protected-changes.md) � [22 verification evidence](22-d34-verification-evidence.md) � [23 D3.5 handoff](23-d35-handoff.md)
+## D3.4 � persistent orchestration (implemented, INACTIVE)
+* [18 architecture and trust boundaries](18-d34-orchestration.md) � [19 issuers and key custody](19-d34-issuers-and-key-custody.md) � [20 provider eligibility](20-d34-provider-eligibility.md) � [21 protected-change proposals, owner procedure, gate register](21-d34-protected-changes.md) � [22 verification evidence](22-d34-verification-evidence.md) � [23 D3.5 handoff](23-d35-handoff.md)
 * Proposals: [proposals/](proposals/manifest.json). Retained simulation: [evidence/d34-e2e-simulation-SIMULATED.json](evidence/d34-e2e-simulation-SIMULATED.json). **Runtime activation: NO-GO.**
 
 ## D3.5 - self-healing recovery and resource-aware parallel development (implemented, SIMULATED, INACTIVE)
@@ -44,4 +44,4 @@ node --max-old-space-size=1024 --test --test-concurrency=1 scripts/developer-har
 * Proposals added: P6 (supersedes P5) and P1v2 (supersedes P1) in [proposals/](proposals/manifest.json). 28 activation gates, none closed. **Runtime activation: NO-GO.**
 
 ## D3.6 — delivery (SIMULATED, INACTIVE)
-31 infrastructure audit · 32 authority at every effect boundary + authenticated reconciliation · 33 publication, exact-candidate CI, staging, base advancement · 34 lifecycle, milestones, dependencies, watchdog, monitoring, issuers · 39 consolidated protected integration (owner action package) · 40 verification evidence, reviews, residuals · 41 D3.7 handoff. Proposals: P6v2 (supersedes P6), P7 (delivery authority).
+31 infrastructure audit · 32 authority at every effect boundary + authenticated reconciliation · 33 publication, exact-candidate CI, staging, base advancement · 34 lifecycle, milestones, dependencies, watchdog, monitoring, issuers · 39 consolidated protected integration (owner action package) · 40 verification evidence, reviews, residuals · 41 D3.7 handoff · 49-53 D3.8 plan, architecture, evidence, security / residuals / gates / P11, owner actions and D3.9 handoff. Proposals: P6v2 (supersedes P6), P7 (delivery authority).

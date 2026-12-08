@@ -1,0 +1,47 @@
+diff --git a/docs/developer-harness-v3/authority-contract.json b/docs/developer-harness-v3/authority-contract.json
+index d404215..eb847ee 100644
+--- a/docs/developer-harness-v3/authority-contract.json
++++ b/docs/developer-harness-v3/authority-contract.json
+@@ -12,6 +12,7 @@
+     "prohibited": "Always blocked. No identity, evidence or policy-version claim can authorize it. Changing a prohibited action requires the owner root-of-trust ceremony, never an automated promotion."
+   },
+   "identities": {
++    "owner": "The human owner, acting ONLY through an independent signing device whose key no controller process holds. Signs owner_decision evidence (unblock, cancel, resume_suspended) and nothing else.",
+     "task_ingress": "Authenticates and records owner-originated task authority (ChatGPT prompt, Telegram, dashboard). Cannot implement, review or publish.",
+     "orchestrator": "Owns task state, leases, scheduling, isolated test runs and session launch. Cannot review its own tasks as an independent reviewer.",
+     "implementer": "The ONLY identity that writes candidate code, inside an isolated worktree. Holds no evidence-issuing key and no publisher or production credential.",
+@@ -89,7 +90,7 @@
+     "policy_promotion_approval": { "issuers": ["delivery_verifier"], "binds": ["repository", "policy_revision", "subject_policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
+     "ci_failure_diagnosis": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
+     "staging_admission": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 900, "single_use": true, "approval": true },
+-    "owner_decision": { "issuers": ["task_ingress"], "binds": ["repository", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true }
++    "owner_decision": { "issuers": ["owner"], "binds": ["repository", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true }
+   },
+   "protected_paths": [
+     ".github/**", "supabase/migrations/**", "scripts/**", ".githooks/**", ".claude/**", ".mcp.json", ".wolf/hooks/**",
+diff --git a/scripts/developer-harness-v3/authority/contract.mjs b/scripts/developer-harness-v3/authority/contract.mjs
+index fc16016..ab4d891 100644
+--- a/scripts/developer-harness-v3/authority/contract.mjs
++++ b/scripts/developer-harness-v3/authority/contract.mjs
+@@ -14,7 +14,7 @@ import { validateGlobList } from '../lib/paths.mjs'
+ export const HERE = path.dirname(fileURLToPath(import.meta.url))
+ export const CONTRACT_PATH = path.resolve(HERE, '../../../docs/developer-harness-v3/authority-contract.json')
+ 
+-export const IDENTITIES = Object.freeze(['task_ingress', 'orchestrator', 'implementer', 'independent_reviewer', 'security_reviewer', 'trusted_publisher',
++export const IDENTITIES = Object.freeze(['task_ingress', 'owner', 'orchestrator', 'implementer', 'independent_reviewer', 'security_reviewer', 'trusted_publisher',
+   'delivery_verifier', 'merger', 'production_releaser', 'recovery', 'notifier', 'policy_promoter'])
+ export const CLASSES = Object.freeze(['allowed', 'safeguarded', 'prohibited'])
+ export const CHECKS = Object.freeze(['path_validity', 'scope', 'resource_ownership', 'evidence_validity', 'spend', 'launch_environment', 'environment_isolation',
+diff --git a/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs b/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs
+index 7624375..620bc0e 100644
+--- a/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs
++++ b/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs
+@@ -15,7 +15,7 @@ import { IDENTITIES } from '../../authority/contract.mjs'
+ import { validateTrustedKeys } from '../../authority/contract.mjs'
+ import { diffPolicy } from '../../authority/policy-version.mjs'
+ 
+-export const ISSUING_IDENTITIES = Object.freeze(['orchestrator', 'independent_reviewer', 'security_reviewer', 'delivery_verifier', 'trusted_publisher', 'merger', 'production_releaser', 'recovery', 'task_ingress', 'policy_promoter'])
++export const ISSUING_IDENTITIES = Object.freeze(['orchestrator', 'independent_reviewer', 'security_reviewer', 'delivery_verifier', 'trusted_publisher', 'merger', 'production_releaser', 'recovery', 'task_ingress', 'owner', 'policy_promoter'])
+ const KEY_ID = /^[a-z][a-z0-9._-]{2,63}$/
+ 
+ const real = (p) => { try { return realpathSync(p) } catch { return path.resolve(p) } }

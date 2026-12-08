@@ -84,7 +84,7 @@ test('isolation boundaries: D3.7 code has no network call, no process terminatio
 })
 
 test('activation accounting: 41 gates (D3.7 +10), none closed, live execution refused; a SIMULATED controller exclusion is refused outside simulation (R-32); release ownership never released by time', async () => {
-  assert.equal(GATES.length, 41); assert.equal(GATES.filter((g) => g.status === 'closed').length, 0); assert.equal(liveExecutionAllowed().allowed, false)
+  assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */; assert.equal(GATES.filter((g) => g.status === 'closed').length, 0); assert.equal(liveExecutionAllowed().allowed, false)
   for (const id of ['G-MERGE-RELEASE-AUTHORITY', 'G-LIFECYCLE-P9', 'G-RELEASE-WORKFLOW-V3-MODE', 'G-MERGER-CREDENTIAL', 'G-RELEASER-CREDENTIAL', 'G-RECOVERY-CREDENTIAL', 'G-PRODUCTION-READER', 'G-CONTROLLER-EXCLUSION', 'G-DERIVED-TASK-AUTHORITY', 'G-MERGE-STRATEGY-VERIFIED']) assert.ok(GATES.some((g) => g.id === id && g.status !== 'closed'), id)
   const h = await rh()
   const live = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials: h.credentials, exclusion: { kind: 'simulated', verify: () => true }, cfg: {} })
