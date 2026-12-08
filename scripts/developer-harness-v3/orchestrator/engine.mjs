@@ -296,7 +296,8 @@ export class Engine {
   /** The owner's (or a test's) explicit resolution of a genuine blocker. The only way out of `blocked`. */
   ownerResolve(taskId, ownerActionId) {
     const L = this.ledger; const t = L.getTask(taskId)
-    if (t.state !== 'blocked') return { ok: false, problems: ['TASK.NOT_BLOCKED'] }
+    // `blocked` — or still HELD by the sticky owner hold after the task moved to another recoverable state (paused, waiting_*): the lifecycle's own exit for both is this owner-authenticated transition back to the recorded state (C-L7)
+    if (t.state !== 'blocked' && t.lifecycle.owner_hold !== true) return { ok: false, problems: ['TASK.NOT_BLOCKED'] }
     const r = L.transition(taskId, L.resumeTarget(taskId), { owner_action_id: ownerActionId })
     if (r.ok) { L.clearWait(taskId); L.db.prepare('DELETE FROM retry_budgets WHERE task_id=?').run(taskId) } // a fresh owner decision starts a fresh retry epoch
     return r

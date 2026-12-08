@@ -12,6 +12,8 @@ import { safeId, safeText } from '../redact.mjs'
 export { CHALLENGE_SCHEMA, ACTIONS, CHALLENGE_TTL_MS, MAX_CHALLENGE_TTL_MS, challengeIdOf, checkChallengeDoc, renderChallenge }
 export const restoreEpoch = (L) => L.meta('restored_from') ?? 'none'
 
+/** A genuine owner blocker: `blocked`, or a task whose sticky OWNER HOLD survived a move to another recoverable state (pause, waiting_*). Both leave only through an owner-authenticated transition (C-L7). */
+export const isOwnerBlocked = (t) => t.state === 'blocked' || t.lifecycle?.owner_hold === true
 const isRecoverable = (L, state) => Object.hasOwn(L.lc.recoverable_states ?? {}, state)
 export const effectiveState = (L, t) => (isRecoverable(L, t.state) ? t.lifecycle.resume_to ?? t.state : t.state)
 
@@ -26,7 +28,7 @@ export function describeAction(L, t, action) {
   if (!ACTIONS.includes(action)) return { ok: false, problems: ['OWNER.UNKNOWN_ACTION'] }
   if (!t) return { ok: false, problems: ['OWNER.UNKNOWN_TASK'] }
   if (action === 'unblock') {
-    if (t.state !== 'blocked') problems.push(`OWNER.TASK_NOT_BLOCKED:${t.state}`)
+    if (!isOwnerBlocked(t)) problems.push(`OWNER.TASK_NOT_BLOCKED:${t.state}`)
     if (t.cancelled) problems.push('OWNER.TASK_CANCELLED')
     const w = L.getWait(t.task_id)
     const ref = `blk:${digestOf({ reason: t.lifecycle.blocker_reason ?? null, codes: w?.detail?.codes ?? [], since: w?.since ?? null }).slice(0, 24)}`

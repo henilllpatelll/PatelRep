@@ -10,6 +10,13 @@ import { safeId, safeText, safeValue } from '../redact.mjs'
 
 const parse = (s, d = null) => { try { return JSON.parse(s) } catch { return d } }
 
+/** What an evidence document SAYS, independent of whether it may still be relied on. */
+export function verdictOutcome(p) {
+  if (!p || typeof p.verdict !== 'string') return 'unknown'
+  if (p.verdict === 'pass') return isSatisfying(p) ? 'satisfying' : 'findings_open'
+  return p.verdict === 'fail' ? 'fail' : 'unknown'
+}
+
 export function evidenceStatus(row, task, now) {
   if (row.invalidated_at !== null) return 'invalidated'
   if (row.consumed_at !== null) return 'consumed'
@@ -23,7 +30,11 @@ export function evidenceStatus(row, task, now) {
 function evidenceOf(L, task, now) {
   return L.db.prepare('SELECT evidence_id, evidence_type, issuer_identity, candidate_sha, tree_digest, fencing_token, policy_revision, expires_at, accepted_at, invalidated_at, consumed_at, envelope_json FROM evidence WHERE task_id=? ORDER BY accepted_at DESC, rowid DESC LIMIT 60').all(task.task_id)
     .map((r) => { const p = parse(r.envelope_json)?.payload ?? {}; const status = evidenceStatus(r, task, now)
-      return { evidence_id: safeId(r.evidence_id), type: r.evidence_type, issuer: r.issuer_identity, verdict: p.verdict ?? null, satisfying: p.verdict ? isSatisfying(p) : false, status, current: status === 'usable', candidate_sha: r.candidate_sha, accepted_at: r.accepted_at, expires_at: r.expires_at, invalidated_at: r.invalidated_at, consumed_at: r.consumed_at } })
+      // THREE separate questions (C-M5): FRESHNESS (status: usable | invalidated | consumed | expired | stale_* | superseded_candidate — may it still be relied on at all?), APPLICABILITY (is it bound to the CURRENT
+      // candidate?) and VERDICT / OUTCOME (what does it actually SAY: satisfying | fail | findings_open | unknown). Only fresh AND applicable AND satisfying counts as approval; a valid, current, FAILING document is
+      // shown as current-but-failing, never as approval.
+      const outcome = verdictOutcome(p); const applicability = r.candidate_sha === null ? 'not_candidate_bound' : r.candidate_sha === task.head_sha ? 'current_candidate' : 'other_candidate'
+      return { evidence_id: safeId(r.evidence_id), type: r.evidence_type, issuer: r.issuer_identity, verdict: p.verdict ?? null, outcome, satisfying: outcome === 'satisfying', status, freshness: status === 'usable' ? 'fresh' : status, applicability, current: status === 'usable', counts_as_approval: status === 'usable' && applicability !== 'other_candidate' && outcome === 'satisfying', candidate_sha: r.candidate_sha, accepted_at: r.accepted_at, expires_at: r.expires_at, invalidated_at: r.invalidated_at, consumed_at: r.consumed_at } })
 }
 
 function planOf(L, taskId) {
