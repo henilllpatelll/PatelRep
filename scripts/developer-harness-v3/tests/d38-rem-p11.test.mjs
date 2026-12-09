@@ -7,11 +7,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ownerHarness } from './d38-helpers.mjs'
+import { runNested } from './d38-nested.mjs'
 import { disposableCopy } from '../orchestrator/sim/delivery-harness.mjs'
 import { loadContractFile, IDENTITIES } from '../authority/contract.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
@@ -61,16 +61,13 @@ test('a task_ingress key CANNOT authorize owner_decision under the proposed cont
   assert.equal(today.ok, true, 'R-D38-1 (documented residual): today a controller that pins the ingress key id can apply an owner decision signed by it; only P11 + a separate device key closes this')
 })
 
-const run = (file, env) => new Promise((resolve) => {
-  const p = spawn(process.execPath, ['--test', path.join(HERE, file)], { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1', CI: 'true', ...env }, stdio: ['ignore', 'pipe', 'pipe'] }); let out = ''
-  p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', (d) => { out += d }); p.on('exit', (code) => resolve({ code, out }))
-})
-const counts = (t) => Object.fromEntries(['tests', 'pass', 'fail', 'skipped', 'cancelled'].map((k) => [k, Number((new RegExp(`^ℹ ${k} (\\d+)`, 'm').exec(t) ?? [])[1] ?? NaN)]))
-
 test('the REAL owner-decision, Telegram, dashboard and end-to-end suites pass on the disposable P11 configuration (owner key under `owner`, signer issuing as `owner`; P8 + P11 for the end-to-end chain) — and still pass on today\'s configuration', { timeout: 15 * 60_000 }, async () => {
-  for (const file of ['d38-owner-decision.test.mjs', 'd38-telegram.test.mjs', 'd38-dashboard.test.mjs', 'd38-e2e.test.mjs']) {
-    const r = await run(file, { DH3_P11: '1' }); const c = counts(r.out)
-    assert.equal(r.code, 0, `${file} on P11:\n${r.out.slice(-1500)}`); assert.ok(c.tests > 0 && c.fail === 0 && c.skipped === 0 && c.cancelled === 0 && c.pass === c.tests, `${file}: ${JSON.stringify(c)}`)
+  // D3.8 CI-2: judged by the protected runner's strict implementation (explicit spec reporter, evaluated on 'close'; spawn error / timeout / signal / missing totals fail): see d38-nested.mjs and d38-ci-nested.test.mjs
+  // per-file floors = each suite's current test count (a shrunk or emptied file fails; a file that registers NO test still reads `tests 1 / pass 1`); d38-e2e is ONE long test, so its title must be reported
+  const SUITES = [['d38-owner-decision.test.mjs', { minTests: 14 }], ['d38-telegram.test.mjs', { minTests: 10 }], ['d38-dashboard.test.mjs', { minTests: 8 }], ['d38-e2e.test.mjs', { minTests: 1, mustInclude: ['E2E: progress -> delivery -> genuine owner blocker'] }]]
+  for (const [file, floor] of SUITES) {
+    const r = await runNested(file, { DH3_P11: '1' }, floor)
+    assert.deepEqual(r.problems, [], `${file} on P11: ${JSON.stringify(r.counts)}\n${r.out.slice(-1500)}`)
   }
 })
 

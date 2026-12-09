@@ -34,6 +34,8 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
   'd38-final-driver', 'd38-final-evidence', 'd38-final-maintenance', 'd38-final-notify', 'd38-final-owner', 'd38-final-telegram',
   // D3.8 remaining boundary corrections G-1..G-6 (deliberate registry addition)
   'd38-g-boundaries',
+  // D3.8 protected-CI repair (deliberate registry additions: CI-1 awaited-deadline liveness, CI-2 nested runner strictness, CI-3 F-2 reminders, CI-4 mutation-checker selection)
+  'd38-ci-liveness', 'd38-ci-mutation-check', 'd38-ci-nested', 'd38-ci-reminders',
   'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
 
 export const discover = (root = ROOT) => readdirSync(path.join(root, TEST_DIR)).filter((f) => f.endsWith('.test.mjs')).sort()

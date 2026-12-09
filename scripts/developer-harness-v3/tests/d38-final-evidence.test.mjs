@@ -30,8 +30,8 @@ test('NF-9 / new evidence records exact HEAD, tree, the clean-state flag, comman
   assert.equal(r.kind, 'prior_candidate_reproduction'); assert.equal(r.candidate.head, 'a'.repeat(40)); assert.equal(r.candidate.tree, 'b'.repeat(40)); assert.match(r.subject, /PRE-FIX reproduction/); assert.ok(r.version >= 2)
 })
 
-test('NF-9 / the mutation registry is intact: every mutation (M01 - M68) names an existing suite, applies exactly ONCE to its file and actually changes it; the final-remediation set includes the X02 equivalent and the reviewer\'s original X02 target', () => {
-  assert.equal(MUTATIONS.length, 68); const labels = MUTATIONS.map((m) => m[0].slice(0, 3)); assert.equal(new Set(labels).size, labels.length, 'labels are unique'); assert.deepEqual(labels, Array.from({ length: 68 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`))
+test('NF-9 / the mutation registry is intact: every mutation (M01 - M79) names an existing suite, applies exactly ONCE to its file and actually changes it; the final-remediation set includes the X02 equivalent and the reviewer\'s original X02 target', () => {
+  assert.equal(MUTATIONS.length, 79); const labels = MUTATIONS.map((m) => m[0].slice(0, 3)); assert.equal(new Set(labels).size, labels.length, 'labels are unique'); assert.deepEqual(labels, Array.from({ length: 79 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`))
   for (const [label, rel, find, repl, suite] of MUTATIONS) {
     assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), `${label}: suite ${suite} exists`); const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: the find text occurs exactly once in ${rel}`); assert.notEqual(find, repl, `${label}: the mutation changes something`)
   }

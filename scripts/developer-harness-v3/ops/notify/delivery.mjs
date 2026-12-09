@@ -32,8 +32,9 @@ const SEV_RANK = "CASE severity WHEN 'incident' THEN 0 WHEN 'attention' THEN 1 W
 /** S-I4: only a short code-shaped string ever leaves this module (a transport could return anything; raw exception text and free text never reach a row, a summary or a dashboard). */
 export const safeCode = (x) => (typeof x === 'string' && /^[A-Za-z0-9_.:-]{1,60}$/.test(x) ? x : 'UNKNOWN')
 
+// REFERENCED on purpose (D3.8 CI-1): this deadline is the only work that can settle an awaited hung operation; an unref'd timer lets Node 22 end the process/test with the await still pending. Cleared the moment the operation settles, so it never outlives it.
 const withTimeout = (p, ms) => new Promise((resolve) => {
-  const t = setTimeout(() => resolve({ ok: false, kind: 'unknown_outcome', code: 'LOCAL.TIMEOUT' }), ms); t.unref?.()
+  const t = setTimeout(() => resolve({ ok: false, kind: 'unknown_outcome', code: 'LOCAL.TIMEOUT' }), ms)
   Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, () => { clearTimeout(t); resolve({ ok: false, kind: 'unknown_outcome', code: 'LOCAL.TRANSPORT_THREW' }) })
 })
 

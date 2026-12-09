@@ -27,7 +27,8 @@ export function parseNoticesArg(arg) {
   return { scope: m[1] === 'all' ? 'all' : 'important', cursor: m[2] ?? m[3] ?? null }
 }
 export const BOT_DEFAULTS = Object.freeze({ longPollS: 20, pollTimeoutMs: 35_000, replyTimeoutMs: 10_000, batch: 50, backoffBaseMs: 2_000, backoffCapMs: 5 * 60_000, maxTextChars: 4096, maxArgChars: 2600, unauthorizedAuditEveryMs: 60_000, maxRejectedPerHour: 2000, ...INBOUND_DEFAULTS })
-const withTimeout = (p, ms, fallback) => new Promise((resolve) => { const t = setTimeout(() => resolve(fallback), ms); t.unref?.(); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, () => { clearTimeout(t); resolve(fallback) }) })
+// REFERENCED on purpose (D3.8 CI-1): this deadline is the only work that can settle an awaited hung operation; an unref'd timer lets Node 22 end the process/test with the await still pending. Cleared the moment the operation settles, so it never outlives it.
+const withTimeout = (p, ms, fallback) => new Promise((resolve) => { const t = setTimeout(() => resolve(fallback), ms); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, () => { clearTimeout(t); resolve(fallback) }) })
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const NAV = Object.freeze({ status: 'status', tasks: 'tasks', blockers: 'blockers', health: 'health', progress: 'progress', recovery: 'recovery' })
 
@@ -67,12 +68,12 @@ export class TelegramBot {
       const wait = r?.kind === 'rate_limited' ? Math.max(1, r.retry_after ?? 5) * 1000 : out.error === 'HTTP.401' ? this.cfg.authBackoffMs : out.error === 'HTTP.409' ? Math.min(this.cfg.authBackoffMs, this.cfg.conflictBackoffMs * 2 ** Math.min(attempts - 1, 10)) : Math.min(this.cfg.backoffCapMs, this.cfg.backoffBaseMs * 2 ** Math.min(attempts - 1, 10)) // a dead token / a conflict: do not hammer
       L.setMeta('tg:poll_backoff', JSON.stringify({ attempts, next_at: now + wait })); out.backoff_until = now + wait
       observeTransport(L, { ok: false, code: out.error, configured: true, now })
-      try { const h = noteInboundFailure(L, { code: out.error, kind: r?.kind }, now, this.cfg); out.inbound = h.state; if (h.alert) { raiseAlert(L, h.alert.key, h.alert.payload); out.alerted = true } } catch { out.alert_error = 'INBOUND.HEALTH_WRITE_FAILED' } // the health record / alert can never break polling
+      try { const h = noteInboundFailure(L, { code: out.error, kind: r?.kind }, now, this.cfg, { raise: (k, p) => raiseAlert(L, k, p) }); out.inbound = h.state; if (h.alerted) out.alerted = true; if (h.alert_error) out.alert_error = h.alert_error } catch { out.alert_error = 'INBOUND.HEALTH_WRITE_FAILED' } // the health record / alert can never break polling
       return out
     }
     if (bo) L.db.prepare("DELETE FROM meta WHERE key='tg:poll_backoff'").run()
     observeTransport(L, { ok: true, configured: true, now }); out.dropped = r.dropped ?? 0
-    try { const h = noteInboundOk(L, now, this.cfg); if (h.alert) { raiseAlert(L, h.alert.key, h.alert.payload); out.alerted = true } } catch { out.alert_error = 'INBOUND.HEALTH_WRITE_FAILED' }
+    try { const h = noteInboundOk(L, now, this.cfg, { raise: (k, p) => raiseAlert(L, k, p) }); if (h.alerted) out.alerted = true; if (h.alert_error) out.alert_error = h.alert_error } catch { out.alert_error = 'INBOUND.HEALTH_WRITE_FAILED' }
     const ups = (Array.isArray(r.updates) ? r.updates : []).filter((u) => u && typeof u === 'object' && Number.isSafeInteger(u.update_id) && u.update_id >= 0)
     out.dropped += (Array.isArray(r.updates) ? r.updates.length : 0) - ups.length; out.fetched = ups.length
     const tally = this.#tally

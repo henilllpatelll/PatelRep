@@ -25,8 +25,9 @@ import { observeEngineTick } from '../observer.mjs'
 export const DRIVER_DEFAULTS = Object.freeze({ chainDeadlineMs: 2_000, shutdownGraceMs: 500, maxIdleAdvanceMs: 10 * 60_000, stepMs: 60_000 })
 const CHAINS = Object.freeze(['engine', 'telegram_delivery', 'telegram_inbound', 'maintenance'])
 
+// REFERENCED on purpose (D3.8 CI-1): this deadline is the only work that can settle an awaited hung operation; an unref'd timer lets Node 22 end the process/test with the await still pending. Cleared the moment the operation settles, so it never outlives it.
 const deadline = (p, ms) => new Promise((resolve) => {
-  const t = setTimeout(() => resolve({ timedOut: true }), ms); t.unref?.()
+  const t = setTimeout(() => resolve({ timedOut: true }), ms)
   Promise.resolve(p).then((value) => { clearTimeout(t); resolve({ value }) }, (error) => { clearTimeout(t); resolve({ error }) })
 })
 

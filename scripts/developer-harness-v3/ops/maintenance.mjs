@@ -34,7 +34,8 @@ import { procedureFor } from './maintenance-procedures.mjs'
 export const MAINT_DEFAULTS = Object.freeze({ jobTimeoutMs: 120_000, failuresToOpen: 3, cooldownBaseMs: 5 * 60_000, cooldownCapMs: 60 * 60_000, reminderMs: 24 * 3600_000, persistentAfterOpens: 5, incidentQuietMs: 6 * 3600_000 })
 const DAY = 24 * 3600_000
 const clean = (c) => String(c ?? 'UNKNOWN').replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 60)
-const withTimeout = (p, ms) => new Promise((resolve) => { const t = setTimeout(() => resolve({ ok: false, code: 'JOB.TIMEOUT' }), ms); t.unref?.(); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); resolve({ ok: false, code: `JOB.THREW:${clean(e?.code ?? 'ERROR')}` /* the message is never kept: it can carry anything */ }) }) })
+// REFERENCED on purpose (D3.8 CI-1): this deadline is the only work that can settle an awaited hung operation; an unref'd timer lets Node 22 end the process/test with the await still pending. Cleared the moment the operation settles, so it never outlives it.
+const withTimeout = (p, ms) => new Promise((resolve) => { const t = setTimeout(() => resolve({ ok: false, code: 'JOB.TIMEOUT' }), ms); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); resolve({ ok: false, code: `JOB.THREW:${clean(e?.code ?? 'ERROR')}` /* the message is never kept: it can carry anything */ }) }) })
 const OWNER_LEDGER = /^(LEDGER\.CORRUPT|LEDGER\.ROLLBACK_DETECTED|LEDGER\.WITNESS_LEDGER_MISMATCH|BACKUP\.LATEST_UNVERIFIABLE)/
 
 /** The standard job set. `ctx` = { ledger, adapters, delivery?, backupDir?, witness?, retain? }. Each job returns { ok, code? } and is safe to run twice. */

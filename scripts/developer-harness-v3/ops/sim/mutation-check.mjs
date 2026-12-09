@@ -46,19 +46,45 @@ export const MUTATIONS = [
   ['M32 consolidation absorbs into already-SENT leads', 'ops/notify/fanout.mjs', "const live = cls.group_key === BILLING_GROUP ? BILLING_LIVE : UNSENT", "const live = BILLING_LIVE", 'd38-rem-notify'],
   ['M33 a critical event is suppressed over budget', 'ops/notify/fanout.mjs', "if (!isCritical(cls.severity)) {", "if (true) {", 'd38-rem-notify'],
   ['M34 recovery summary never produced', 'ops/notify/recovery.mjs', "if (h.summary_due === 1) {", "if (false) {", 'd38-rem-notify'],
-  ...FINAL_MUTATIONS, // D3.8 final targeted remediation (M35-M56)
+  ...FINAL_MUTATIONS, // D3.8 final targeted remediation (M35-M79)
 ]
 
-/** @param {string[]|null} only labels' first three characters (e.g. ['M21']); null runs EVERY mutation */
+/** A mutation's id is the leading `M<digits>` of its label (never a fixed-width slice: M100 must not collide with M10). */
+export const idOf = (label) => /^(M\d+)\b/.exec(label)?.[1] ?? null
+/**
+ * D3.8 CI-4: a mutation SELECTION must never be vacuous. `null` = every mutation. Otherwise a non-empty, comma-separated list of ids that each exist in the registry, with no duplicates and no blanks; anything else is a
+ * problem and NOTHING runs (an empty or unmatched selection used to run zero mutations and exit 0, i.e. report success for work that was never done).
+ * @param {string|string[]|null} sel  @param {Array} all  @returns {{ok:boolean, only:string[]|null, problems:string[]}}
+ */
+export function parseSelection(sel, all = MUTATIONS) {
+  if (sel === null || sel === undefined) return { ok: true, only: null, problems: [] }
+  const ids = Array.isArray(sel) ? sel : String(sel).split(','); const known = new Set(all.map(([l]) => idOf(l))); const problems = []
+  if (ids.length === 0 || ids.every((x) => String(x).trim() === '')) return { ok: false, only: [], problems: ['MUTATION.SELECTION_EMPTY'] }
+  const seen = new Set()
+  for (const raw of ids) {
+    const id = String(raw).trim()
+    if (id === '') problems.push('MUTATION.SELECTION_BLANK_ENTRY')
+    else if (!/^M\d{2,3}$/.test(id)) problems.push(`MUTATION.SELECTION_INVALID_ID:${id.slice(0, 20)}`)
+    else if (!known.has(id)) problems.push(`MUTATION.SELECTION_UNKNOWN_ID:${id}`)
+    else if (seen.has(id)) problems.push(`MUTATION.SELECTION_DUPLICATE_ID:${id}`)
+    seen.add(id)
+  }
+  return { ok: problems.length === 0, only: problems.length === 0 ? [...seen] : ids.map((x) => String(x).trim()), problems }
+}
+/** @returns {boolean} true ONLY when something ran: at least one result, exactly the selected mutations, and every one of them DETECTED. An empty result set is never a success. */
+export const allDetected = (results, expected) => Array.isArray(results) && results.length > 0 && results.length === expected && results.every((r) => r.outcome === 'DETECTED')
+
+/** @param {string[]|null} only mutation ids (e.g. ['M21']); null runs EVERY mutation. An invalid selection throws before anything is copied or run. */
 export function run(only = null) {
+  const sel = parseSelection(only, MUTATIONS); if (!sel.ok) throw new Error(`MUTATION.SELECTION_INVALID: ${sel.problems.join(',')}`)
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'dh38-mut-')); const base = path.join(tmp, 'scripts/developer-harness-v3'); const results = []
   try {
     cpSync(path.join(ROOT, 'scripts/developer-harness-v3'), base, { recursive: true }); cpSync(path.join(ROOT, 'docs/developer-harness-v3'), path.join(tmp, 'docs/developer-harness-v3'), { recursive: true })
-    const test = (name) => spawnSync(process.execPath, ['--test', '--test-timeout=90000', '--test-concurrency=1', path.join(base, `tests/${name}.test.mjs`)], { cwd: tmp, encoding: 'utf8', timeout: 300_000, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' } })
+    const test = (name) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', '--test-timeout=90000', '--test-concurrency=1', path.join(base, `tests/${name}.test.mjs`)], { cwd: tmp, encoding: 'utf8', timeout: 300_000, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' } })
     // each suite is run UNMUTATED once: a mutation only counts as DETECTED when the suite passed before it and fails with it (a suite that was already red proves nothing)
     const baseline = {}; const names = (out) => [...new Set([...(out ?? '').matchAll(/^✖ (.+?) \(\d+(?:\.\d+)?ms\)$/gm)].map((m) => m[1].slice(0, 140)))].slice(0, 6)
     for (const [label, rel, find, repl, suite] of MUTATIONS) {
-      if (only && !only.includes(label.slice(0, 3))) continue
+      if (only && !only.includes(idOf(label))) continue
       const file = path.join(base, rel); const orig = readFileSync(file, 'utf8'); const hits = orig.split(find).length - 1
       if (hits !== 1) { results.push({ label, suite, outcome: hits === 0 ? 'NOT_APPLIED' : 'AMBIGUOUS_MATCH', matches: hits }); continue }
       if (!(suite in baseline)) baseline[suite] = test(suite).status
@@ -69,8 +95,10 @@ export function run(only = null) {
   return results
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const only = process.argv[3] ? process.argv[3].split(',') : null; const startedAt = new Date().toISOString()
-  const prov = captureProvenance({ command: ['node', 'scripts/developer-harness-v3/ops/sim/mutation-check.mjs', ...process.argv.slice(2)], kind: only ? 'incremental_mutation_run' : 'full_mutation_run', mutations_run: only ? MUTATIONS.filter(([l]) => only.includes(l.slice(0, 3))).map(([l]) => l) : MUTATIONS.map(([l]) => l), startedAt })
+  const sel = parseSelection(process.argv.length > 3 ? process.argv[3] : null) // an explicit but empty / unknown / duplicate selection is refused (exit 2) BEFORE any provenance, copy or run
+  if (!sel.ok) { process.stderr.write(`${JSON.stringify({ ok: false, problems: sel.problems })}\n`); process.exit(2) }
+  const only = sel.only; const startedAt = new Date().toISOString(); const planned = only ? only.length : MUTATIONS.length
+  const prov = captureProvenance({ command: ['node', 'scripts/developer-harness-v3/ops/sim/mutation-check.mjs', ...process.argv.slice(2)], kind: only ? 'incremental_mutation_run' : 'full_mutation_run', mutations_run: only ? MUTATIONS.filter(([l]) => only.includes(idOf(l))).map(([l]) => l) : MUTATIONS.map(([l]) => l), startedAt })
   const res = run(only); const out = sealArtifact(prov, { generated_by: 'D3.8 mutation check (SIMULATED evidence)', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS', results: res, detected: res.filter((r) => r.outcome === 'DETECTED').length, total: res.length })
-  if (process.argv[2]) writeFileSync(process.argv[2], JSON.stringify(out, null, 1)); process.stdout.write(`${JSON.stringify(out, null, 1)}\n`); process.exit(res.every((r) => r.outcome === 'DETECTED') ? 0 : 1)
+  if (process.argv[2]) writeFileSync(process.argv[2], JSON.stringify(out, null, 1)); process.stdout.write(`${JSON.stringify(out, null, 1)}\n`); process.exit(allDetected(res, planned) ? 0 : 1)
 }
