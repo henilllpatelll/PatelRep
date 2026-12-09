@@ -38,8 +38,9 @@ test('NF-5 / HTTP 409 is REPORTED, not diagnosed: state `conflict` with a neutra
   assert.deepEqual(times, [30 * MIN, 60 * MIN, 120 * MIN, 240 * MIN], '30 min doubling (never a flat 6 h blind window, never a hammer)')
   const ib = readInbound(h.ledger, h.clock.now()); assert.equal(ib.state, 'conflict'); assert.equal(ib.last_code, 'HTTP.409'); assert.match(ib.class_note, /cause was not determined/); assert.ok(!/webhook (is|was) (set|active)\b/i.test(ib.class_note), 'does not assert a root cause')
   assert.equal(alerts(h).length, 1, 'one alert for the incident'); assert.equal(alerts(h)[0].code, 'INBOUND_CONFLICT')
-  // recovery: the owner had been alerted, so exactly ONE recovery notice follows the first successful poll
-  h.tg.transport.getUpdates = async () => ({ ok: true, updates: [], dropped: 0 }); waitOut(h); const ok = await h.bot.pollOnce(); assert.equal(ok.error, null); assert.equal(readInbound(h.ledger, h.clock.now()).state, 'healthy')
+  // recovery (G-4: a success starts a QUIET PERIOD; the owner, who had been alerted, gets exactly ONE recovery notice once the channel has stayed healthy for the whole period — not on the first good poll)
+  h.tg.transport.getUpdates = async () => ({ ok: true, updates: [], dropped: 0 }); waitOut(h); const ok = await h.bot.pollOnce(); assert.equal(ok.error, null); assert.equal(readInbound(h.ledger, h.clock.now()).state, 'healthy'); assert.equal(readInbound(h.ledger, h.clock.now()).recovering, true)
+  assert.equal(alerts(h).length, 1, 'no recovery notice on the first good poll'); h.clock.advance(INBOUND_DEFAULTS.recoveryQuietMs + 1); await h.bot.pollOnce()
   const a2 = alerts(h); assert.equal(a2.length, 2); assert.equal(a2[1].state, 'recovered'); await h.bot.pollOnce(); await h.bot.pollOnce(); assert.equal(alerts(h).length, 2, 'no further notices'); h.close()
 })
 
@@ -97,5 +98,5 @@ test('NF-5 / unit: the inbound state machine alerts exactly on entry to a proble
   const fail = (code) => { const r = noteInboundFailure(L, { code }, now, D); out.push([r.state, r.alert ? r.alert.payload.code : null]); now += 1000 }
   fail('NET.X'); fail('NET.X'); fail('NET.X'); fail('NET.X'); fail('HTTP.401'); fail('HTTP.401'); now += D.reminderMs; fail('HTTP.401')
   assert.deepEqual(out, [['degraded', null], ['degraded', null], ['failing', 'INBOUND_FAILING'], ['failing', null], ['auth_failed', 'INBOUND_AUTH_FAILED'], ['auth_failed', null], ['auth_failed', 'INBOUND_AUTH_FAILED']])
-  assert.equal(noteInboundOk(L, now).alert.payload.state, 'recovered'); assert.equal(noteInboundOk(L, now).alert, null); fail('NET.X'); assert.equal(noteInboundOk(L, now).alert, null, 'a blip that never alerted does not announce a recovery')
+  assert.equal(noteInboundOk(L, now, D).alert, null, 'G-4: the first success only starts the quiet period'); now += D.recoveryQuietMs; assert.equal(noteInboundOk(L, now, D).alert.payload.state, 'recovered'); assert.equal(noteInboundOk(L, now, D).alert, null); fail('NET.X'); assert.equal(noteInboundOk(L, now).alert, null, 'a blip that never alerted does not announce a recovery')
 })

@@ -10,7 +10,22 @@ import { ACTIONS, CHALLENGE_SCHEMA, CHALLENGE_TTL_MS, DISPLAY_LIMITS, MAX_CHALLE
 import { safeId, safeText } from '../redact.mjs'
 
 export { CHALLENGE_SCHEMA, ACTIONS, CHALLENGE_TTL_MS, MAX_CHALLENGE_TTL_MS, challengeIdOf, checkChallengeDoc, renderChallenge }
-export const restoreEpoch = (L) => L.meta('restored_from') ?? 'none'
+/**
+ * RESTORE PROVENANCE (G-1). Whether a ledger was ever restored, and which restore it is on, is derived from the APPEND-ONLY `recovery_history` rows of kind `ledger_restored` that sealAfterRestore writes in the same
+ * transaction as the `meta` mirror (V8 triggers refuse deleting or rewriting a history row once owner enforcement is established, through any handle). The mutable `meta` keys `restored_from` / `restored_at` are only a
+ * display mirror and a fallback for a ledger sealed by an earlier build: deleting or rewriting them can neither make a restored ledger look unrestored nor stand in for a reconciliation. Repeated restores simply
+ * append another row (the epoch moves forward). This is a guard rail against ordinary writes through any handle, NOT a defence against a writer who can drop triggers or replace the file (R-D38-2 / R-D38-11).
+ * @returns {{restored:boolean, count:number, epoch:string}} `epoch` is a short token bound into challenges and into the private reconciliation record.
+ */
+export function restoreState(L) {
+  const rows = L.db.prepare("SELECT detail_json FROM recovery_history WHERE kind='ledger_restored' AND task_id IS NULL ORDER BY recovery_id").all()
+  const meta = L.meta('restored_from'); const count = rows.length
+  if (count === 0 && meta === null) return { restored: false, count: 0, epoch: 'none' }
+  let sha = null; try { const d = JSON.parse(rows.at(-1)?.detail_json ?? 'null'); if (typeof d?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(d.sha256)) sha = d.sha256 } catch { sha = null }
+  const token = String(sha ?? meta ?? 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64)
+  return { restored: true, count, epoch: `r${count}:${token}` }
+}
+export const restoreEpoch = (L) => restoreState(L).epoch
 
 /** A genuine owner blocker: `blocked`, or a task whose sticky OWNER HOLD survived a move to another recoverable state (pause, waiting_*). Both leave only through an owner-authenticated transition (C-L7). */
 export const isOwnerBlocked = (t) => t.state === 'blocked' || t.lifecycle?.owner_hold === true

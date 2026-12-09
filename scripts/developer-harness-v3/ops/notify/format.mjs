@@ -36,7 +36,7 @@ export function formatNotification({ row, cls, groupCount = 1, resend = false })
     if (p.how_to_resume) lines.push(safeText(p.how_to_resume, 300))
     if (Array.isArray(p.diagnostics?.codes) && p.diagnostics.codes.length) lines.push(`codes: ${p.diagnostics.codes.slice(0, 5).map((c) => safeText(c, 70)).join(', ')}`)
   }
-  if (row.kind === 'maintenance_alert' && p.job === 'telegram_inbound') lines.push(p.state === 'recovered' ? 'Command polling works again.' : 'Commands you send to this bot are NOT being received right now (notices may still arrive). See /health or the dashboard; no task, release or approval is affected by this message.')
+  if (row.kind === 'maintenance_alert' && p.job === 'telegram_inbound') lines.push(p.state === 'recovered' ? `Command polling works again${Number(p.reopens) > 0 ? ` (this incident reopened ${Number(p.reopens)} time(s) before settling)` : ''}.` : `${Number(p.reopens) > 0 ? `Still failing: command polling recovered and failed again ${Number(p.reopens)} time(s) in this incident. ` : ''}Commands you send to this bot are NOT being received right now (notices may still arrive). See /health or the dashboard; no task, release or approval is affected by this message.`)
   if (row.kind === 'delivery_status' && p.milestone === 'effect_unresolved') lines.push('retry: NEVER until trusted reconciliation proves the effect absent')
   if (groupCount > 1) lines.push(`(+${groupCount - 1} similar event${groupCount > 2 ? 's' : ''} consolidated into this message)`)
   if (resend) lines.push('(re-sent: the first copy may also have arrived — delivery could not be confirmed)')

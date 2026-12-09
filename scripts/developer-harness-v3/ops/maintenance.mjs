@@ -20,7 +20,9 @@
 // degradation is never concealed, only never repeated; (4) ONE recovery notice when the job has then been quiet for `incidentQuietMs` and the owner had been told about the incident. None of this touches the circuit
 // or probe logic, so recovery is exactly as strong as before, and a maintenance incident can never reset an engineering budget.
 //
-// HUNG JOBS (NF-7). A timeout does not cancel a job: it stays registered as running until it REALLY returns, so a hung job is never started a second time beside itself, and the maintenance component reports `JOB_HUNG`.
+// HUNG JOBS (NF-7, G-2). A timeout does not cancel a job: it stays registered as running until it REALLY returns, so a hung job is never started a second time beside itself, and the maintenance component reports
+// `JOB_HUNG`. `outstanding()` / `idle()` / `onSettled()` expose that registry so the controller driver can refuse to release controller exclusion while an UNDERLYING job (not merely the enclosing `tick()`, which returns
+// at the job timeout) can still write; the registry never claims a timed-out Promise was cancelled — JavaScript cannot cancel one — it only reports that it has not yet returned.
 import { enqueueOutbox } from '../orchestrator/ledger/intents.mjs'
 import { createBackup, listBackups, verifyBackup, checkNotRolledBack } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { verifyLedgerFile } from '../orchestrator/ledger/backup.mjs'
@@ -74,13 +76,19 @@ export function standardJobs(ctx) {
 }
 
 export class Maintenance {
-  #running = new Set()
+  #running = new Set(); #listeners = new Set()
   constructor({ ledger, jobs, cfg = {} }) { Object.assign(this, { L: ledger, jobs, cfg: { ...MAINT_DEFAULTS, ...cfg } }); for (const j of jobs) this.#ensure(j) }
   #ensure(j) {
     this.L.db.prepare('INSERT OR IGNORE INTO maintenance_jobs(job,next_due_at,window_started_at) VALUES (?,?,?)').run(j.name, this.L.now(), this.L.now())
     this.L.db.prepare('UPDATE maintenance_jobs SET recovery_class=? WHERE job=? AND recovery_class<>?').run(j.recovery === 'owner' ? 'owner' : 'probe', j.name, j.recovery === 'owner' ? 'owner' : 'probe')
   }
   state(name) { return this.L.db.prepare('SELECT * FROM maintenance_jobs WHERE job=?').get(name) }
+  /** G-2: the jobs whose UNDERLYING work has not really returned (a timed-out job is still listed: it was abandoned by `tick()`, never cancelled). */
+  outstanding() { return [...this.#running] }
+  /** Resolves when no underlying job is outstanding (immediately when none is). Never rejects. */
+  idle() { return this.#running.size === 0 ? Promise.resolve() : new Promise((resolve) => { const off = this.onSettled(() => { if (this.#running.size === 0) { off(); resolve() } }) }) }
+  /** Registers a callback run each time an underlying job really returns (after it left the registry). @returns {Function} unsubscribe */
+  onSettled(fn) { this.#listeners.add(fn); return () => this.#listeners.delete(fn) }
 
   /** Start-up: a job recorded as started but never finished was interrupted (crash, kill). That is a FAILURE on the persisted record — a restart never launders it. */
   recoverOnStart() {
@@ -153,7 +161,7 @@ export class Maintenance {
       this.#running.add(j.name)
       // persist the START first: a crash inside the job is then visible at the next start-up
       L.db.prepare('UPDATE maintenance_jobs SET last_started_at=?, window_started_at=?, runs_in_window=? WHERE job=?').run(now, win ? now : s0.window_started_at, win ? 0 : s0.runs_in_window, j.name)
-      const underlying = Promise.resolve().then(() => j.run()); void underlying.then(() => {}, () => {}).finally(() => this.#running.delete(j.name)) // NF-7: registered until it REALLY returns (a timeout does not cancel it)
+      const underlying = Promise.resolve().then(() => j.run()); void underlying.then(() => {}, () => {}).finally(() => { this.#running.delete(j.name); for (const f of [...this.#listeners]) { try { f() } catch { /* a listener can never affect maintenance */ } } }) // NF-7 / G-2: registered until it REALLY returns (a timeout does not cancel it); listeners re-check exclusion release
       const r = await withTimeout(underlying, this.cfg.jobTimeoutMs)
       this.#finish(j, this.state(j.name), r ?? { ok: false, code: 'JOB.NO_RESULT' }); out.ran.push({ job: j.name, ok: r?.ok === true, code: r?.ok ? null : safeText(r?.code, 60), probe: !!d.probe })
     }

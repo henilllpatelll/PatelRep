@@ -17,6 +17,8 @@
 // controller is refused by the lock (and a restart of this very driver is refused with DRIVER.EXCLUSION_RETAINED), the late result of a stopped generation is DISCARDED (never recorded as that generation's health),
 // and the exclusion is released only when the last outstanding call has really returned. In this SIMULATION the 'process' cannot be killed, so retention is the strongest available guarantee. ACTUAL process
 // termination, OS-enforced exclusion and trusted live controller fencing are D3.9 requirements and are not implemented or claimed here.
+// G-2: the maintenance CHAIN returns when Maintenance.tick() returns, and tick() returns at the job's own timeout while the UNDERLYING job keeps running. Outstanding work is therefore the union of this driver's in-flight
+// chains AND the maintenance component's still-unreturned jobs (Maintenance.outstanding()); exclusion is retained while either exists and is re-evaluated each time an underlying job really returns. No Promise is claimed to be cancelled.
 import { startOps } from '../controller-start.mjs'
 import { observeEngineTick } from '../observer.mjs'
 
@@ -37,6 +39,7 @@ export class SimulatedController {
    */
   constructor({ engine, ledger, clock, lockFile, decisions = null, delivery = null, merge = null, release = null, telegramDelivery = null, bot = null, maintenance = null, witness = null, isHolderAlive = undefined, cfg = {} }) {
     Object.assign(this, { engine, L: ledger, clock, lockFile, decisions, delivery, merge, release, telegramDelivery, bot, maintenance, witness, isHolderAlive, cfg: { ...DRIVER_DEFAULTS, ...cfg } })
+    this.maintenance?.onSettled?.(() => this.#settleRetained()) // G-2: re-check release eligibility when an underlying maintenance job really returns
     this.stats = Object.fromEntries(CHAINS.map((c) => [c, { runs: 0, stalled_skips: 0, deadline_exceeded: 0, errors: 0, last_ok_at: null, max_concurrent: 0, late_completions: 0, discarded_stale: 0 }]))
   }
 
@@ -118,16 +121,18 @@ export class SimulatedController {
    * `sending` / `claimed` and is reconciled by the next start-up, never silently dropped). Idempotent.
    */
   async shutdown() {
-    if (this.#stopped) { this.#settleRetained(); return { already: true, exclusion_retained: this.#retained !== null, ...(this.#retained ? { hung_after_grace: [...this.#inflight.keys()] } : {}) } }
+    if (this.#stopped) { this.#settleRetained(); return { already: true, exclusion_retained: this.#retained !== null, ...(this.#retained ? { hung_after_grace: this.outstanding() } : {}) } }
     this.#stopped = true
-    const pending = [...this.#inflight.values()]; const r = pending.length ? await deadline(Promise.allSettled(pending), this.cfg.shutdownGraceMs) : { value: [] }
-    const hung = r.timedOut ? [...this.#inflight.keys()] : []
+    const pending = [...this.#inflight.values(), ...(this.maintenance?.outstanding?.().length ? [this.maintenance.idle()] : [])]; if (pending.length) await deadline(Promise.allSettled(pending), this.cfg.shutdownGraceMs)
+    const hung = this.outstanding() // what REALLY has not returned after the grace — chains AND underlying maintenance jobs (G-2)
     if (hung.length) { this.#retained = { chains: hung, generation: this.#generation }; return { stopped: true, hung_after_grace: hung, exclusion_retained: true } } // FAIL CLOSED: the exclusion stays until the last call has returned
     this.#releaseExclusion(); return { stopped: true, hung_after_grace: [], exclusion_retained: false }
   }
   #releaseExclusion() { try { this.#started?.release?.() } catch { /* the lock file is released best-effort; a stale one is reconciled by the next start */ } this.#started = null }
   /** The retained exclusion is released when (and only when) nothing this driver started can still be running. */
-  #settleRetained() { if (this.#retained && this.#inflight.size === 0) { this.#releaseExclusion(); this.#retained = null; this.stats.engine.exclusion_released_after_retention = true } }
+  #settleRetained() { if (this.#retained && this.outstanding().length === 0) { this.#releaseExclusion(); this.#retained = null; this.stats.engine.exclusion_released_after_retention = true } }
+  /** Everything this driver started that has not really returned: in-flight chains plus underlying maintenance jobs (a timed-out job is still here). */
+  outstanding() { return [...this.#inflight.keys(), ...(this.maintenance?.outstanding?.() ?? []).map((j) => `maintenance_job:${j}`)] }
   /** True while a shut-down driver keeps the controller exclusion because an earlier call may still complete. */
   get exclusionRetained() { return this.#retained !== null }
 }

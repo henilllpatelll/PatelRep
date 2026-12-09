@@ -13,7 +13,7 @@ import { acceptEvidence, consumeAll } from '../../orchestrator/ledger/evidence-s
 import { enqueueOutbox } from '../../orchestrator/ledger/intents.mjs'
 import { audit } from '../audit.mjs'
 import { checkChallengeDoc, challengeIdOf } from './document.mjs'
-import { describeAction, restoreEpoch } from './challenge.mjs'
+import { describeAction, restoreEpoch, restoreState } from './challenge.mjs'
 import { safeId } from '../redact.mjs'
 import { OWNER_ENFORCEMENT_KEY } from '../../orchestrator/ledger/ledger.mjs'
 
@@ -21,8 +21,10 @@ class Refuse extends Error { constructor(code, more = []) { super(code); this.co
 const ID = /^oa-[0-9a-f]{40}$/
 export const ENFORCEMENT_KEY = OWNER_ENFORCEMENT_KEY
 const REVOKED = (k) => `ops:owner_key_revoked:${k}`
-const RECON_FOR = 'ops:revocation_reconciled_for' // the restore epoch the revocation list was last reconciled for (NF-3)
-const RECON_AT = 'ops:revocation_reconciled_at'
+// G-1: there is deliberately NO persisted "reconciled" marker. A marker in `meta` is writable by any handle that can write the ledger, so it could never prove that a trusted source was read. The result of a
+// reconciliation lives ONLY in a private field of the initialized OwnerDecisions instance (#recon) and is bound to the exact ledger, restore epoch, source and read time it was obtained for.
+const KEY_ID = /^[A-Za-z0-9_.:-]{1,120}$/
+const MAX_SNAPSHOT_KEYS = 10_000
 
 /**
  * DENY-ALL (S-M2): the durable, sticky enforcement state WITHOUT any ability to accept a decision. Installed whenever a controller starts without a usable decision verifier (missing configuration,
@@ -38,17 +40,23 @@ export function installDenyAll(ledger, reason = 'NO_OWNER_DECISIONS_CONFIGURED')
 
 export class OwnerDecisions {
   #applying = null
+  #src = null; #maxAgeMs = 3600_000
+  #recon = null // PRIVATE (G-1): { ledgerId, epoch, source, at, as_of } — the one authoritative record that a trusted revocation source was read for THIS initialization. Never persisted, never settable by a caller.
   /**
    * @param {{ledger:object, engine?:object, policy:object, ownerKeyIds:string[], validate?:Function, revocationSource?:{trusted:boolean, read:Function, record?:Function}|null, revocationMaxAgeMs?:number}} o
-   * `validate` = the verifier of the authority in use (TEST configurations only). `revocationSource` = an INDEPENDENTLY maintained, trusted record of revoked owner key ids (the same trust shape as the ledger-freshness
+   * `validate` = the verifier of the authority in use (TEST configurations only). `revocationSource` = an INDEPENDENTLY maintained record of revoked owner key ids (the same shape as the ledger-freshness
    * witness: `trusted`, bound to this ledger's id, with an as-of time). The controller only READS it (and may mirror a local revocation into it); who maintains it is the owner's key custody — a D3.9 obligation.
+   * SIMULATED ONLY (R-D38-13): `trusted` is a SELF-ASSERTED boolean of the source object. It is NOT authenticated, live evidence that a custodian vouched for the list; real authenticated source custody
+   * and completeness are D3.9 requirements. The source and the freshness bound are private to this instance (never reassignable after construction).
    */
   constructor({ ledger, engine = null, policy, ownerKeyIds = [], validate = undefined, revocationSource = null, revocationMaxAgeMs = 3600_000 }) {
-    Object.assign(this, { L: ledger, engine, policy, validate, revocationSource, revocationMaxAgeMs, ownerKeyIds: new Set((ownerKeyIds ?? []).filter((k) => typeof k === 'string' && k)) })
+    Object.assign(this, { L: ledger, engine, policy, validate, ownerKeyIds: new Set((ownerKeyIds ?? []).filter((k) => typeof k === 'string' && k)) })
+    this.#src = revocationSource; this.#maxAgeMs = revocationMaxAgeMs
   }
 
   /** Turn authentication ON for this ledger: the in-process hook AND the sticky database-level enforcement. Idempotent; called on EVERY controller start (a ledger restored from an older backup would otherwise lack the flag). */
   install() {
+    this.#recon = null // G-1: every initialization of the verification context starts UNRECONCILED; a restored ledger is trusted again only by a fresh read of the trusted source made by THIS instance
     this.L.ownerActionVerifier = (taskId, id) => this.#verifyBound(taskId, id)
     this.L.setMeta(ENFORCEMENT_KEY, '1')
     const enforced = this.L.meta(ENFORCEMENT_KEY) === '1'
@@ -66,44 +74,63 @@ export class OwnerDecisions {
     const id = String(keyId); const why = String(reason).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 40)
     // STICKY (NF-3): the database refuses to delete, update or replace a revocation row, so a second revocation is a no-op — never an overwrite — and the original record is kept
     if (!this.L.meta(REVOKED(id))) this.L.setMeta(REVOKED(id), `${this.L.now()}:${why}`)
-    try { this.revocationSource?.record?.(id, why) } catch { /* best-effort mirror into the independent source: its failure never un-revokes anything */ }
+    try { this.#src?.record?.(id, why) } catch { /* best-effort mirror into the independent source: its failure never un-revokes anything */ }
     return { revoked: true, remaining_active_keys: this.#activeKeys().length }
   }
   /**
-   * TRUSTED REVOCATION RECONCILIATION (NF-3). A ledger cannot know about revocations made AFTER its backup, so a restored ledger's own list proves nothing. It may accept owner decisions again only after the
-   * independently maintained revocation source has been read successfully: trusted, bound to THIS ledger, fresh. Its revocations are merged INTO the sticky list (never replacing anything). Any doubt keeps the
-   * owner-decision path closed. This is not a new root of trust: it reuses the witness trust shape (ledger-freshness boundary), and this controller never writes the source's authority.
-   * @returns {{ok:true, merged:number, as_of:number}|{ok:false, code:string}}
+   * TRUSTED REVOCATION RECONCILIATION (NF-3, G-1, G-3). A ledger cannot know about revocations made AFTER its backup, so a restored ledger's own list proves nothing. It may accept owner decisions again only after
+   * the independently maintained revocation source has been read successfully BY THIS INITIALIZED INSTANCE: trusted, bound to THIS ledger, fresh, and a WELL-FORMED snapshot. The snapshot is validated as a whole
+   * BEFORE anything is applied (G-3): one malformed or inconsistent entry rejects all of it — nothing is skipped and nothing is partially applied. Its revocations are merged INTO the sticky list (never replacing
+   * anything) in ONE transaction. The success is remembered ONLY in the private #recon (bound to ledger, restore epoch, source, read time): there is no persisted marker and no caller-settable flag, so another
+   * ledger handle that edits `meta` cannot make a restored ledger look reconciled. SIMULATED: `trusted` is a self-asserted boolean — not authenticated live evidence (R-D38-13, D3.9).
+   * @returns {{ok:true, merged:number, as_of:number, source_assurance:'SIMULATED_SELF_ASSERTED'}|{ok:false, code:string}}
    */
   reconcileRevocations() {
-    const src = this.revocationSource; if (!src || typeof src.read !== 'function') return { ok: false, code: 'OWNER.REVOCATION_SOURCE_NOT_CONFIGURED' }
+    const src = this.#src; if (!src || typeof src.read !== 'function') return { ok: false, code: 'OWNER.REVOCATION_SOURCE_NOT_CONFIGURED' }
+    const L = this.L; const closed = (code) => { this.#recon = null; return { ok: false, code } } // an INTEGRITY failure also drops any earlier reconciliation: the source can no longer be relied on
+    let epoch0; try { epoch0 = restoreState(L).epoch } catch { return closed('OWNER.RESTORE_PROVENANCE_UNREADABLE') }
     let s; try { s = src.read() } catch { return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' } }
     if (!s || typeof s !== 'object' || !Array.isArray(s.revoked_key_ids) || !Number.isFinite(s.as_of)) return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' }
-    if (src.trusted !== true || s.trusted !== true) return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNTRUSTED' }
-    if (s.ledger_id !== this.L.meta('ledger_id')) return { ok: false, code: 'OWNER.REVOCATION_SOURCE_LEDGER_MISMATCH' }
-    const now = this.L.now(); if (now - s.as_of > this.revocationMaxAgeMs || s.as_of > now + 60_000) return { ok: false, code: 'OWNER.REVOCATION_STATE_STALE' }
-    return this.L.tx(() => {
-      let merged = 0
-      for (const k of s.revoked_key_ids) { if (typeof k !== 'string' || !k || k.length > 120) continue; if (!this.L.meta(REVOKED(k))) { this.L.setMeta(REVOKED(k), `${now}:RECONCILED`); merged += 1 } }
-      this.L.setMeta(RECON_FOR, this.L.meta('restored_from') ?? 'none'); this.L.setMeta(RECON_AT, now)
-      return { ok: true, merged, as_of: s.as_of }
-    })
+    if (src.trusted !== true || s.trusted !== true) return closed('OWNER.REVOCATION_SOURCE_UNTRUSTED')
+    const ledgerId = L.meta('ledger_id'); if (typeof s.ledger_id !== 'string' || s.ledger_id !== ledgerId) return closed('OWNER.REVOCATION_SOURCE_LEDGER_MISMATCH')
+    const now = L.now(); if (now - s.as_of > this.#maxAgeMs || s.as_of > now + 60_000) return { ok: false, code: 'OWNER.REVOCATION_STATE_STALE' }
+    // G-3: validate EVERYTHING first. Any bad entry (not a string, empty, over-long, outside the key-id alphabet, duplicated) or an absurd size rejects the whole snapshot.
+    const ids = s.revoked_key_ids
+    if (ids.length > MAX_SNAPSHOT_KEYS || new Set(ids).size !== ids.length || !ids.every((k) => typeof k === 'string' && KEY_ID.test(k))) return closed('OWNER.REVOCATION_SNAPSHOT_INVALID')
+    let merged
+    try {
+      merged = L.tx(() => {
+        if (restoreState(L).epoch !== epoch0 || L.meta('ledger_id') !== ledgerId) throw new Refuse('OWNER.RESTORE_EPOCH_CHANGED_DURING_RECONCILIATION') // the ledger was restored (or re-identified) while the source was being read
+        let n = 0
+        for (const k of ids) if (!L.meta(REVOKED(k))) { L.setMeta(REVOKED(k), `${now}:RECONCILED`); n += 1 }
+        return n
+      })
+    } catch (e) { return closed(e instanceof Refuse ? e.code : 'OWNER.REVOCATION_RECONCILIATION_INTERRUPTED') } // the transaction rolled back: nothing was merged, nothing is remembered
+    this.#recon = { ledgerId, epoch: epoch0, source: src, at: now, as_of: s.as_of }
+    return { ok: true, merged, as_of: s.as_of, source_assurance: 'SIMULATED_SELF_ASSERTED' }
   }
-  /** What (if anything) keeps the owner-decision path closed on the revocation side: a RESTORED ledger not yet reconciled, or a configured source that has not been read recently. Pure. */
+  /**
+   * What (if anything) keeps the owner-decision path closed on the revocation side. A RESTORED ledger (derived from the append-only restore provenance, not from a mutable marker) is closed until THIS instance has
+   * reconciled it for its CURRENT restore epoch and ledger; a configured source must also have been read recently. Pure over the private #recon and the ledger's append-only provenance.
+   */
   #revocationNeeded() {
-    const L = this.L; const restored = L.meta('restored_from')
-    if (restored !== null && L.meta(RECON_FOR) !== restored) return 'restored'
-    if (this.revocationSource) { const at = Number(L.meta(RECON_AT) ?? NaN); if (!Number.isFinite(at) || L.now() - at > this.revocationMaxAgeMs) return 'stale' }
+    const L = this.L; let rs; try { rs = restoreState(L) } catch { return 'restored' } // unreadable provenance fails closed
+    if (!rs.restored && !this.#src) return null
+    const r = this.#recon; const why = rs.restored ? 'restored' : 'stale'
+    if (!r || r.source !== this.#src) return why
+    if (r.ledgerId !== L.meta('ledger_id') || r.epoch !== rs.epoch) return 'restored' // a different ledger identity or a NEWER restore since the read: reconcile again
+    if (this.#src && L.now() - r.at > this.#maxAgeMs) return why
     return null
   }
   /** Before a decision is considered: when reconciliation is needed try it once; @returns {string|null} the refusal code, or null when the revocation state is trustworthy. */
   #revocationGate() {
     if (!this.#revocationNeeded()) return null
-    if (!this.revocationSource) return 'OWNER.REVOCATION_RECONCILIATION_REQUIRED'
+    if (!this.#src) return 'OWNER.REVOCATION_RECONCILIATION_REQUIRED'
     const r = this.reconcileRevocations(); return r.ok ? null : r.code
   }
   #verifyBound(taskId, id) {
     const a = this.#applying; if (!a || a.taskId !== taskId || a.id !== id) return false // only the decision being applied right now, only for its own task
+    if (this.#revocationNeeded()) return false // G-1: the ledger hook is an enforcement boundary too — never true while the revocation state is untrusted
     const r = this.L.db.prepare('SELECT status, task_id FROM owner_challenges WHERE challenge_id=?').get(id)
     return r?.status === 'consumed' && r.task_id === taskId
   }

@@ -32,6 +32,8 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
   'd38-rem-dashboard', 'd38-rem-driver', 'd38-rem-maintenance', 'd38-rem-notify', 'd38-rem-owner', 'd38-rem-p11', 'd38-rem-projection', 'd38-rem-schema', 'd38-rem-signer', 'd38-rem-telegram',
   // D3.8 final targeted remediation (deliberate registry additions: NF-1 notification visibility, NF-2/3/4 owner boundary, NF-5/10 Telegram health)
   'd38-final-driver', 'd38-final-evidence', 'd38-final-maintenance', 'd38-final-notify', 'd38-final-owner', 'd38-final-telegram',
+  // D3.8 remaining boundary corrections G-1..G-6 (deliberate registry addition)
+  'd38-g-boundaries',
   'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
 
 export const discover = (root = ROOT) => readdirSync(path.join(root, TEST_DIR)).filter((f) => f.endsWith('.test.mjs')).sort()

@@ -218,7 +218,7 @@ export function sealAfterRestore(L, { manifest }) {
       if (r.ok) advanced.push(t.task_id)
     }
     L.setMeta('restored_from', manifest.sha256); L.setMeta('restored_at', now)
-    L.recordRecovery(null, 'ledger_restored', { from: manifest.file, authority_seq: manifest.authority_seq, intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced.length })
+    L.recordRecovery(null, 'ledger_restored', { from: manifest.file, sha256: manifest.sha256, authority_seq: manifest.authority_seq, intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced.length })
     return { intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced }
   })
 }
