@@ -100,12 +100,14 @@ test('G-1 / source failure modes stay fail-closed for a restored ledger: untrust
 // ================================================================================================ G-3
 test('G-3 / a snapshot with ANY malformed, inconsistent or invalid entry is rejected AS A WHOLE: nothing is merged, nothing is remembered, the owner path stays closed [ORIGINAL: invalid entries were skipped and the rest applied]', async () => {
   const x = await restored(); const K = x.h.ownerKeyId; const revoked = (k) => x.R.meta(`ops:owner_key_revoked:${k}`)
-  const bad = [['non-string entry', [K, 123]], ['empty string', [K, '']], ['null entry', [K, null]], ['object entry', [K, { id: 'x' }]], ['over-long', [K, 'k'.repeat(121)]], ['outside the key-id alphabet', [K, 'a b']], ['path-like', [K, '../x']], ['newline', [K, 'a\nb']], ['duplicate', [K, K]], ['mixed valid then invalid', ['good-1', 'good-2', K, 42]]]
+  const bad = [['non-string entry', [K, 123]], ['empty string', [K, '']], ['null entry', [K, null]], ['object entry', [K, { id: 'x' }]], ['over-long (> 128, the envelope key-id limit)', [K, 'k'.repeat(129)]], ['must start alphanumeric', [K, '-lead']], ['outside the key-id alphabet', [K, 'a b']], ['path-like', [K, '../x']], ['newline', [K, 'a\nb']], ['duplicate', [K, K]], ['mixed valid then invalid', ['good-1', 'good-2', K, 42]]]
   for (const [name, entries] of bad) {
     const od = x.mk(x.source([], { entries })); const r = od.reconcileRevocations(); assert.deepEqual([name, r.ok, r.code], [name, false, 'OWNER.REVOCATION_SNAPSHOT_INVALID'])
     assert.equal(revoked(K), null, `${name}: the valid revocation inside a bad snapshot was NOT applied`); assert.equal(revoked('good-1'), null, name)
     assert.equal(od.submit(x.env).ok, false, name); assert.equal(cancelled(x), 0, name)
   }
+  // every key id the evidence verifier can accept is listable (a legitimate id with a slash or 128 chars must not invalidate the snapshot)
+  const okIds = ['owner-2026/a', 'k'.repeat(128), 'a.b:c_d-e']; const good = x.mk(x.source([], { entries: okIds })); assert.deepEqual([good.reconcileRevocations().ok, x.R.meta(`ops:owner_key_revoked:${okIds[0]}`) !== null], [true, true])
   // shape failures at the snapshot level
   for (const [name, mkSrc] of [['not an array', (s) => ({ ...s, read: () => ({ ...s.read(), revoked_key_ids: 'abc' }) })], ['missing as_of', (s) => ({ ...s, read: () => ({ ...s.read(), as_of: undefined }) })], ['null snapshot', (s) => ({ ...s, read: () => null })]]) {
     const base = x.source([]); const od = x.mk(mkSrc({ trusted: true, read: () => base.read() })); assert.equal(od.reconcileRevocations().code, 'OWNER.REVOCATION_SOURCE_UNREADABLE', name)

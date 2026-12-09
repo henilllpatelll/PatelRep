@@ -8,7 +8,7 @@
 //   * the task's CURRENT state still matches the challenge (state revision, fencing token, blocker) and the lifecycle still allows the action (re-verified, not assumed);
 //   * the evidence and the challenge are consumed exactly once, then the lifecycle event is applied through the unchanged reducer with the ledger hook / DB trigger checking the SAME challenge.
 // Anything missing, ambiguous or invalid REFUSES and rolls back (the evidence is not left half-accepted). Replaying an already-applied envelope is an idempotent no-op, never a second effect.
-import { digestOf } from '../../lib/canonical.mjs'
+import { digestOf, v } from '../../lib/canonical.mjs'
 import { acceptEvidence, consumeAll } from '../../orchestrator/ledger/evidence-store.mjs'
 import { enqueueOutbox } from '../../orchestrator/ledger/intents.mjs'
 import { audit } from '../audit.mjs'
@@ -23,7 +23,7 @@ export const ENFORCEMENT_KEY = OWNER_ENFORCEMENT_KEY
 const REVOKED = (k) => `ops:owner_key_revoked:${k}`
 // G-1: there is deliberately NO persisted "reconciled" marker. A marker in `meta` is writable by any handle that can write the ledger, so it could never prove that a trusted source was read. The result of a
 // reconciliation lives ONLY in a private field of the initialized OwnerDecisions instance (#recon) and is bound to the exact ledger, restore epoch, source and read time it was obtained for.
-const KEY_ID = /^[A-Za-z0-9_.:-]{1,120}$/
+const validKeyId = v.id // the SAME rule the evidence envelope applies to `signature.key_id` (1-128 chars, alphanumeric first): a key id the verifier can accept must never be unlistable
 const MAX_SNAPSHOT_KEYS = 10_000
 
 /**
@@ -96,7 +96,7 @@ export class OwnerDecisions {
     const now = L.now(); if (now - s.as_of > this.#maxAgeMs || s.as_of > now + 60_000) return { ok: false, code: 'OWNER.REVOCATION_STATE_STALE' }
     // G-3: validate EVERYTHING first. Any bad entry (not a string, empty, over-long, outside the key-id alphabet, duplicated) or an absurd size rejects the whole snapshot.
     const ids = s.revoked_key_ids
-    if (ids.length > MAX_SNAPSHOT_KEYS || new Set(ids).size !== ids.length || !ids.every((k) => typeof k === 'string' && KEY_ID.test(k))) return closed('OWNER.REVOCATION_SNAPSHOT_INVALID')
+    if (ids.length > MAX_SNAPSHOT_KEYS || new Set(ids).size !== ids.length || !ids.every((k) => typeof k === 'string' && validKeyId(k))) return closed('OWNER.REVOCATION_SNAPSHOT_INVALID')
     let merged
     try {
       merged = L.tx(() => {
