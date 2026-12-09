@@ -65,8 +65,8 @@ export class Engine {
   }
   /** The admission a stage needs (also used by the session runner to RE-admit at every unit boundary and before every fresh session). */
   needFor(stage) { return NEEDS[stage] ?? null }
-  /** Start a fresh budget for a technically suspended task (operator/test convenience — NOT a permission decision). */
-  resumeSuspended(taskId) { return resumeSuspended(this, taskId) }
+  /** Start a fresh budget for a technically suspended task — NOT a permission decision, but an owner-controlled reset: with owner-action enforcement on it needs `{ ownerActionId }` of a consumed resume_suspended challenge (D3.8 remediation S-M1). */
+  resumeSuspended(taskId, opts = {}) { return resumeSuspended(this, taskId, opts) }
 
   // ------------------------------------------------------------ admission
   /**
@@ -178,7 +178,7 @@ export class Engine {
   /** ONE actionable package per genuine blocker (and only for genuine blockers): what is blocked, why, the exact owner action, and what is preserved. */
   blockerPackage(taskId, reason, codes) {
     const L = this.ledger; const t = L.getTask(taskId)
-    enqueueOutbox(L, { taskId, kind: 'genuine_blocker', dedupeKey: `blocker:${taskId}:${t.state_revision}:${reason}:${codes.join(',')}`, payload: { task_id: taskId, reason, codes, state_when_blocked: t.lifecycle.resume_to, head_sha: t.head_sha,
+    enqueueOutbox(L, { taskId, kind: 'genuine_blocker', dedupeKey: `blocker:${taskId}:${t.state_revision}:${reason}:${codes.join(',')}`, payload: { task_id: taskId, state_revision: t.state_revision, reason, codes, state_when_blocked: t.lifecycle.resume_to, head_sha: t.head_sha,
       preserved: { ledger: 'all state, plan, checkpoints and evidence retained', resume: 'owner_action_id required to leave blocked' } } })
   }
 
@@ -296,7 +296,8 @@ export class Engine {
   /** The owner's (or a test's) explicit resolution of a genuine blocker. The only way out of `blocked`. */
   ownerResolve(taskId, ownerActionId) {
     const L = this.ledger; const t = L.getTask(taskId)
-    if (t.state !== 'blocked') return { ok: false, problems: ['TASK.NOT_BLOCKED'] }
+    // `blocked` — or still HELD by the sticky owner hold after the task moved to another recoverable state (paused, waiting_*): the lifecycle's own exit for both is this owner-authenticated transition back to the recorded state (C-L7)
+    if (t.state !== 'blocked' && t.lifecycle.owner_hold !== true) return { ok: false, problems: ['TASK.NOT_BLOCKED'] }
     const r = L.transition(taskId, L.resumeTarget(taskId), { owner_action_id: ownerActionId })
     if (r.ok) { L.clearWait(taskId); L.db.prepare('DELETE FROM retry_budgets WHERE task_id=?').run(taskId) } // a fresh owner decision starts a fresh retry epoch
     return r

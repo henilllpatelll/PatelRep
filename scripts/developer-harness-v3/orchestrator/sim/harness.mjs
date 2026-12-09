@@ -61,7 +61,7 @@ export function createHarness({ root, scenario = {}, clock = new FixtureClock(),
   const dirs = { root, keys: path.join(root, 'keys-outside-repo'), world: path.join(root, 'world'), snapshots: path.join(root, 'snapshots'), issuer: path.join(root, 'issuer'), ledger: path.join(root, 'ledger.sqlite') }
   for (const d of Object.values(dirs)) if (!d.endsWith('.sqlite')) mkdirSync(d, { recursive: true })
   const pol = makePolicy ? makePolicy(dirs) : loadOrMakePolicy(dirs) // D3.6: the delivery harness supplies its own (test-key) policy builder
-  const ledger = Ledger.open(dirs.ledger, { clock: clock.now, ...ledgerOptions })
+  const ledger = Ledger.open(dirs.ledger, { clock: clock.now, historicalFixture: true, ...ledgerOptions }) // simulation fixtures live under the OS temp directory and model the pre-start state: see Ledger.open
   saveWorld(dirs.world, loadWorld(dirs.world))
   const adapters = createSimAdapters({ dir: dirs.world, clock: clock.now, scenario, ledger })
   const facts = createFacts({ sim_world_dir: dirs.world, sim_isolation: isolation })

@@ -12,6 +12,7 @@
 //   * every suspension is one deduplicated outbox notification with actionable diagnostics.
 import { createHash } from 'node:crypto'
 import { enqueueOutbox } from './ledger/intents.mjs'
+import { OWNER_ENFORCEMENT_KEY } from './ledger/ledger.mjs'
 import { scanContent } from './snapshot.mjs'
 import { GOVERNOR_DEFAULTS } from '../runtime/subscription-governor.mjs'
 
@@ -101,14 +102,22 @@ export function suspensionAllowsRun(e, taskId) {
   const L = e.ledger; const s = L.getSuspension(taskId)
   if (!s) return true
   if (s.disposition === 'terminal' || L.now() < s.retry_at) return false
-  L.tx(() => { leaveSuspensionState(L, taskId); L.clearSuspension(taskId); setFloor(L, taskId); L.setMeta(`escalated:${taskId}`, '1'); if (s.epoch >= 2) L.setMeta(`strategy_hint:${taskId}`, '1'); L.recordRecovery(taskId, 'technical_suspension_ended', { epoch: s.epoch, strategy: s.epoch >= 2 ? 'different_approach' : 'stronger_model' }) })
+  L.tx(() => { leaveSuspensionState(L, taskId); setFloor(L, taskId); L.clearSuspension(taskId); L.setMeta(`escalated:${taskId}`, '1'); if (s.epoch >= 2) L.setMeta(`strategy_hint:${taskId}`, '1'); L.recordRecovery(taskId, 'technical_suspension_ended', { epoch: s.epoch, strategy: s.epoch >= 2 ? 'different_approach' : 'stronger_model' }) })
   return true
 }
 
-/** Operator/test convenience: start a FRESH epoch budget for a suspended task. Not a permission decision; it cannot unblock an owner-only blocker. */
-export function resumeSuspended(e, taskId) {
+/**
+ * Start a FRESH engineering budget for a suspended task. It is not a permission decision and cannot unblock an owner-only blocker, but it IS an owner-controlled budget reset: when owner-action
+ * enforcement is on for the ledger (or a verifier is installed) it needs an AUTHENTICATED owner decision — the owner_action_id of a consumed resume_suspended challenge of THIS task, accepted by the
+ * ledger's verifier. Without one nothing is touched. Defence in depth: ledger schema V7 makes the database itself refuse the same writes (terminal suspension, generation / offset / epoch resets).
+ * Automatic bounded recovery (the cool-down ending, suspensionAllowsRun) is a different path and is unaffected.
+ */
+export function resumeSuspended(e, taskId, { ownerActionId = null } = {}) {
   const L = e.ledger; const s = L.getSuspension(taskId)
   if (!s) return { ok: false, problems: ['SUSPENSION.NONE'] }
+  if (L.meta(OWNER_ENFORCEMENT_KEY) === '1' || typeof L.ownerActionVerifier === 'function') {
+    if (typeof ownerActionId !== 'string' || !ownerActionId || typeof L.ownerActionVerifier !== 'function' || L.ownerActionVerifier(taskId, ownerActionId) !== true) return { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] }
+  }
   L.tx(() => { leaveSuspensionState(L, taskId); L.clearSuspension(taskId); L.db.prepare('DELETE FROM meta WHERE key=?').run(`step_exc:${taskId}`); L.setMeta(`epoch:${taskId}`, 0); L.setMeta(`suspension_gen:${taskId}`, generationOf(L, taskId) + 1); L.setMeta(`session_offset:${taskId}`, L.db.prepare('SELECT COUNT(*) c FROM executions WHERE task_id=?').get(taskId).c); setFloor(L, taskId); L.db.prepare('DELETE FROM retry_budgets WHERE task_id=?').run(taskId); L.db.prepare('DELETE FROM recovery_attempts WHERE scope=?').run(taskId); L.recordRecovery(taskId, 'technical_suspension_resumed', { epoch: s.epoch }) })
   return { ok: true }
 }

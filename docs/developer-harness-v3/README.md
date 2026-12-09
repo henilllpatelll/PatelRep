@@ -35,8 +35,8 @@ node --max-old-space-size=1024 --test --test-concurrency=1 scripts/developer-har
 | Issuer services, key custody, durable ledger, pinned trusted checkout, schedulers, Telegram, dashboard, automatic merge/release | **design only / not implemented** |
 | D3.3: QEMU worker VM + provisioning, egress proxy, samplers, Resource/Subscription Governors, trusted launcher (dry-run), lifecycle/recovery primitives, `bin/dh3.mjs` | **implemented; V3 still inactive** (see 12, 15, 17) |
 
-## D3.4 — persistent orchestration (implemented, INACTIVE)
-* [18 architecture and trust boundaries](18-d34-orchestration.md) · [19 issuers and key custody](19-d34-issuers-and-key-custody.md) · [20 provider eligibility](20-d34-provider-eligibility.md) · [21 protected-change proposals, owner procedure, gate register](21-d34-protected-changes.md) · [22 verification evidence](22-d34-verification-evidence.md) · [23 D3.5 handoff](23-d35-handoff.md)
+## D3.4 ï¿½ persistent orchestration (implemented, INACTIVE)
+* [18 architecture and trust boundaries](18-d34-orchestration.md) ï¿½ [19 issuers and key custody](19-d34-issuers-and-key-custody.md) ï¿½ [20 provider eligibility](20-d34-provider-eligibility.md) ï¿½ [21 protected-change proposals, owner procedure, gate register](21-d34-protected-changes.md) ï¿½ [22 verification evidence](22-d34-verification-evidence.md) ï¿½ [23 D3.5 handoff](23-d35-handoff.md)
 * Proposals: [proposals/](proposals/manifest.json). Retained simulation: [evidence/d34-e2e-simulation-SIMULATED.json](evidence/d34-e2e-simulation-SIMULATED.json). **Runtime activation: NO-GO.**
 
 ## D3.5 - self-healing recovery and resource-aware parallel development (implemented, SIMULATED, INACTIVE)
@@ -45,3 +45,6 @@ node --max-old-space-size=1024 --test --test-concurrency=1 scripts/developer-har
 
 ## D3.6 â€” delivery (SIMULATED, INACTIVE)
 31 infrastructure audit Â· 32 authority at every effect boundary + authenticated reconciliation Â· 33 publication, exact-candidate CI, staging, base advancement Â· 34 lifecycle, milestones, dependencies, watchdog, monitoring, issuers Â· 39 consolidated protected integration (owner action package) Â· 40 verification evidence, reviews, residuals Â· 41 D3.7 handoff. Proposals: P6v2 (supersedes P6), P7 (delivery authority).
+
+## D3.8 - operations interface and its consolidated remediation (SIMULATED, INACTIVE)
+49 plan (original) - 50 architecture - 51 verification evidence (reviewed candidate f22fde35) - 52 security, residuals, proposals, gates - 53 owner actions and D3.9 handoff - 54 remediation plan and checkpoint - 55 findings register (C-/S- findings) - 56 remediation verification evidence - 57 final targeted remediation (NF-1 â€¦ NF-10, schema V8) - 58 remaining boundary corrections (G-1 â€¦ G-6) - 59 protected Linux CI repair and final F-2 correction (CI-1 â€¦ CI-4, F-1 residual) - 60 final test protection closeout (H1 â€“ H3: corrected CI figures, atomic-enqueue regression + M80, legacy-incident residual). Schema V8, the assembled simulated controller and the disposable P11 configuration are described there. **Runtime activation: NO-GO.**

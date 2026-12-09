@@ -12,6 +12,8 @@ import { canonicalize, digestOf, checkShape, isPlainObject, v } from '../../lib/
 import { applyEvent, createTask, loadLifecycle } from '../../lifecycle/lifecycle.mjs'
 import { LEDGER_APPLICATION_ID, MIGRATIONS, SCHEMA_VERSION } from './schema.mjs'
 
+/** D3.8: the sticky meta flag that turns authenticated owner actions ON for a ledger (set by every controller start; the database itself refuses to clear it). */
+export const OWNER_ENFORCEMENT_KEY = 'ops:owner_decision_enforced'
 export const MAX_LEDGER_BYTES = 512 * 1024 * 1024
 export const MAX_JSON_BYTES = 1024 * 1024
 export const MAX_EVENTS_PER_TASK = 20000
@@ -37,9 +39,20 @@ export class Ledger {
     this.reducer = proposalReducer ?? { applyEvent, createTask }; this.lc = proposalReducer?.lc ?? loadLifecycle(); this.proposal = !!proposalReducer; this.ownerActionVerifier = ownerActionVerifier
   }
 
-  /** `migrationHook(version)` runs INSIDE each migration's transaction after its SQL (fault-injection point for the interrupted-migration tests; never set in production). */
-  static open(file, { clock = Date.now, maxBytes = MAX_LEDGER_BYTES, migrationHook = null, proposalReducer = null, ownerActionVerifier = null } = {}) {
+  /**
+   * `migrationHook(version)` runs INSIDE each migration's transaction after its SQL (fault-injection point for the interrupted-migration tests; never set in production).
+   *
+   * OWNER-ACTION ENFORCEMENT IS ON FROM THE FIRST OPEN (NF-4). Every ledger opened here — fresh, migrated from V5 / V6, an existing V7 / V8, one restored from a pre-enforcement backup, a second handle on the same
+   * file — gets the sticky database-level enforcement flag and, unless the caller supplies one, a DENY-ALL `ownerActionVerifier`, BEFORE any caller can run a method on it. A controller start then replaces the
+   * deny-all hook with the real verifier (OwnerDecisions.install). Nothing that happens before that point can resume a terminal suspension, reset a budget or cancel a task with a bare id.
+   *
+   * `historicalFixture: true` is the ONLY way to open a ledger without that, and exists for the pre-D3.8 fixture tests that exercise lifecycle behaviour with no owner at all. It is refused for any ledger that is
+   * not in-memory or under the OS temp directory (the same boundary as `proposalReducer`), it cannot be reached from a production option, and a static test confines every reference to this file and the simulation
+   * harness. It never CLEARS enforcement: it only declines to establish it, and the flag is sticky in the database, so a file that was ever opened operationally stays enforced for every later handle.
+   */
+  static open(file, { clock = Date.now, maxBytes = MAX_LEDGER_BYTES, migrationHook = null, proposalReducer = null, ownerActionVerifier = null, historicalFixture = false } = {}) {
     if (proposalReducer && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.PROPOSAL_REDUCER_OUTSIDE_TEMP') // refused BEFORE anything is created (review CR-7)
+    if (historicalFixture === true && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.FIXTURE_OUTSIDE_TEMP')
     if (file !== ':memory:' && existsSync(file) && statSync(file).size > maxBytes) throw new Error('LEDGER.TOO_LARGE')
     const db = new DatabaseSync(file)
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;')
@@ -50,7 +63,15 @@ export class Ledger {
     if (proposalReducer ? (mark !== 'PROPOSAL_UNDER_TEST' && tasks > 0) : mark === 'PROPOSAL_UNDER_TEST') { db.close(); throw new Error('LEDGER.REDUCER_MISMATCH') }
     if (proposalReducer && !mark) ledger.setMeta('reducer', 'PROPOSAL_UNDER_TEST')
     if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') { db.close(); throw new Error('LEDGER.CORRUPT') }
+    if (historicalFixture !== true) { try { ledger.#establishOwnerEnforcement() } catch (e) { db.close(); throw e } }
     return ledger
+  }
+  /** Test / fixture convenience: `Ledger.open` without establishing owner enforcement (temp or in-memory ledgers only). See `open`. */
+  static openFixture(file, opts = {}) { return Ledger.open(file, { ...opts, historicalFixture: true }) }
+  #establishOwnerEnforcement() {
+    this.setMeta(OWNER_ENFORCEMENT_KEY, '1')
+    if (this.meta(OWNER_ENFORCEMENT_KEY) !== '1') throw new Error('LEDGER.ENFORCEMENT_NOT_ESTABLISHED')
+    if (typeof this.ownerActionVerifier !== 'function') this.ownerActionVerifier = () => false // deny-all until a controller start installs the real verifier
   }
   /** Read-only view for issuer processes: no migration, no writes (SQLite itself refuses them). The issuer derives its facts from here, not from the request. */
   static openReadOnly(file, { clock = Date.now } = {}) {

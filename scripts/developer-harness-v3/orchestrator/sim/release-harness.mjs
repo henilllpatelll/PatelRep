@@ -21,6 +21,7 @@ import { FixtureClock } from './harness.mjs'
 
 export const P8 = 'P8-d37-merge-release-recovery-authority.patch'
 export const P9 = 'P9-d37-no-release-completion-lifecycle.patch'
+export const P11 = 'P11-d38-owner-identity.patch'
 const AUTH_FILES = ['scripts/developer-harness-v3/authority/contract.mjs', 'scripts/developer-harness-v3/authority/evaluator.mjs', 'scripts/developer-harness-v3/authority/evidence.mjs', 'scripts/developer-harness-v3/authority/migration-facts.mjs',
   'scripts/developer-harness-v3/authority/policy-version.mjs', 'scripts/developer-harness-v3/authority/spend.mjs', 'scripts/developer-harness-v3/lib/canonical.mjs', 'scripts/developer-harness-v3/lib/paths.mjs', 'docs/developer-harness-v3/authority-contract.json',
   // P8 also carries its (transparent) D3.2 test-expectation updates; they are copied so the patch applies, and are not imported here
@@ -37,6 +38,23 @@ export async function p8Authority() {
     contract: contract.loadContractFile(path.join(t, 'docs/developer-harness-v3/authority-contract.json')), evaluate: evaluator.evaluate, evidence })
   return P8_AUTH
 }
+// D3.8 remediation (H): the dedicated OWNER identity proposal P11 is exercised ONLY on disposable copies. P11 also touches key-custody.mjs (the issuing-identity list), so the copy's key generator is
+// carried with the authority: a harness that registers an owner key under identity `owner` uses THAT generator, never the repository's (which refuses the identity until the owner integrates P11).
+const P11_FILES = [...AUTH_FILES, 'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs']
+const proposalAuthorities = new Map()
+async function copyAuthority(patches, label, prefix) {
+  if (proposalAuthorities.has(label)) return proposalAuthorities.get(label)
+  const t = disposableCopy(patches, P11_FILES, prefix)
+  const m = async (rel) => import(pathToFileURL(path.join(t, rel)).href)
+  const contract = await m('scripts/developer-harness-v3/authority/contract.mjs'); const evaluator = await m('scripts/developer-harness-v3/authority/evaluator.mjs'); const evidence = await m('scripts/developer-harness-v3/authority/evidence.mjs'); const custody = await m('scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs')
+  const a = Object.freeze({ label, root: t, loadPolicy: contract.loadPolicy, buildPolicyBundle: contract.buildPolicyBundle, policyRevision: contract.policyRevision, contract: contract.loadContractFile(path.join(t, 'docs/developer-harness-v3/authority-contract.json')), evaluate: evaluator.evaluate, evidence, generateKey: custody.generateIssuerKey })
+  proposalAuthorities.set(label, a); return a
+}
+/** The repository's authority + P11 (owner identity) on a disposable copy. */
+export const p11Authority = () => copyAuthority([P11], 'P11_PROPOSAL_TEST_ACTIVATION', 'dh38-p11-authority-')
+/** The chain P8 -> P11 (merge / release / recovery authority, then the dedicated owner identity) on a disposable copy. */
+export const p8p11Authority = () => copyAuthority([P8, P11], 'P8+P11_PROPOSAL_TEST_ACTIVATION', 'dh38-p8p11-authority-')
+
 let P9_RED = null
 export const p9Reducer = async () => (P9_RED ??= await proposalReducer([P9]))
 
@@ -47,14 +65,14 @@ export const simulatedExclusion = () => Object.freeze({ kind: 'simulated', label
  * @param {{root:string, config?:'p8'|'authoritative_test'|'authoritative', p9?:boolean, prod?:object, gh?:object, scenario?:object, facts?:object, dcfg?:object, mcfg?:object, rcfg?:object,
  *   clock?:FixtureClock, forwardFix?:object, exclusion?:object, allowedMergeMethods?:string[]}} o
  */
-export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract = undefined }) {
+export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract = undefined, extraKeys = [], ledgerOptions = {} }) {
   if (config !== 'authoritative' && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('RELEASE_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
-  const authority = config === 'p8' ? await p8Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
+  const authority = config === 'p8' ? await p8Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
   const activate = config === 'authoritative' ? [] : [...DELIVERY_ACTIONS, ...RELEASE_ACTIONS]
   let L = null
   const ancestry = (sha) => { const r = L?.db.prepare('SELECT base_sha, tree_digest FROM candidates WHERE candidate_sha=? ORDER BY candidate_id DESC LIMIT 1').get(sha); return r ? { base: r.base_sha, tree: r.tree_digest } : null }
-  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})],
-    ...(p9 ? { proposalLifecycle: await p9Reducer() } : {}) })
+  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})],
+    ...(p9 ? { proposalLifecycle: await p9Reducer() } : {}), ledgerOptions })
   L = h.ledger
   const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: prod }); h.github.attachProduction(production)
   const credentials = Object.freeze({ merge: Object.freeze({ scope: 'merge', simulated: true }), production_release: Object.freeze({ scope: 'production_release', simulated: true }), production_recovery: Object.freeze({ scope: 'production_recovery', simulated: true }) })
@@ -75,7 +93,7 @@ export async function createReleaseHarness({ root, config = 'p8', p9 = false, pr
     }
     return { done: until(), rounds: maxRounds, log }
   }
-  const label = { p8: `P8_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, authoritative_test: 'AUTHORITATIVE_TEST_ACTIVATION', authoritative: 'AUTHORITATIVE' }[config] + (prod.v3Mode ? '+P10_WORKFLOW_MODE_SIMULATED' : '')
+  const label = { p8: `P8_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, p11: `P11_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, p8p11: `P8+P11_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, authoritative_test: 'AUTHORITATIVE_TEST_ACTIVATION', authoritative: 'AUTHORITATIVE' }[config] + (prod.v3Mode ? '+P10_WORKFLOW_MODE_SIMULATED' : '')
   writeFileSync(path.join(root, 'SIMULATED.txt'), `Produced by the D3.7 merge/release/recovery simulation (${label}). No network, GitHub, production, model or real key was involved; proposals were applied to disposable temp copies only.\n`)
   return { ...h, production, merge, release, credentials, drive, label }
 }

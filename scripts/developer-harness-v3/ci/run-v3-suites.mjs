@@ -26,6 +26,16 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
   'd36-authority', 'd36-ci-staging', 'd36-e2e', 'd36-lifecycle', 'd36-proposals', 'd36-reconcile', 'd36-rem-latest-run', 'd36-rem-outcomes', 'd36-rem-stale-eligibility', 'd36-watchdog',
   // D3.7 merge / release / recovery (deliberate registry additions)
   'd37-authority', 'd37-boundaries', 'd37-e2e', 'd37-merge', 'd37-recovery', 'd37-release', 'd37-rem-f2-liveness', 'd37-rem-f3-decision-atomicity',
+  // D3.8 operations interface (deliberate registry additions)
+  'd38-dashboard', 'd38-e2e', 'd38-maintenance', 'd38-notify', 'd38-owner-decision', 'd38-proposal', 'd38-projection', 'd38-telegram',
+  // D3.8 consolidated independent-review remediation (deliberate registry additions)
+  'd38-rem-dashboard', 'd38-rem-driver', 'd38-rem-maintenance', 'd38-rem-notify', 'd38-rem-owner', 'd38-rem-p11', 'd38-rem-projection', 'd38-rem-schema', 'd38-rem-signer', 'd38-rem-telegram',
+  // D3.8 final targeted remediation (deliberate registry additions: NF-1 notification visibility, NF-2/3/4 owner boundary, NF-5/10 Telegram health)
+  'd38-final-driver', 'd38-final-evidence', 'd38-final-maintenance', 'd38-final-notify', 'd38-final-owner', 'd38-final-telegram',
+  // D3.8 remaining boundary corrections G-1..G-6 (deliberate registry addition)
+  'd38-g-boundaries',
+  // D3.8 protected-CI repair (deliberate registry additions: CI-1 awaited-deadline liveness, CI-2 nested runner strictness, CI-3 F-2 reminders, CI-4 mutation-checker selection)
+  'd38-ci-liveness', 'd38-ci-mutation-check', 'd38-ci-nested', 'd38-ci-reminders',
   'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
 
 export const discover = (root = ROOT) => readdirSync(path.join(root, TEST_DIR)).filter((f) => f.endsWith('.test.mjs')).sort()

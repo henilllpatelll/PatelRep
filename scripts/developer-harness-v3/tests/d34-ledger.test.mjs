@@ -12,7 +12,7 @@ import { SCHEMA_VERSION } from '../orchestrator/ledger/schema.mjs'
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'dh34-ledger-'))
 const REPO = 'henilllpatelll/PatelRep'; const BASE = 'a'.repeat(40)
 const TASK = (over = {}) => ({ repository: REPO, base_sha: BASE, requirements: { text: 'original requirement text' }, scope: { allowed_paths: ['apps/mobile/**'] }, acceptance: { criteria: ['c1'], production_required: true }, risk_class: 'routine', ...over })
-const open = (dir, over = {}) => { let t = 1_000_000; const clock = () => (t += 1); const L = Ledger.open(path.join(dir, 'l.sqlite'), { clock, ...over }); L.tick = (ms) => { t += ms }; return L }
+const open = (dir, over = {}) => { let t = 1_000_000; const clock = () => (t += 1); const L = Ledger.openFixture(path.join(dir, 'l.sqlite'), { clock, ...over }) /* NF-4: historical fixture — the pre-D3.8 ledger with no owner enforcement (temp / in-memory only); see Ledger.open */; L.tick = (ms) => { t += ms }; return L }
 const go = (L, id, ...states) => { for (const s of states) { const r = L.transition(id, s); assert.ok(r.ok, `${s}: ${r.problems}`) } }
 
 test('persistence: state survives close/reopen and the schema version is recorded', () => {

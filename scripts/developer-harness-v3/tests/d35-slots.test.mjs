@@ -34,8 +34,11 @@ function legacyLedger(file, version) {
 }
 
 test('schema: V1, V2 and (since D3.6) V3 are byte-for-byte the released SQL; V3 and V4 are additive (V4 drops only the outbox it rebuilds to widen a CHECK); the version is 4', () => {
-  assert.equal(SCHEMA_VERSION, 5) // D3.7: V5 added (intentional expectation change, doc 47 §3); D3.6: V4
-  assert.deepEqual(MIGRATIONS.map((m) => m.version), [1, 2, 3, 4, 5])
+  assert.equal(SCHEMA_VERSION, 8) // D3.8 final remediation: V8 added (intentional expectation change, doc 57; V8 is pinned in d38-rem-schema); D3.8 remediation: V7 added (intentional expectation change, doc 54; V6 and V7 are pinned in d38-rem-schema); D3.8: V6 (doc 50 §2; V5 pinned too); D3.7: V5; D3.6: V4
+  assert.deepEqual(MIGRATIONS.map((m) => m.version), [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.equal(sha(MIGRATIONS[5].sql), '81fc0a18dffce092b1478c37e0bf9d992226e0fc892d13b5de73bdbacdf6368b', 'V6 (the independently reviewed D3.8 candidate) must never change'); assert.equal(sha(MIGRATIONS[6].sql), '730173ee4f3a58cd38430a43ad8836c8d973cac7744a6249853929432e460a41', 'V7 is pinned (D3.8 remediation)')
+  assert.equal(sha(MIGRATIONS[4].sql), '76a0e9483458b6d4ab15f2c7d873c6deddfd8fc44518f3bbd359b2ecbbbe1417', 'V5 must never change (released in D3.7)')
+  assert.deepEqual([...MIGRATIONS[5].sql.matchAll(/DROP\s+(TABLE|INDEX|TRIGGER)\s+(\w+)/gi)].map((m) => m[2]), ['outbox'], 'V6 drops nothing but the outbox it rebuilds to widen the kind CHECK (rows kept)')
   assert.equal(sha(MIGRATIONS[3].sql), 'bbc1d5c7e0d94e37a15ca2dd9f49bcae02f760fc313c15f8351a8f4087ccd1d9', 'V4 must never change (released in D3.6)') // D3.7: V4 is now pinned too (stronger)
   assert.deepEqual([...MIGRATIONS[4].sql.matchAll(/DROP\s+(TABLE|INDEX|TRIGGER)\s+(\w+)/gi)].map((m) => m[2]), ['delivery_milestones_no_merged'], 'V5 drops ONLY the D3.6 placeholder that refused every merged milestone (replaced by the receipt-bound trigger)')
   assert.equal(sha(MIGRATIONS[2].sql), '6cb67c397e7ca6b321d954d9afe38ff74f5c2c754fa3fe7b15d0f47804932fd5', 'V3 must never change (released in D3.5)')

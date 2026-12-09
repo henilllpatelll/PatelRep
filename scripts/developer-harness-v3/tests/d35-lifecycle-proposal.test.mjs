@@ -95,7 +95,7 @@ test('forged or absent owner-action evidence (AUTHORITATIVE ledger with an owner
   // D3.6 integration: the owner-action rules are AUTHORITATIVE now. The verifier here is a test stand-in: a production verifier is G-OWNER-ACTION-EVIDENCE (open).
   const R = await proposalReducer() // a labelled copy of the reducer, only to exercise the ledger's proposal-reducer safeguards below
   const issued = new Set(['owner-decision-REAL'])
-  const L = Ledger.open(':memory:', { ownerActionVerifier: (_t, id) => issued.has(id) })
+  const L = Ledger.openFixture(':memory:', { ownerActionVerifier: (_t, id) => issued.has(id) }) /* NF-4: historical fixture — the pre-D3.8 ledger with no owner enforcement (temp / in-memory only); see Ledger.open */
   const id = L.submitTask({ repository: 'henilllpatelll/PatelRep', base_sha: '5ced4d309cf3532a490a48dbd06c575994822eac', requirements: { text: 'x' }, scope: { allowed_paths: ['apps/mobile/**'] }, acceptance: { criteria: ['c'] }, risk_class: 'routine' }).task.task_id
   for (const s of TO_IMPL) assert.ok(L.transition(id, s).ok)
   L.transition(id, 'blocked', { reason_code: 'OWNER_DECISION_REQUIRED' })

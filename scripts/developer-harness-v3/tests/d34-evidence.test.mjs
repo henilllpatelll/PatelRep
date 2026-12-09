@@ -15,7 +15,7 @@ const AUTH = { allowed_paths: ['apps/mobile/**', 'supabase/migrations/**'], deni
 function setup({ activate = [] } = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'dh34-ev-')); const file = path.join(dir, 'l.sqlite')
   const pol = buildPolicy({ activate })
-  const L = Ledger.open(file, { clock: () => NOW })
+  const L = Ledger.openFixture(file, { clock: () => NOW }) /* NF-4: historical fixture — the pre-D3.8 ledger with no owner enforcement (temp / in-memory only); see Ledger.open */
   const r = L.submitTask({ task_id: 'task-1', repository: REPO, base_sha: BASE, requirements: { text: 'r' }, scope: AUTH, acceptance: { criteria: ['c'] }, risk_class: 'routine', policy_revision: pol.policy.revision, environment_id: ENV_ID })
   assert.ok(r.ok, JSON.stringify(r)); for (const s of ['queued', 'planning', 'implementing']) assert.ok(L.transition('task-1', s).ok)
   assert.ok(L.submitCandidate('task-1', { base_sha: BASE, candidate_sha: HEAD, tree_digest: TREE, patch_digest: PATCH }).ok)

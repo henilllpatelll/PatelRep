@@ -44,7 +44,7 @@ test('D3.6 integration status is exact: four proposals integrated in order, the 
   for (const [i, id] of manifest.integration.integrated_chain.entries()) { assert.equal(by[id].status, 'integrated', id); assert.equal(by[id].integration_order, i + 1, id); assert.equal(by[id].superseded_by, undefined, `${id} is not superseded`) }
   for (const [old, next] of Object.entries(SUPERSEDED)) { assert.equal(by[old].status, 'superseded', old); assert.equal(by[old].superseded_by, next, old); assert.equal(by[old].integration_order, undefined, `${old} was never integrated`) }
   assert.deepEqual(manifest.proposals.map((p) => p.id).sort(), [...Object.keys(SUPERSEDED), ...manifest.integration.integrated_chain, ...manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id)].sort(), 'every proposal is integrated, superseded or (D3.7) proposed and NOT applied')
-  assert.deepEqual(manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id), ['P8', 'P9']) // D3.7: intentional expectation change (doc 47 §3)
+  assert.deepEqual(manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id), ['P8', 'P9', 'P11']) // D3.7: P8, P9 (doc 47 §3); D3.8: P11 (intentional expectation change, doc 52 §5)
   assert.deepEqual(manifest.integration.corrections.map((c) => c.id), ['C1', 'C2', 'C3']); for (const c of manifest.integration.corrections) assert.equal(c.status, 'integrated_correction')
   assert.deepEqual(Object.fromEntries(manifest.integration.corrections.map((c) => [c.id, c.applies_after])), { C1: 'P2', C2: 'P2', C3: 'C2' }, 'C1 and C2 apply after P2 (D3.6); C3 after C2 (Phase E)')
   assert.deepEqual(integratedChain().map((c) => c.id), CHAIN, 'the applied chain, in order: no member removed, reordered or added')
