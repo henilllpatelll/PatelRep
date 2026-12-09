@@ -60,7 +60,7 @@ test('G-OWNER-ACTION-EVIDENCE (P7 integrated): the authoritative verifier knows 
   const forged = structuredClone(env); forged.payload.decision.action = 'cancel'; assert.ok(realValidate(forged, ctx).problems.includes('EVIDENCE.BAD_SIGNATURE'), 'its disposition cannot be changed')
   const bare = structuredClone(env); bare.payload.decision = 'owner-act-42'; assert.ok(!realValidate(bare, ctx).ok, 'a bare owner_action_id string is not an owner decision')
   // what is still missing: the ledger accepts ANY owner_action_id string unless an owner-action verifier is configured, and no production verifier / trusted task_ingress key exists
-  const L = Ledger.open(':memory:'); assert.equal(L.ownerActionVerifier, null, 'no authenticated owner-action channel is wired by default'); L.close()
+  const L = Ledger.openFixture(':memory:'); assert.equal(L.ownerActionVerifier, null, 'a HISTORICAL FIXTURE wires no owner-action channel (the documented pre-D3.8 gap)'); L.close(); const op = Ledger.open(':memory:'); assert.equal(op.ownerActionVerifier('t', 'oa-x'), false, 'NF-4: an OPERATIONALLY opened ledger denies every owner action until a controller start installs a verifier'); op.close()
   assert.deepEqual(loadContractFile().evidence_types.owner_decision.issuers, ['task_ingress'])
   assert.equal(GATES.find((g) => g.id === 'G-OWNER-ACTION-EVIDENCE').status, 'open')
 })

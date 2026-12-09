@@ -69,6 +69,20 @@ function raiseStormSummary(L, c, bucket) {
   enqueueOutbox(L, { taskId: null, kind: 'maintenance_alert', dedupeKey: `storm:${bucket}`, payload: { job: 'notification_storm_breaker', code: 'EVENT_STORM', state: 'suppressing', opens: c.stormLimit, bucket, window_ms: c.stormWindowMs, simulated: true } })
 }
 
+/**
+ * A LOCAL, network-free owner alert about the controller's own channels (a `maintenance_alert` outbox row + its delivery row, in ONE transaction, idempotent by `key`). Used for conditions the owner must learn
+ * about even though no task is involved (e.g. the Telegram command channel is dead). It is an ordinary durable notice: if the send path is unavailable too it parks / becomes `undeliverable` and stays
+ * visible through /notices, /health and the dashboard — never silently lost.
+ * @returns {number} the outbox id
+ */
+export function raiseAlert(L, key, payload) {
+  return L.tx(() => {
+    enqueueOutbox(L, { taskId: null, kind: 'maintenance_alert', dedupeKey: key, payload: { opens: 1, simulated: true, ...payload } })
+    const r = L.db.prepare('SELECT * FROM outbox WHERE dedupe_key=?').get(key); fanOut(L, { ...r, payload: JSON.parse(r.payload_json) })
+    return r.outbox_id
+  })
+}
+
 /** The engine adapter. `send` returns true ONLY after the delivery row is durable (that is the acknowledgement the outbox needs); any failure returns false and the outbox retries. */
 export function createFanoutNotifier(L, cfg = {}) {
   return { kind: 'fanout', async send(row) { try { return fanOut(L, row, cfg).ok === true } catch { return false } } }

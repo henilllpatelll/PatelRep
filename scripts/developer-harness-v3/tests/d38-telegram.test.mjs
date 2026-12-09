@@ -98,7 +98,7 @@ test('polling: bounded long poll, persisted exponential back-off (survives a res
   h.tg.inject('poll', 'malformed'); r = await restarted.pollOnce(); assert.equal(r.fetched, 0); assert.equal(r.dropped, 4, 'malformed updates dropped and COUNTED')
   h.tg.inject('poll', 'hang'); const t0 = Date.now(); r = await restarted.pollOnce(); assert.ok(Date.now() - t0 < 1500); assert.equal(r.error, 'LOCAL.POLL_TIMEOUT')
   h.clock.advance(60_000); h.tg.state.injections.length = 0; assert.ok((await restarted.pollOnce()).error === null)
-  const h2 = await botHarness(); h2.tg.transport.getUpdates = async () => ({ ok: false, kind: 'rejected', code: 'HTTP.409' }); await h2.bot.pollOnce(); assert.ok(JSON.parse(h2.ledger.meta('tg:poll_backoff')).next_at >= h2.clock.now() + 5 * 3600_000, 'a webhook conflict / dead token is not hammered'); h.close(); h2.close()
+  const h2 = await botHarness(); h2.tg.transport.getUpdates = async () => ({ ok: false, kind: 'rejected', code: 'HTTP.409' }); await h2.bot.pollOnce(); assert.ok(JSON.parse(h2.ledger.meta('tg:poll_backoff')).next_at >= h2.clock.now() + 25 * 60_000, 'a conflict is not hammered: NF-10 — the persisted wait is 30 min (doubling per consecutive 409 up to the 6 h dead-token cap), and it is the wait REPORTED') // was a flat 6 h for 409: the owner is now alerted instead, and a fixed conflict is picked up again within the hour; h.close(); h2.close()
 })
 
 test('callbacks are navigation-only and MAC-bound: forged, truncated, unknown-verb, mutation-shaped, wrong-user and wrong-chat callbacks are refused; a valid one is read-only and replay-safe; tokens never appear in message text', async () => {
@@ -136,7 +136,7 @@ test('structure: outbound-only (no webhook, no listener), no process execution o
   for (const f of files) { const s = src(f).replace(/\/\/.*$/gm, ''); assert.ok(!/child_process|\beval\(|new Function|vm\.|require\(|createServer|setWebhook|\.listen\(|WebSocket|execSync|spawn/.test(s), `${f}: no execution, evaluation or listener`) }
   const all = files.map((f) => src(f)).join('\n'); assert.ok(!/submitTask|task_ingress|issue_task_authority/.test(all), 'chat text can never create a task: submission is design-only through the immutable task-ingress contract (doc 50)')
   assert.ok(/getUpdates/.test(src('ops/telegram/transport.mjs')) && /allowed_updates: \['message', 'callback_query'\]/.test(src('ops/telegram/transport.mjs')), 'long polling only, two update types')
-  const cmds = [...src('ops/telegram/bot.mjs').matchAll(/cmd === '([a-z_]+)'/g)].map((m) => m[1]); assert.deepEqual([...new Set(cmds)].sort(), ['decide', 'help', 'start', 'submit', 'task', 'tasks'], 'plus the table of argument-less views')
+  const cmds = [...src('ops/telegram/bot.mjs').matchAll(/cmd === '([a-z_]+)'/g)].map((m) => m[1]); assert.deepEqual([...new Set(cmds)].sort(), ['decide', 'help', 'notices', 'start', 'submit', 'task', 'tasks'], 'plus the table of argument-less views (NF-1: /notices is a READ-ONLY, bounded list of undelivered notices; it takes only a numeric cursor or the word all)')
   const readOnly = ['status', 'progress', 'ci', 'releases', 'resources', 'subscription', 'context', 'blockers', 'recovery', 'health']; for (const c of readOnly) assert.ok(src('ops/telegram/bot.mjs').includes(`'${c}'`))
   assert.ok(!/merge|rollback|deploy|activate/.test(src('ops/telegram/bot.mjs').replace(/\/\/.*$/gm, '').replace(/'[^']*'/g, "''")), 'no merge / release / rollback / deploy / activate verb exists in the router')
 })

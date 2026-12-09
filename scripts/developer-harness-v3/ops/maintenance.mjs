@@ -13,6 +13,14 @@
 // Maintenance budgets are a SEPARATE accounting domain from task engineering budgets: this module never reads or writes a suspension, an epoch, a session offset, a retry budget or an owner
 // challenge, so a successful probe can never grant a fresh task budget or release an owner-controlled suspension (tested, static + dynamic).
 // Alerts: ONE outbox alert when a circuit opens, then at most ONE reminder per day while it stays open (deduplicated by the day), never a storm.
+//
+// INCIDENTS (D3.8 final remediation, NF-8). A dependency that FLAPS — fails, recovers, fails again — is ONE persisted incident, not one alert per opening. The incident (when it started, how many times the circuit reopened,
+// since when the job has been quiet, which failure codes the owner was already told about) is stored per job, so a restart neither forgets it nor repeats it. Alerts: (1) the first opening of an incident, at once;
+// (2) a DISTINCT failure code inside the incident, at once (a different problem is new information); (3) otherwise at most ONE consolidated reminder per `reminderMs` that states the reopen count — so prolonged
+// degradation is never concealed, only never repeated; (4) ONE recovery notice when the job has then been quiet for `incidentQuietMs` and the owner had been told about the incident. None of this touches the circuit
+// or probe logic, so recovery is exactly as strong as before, and a maintenance incident can never reset an engineering budget.
+//
+// HUNG JOBS (NF-7). A timeout does not cancel a job: it stays registered as running until it REALLY returns, so a hung job is never started a second time beside itself, and the maintenance component reports `JOB_HUNG`.
 import { enqueueOutbox } from '../orchestrator/ledger/intents.mjs'
 import { createBackup, listBackups, verifyBackup, checkNotRolledBack } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { verifyLedgerFile } from '../orchestrator/ledger/backup.mjs'
@@ -21,7 +29,7 @@ import { audit } from './audit.mjs'
 import { safeText } from './redact.mjs'
 import { procedureFor } from './maintenance-procedures.mjs'
 
-export const MAINT_DEFAULTS = Object.freeze({ jobTimeoutMs: 120_000, failuresToOpen: 3, cooldownBaseMs: 5 * 60_000, cooldownCapMs: 60 * 60_000, reminderMs: 24 * 3600_000, persistentAfterOpens: 5 })
+export const MAINT_DEFAULTS = Object.freeze({ jobTimeoutMs: 120_000, failuresToOpen: 3, cooldownBaseMs: 5 * 60_000, cooldownCapMs: 60 * 60_000, reminderMs: 24 * 3600_000, persistentAfterOpens: 5, incidentQuietMs: 6 * 3600_000 })
 const DAY = 24 * 3600_000
 const clean = (c) => String(c ?? 'UNKNOWN').replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 60)
 const withTimeout = (p, ms) => new Promise((resolve) => { const t = setTimeout(() => resolve({ ok: false, code: 'JOB.TIMEOUT' }), ms); t.unref?.(); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); resolve({ ok: false, code: `JOB.THREW:${clean(e?.code ?? 'ERROR')}` /* the message is never kept: it can carry anything */ }) }) })
@@ -108,14 +116,30 @@ export class Maintenance {
       L.db.prepare('UPDATE maintenance_jobs SET next_due_at=?, last_finished_at=?, last_outcome=?, last_code=?, consecutive_failures=?, window_started_at=?, runs_in_window=?, total_runs=total_runs+?, circuit=?, circuit_opened_at=?, circuit_opens=?, circuit_reason=?, probes=probes+? WHERE job=?')
         .run(now + j.intervalMs, now, ok ? 'ok' : 'failed', code, failures, win ? now : s.window_started_at, (win ? 0 : s.runs_in_window) + (ranNow ? 1 : 0), ranNow ? 1 : 0, open ? 'open' : 'closed', open ? now : null, opens, open ? code : null, wasOpen && ranNow ? 1 : 0, j.name)
       if (ok && wasOpen) audit(L, { channel: 'maintenance', actor: `maintenance:${j.name}`, action: 'circuit_closed', outcome: 'ok', detail: { after_opens: s.circuit_opens } })
+      // ---- incident bookkeeping (NF-8): persisted, so a restart neither forgets nor repeats an incident
+      let told = []; try { told = JSON.parse(s.incident_codes ?? '[]') } catch { told = [] }
+      const quietEnough = s.incident_quiet_since !== null && now - s.incident_quiet_since >= this.cfg.incidentQuietMs
+      if (ok) {
+        if (s.incident_started_at === null) return
+        if (quietEnough) { // the job has been healthy for the whole quiet period: the incident is over; the owner learns it ONCE, and only if they were told about it
+          L.db.prepare('UPDATE maintenance_jobs SET incident_started_at=NULL, incident_reopens=0, incident_quiet_since=NULL, incident_codes=? WHERE job=?').run('[]', j.name)
+          if (s.last_alert_at !== null && s.last_alert_at >= s.incident_started_at) enqueueOutbox(L, { taskId: null, kind: 'maintenance_alert', dedupeKey: `maintenance:${j.name}:recovered:${s.incident_started_at}`, payload: { job: j.name, code: 'DEPENDENCY_RECOVERED', state: 'recovered', opens: Math.max(1, s.incident_reopens + 1), reopens: s.incident_reopens, simulated: true } })
+        } else if (s.incident_quiet_since === null) L.db.prepare('UPDATE maintenance_jobs SET incident_quiet_since=? WHERE job=?').run(now, j.name)
+        return
+      }
+      if (s.incident_started_at !== null && s.incident_quiet_since !== null) L.db.prepare('UPDATE maintenance_jobs SET incident_quiet_since=NULL WHERE job=?').run(j.name) // a failure inside an incident is not quiet
       if (!open) return
-      if (!wasOpen) audit(L, { channel: 'maintenance', actor: `maintenance:${j.name}`, action: 'circuit_open', outcome: 'error', code, detail: { opens } })
-      // ONE alert at opening; afterwards at most one reminder per day while the outage lasts (never per probe)
-      const due = !wasOpen || (s.last_alert_at !== null && now - s.last_alert_at >= this.cfg.reminderMs) || s.last_alert_at === null
+      const newIncident = s.incident_started_at === null || quietEnough; const reopen = !newIncident && !wasOpen; const newCode = !newIncident && !told.includes(code)
+      const started = newIncident ? now : s.incident_started_at; const reopens = newIncident ? 0 : s.incident_reopens + (reopen ? 1 : 0); const codes = newIncident ? [code] : newCode ? [...told, code].slice(-8) : told
+      L.db.prepare('UPDATE maintenance_jobs SET incident_started_at=?, incident_reopens=?, incident_codes=?, incident_quiet_since=NULL WHERE job=?').run(started, reopens, JSON.stringify(codes), j.name)
+      if (!wasOpen) audit(L, { channel: 'maintenance', actor: `maintenance:${j.name}`, action: 'circuit_open', outcome: 'error', code, detail: { opens, incident_started_at: started, reopens } })
+      // alert: the first opening of an incident, or a DISTINCT code, at once; otherwise at most ONE consolidated reminder per interval (never per reopening, never per probe)
+      const reminderDue = s.last_alert_at === null || now - s.last_alert_at >= this.cfg.reminderMs
+      const due = newIncident || newCode || (reminderDue && (wasOpen || reopen))
       if (!due) return
-      const proc = procedureFor(code, needsOwner)
-      enqueueOutbox(L, { taskId: null, kind: 'maintenance_alert', dedupeKey: wasOpen ? `maintenance:${j.name}:remind:${Math.floor(now / DAY)}` : `maintenance:${j.name}:open:${now}`,
-        payload: { job: j.name, code, state: safeText(proc.state, 78), opens: Math.max(1, opens), recovery: needsOwner ? 'owner' : 'probe', ...(opens >= this.cfg.persistentAfterOpens ? { persistent: true } : {}), simulated: true } })
+      const proc = procedureFor(code, needsOwner); const consolidated = !newIncident && !newCode
+      enqueueOutbox(L, { taskId: null, kind: 'maintenance_alert', dedupeKey: newIncident ? `maintenance:${j.name}:open:${now}` : newCode ? `maintenance:${j.name}:code:${started}:${clean(code)}` : `maintenance:${j.name}:remind:${started}:${Math.floor(now / DAY)}`,
+        payload: { job: j.name, code, state: safeText(consolidated && reopens > 0 ? `still failing; the dependency has recovered and failed again ${reopens} time(s) in this incident` : proc.state, 78), opens: Math.max(1, opens), reopens, recovery: needsOwner ? 'owner' : 'probe', ...(opens >= this.cfg.persistentAfterOpens ? { persistent: true } : {}), simulated: true } })
       L.db.prepare('UPDATE maintenance_jobs SET last_alert_at=? WHERE job=?').run(now, j.name)
     })
   }
@@ -129,12 +153,13 @@ export class Maintenance {
       this.#running.add(j.name)
       // persist the START first: a crash inside the job is then visible at the next start-up
       L.db.prepare('UPDATE maintenance_jobs SET last_started_at=?, window_started_at=?, runs_in_window=? WHERE job=?').run(now, win ? now : s0.window_started_at, win ? 0 : s0.runs_in_window, j.name)
-      let r; try { r = await withTimeout(j.run(), this.cfg.jobTimeoutMs) } finally { this.#running.delete(j.name) }
+      const underlying = Promise.resolve().then(() => j.run()); void underlying.then(() => {}, () => {}).finally(() => this.#running.delete(j.name)) // NF-7: registered until it REALLY returns (a timeout does not cancel it)
+      const r = await withTimeout(underlying, this.cfg.jobTimeoutMs)
       this.#finish(j, this.state(j.name), r ?? { ok: false, code: 'JOB.NO_RESULT' }); out.ran.push({ job: j.name, ok: r?.ok === true, code: r?.ok ? null : safeText(r?.code, 60), probe: !!d.probe })
     }
     try {
-      const open = this.jobs.map((j) => this.state(j.name)).filter((s) => s.circuit === 'open'); const failing = this.jobs.map((j) => this.state(j.name)).filter((s) => s.last_outcome === 'failed')
-      observeComponent(this.L, { component: 'maintenance', ok: open.length === 0 && failing.length === 0, code: open.length ? 'CIRCUIT_OPEN' : failing.length ? 'JOB_FAILING' : null, detail: { open_circuits: open.map((s) => s.job), failing: failing.map((s) => s.job) } })
+      const open = this.jobs.map((j) => this.state(j.name)).filter((s) => s.circuit === 'open'); const failing = this.jobs.map((j) => this.state(j.name)).filter((s) => s.last_outcome === 'failed'); const hung = this.jobs.filter((j) => this.#running.has(j.name)).map((j) => j.name)
+      observeComponent(this.L, { component: 'maintenance', ok: open.length === 0 && failing.length === 0 && hung.length === 0, code: hung.length ? 'JOB_HUNG' : open.length ? 'CIRCUIT_OPEN' : failing.length ? 'JOB_FAILING' : null, detail: { open_circuits: open.map((s) => s.job), failing: failing.map((s) => s.job), hung: hung.slice(0, 8) } })
     } catch { /* observation must never stop maintenance */ }
     return out
   }

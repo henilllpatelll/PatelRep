@@ -17,9 +17,11 @@ import { render } from './render.mjs'
 import { issueChallenge, ACTIONS } from '../owner/challenge.mjs'
 import { decodeEnvelope, encodeEnvelope } from '../owner/document.mjs'
 import { RejectedTally, flushRejected, senderBucket } from './counters.mjs'
+import { INBOUND_DEFAULTS, noteInboundFailure, noteInboundOk } from './inbound-health.mjs'
+import { raiseAlert } from '../notify/fanout.mjs'
 export { rejectedInputSummary } from './counters.mjs'
 
-export const BOT_DEFAULTS = Object.freeze({ longPollS: 20, pollTimeoutMs: 35_000, replyTimeoutMs: 10_000, batch: 50, backoffBaseMs: 2_000, backoffCapMs: 5 * 60_000, maxTextChars: 4096, maxArgChars: 2600, unauthorizedAuditEveryMs: 60_000, maxRejectedPerHour: 2000 })
+export const BOT_DEFAULTS = Object.freeze({ longPollS: 20, pollTimeoutMs: 35_000, replyTimeoutMs: 10_000, batch: 50, backoffBaseMs: 2_000, backoffCapMs: 5 * 60_000, maxTextChars: 4096, maxArgChars: 2600, unauthorizedAuditEveryMs: 60_000, maxRejectedPerHour: 2000, ...INBOUND_DEFAULTS })
 const withTimeout = (p, ms, fallback) => new Promise((resolve) => { const t = setTimeout(() => resolve(fallback), ms); t.unref?.(); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, () => { clearTimeout(t); resolve(fallback) }) })
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const NAV = Object.freeze({ status: 'status', tasks: 'tasks', blockers: 'blockers', health: 'health', progress: 'progress', recovery: 'recovery' })
@@ -55,13 +57,17 @@ export class TelegramBot {
     const bo = JSON.parse(L.meta('tg:poll_backoff') ?? 'null'); if (bo && bo.next_at > now) { out.backoff_until = bo.next_at; return out }
     const r = await withTimeout(this.transport.getUpdates({ offset: this.#offset(), timeoutS: this.cfg.longPollS, limit: this.cfg.batch }), this.cfg.pollTimeoutMs, { ok: false, kind: 'not_sent', code: 'LOCAL.POLL_TIMEOUT' })
     if (!r?.ok) {
-      const attempts = (bo?.attempts ?? 0) + 1; const wait = r?.kind === 'rate_limited' ? Math.max(1, r.retry_after ?? 5) * 1000 : Math.min(this.cfg.backoffCapMs, this.cfg.backoffBaseMs * 2 ** Math.min(attempts - 1, 10))
-      L.setMeta('tg:poll_backoff', JSON.stringify({ attempts, next_at: now + wait })); out.error = String(r?.code ?? 'UNKNOWN').slice(0, 40); out.backoff_until = now + wait
-      if (r?.code === 'HTTP.401' || r?.code === 'HTTP.409') L.setMeta('tg:poll_backoff', JSON.stringify({ attempts, next_at: now + 6 * 3600_000 })) // dead token / a webhook is set: do not hammer
-      observeTransport(L, { ok: false, code: out.error, configured: true, now }); return out
+      // NF-10: ONE persisted back-off decides the wait, and that exact value is what is reported (the reported interval used to be the short ordinary one while the loop really waited hours)
+      const attempts = (bo?.attempts ?? 0) + 1; out.error = String(r?.code ?? 'UNKNOWN').slice(0, 40)
+      const wait = r?.kind === 'rate_limited' ? Math.max(1, r.retry_after ?? 5) * 1000 : out.error === 'HTTP.401' ? this.cfg.authBackoffMs : out.error === 'HTTP.409' ? Math.min(this.cfg.authBackoffMs, this.cfg.conflictBackoffMs * 2 ** Math.min(attempts - 1, 10)) : Math.min(this.cfg.backoffCapMs, this.cfg.backoffBaseMs * 2 ** Math.min(attempts - 1, 10)) // a dead token / a conflict: do not hammer
+      L.setMeta('tg:poll_backoff', JSON.stringify({ attempts, next_at: now + wait })); out.backoff_until = now + wait
+      observeTransport(L, { ok: false, code: out.error, configured: true, now })
+      try { const h = noteInboundFailure(L, { code: out.error, kind: r?.kind }, now, this.cfg); out.inbound = h.state; if (h.alert) { raiseAlert(L, h.alert.key, h.alert.payload); out.alerted = true } } catch { out.alert_error = 'INBOUND.HEALTH_WRITE_FAILED' } // the health record / alert can never break polling
+      return out
     }
     if (bo) L.db.prepare("DELETE FROM meta WHERE key='tg:poll_backoff'").run()
     observeTransport(L, { ok: true, configured: true, now }); out.dropped = r.dropped ?? 0
+    try { const h = noteInboundOk(L, now); if (h.alert) { raiseAlert(L, h.alert.key, h.alert.payload); out.alerted = true } } catch { out.alert_error = 'INBOUND.HEALTH_WRITE_FAILED' }
     const ups = (Array.isArray(r.updates) ? r.updates : []).filter((u) => u && typeof u === 'object' && Number.isSafeInteger(u.update_id) && u.update_id >= 0)
     out.dropped += (Array.isArray(r.updates) ? r.updates.length : 0) - ups.length; out.fetched = ups.length
     const tally = this.#tally
@@ -177,7 +183,9 @@ export class TelegramBot {
     switch (name) {
       case 'status': return render.status(P.overview()); case 'tasks': return render.tasks(P.tasks({ limit: 10, includeFinished: arg !== null, state: arg })); case 'progress': return render.progress(P.progress({ limit: 15 })); case 'ci': return render.ci(P.ci({ limit: 10 })); case 'releases': return render.releases(P.releases({ limit: 8 }))
       case 'resources': return render.resources(P.governors()); case 'subscription': return render.subscription(P.governors()); case 'context': return render.context(P.context()); case 'blockers': return render.blockers(P.blockers()); case 'recovery': return render.recovery(P.recovery()); case 'health': return render.health(P.health())
-      case 'task': return render.task(P.task(arg)); default: return render.help()
+      case 'task': return render.task(P.task(arg))
+      case 'notices': return render.notices(P.notices({ cursor: /^\d{1,12}$/.test(arg ?? '') ? arg : null, scope: arg === 'all' ? 'all' : 'important', limit: 8 })) // NF-1: bounded + paginated
+      default: return render.help()
     }
   }
 
@@ -190,6 +198,7 @@ export class TelegramBot {
     const none = ['status', 'progress', 'ci', 'releases', 'resources', 'subscription', 'context', 'blockers', 'recovery', 'health']
     if (cmd === 'help' || cmd === 'start') return { command: 'help', text: render.help() }
     if (none.includes(cmd)) return { command: cmd, text: arg ? `/${cmd} takes no argument` : this.#view(cmd) }
+    if (cmd === 'notices') return { command: cmd, text: arg && !/^(all|\d{1,12})$/.test(arg) ? 'usage: /notices [cursor|all]' : this.#view('notices', arg || null) }
     if (cmd === 'tasks') return { command: cmd, text: arg && !/^[a-z_]{3,32}$/.test(arg) ? 'usage: /tasks [state]' : this.#view('tasks', arg || null) }
     if (cmd === 'task') return TASK_ID.test(arg) ? { command: cmd, text: this.#view('task', arg) } : { command: cmd, text: 'usage: /task <task id>' }
     if (cmd === 'decide') return { command: cmd, text: this.#decide(arg) }

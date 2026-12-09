@@ -23,11 +23,14 @@ export async function startOps({ engine, lockFile, decisions = null, delivery = 
     return { ok: false, code: 'OWNER.ENFORCEMENT_UNAVAILABLE' }
   }
   if (owner?.enforced !== true || L.meta(OWNER_ENFORCEMENT_KEY) !== '1' || typeof L.ownerActionVerifier !== 'function') return { ok: false, code: 'OWNER.ENFORCEMENT_UNAVAILABLE' }
+  // NF-3: a RESTORED ledger (or one whose independent revocation source has not been read lately) cannot know about newer revocations: try the trusted reconciliation once at start; if it does not succeed the owner-decision
+  // path stays CLOSED (fail closed, reported as degraded) until it does. Nothing else about start-up depends on it.
+  if (owner.revocation === 'reconciliation_required' && typeof decisions?.reconcileRevocations === 'function') { const r = decisions.reconcileRevocations(); owner = { ...owner, revocation: r.ok ? 'reconciled' : 'reconciliation_required', ...(r.ok ? {} : { revocation_code: r.code }) } }
   const steps = {
     owner_enforcement: owner, // { enforced:true, mode:'enforcing'|'deny_all', owner_keys?, reason? }
     deliveries: delivery ? delivery.recoverOnStart() : null, // claimed -> pending (never sent); sending -> ambiguous (may have been sent)
     inbound: bot ? { abandoned: bot.reconcile() } : null,
     maintenance: maintenance ? maintenance.recoverOnStart() : null, // an interrupted job counts as a failure on its PERSISTED record
   }
-  return { ok: true, recovery: { uncertain_intents: rec.uncertain_intents, outbox_requeued: rec.outbox_requeued }, steps, release: rec.release, ...(owner.mode === 'deny_all' ? { degraded: ['OWNER.DENY_ALL:' + (owner.reason ?? 'UNKNOWN')] } : {}) }
+  return { ok: true, recovery: { uncertain_intents: rec.uncertain_intents, outbox_requeued: rec.outbox_requeued }, steps, release: rec.release, ...(owner.mode === 'deny_all' || owner.revocation === 'reconciliation_required' ? { degraded: [...(owner.mode === 'deny_all' ? ['OWNER.DENY_ALL:' + (owner.reason ?? 'UNKNOWN')] : []), ...(owner.revocation === 'reconciliation_required' ? ['OWNER.REVOCATION_RECONCILIATION_REQUIRED' + (owner.revocation_code ? `:${owner.revocation_code}` : '')] : [])] } : {}) }
 }

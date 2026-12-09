@@ -11,8 +11,9 @@ import { V4 } from './schema-v4.mjs'
 import { V5 } from './schema-v5.mjs'
 import { V6 } from './schema-v6.mjs'
 import { V7 } from './schema-v7.mjs'
+import { V8 } from './schema-v8.mjs'
 
-export const SCHEMA_VERSION = 7 // D3.8 remediation: V7 (owner-authorization triggers, transport health, bounded rejected-input counters, widened delivery states); D3.8: V6 (operations interface: observations, deliveries, inbound updates, owner challenges, audit, maintenance); D3.7: V5
+export const SCHEMA_VERSION = 8 // D3.8 final remediation: V8 (sticky owner-key revocation, monotonic budgets, append-only budget history); D3.8 remediation: V7 (owner-authorization triggers, transport health, bounded rejected-input counters, widened delivery states); D3.8: V6 (operations interface: observations, deliveries, inbound updates, owner challenges, audit, maintenance); D3.7: V5
 export const LEDGER_APPLICATION_ID = 0x44483334 // 'DH34'
 
 const V1 = `
@@ -566,4 +567,4 @@ CREATE TRIGGER al_cleanup AFTER UPDATE OF status ON cleanup_intents WHEN NEW.sta
 INSERT INTO authority_log(kind,ref,at) VALUES ('schema_v3_baseline', 'migration', 0);
 `
 
-export const MIGRATIONS = Object.freeze([{ version: 1, sql: V1 }, { version: 2, sql: V2 }, { version: 3, sql: V3 }, { version: 4, sql: V4 }, { version: 5, sql: V5 }, { version: 6, sql: V6 }, { version: 7, sql: V7 }])
+export const MIGRATIONS = Object.freeze([{ version: 1, sql: V1 }, { version: 2, sql: V2 }, { version: 3, sql: V3 }, { version: 4, sql: V4 }, { version: 5, sql: V5 }, { version: 6, sql: V6 }, { version: 7, sql: V7 }, { version: 8, sql: V8 }])

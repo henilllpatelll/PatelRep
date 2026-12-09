@@ -67,7 +67,7 @@ test('ONE assembled controller through the whole story under injected faults: ex
   const hc = h.projection.health().controller; assert.ok(['healthy', 'degraded'].includes(hc.value.state), hc.value.state); assert.equal(hc.components.engine.status, 'current')
   assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM notification_deliveries WHERE state IN ('claimed','sending')").get().c, 0)
   // --- clean shutdown, then the lock is free again
-  const down = await ctl.shutdown(); assert.deepEqual(down, { stopped: true, hung_after_grace: [] }); const again = h.make(); assert.equal((await again.start()).ok, true); await again.shutdown(); h.close()
+  const down = await ctl.shutdown(); assert.deepEqual(down, { stopped: true, hung_after_grace: [], exclusion_retained: false }) /* NF-7: a clean shutdown retains nothing */; const again = h.make(); assert.equal((await again.start()).ok, true); await again.shutdown(); h.close()
 })
 
 test('a STALLED transport or maintenance dependency never blocks engineering: single-flight (the hung call is never started twice), bounded rounds, the engine completes, the stall is visible, and a clean shutdown reports what was still hung', { timeout: 300_000 }, async () => {
@@ -79,7 +79,7 @@ test('a STALLED transport or maintenance dependency never blocks engineering: si
   const S = h.ctl.stats; for (const c of ['telegram_delivery', 'telegram_inbound', 'maintenance']) { assert.equal(S[c].runs, 1, `${c}: started exactly once — never overlapped`); assert.ok(S[c].deadline_exceeded >= 1 && S[c].stalled_skips > 10, `${c}: the stall is counted (${JSON.stringify(S[c])})`) }
   assert.equal(maxConcurrent, 3); assert.equal(S.engine.deadline_exceeded, 0); assert.ok(S.engine.runs > 20); assert.deepEqual(h.ctl.inflight().sort(), ['maintenance', 'telegram_delivery', 'telegram_inbound'])
   assert.equal(h.projection.health().controller.components.engine.status, 'current', 'the engine kept reporting while the operations chains were stuck')
-  const down = await h.ctl.shutdown(); assert.deepEqual(down.hung_after_grace.sort(), ['maintenance', 'telegram_delivery', 'telegram_inbound'], 'a hung call at shutdown is REPORTED (its durable state is reconciled by the next start)'); assert.equal((await h.ctl.shutdown()).already, true)
+  const down = await h.ctl.shutdown(); assert.deepEqual(down.hung_after_grace.sort(), ['maintenance', 'telegram_delivery', 'telegram_inbound'], 'a hung call at shutdown is REPORTED (its durable state is reconciled by the next start)'); assert.equal(down.exclusion_retained, true, 'NF-7: and the controller exclusion is RETAINED, not released, while those calls can still complete (d38-final-driver)'); assert.equal((await h.ctl.shutdown()).already, true)
   h.close()
 })
 

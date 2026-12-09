@@ -26,7 +26,7 @@ import { parkPending, recoverStep, unparkTrial, surfaceUnconfirmed } from './rec
 import { recoverySummaryText, stormSummaryText } from './summary.mjs'
 
 export const DELIVERY_DEFAULTS = Object.freeze({ batch: 5, claimTtlMs: 60_000, sendTimeoutMs: 15_000, backoffBaseMs: 5_000, backoffCapMs: 15 * 60_000, maxAttempts: 8, maxAmbiguousResends: 1, ambiguousHoldMs: 2 * 60_000,
-  ratePerMinute: 20, jitter: 0.2, rejectedPauseAfter: 3, probeTimeoutMs: 10_000, ...HEALTH_DEFAULTS, unparkBatch: 5, staleRoutineMs: 6 * 3600_000, ambiguousSurfaceAfterMs: 10 * 60_000 })
+  ratePerMinute: 20, jitter: 0.2, rejectedPauseAfter: 3, probeTimeoutMs: 10_000, ...HEALTH_DEFAULTS, unparkBatch: 5, staleRoutineMs: 6 * 3600_000, ambiguousSurfaceAfterMs: 10 * 60_000, unconfirmedRemindMs: 24 * 3600_000, summaryRetryAfterLostMs: 24 * 3600_000 })
 const NEVER = 8_640_000_000_000_000
 const SEV_RANK = "CASE severity WHEN 'incident' THEN 0 WHEN 'attention' THEN 1 WHEN 'milestone' THEN 2 ELSE 3 END"
 /** S-I4: only a short code-shaped string ever leaves this module (a transport could return anything; raw exception text and free text never reach a row, a summary or a dashboard). */

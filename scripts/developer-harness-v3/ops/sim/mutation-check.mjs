@@ -7,6 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { captureProvenance, sealArtifact } from './provenance.mjs'
+import { FINAL_MUTATIONS } from './mutations-final.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 export const MUTATIONS = [
@@ -45,6 +46,7 @@ export const MUTATIONS = [
   ['M32 consolidation absorbs into already-SENT leads', 'ops/notify/fanout.mjs', "const live = cls.group_key === BILLING_GROUP ? BILLING_LIVE : UNSENT", "const live = BILLING_LIVE", 'd38-rem-notify'],
   ['M33 a critical event is suppressed over budget', 'ops/notify/fanout.mjs', "if (!isCritical(cls.severity)) {", "if (true) {", 'd38-rem-notify'],
   ['M34 recovery summary never produced', 'ops/notify/recovery.mjs', "if (h.summary_due === 1) {", "if (false) {", 'd38-rem-notify'],
+  ...FINAL_MUTATIONS, // D3.8 final targeted remediation (M35-M56)
 ]
 
 /** @param {string[]|null} only labels' first three characters (e.g. ['M21']); null runs EVERY mutation */
@@ -53,12 +55,15 @@ export function run(only = null) {
   try {
     cpSync(path.join(ROOT, 'scripts/developer-harness-v3'), base, { recursive: true }); cpSync(path.join(ROOT, 'docs/developer-harness-v3'), path.join(tmp, 'docs/developer-harness-v3'), { recursive: true })
     const test = (name) => spawnSync(process.execPath, ['--test', '--test-timeout=90000', '--test-concurrency=1', path.join(base, `tests/${name}.test.mjs`)], { cwd: tmp, encoding: 'utf8', timeout: 300_000, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' } })
+    // each suite is run UNMUTATED once: a mutation only counts as DETECTED when the suite passed before it and fails with it (a suite that was already red proves nothing)
+    const baseline = {}; const names = (out) => [...new Set([...(out ?? '').matchAll(/^✖ (.+?) \(\d+(?:\.\d+)?ms\)$/gm)].map((m) => m[1].slice(0, 140)))].slice(0, 6)
     for (const [label, rel, find, repl, suite] of MUTATIONS) {
       if (only && !only.includes(label.slice(0, 3))) continue
-      const file = path.join(base, rel); const orig = readFileSync(file, 'utf8')
-      if (!orig.includes(find)) { results.push({ label, suite, outcome: 'NOT_APPLIED' }); continue }
+      const file = path.join(base, rel); const orig = readFileSync(file, 'utf8'); const hits = orig.split(find).length - 1
+      if (hits !== 1) { results.push({ label, suite, outcome: hits === 0 ? 'NOT_APPLIED' : 'AMBIGUOUS_MATCH', matches: hits }); continue }
+      if (!(suite in baseline)) baseline[suite] = test(suite).status
       writeFileSync(file, orig.replace(find, () => repl)); const r = test(suite); writeFileSync(file, orig)
-      const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; results.push({ label, suite, outcome: r.status !== 0 ? 'DETECTED' : 'SURVIVED', exit_status: r.status, failing_tests: Number(fails ?? NaN) })
+      const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; results.push({ label, suite, outcome: baseline[suite] === 0 && r.status !== 0 ? 'DETECTED' : 'SURVIVED', baseline_exit_status: baseline[suite], exit_status: r.status, failing_tests: Number(fails ?? NaN), failing_test_names: names(r.stdout) })
     }
   } finally { rmSync(tmp, { recursive: true, force: true }) }
   return results

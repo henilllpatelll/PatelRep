@@ -4,7 +4,7 @@
 // no model output, calls no adapter and no remote. Each method answers from one consistent snapshot. Results are bounded and paginated.
 import { Snapshotter, PAGE, clampLimit } from './core.mjs'
 import { taskList, taskDetail, taskSummaryRow, contextOf } from './tasks.mjs'
-import { deliveryOf, releasesView, completionOf, transportOf, undeliveredOf } from './delivery.mjs'
+import { deliveryOf, releasesView, completionOf, transportOf, undeliveredOf, noticesPage } from './delivery.mjs'
 import { activationOf, governorsOf, contextSystem, recoverySystem, blockersOf, notificationsView, healthOf } from './system.mjs'
 import { safeId } from '../redact.mjs'
 
@@ -64,6 +64,8 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
     taskContext(taskId) { return S.read(() => ({ view: 'task_context', task_id: safeId(taskId), ...contextOf(L, taskId, now(), cfg) })) },
     recovery() { return S.read(() => ({ view: 'recovery', ...recoverySystem(L, now()) })) },
     blockers() { return S.read(() => ({ view: 'blockers', ...blockersOf(L, now()) })) },
+    /** NF-1: every outstanding (undelivered / possibly delivered) important notice, bounded and paginated; the phone (/notices) and the dashboard show this same list. */
+    notices({ cursor = null, limit = null, scope = 'important' } = {}) { return S.read(() => ({ view: 'notices', transport: transportOf(L, now()), ...noticesPage(L, now(), { cursor, limit: limit ?? 8, scope }) })) },
     notifications(opts = {}) { return S.read(() => ({ view: 'notifications', ...notificationsView(L, now(), opts) })) },
     health() { return S.read(() => ({ view: 'health', activation: activationOf(), ...healthOf(L, now(), cfg) })) },
     /** Open challenges and the tasks they are for (the data a signer needs; never the signing material). */

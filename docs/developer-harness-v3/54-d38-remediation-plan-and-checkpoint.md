@@ -1,6 +1,6 @@
 # Developer Harness V3 — 54 D3.8 consolidated independent-review remediation: plan and requirements-preserving checkpoint
 
-**Status: IN PROGRESS (remediation of the independent correctness and security reviews). SIMULATED and INACTIVE.** Nothing here activates V3, closes a gate, publishes, merges, integrates a protected proposal or formally accepts D3.7. V2 and DH-01 remain authoritative.
+**Status: COMPLETE (remediation of the independent correctness and security reviews; a later independent delta review produced NF-1 … NF-10, answered in doc 57). SIMULATED and INACTIVE.** Nothing here activates V3, closes a gate, publishes, merges, integrates a protected proposal or formally accepts D3.7. V2 and DH-01 remain authoritative.
 
 This file is the durable copy of the remediation requirements. After any context renewal, re-read it BEFORE continuing; nothing below may be silently dropped. The findings register (doc 55) is the single place that says what became of every finding.
 
@@ -41,17 +41,17 @@ Do not: push, publish, merge, force-push, rewrite history, dispatch workflows, a
 | Step | Status |
 |---|---|
 | 0 identity, plan, checkpoint (this file) | done |
-| 1 schema V7 + pins + upgrade tests | pending |
-| 2 WS-A owner authorization | pending |
-| 3 WS-B notification reliability | pending |
-| 4 WS-C Telegram | pending |
-| 5 WS-D maintenance + integrated driver | pending |
-| 6 WS-E projection | pending |
-| 7 WS-F dashboard + signer | pending |
-| 8 WS-G restore/evidence | pending |
-| 9 WS-H P11 | pending |
-| 10 docs 50/52/53 corrections, findings register (doc 55), README, registry | pending |
-| 11 ONE full regression + mutation run, provenance manifest | pending |
+| 1 schema V7 + pins + upgrade tests | done (`git log f22fde35..cfcda0bd`) |
+| 2 WS-A owner authorization | done (`git log f22fde35..cfcda0bd`) |
+| 3 WS-B notification reliability | done (`git log f22fde35..cfcda0bd`) |
+| 4 WS-C Telegram | done (`git log f22fde35..cfcda0bd`) |
+| 5 WS-D maintenance + integrated driver | done (`git log f22fde35..cfcda0bd`) |
+| 6 WS-E projection | done (`git log f22fde35..cfcda0bd`) |
+| 7 WS-F dashboard + signer | done (`git log f22fde35..cfcda0bd`) |
+| 8 WS-G restore/evidence | done (`git log f22fde35..cfcda0bd`) |
+| 9 WS-H P11 | done (`git log f22fde35..cfcda0bd`) |
+| 10 docs 50/52/53 corrections, findings register (doc 55), README, registry | done (`git log f22fde35..cfcda0bd`) |
+| 11 ONE full regression + mutation run, provenance manifest | done (`git log f22fde35..cfcda0bd`) |
 
 ## 6. Preserved outstanding obligations (never silently closed)
 H1/H2 collector engineering and Phase 0.2 closure; D3.6 formal closure and `dh3` re-pin; P8/P9 (R-51) and P10 integration; formal D3.7 acceptance and its regression/credential-containment requirements; R-45…R-63, L-1, L-2, N-1…N-4, T-1, S-1 dispositions; R-D38-1…R-D38-8; F-1/R-58, F-4/R-49; controller exclusion, independent issuer facts, live readers, credential isolation; all 43 activation gates; G-NEIGHBOR-TEST; live daemon installation, OS-enforced isolation, real Telegram, independent owner key custody, trusted activation (D3.9).

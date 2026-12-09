@@ -13,7 +13,7 @@ export const age = (ms) => { const m = Math.max(0, Math.floor(ms / 60_000)); ret
 const parse = (s) => { try { return JSON.parse(s) } catch { return {} } }
 /** How the owner should read each state (explicit uncertainty labels; never "delivered" for something that is only possibly delivered). */
 export const DISPOSITION = Object.freeze({ parked: 'waiting for Telegram; will be re-sent', pending: 'queued; being re-sent', claimed: 'queued; being re-sent', sending: 'sending now', ambiguous: 'possibly delivered earlier (delivery unconfirmed)',
-  undeliverable: 'NOT delivered (rejected by Telegram); use the dashboard', failed: 'NOT delivered; use the dashboard', sent: 'delivered', suppressed: 'on the dashboard only', not_applicable: 'dashboard only' })
+  undeliverable: 'NOT delivered (rejected by Telegram); see /notices or the dashboard', failed: 'NOT delivered; see /notices or the dashboard', sent: 'delivered', suppressed: 'on the dashboard only', not_applicable: 'dashboard only' })
 const by = (rows, f) => { const m = {}; for (const r of rows) { const k = f(r); m[k] = (m[k] ?? 0) + 1 } return m }
 const fmtCounts = (m) => Object.entries(m).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'
 
@@ -24,8 +24,9 @@ export function recoverySummaryText(L, r, now) {
   const out = members.filter((m) => OUTSTANDING.includes(m.state)); const crit = out.filter((m) => isCritical(m.severity)); const critAll = members.filter((m) => isCritical(m.severity) && m.state !== 'suppressed')
   const folded = members.filter((m) => m.state === 'suppressed').length; const delivered = members.filter((m) => m.state === 'sent').length
   const lines = ['PatelRep engineering — maintenance needs attention', '[SIMULATED · Developer Harness V3 is inactive]', 'job: notification_recovery']
-  lines.push(Number.isFinite(p.outage_started_at) ? `Telegram delivery recovered after an outage (${iso(p.outage_started_at)} to ${iso(p.recovered_at)}, ${age(p.recovered_at - p.outage_started_at)}).` : 'Some important notices could not be confirmed as delivered.')
+  lines.push(Number.isFinite(p.outage_started_at) ? `Telegram delivery recovered after an outage (${iso(p.outage_started_at)} to ${iso(p.recovered_at)}, ${age(p.recovered_at - p.outage_started_at)}).` : p.code === 'UNCONFIRMED_DELIVERY_REMINDER' ? 'Reminder: some important notices are still not confirmed as delivered.' : 'Some important notices could not be confirmed as delivered.')
   lines.push(`undelivered or unconfirmed critical notices: ${crit.length} (${fmtCounts(by(crit, (m) => m.severity))}; ${fmtCounts(by(crit, (m) => m.state))})`)
+  const notDel = out.filter((m) => ['undeliverable', 'failed'].includes(m.state)).length; if (notDel) lines.push(`NOT delivered to you (Telegram rejected them): ${notDel} — list them with /notices; the dashboard has the same list`)
   const amb = out.filter((m) => m.state === 'ambiguous').length; if (amb) lines.push(`possibly delivered earlier (unconfirmed, may be duplicates): ${amb}`)
   if (folded) lines.push(`routine notices folded into this message (still on the dashboard): ${folded}`)
   if (delivered) lines.push(`already re-sent individually since: ${delivered}`)

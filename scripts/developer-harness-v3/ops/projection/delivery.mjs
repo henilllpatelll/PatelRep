@@ -120,10 +120,30 @@ export function undeliveredOf(L, now, { limit = 25 } = {}) {
   return {
     total: sum(() => true), critical: sum(crit), possibly_delivered: sum((x) => x.state === 'ambiguous'), not_delivered: sum((x) => ['parked', 'undeliverable', 'failed'].includes(x.state)),
     oldest_critical_age_ms: Number.isFinite(oldestCrit) ? Math.max(0, now - oldestCrit) : null,
+    // NF-1: the critical picture the phone and the dashboard BOTH show, from this one query: how many important notices the owner has NOT (confirmably) received, how old, and which events (bounded)
+    critical_not_delivered: sum((x) => crit(x) && ['parked', 'undeliverable', 'failed'].includes(x.state)), critical_possibly_delivered: sum((x) => crit(x) && x.state === 'ambiguous'), critical_queued: sum((x) => crit(x) && ['pending', 'claimed', 'sending'].includes(x.state)),
+    critical_event_ids: L.db.prepare(`SELECT d.outbox_id FROM notification_deliveries d WHERE ${UNDELIVERED} AND d.severity IN ('attention','incident') ORDER BY ${RANK}, d.created_at, d.delivery_id LIMIT 5`).all(now, DELAYED_AFTER_MS).map((r) => `#ev${r.outbox_id}`),
     by_state: Object.fromEntries(tot.reduce((m, x) => m.set(x.state, (m.get(x.state) ?? 0) + x.c), new Map())), by_severity: Object.fromEntries(tot.reduce((m, x) => m.set(x.severity, (m.get(x.severity) ?? 0) + x.c), new Map())),
     items: rows.map((r) => { let p = {}; try { p = JSON.parse(r.payload_json) } catch { p = {} }
       return { outbox_id: r.outbox_id, event: `#ev${r.outbox_id}`, task_id: safeId(r.task_id), kind: r.kind, label: classify({ kind: r.kind, task_id: r.task_id, payload: p }).label, severity: r.severity, state: r.state, certainty: CERTAINTY[r.state] ?? 'queued',
         disposition: DISPOSITION[r.state] ?? r.state, age_ms: Math.max(0, now - r.created_at), attempts: r.attempts, last_code: safeText(r.last_code, 40) || null, represents: r.group_count > 1 ? r.group_count : null,
         fallback_notice: r.fallback_level === 1, listed_in_summary: r.surfaced_in !== null } }),
     note: 'Telegram delivery never decides what is blocked: owner blockers come from the ledger. "possibly_delivered" means the send may have reached the owner; "not_delivered" means it did not (yet).' }
+}
+
+/**
+ * NF-1: a bounded, paginated list of EVERY outstanding notice the owner may not have received (the phone command /notices and the dashboard read this). Keyset pagination by delivery id, oldest first (the
+ * oldest obligation is the one that has waited longest). `scope` = 'important' (attention / incident, default) or 'all'. Read-only; derived from the same table and predicate as undeliveredOf.
+ */
+export function noticesPage(L, now, { cursor = null, limit = 8, scope = 'important' } = {}) {
+  const n = Math.min(Math.max(1, Number.isInteger(limit) ? limit : 8), 25); const after = Number.isSafeInteger(Number(cursor)) && Number(cursor) > 0 ? Number(cursor) : 0
+  const sev = scope === 'all' ? '' : " AND d.severity IN ('attention','incident')"
+  const rows = L.db.prepare(`SELECT d.delivery_id, d.outbox_id, d.severity, d.state, d.attempts, d.last_code, d.created_at, d.group_count, d.fallback_level, d.surfaced_in, o.kind, o.task_id, o.payload_json FROM notification_deliveries d JOIN outbox o ON o.outbox_id=d.outbox_id WHERE ${UNDELIVERED}${sev} AND d.delivery_id>? ORDER BY d.delivery_id LIMIT ?`).all(now, DELAYED_AFTER_MS, after, n + 1)
+  const page = rows.slice(0, n); const tot = undeliveredOf(L, now, { limit: 1 })
+  return { scope: scope === 'all' ? 'all' : 'important', items: page.map((r) => { let p = {}; try { p = JSON.parse(r.payload_json) } catch { p = {} }
+    return { outbox_id: r.outbox_id, event: `#ev${r.outbox_id}`, task_id: safeId(r.task_id), kind: r.kind, label: classify({ kind: r.kind, task_id: r.task_id, payload: p }).label, severity: r.severity, state: r.state, certainty: CERTAINTY[r.state] ?? 'queued', disposition: DISPOSITION[r.state] ?? r.state,
+      age_ms: Math.max(0, now - r.created_at), last_code: safeText(r.last_code, 40) || null, listed_in_summary: r.surfaced_in !== null } }),
+    next_cursor: rows.length > n ? String(page.at(-1).delivery_id) : null,
+    totals: { outstanding: tot.total, critical: tot.critical, critical_not_delivered: tot.critical_not_delivered, critical_possibly_delivered: tot.critical_possibly_delivered, oldest_critical_age_ms: tot.oldest_critical_age_ms },
+    note: 'Delivery status only: it says nothing about whether a task finished or whether production is healthy. "not_delivered" = Telegram did not take it; "possibly_delivered" = it may have reached you.' }
 }

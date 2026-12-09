@@ -11,6 +11,12 @@
 //   * every chain is SINGLE-FLIGHT (a chain whose previous invocation has not returned is skipped and counted as stalled, never started twice) and bounded by a DEADLINE (a hung call is abandoned
 //     for that round; the engine chain never awaits an operations chain);
 //   * all durable state lives in the ledger: a stopped and re-created driver continues from it (start-up reconciliation is startOps, the existing exclusion + recovery sequence).
+//
+// SHUTDOWN IS FAIL-CLOSED (D3.8 final remediation, NF-7). A Promise deadline does NOT cancel the work behind it: a hung engine / maintenance / transport call can still complete — and write — after the controller
+// 'stopped'. So this driver NEVER releases controller exclusion while any call it started may still be running: shutdown with outstanding work RETAINS the exclusion (reported as `exclusion_retained`), a replacement
+// controller is refused by the lock (and a restart of this very driver is refused with DRIVER.EXCLUSION_RETAINED), the late result of a stopped generation is DISCARDED (never recorded as that generation's health),
+// and the exclusion is released only when the last outstanding call has really returned. In this SIMULATION the 'process' cannot be killed, so retention is the strongest available guarantee. ACTUAL process
+// termination, OS-enforced exclusion and trusted live controller fencing are D3.9 requirements and are not implemented or claimed here.
 import { startOps } from '../controller-start.mjs'
 import { observeEngineTick } from '../observer.mjs'
 
@@ -23,7 +29,7 @@ const deadline = (p, ms) => new Promise((resolve) => {
 })
 
 export class SimulatedController {
-  #inflight = new Map(); #stopped = false; #started = null
+  #inflight = new Map(); #stopped = false; #started = null; #generation = 0; #retained = null
   /**
    * @param {{engine:object, ledger:object, clock:{now:Function,advance:Function}, lockFile:string, decisions?:object, delivery?:object, merge?:object, release?:object,
    *   telegramDelivery?:object, bot?:object, maintenance?:object, witness?:object|null, isHolderAlive?:Function, cfg?:object}} o
@@ -31,28 +37,31 @@ export class SimulatedController {
    */
   constructor({ engine, ledger, clock, lockFile, decisions = null, delivery = null, merge = null, release = null, telegramDelivery = null, bot = null, maintenance = null, witness = null, isHolderAlive = undefined, cfg = {} }) {
     Object.assign(this, { engine, L: ledger, clock, lockFile, decisions, delivery, merge, release, telegramDelivery, bot, maintenance, witness, isHolderAlive, cfg: { ...DRIVER_DEFAULTS, ...cfg } })
-    this.stats = Object.fromEntries(CHAINS.map((c) => [c, { runs: 0, stalled_skips: 0, deadline_exceeded: 0, errors: 0, last_ok_at: null, max_concurrent: 0 }]))
+    this.stats = Object.fromEntries(CHAINS.map((c) => [c, { runs: 0, stalled_skips: 0, deadline_exceeded: 0, errors: 0, last_ok_at: null, max_concurrent: 0, late_completions: 0, discarded_stale: 0 }]))
   }
 
   /** The existing start-up sequence (exclusion first, then enforcement, delivery / inbound / maintenance reconciliation). Refused => nothing runs. */
   async start() {
+    this.#settleRetained(); if (this.#retained) return { ok: false, code: 'DRIVER.EXCLUSION_RETAINED' } // an earlier generation still has a call that may complete: no replacement while it can still write
     if (this.#started) throw new Error('DRIVER.ALREADY_STARTED')
     const s = await startOps({ engine: this.engine, lockFile: this.lockFile, decisions: this.decisions, delivery: this.telegramDelivery, bot: this.bot, maintenance: this.maintenance, witness: this.witness, ...(this.isHolderAlive ? { isHolderAlive: this.isHolderAlive } : {}) })
     if (!s.ok) return s
-    this.#started = s; this.#stopped = false; return s
+    this.#started = s; this.#stopped = false; this.#generation += 1; return s
   }
 
   /** Run ONE chain once, single-flight and under a deadline. Returns what the chain returned, or a marker; never throws. */
   async #chain(name, fn) {
-    const st = this.stats[name]
+    const st = this.stats[name]; const gen = this.#generation
     if (this.#stopped) return { skipped: 'stopped' }
     if (this.#inflight.has(name)) { st.stalled_skips += 1; return { skipped: 'in_flight' } } // the previous call has not returned: it is NOT started a second time
     st.runs += 1
     const p = (async () => fn())(); this.#inflight.set(name, p)
-    const track = Promise.resolve(p).then(() => {}, () => {}).finally(() => { if (this.#inflight.get(name) === p) this.#inflight.delete(name) }) // a hung call stays "in flight" until it really returns
+    let abandoned = false
+    const track = Promise.resolve(p).then(() => {}, () => {}).finally(() => { if (this.#inflight.get(name) === p) this.#inflight.delete(name); if (abandoned) st.late_completions += 1; this.#settleRetained() }) // a hung call stays "in flight" until it really returns
     void track
     const r = await deadline(p, this.cfg.chainDeadlineMs)
-    if (r.timedOut) { st.deadline_exceeded += 1; return { skipped: 'deadline_exceeded' } }
+    if (r.timedOut) { abandoned = true; st.deadline_exceeded += 1; return { skipped: 'deadline_exceeded' } }
+    if (this.#stopped || gen !== this.#generation) { st.discarded_stale += 1; return { skipped: 'stale_generation' } } // a stopped generation's result is never recorded
     if (r.error) { st.errors += 1; return { error: true, code: r.error?.code ? String(r.error.code).slice(0, 40) : 'CHAIN.THREW' } }
     st.last_ok_at = this.clock.now(); return r.value ?? {}
   }
@@ -65,7 +74,9 @@ export class SimulatedController {
 
   /** One round. The engineering chain and the three operations chains run CONCURRENTLY; the round ends when each has returned or exceeded its deadline. @returns {Promise<object>} */
   async round() {
+    const gen = this.#generation
     const engine = this.#chain('engine', () => this.#engineering()).then((r) => {
+      if (this.#stopped || gen !== this.#generation) return r // a stopped / replaced generation never reports engine health
       if (r.error) observeEngineTick(this.L, { error: true, code: r.code }); else if (r.skipped) observeEngineTick(this.L, { error: true, code: `ENGINE.${String(r.skipped).toUpperCase()}` }); else observeEngineTick(this.L, { progressed: r.progressed, held: r.a?.held === true, busy: r.a?.busy === true, action: r.a?.action, next_wakeup: r.a?.next_wakeup })
       return r
     })
@@ -107,12 +118,16 @@ export class SimulatedController {
    * `sending` / `claimed` and is reconciled by the next start-up, never silently dropped). Idempotent.
    */
   async shutdown() {
-    if (this.#stopped) return { already: true }
+    if (this.#stopped) { this.#settleRetained(); return { already: true, exclusion_retained: this.#retained !== null, ...(this.#retained ? { hung_after_grace: [...this.#inflight.keys()] } : {}) } }
     this.#stopped = true
     const pending = [...this.#inflight.values()]; const r = pending.length ? await deadline(Promise.allSettled(pending), this.cfg.shutdownGraceMs) : { value: [] }
     const hung = r.timedOut ? [...this.#inflight.keys()] : []
-    try { this.#started?.release?.() } catch { /* the lock file is released best-effort; a stale one is reconciled by the next start */ }
-    this.#started = null
-    return { stopped: true, hung_after_grace: hung }
+    if (hung.length) { this.#retained = { chains: hung, generation: this.#generation }; return { stopped: true, hung_after_grace: hung, exclusion_retained: true } } // FAIL CLOSED: the exclusion stays until the last call has returned
+    this.#releaseExclusion(); return { stopped: true, hung_after_grace: [], exclusion_retained: false }
   }
+  #releaseExclusion() { try { this.#started?.release?.() } catch { /* the lock file is released best-effort; a stale one is reconciled by the next start */ } this.#started = null }
+  /** The retained exclusion is released when (and only when) nothing this driver started can still be running. */
+  #settleRetained() { if (this.#retained && this.#inflight.size === 0) { this.#releaseExclusion(); this.#retained = null; this.stats.engine.exclusion_released_after_retention = true } }
+  /** True while a shut-down driver keeps the controller exclusion because an earlier call may still complete. */
+  get exclusionRetained() { return this.#retained !== null }
 }

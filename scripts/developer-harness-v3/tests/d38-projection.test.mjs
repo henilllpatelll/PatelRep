@@ -18,16 +18,16 @@ test('snapshot: every number in one answer comes from ONE ledger snapshot (a con
   assert.ok(wrote, 'the concurrent write really happened inside the snapshot')
   assert.equal(v.tasks.total, 2, 'the snapshot does not see the task committed after it began')
   assert.equal(p.overview().tasks.total, 3, 'a new snapshot sees it')
-  assert.equal(v.snapshot.ledger_id, h.ledger.meta('ledger_id')); assert.equal(v.snapshot.schema_version, 7) /* INTENTIONAL: schema V7 (D3.8 remediation) */; assert.ok(v.snapshot.authority_seq > 0)
+  assert.equal(v.snapshot.ledger_id, h.ledger.meta('ledger_id')); assert.equal(v.snapshot.schema_version, 8) /* INTENTIONAL: schema V8 (D3.8 final remediation) */; assert.ok(v.snapshot.authority_seq > 0)
   assert.equal(v.generated_at, h.clock.now())
   h.close()
 })
 
 test('read-only: the projection exposes a fixed set of typed views, takes no SQL, and never changes the ledger (authority sequence, outbox, observations untouched by every view)', async () => {
   const h = await opsHarness(); const a = api(h, 'a')
-  assert.deepEqual(Object.keys(h.projection).sort(), ['blockers', 'ci', 'context', 'decisions', 'delivery', 'governors', 'health', 'limits', 'notifications', 'overview', 'progress', 'recovery', 'releases', 'sensitivity', 'task', 'taskContext', 'tasks'])
+  assert.deepEqual(Object.keys(h.projection).sort(), ['blockers', 'ci', 'context', 'decisions', 'delivery', 'governors', 'health', 'limits', 'notices', 'notifications', 'overview', 'progress', 'recovery', 'releases', 'sensitivity', 'task', 'taskContext', 'tasks'])
   const before = h.ledger.db.prepare('SELECT COALESCE(MAX(seq),0) s FROM authority_log').get().s; const events = h.ledger.db.prepare('SELECT COUNT(*) c FROM task_events').get().c; const obs = h.ledger.db.prepare('SELECT COUNT(*) c FROM controller_observations').get().c
-  for (const k of ['overview', 'tasks', 'progress', 'delivery', 'ci', 'releases', 'governors', 'context', 'recovery', 'blockers', 'notifications', 'health', 'decisions']) h.projection[k]()
+  for (const k of ['overview', 'tasks', 'progress', 'delivery', 'ci', 'releases', 'governors', 'context', 'recovery', 'blockers', 'notifications', 'notices', 'health', 'decisions']) h.projection[k]() // NF-1: `notices` is the new bounded, paginated, READ-ONLY list of undelivered important notices (the phone /notices and the dashboard read it)
   h.projection.task(a); h.projection.taskContext(a)
   assert.equal(h.ledger.db.prepare('SELECT COALESCE(MAX(seq),0) s FROM authority_log').get().s, before); assert.equal(h.ledger.db.prepare('SELECT COUNT(*) c FROM task_events').get().c, events); assert.equal(h.ledger.db.prepare('SELECT COUNT(*) c FROM controller_observations').get().c, obs)
   assert.throws(() => h.ro.db.exec("INSERT INTO meta(key,value) VALUES ('x','y')"), /readonly|read-only|attempt to write/i, 'the handle itself refuses writes (SQLite, not convention)')

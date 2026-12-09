@@ -1,5 +1,7 @@
 # Developer Harness V3 — 56 D3.8 remediation: verification evidence and execution provenance
 
+> **Correction (doc 57, NF-6).** The scope paragraph below counted files for the code candidate only and the candidate-scope wording did not distinguish the code commit from the documentation commits. Both are stated exactly in §"Scope and boundaries". The retained results and conclusions below are historical and unchanged; this candidate was independently reviewed and the delta review's findings are answered in doc 57.
+
 **SIMULATED and INACTIVE.** Local Windows 11, Node 24.19.0 — NOT the protected Linux Node 22 CI (outstanding). No self-approval: independent focused re-verification is required (doc 55 "Stage R").
 
 ## Exact candidate
@@ -18,7 +20,7 @@ Prior-candidate evidence (NOT evidence for this candidate): doc 51 (834 tests on
 During development the 73 pre-D3.8 test files passed 763/763 on an intermediate commit; focused suites were run per workstream (including `DH3_P11=1` runs of the owner-decision, Telegram, dashboard and end-to-end suites, which `d38-rem-p11` also spawns).
 
 ## Scope and boundaries
-`git diff f22fde35..HEAD` touches only `scripts/developer-harness-v3/**` and `docs/developer-harness-v3/**` (70 files); `authority/**`, `lifecycle/lifecycle.mjs`, `authority-contract.json`, `task-lifecycle.json`, `.github/**`, `.claude/**`, V2, infra / isolation code, pins and the preserved D3.7 worktrees are byte-identical. `git diff --check` is clean. P11 is unapplied (only the manifest entry gained `applies_after` / `integration_changes`; the patch digest is unchanged). Nothing was pushed, published, merged or dispatched; no real key, token or network call was involved; no gate was closed (43 open).
+`git diff f22fde35..HEAD` touches only `scripts/developer-harness-v3/**` and `docs/developer-harness-v3/**` (70 files at `c3dfd815`, 71 at the documentation commit `cfcda0bd`); of these 62 are under `scripts/developer-harness-v3` and 8 / 9 under `docs/developer-harness-v3`, the only difference being this document; `authority/**`, `lifecycle/lifecycle.mjs`, `authority-contract.json`, `task-lifecycle.json`, `.github/**`, `.claude/**`, V2, infra / isolation code, pins and the preserved D3.7 worktrees are byte-identical. `git diff --check` is clean. P11 is unapplied (only the manifest entry gained `applies_after` / `integration_changes`; the patch digest is unchanged). Nothing was pushed, published, merged or dispatched; no real key, token or network call was involved; no gate was closed (43 open).
 
 ## Deliberate expectation changes in existing tests (each annotated in the test)
 `d35-slots` / `d38-projection` (schema version 7, V6 / V7 pins); `d38-maintenance` (circuits never terminal; `wal_checkpoint` job; controller health is the engine component's report); `d38-projection` (engine heartbeat); `d38-notify` (parked instead of failed; task-scoped consolidation; health row instead of meta pause flags); `d38-telegram` (strangers are counted, not stored); `d38-dashboard` (canonical `.localhost` origin; no lockout; corrected isolation reasoning); `d35-boundaries` / `d37-authority` (stale gate-count titles); `d38-owner-decision` / `d38-e2e` (P11-mode parameters). `d38-helpers` gained `OWNER_IDENTITY` / `P11_MODE`.

@@ -201,6 +201,6 @@ test('structure: the new Telegram code adds no command, no authority, no signing
   const codeOnly = bot.replace(/\/\/.*$/gm, ''); assert.ok(!/tg:unauth_audit:/.test(codeOnly))
   assert.ok(!/(setMeta|\.meta)\(\s*`/.test(codeOnly), 'no meta key is built from a sender id (no template literal in any meta key)')
   for (const [name, s] of [['bot', bot], ['counters', counters]]) { const code = s.replace(/\/\/.*$/gm, ''); assert.ok(!/signOwnerDecision|owner-signer|key-custody|submitTask|task_ingress|issue_task_authority|child_process/.test(code), `${name}: no signing, task-submission or process primitives`) }
-  assert.deepEqual([...new Set([...bot.matchAll(/cmd === '([a-z_]+)'/g)].map((m) => m[1]))].sort(), ['decide', 'help', 'start', 'submit', 'task', 'tasks'], 'the command table is unchanged')
+  assert.deepEqual([...new Set([...bot.matchAll(/cmd === '([a-z_]+)'/g)].map((m) => m[1]))].sort(), ['decide', 'help', 'notices', 'start', 'submit', 'task', 'tasks'], 'the command table is unchanged except the READ-ONLY /notices (NF-1)')
   assert.ok(!/fromId|from\.id|senderId/.test(counters.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '')), 'the counter module never sees a raw sender id (only a keyed bucket)')
 })

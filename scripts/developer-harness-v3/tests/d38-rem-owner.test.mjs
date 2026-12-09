@@ -20,7 +20,7 @@ import { createBackup, listBackups, sealAfterRestore } from '../orchestrator/led
 
 const MIN = 60_000
 const events = (h, a) => h.ledger.db.prepare('SELECT COUNT(*) c FROM task_events WHERE task_id=?').get(a).c
-const second = (h) => Ledger.open(h.dirs.ledger, { clock: h.clock.now }) // another handle on the SAME database: no in-process hook, no OwnerDecisions
+const second = (h) => Ledger.openFixture(h.dirs.ledger, { clock: h.clock.now }) // another HOOKLESS handle on the SAME database (NF-4: opened as a fixture so it has no in-process verifier — the point is that the DATABASE refuses; the default-open handle is covered in d38-final-owner)
 /** A task with a TERMINAL suspension (automatic engineering stopped for good). */
 function terminal(h, name) { const id = api(h, name); h.ledger.transition(id, 'queued'); suspendTechnically(h.engine, id, { cause: 'RETRY_BUDGET_EXHAUSTED', stage: 'planning', terminal: true }); assert.equal(h.ledger.getSuspension(id).disposition, 'terminal'); return id }
 const snapshot = (h, id) => JSON.stringify({ s: h.ledger.getSuspension(id), gen: h.ledger.meta(`suspension_gen:${id}`), off: h.ledger.meta(`session_offset:${id}`), epoch: h.ledger.meta(`epoch:${id}`), floor: h.ledger.meta(`epoch_floor:${id}`), ev: events(h, id) })

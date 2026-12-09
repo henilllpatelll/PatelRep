@@ -38,8 +38,11 @@ test('C-M4 a multi-hour then multi-day dependency outage: the circuit opens ONCE
   healthy = true; b.clock.advance(MAINT_DEFAULTS.cooldownCapMs + MIN); const r = await m.tick(); assert.equal(r.ran[0].ok, true); assert.equal(r.ran[0].probe, true)
   const s = m.state('dep'); assert.deepEqual([s.circuit, s.consecutive_failures, s.circuit_opens, s.circuit_reason], ['closed', 0, 0, null]); assert.ok(s.probes >= n)
   assert.equal(b.L.db.prepare("SELECT outcome FROM ops_audit WHERE action='circuit_closed'").get().outcome, 'ok')
-  // and a NEW outage starts again at the base cool-down (growth was reset), with a fresh opening alert
-  healthy = false; for (let i = 0; i < 3; i += 1) { b.clock.advance(MIN); await m.tick() } assert.equal(m.state('dep').circuit, 'open'); assert.equal(m.state('dep').circuit_opens, 1); assert.equal(alerts(b.L).at(-1).key.startsWith('maintenance:dep:open:'), true)
+  // and a NEW outage starts again at the base cool-down (growth was reset). NF-8: failing again straight after recovering is the SAME incident (a flap), so it raises NO new opening alert; only after the job has
+  // been quiet for `incidentQuietMs` is the next outage a fresh incident with a fresh opening alert (d38-final-maintenance covers the flapping scenario in depth)
+  const alertsBefore = alerts(b.L).length; healthy = false; for (let i = 0; i < 3; i += 1) { b.clock.advance(MIN); await m.tick() } assert.equal(m.state('dep').circuit, 'open'); assert.equal(m.state('dep').circuit_opens, 1); const added = alerts(b.L).slice(alertsBefore); assert.ok(added.length <= 1 && added.every((a) => /:remind:/.test(a.key)), 'a flap inside an incident is never announced as a NEW opening; at most the incident\'s one consolidated daily reminder (the outage had lasted days)')
+  healthy = true; b.clock.advance(MAINT_DEFAULTS.cooldownBaseMs + MIN); await m.tick(); for (let i = 0; i < 8; i += 1) { b.clock.advance(MAINT_DEFAULTS.incidentQuietMs / 6); await m.tick() } assert.equal(m.state('dep').incident_started_at, null, 'quiet for the whole quiet period: the incident is over')
+  healthy = false; for (let i = 0; i < 3; i += 1) { b.clock.advance(MIN); await m.tick() } assert.equal(m.state('dep').circuit, 'open'); assert.equal(alerts(b.L).at(-1).key.startsWith('maintenance:dep:open:'), true, 'a NEW incident gets its own opening alert')
   b.close()
 })
 

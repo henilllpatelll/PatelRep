@@ -33,7 +33,7 @@ function forge(h, ch, over = {}, { keyId = h.ownerKeyId, key = null } = {}) {
 test('a bare owner_action_id is NOT authorization: today (no verifier) the ledger accepts any id — the documented gap; after install() the hook, the engine path, ledger.cancel AND a second handle without the hook are all refused', async () => {
   const h = await ownerHarness(); const L = h.ledger
   // Before enforcement: a throwaway ledger WITHOUT the verifier shows the existing limitation (kept as the evidence the gate was open)
-  const bare = Ledger.open(':memory:', { clock: h.clock.now }); const r0 = bare.submitTask({ repository: 'henilllpatelll/PatelRep', base_sha: '5ced4d309cf3532a490a48dbd06c575994822eac', requirements: { text: 'x' }, scope: { allowed_paths: ['a/**'], denied_paths: [] }, acceptance: { criteria: ['c'], production_required: false }, risk_class: 'routine', policy_revision: h.policy.revision })
+  const bare = Ledger.openFixture(':memory:', { clock: h.clock.now }); /* NF-4: historical fixture — the pre-D3.8 ledger with no owner enforcement (temp / in-memory only); see Ledger.open */ const r0 = bare.submitTask({ repository: 'henilllpatelll/PatelRep', base_sha: '5ced4d309cf3532a490a48dbd06c575994822eac', requirements: { text: 'x' }, scope: { allowed_paths: ['a/**'], denied_paths: [] }, acceptance: { criteria: ['c'], production_required: false }, risk_class: 'routine', policy_revision: h.policy.revision })
   assert.ok(r0.ok); const bt = r0.task.task_id; bare.transition(bt, 'queued'); bare.transition(bt, 'blocked', { reason_code: 'OWNER_DECISION_REQUIRED' }); assert.equal(bare.transition(bt, bare.resumeTarget(bt), { owner_action_id: 'literally-anything' }).ok, true, 'PRESENCE-ONLY without the verifier'); bare.close()
   // With enforcement installed on the real ledger
   const a = api(h, 'bare'); h.block(a); assert.equal(L.meta(ENFORCEMENT_KEY), '1')
@@ -41,7 +41,7 @@ test('a bare owner_action_id is NOT authorization: today (no verifier) the ledge
   assert.deepEqual(L.cancel(a, { ownerActionId: 'x' }).problems, ['EVENT.OWNER_ACTION_UNVERIFIED']); assert.equal(L.getTask(a).cancelled, 0)
   assert.equal(h.od.submit({ payload: { evidence_type: 'owner_decision', decision: { action: 'unblock', owner_action_id: 'owner-1' } }, signature: { key_id: h.ownerKeyId } }).code, 'OWNER.BAD_OWNER_ACTION_ID')
   // a SECOND handle on the same file (another process / a future CLI) has no JS hook: the DATABASE refuses the bare id
-  const second = Ledger.open(h.dirs.ledger, { clock: h.clock.now }); assert.equal(second.ownerActionVerifier, null)
+  const second = Ledger.openFixture(h.dirs.ledger, { clock: h.clock.now }); assert.equal(second.ownerActionVerifier, null) /* NF-4: historical fixture — the pre-D3.8 ledger with no owner enforcement (temp / in-memory only); see Ledger.open */
   assert.throws(() => second.transition(a, second.resumeTarget(a), { owner_action_id: 'bare-id-from-a-script' }), /LEDGER\.OWNER_ACTION_UNAUTHENTICATED/); assert.throws(() => second.cancel(a, { ownerActionId: 'bare' }), /LEDGER\.OWNER_ACTION_UNAUTHENTICATED/)
   assert.equal(st(h, a), 'blocked')
   // enforcement is sticky
@@ -174,8 +174,11 @@ test('disaster recovery: a restored ledger can neither resurrect a consumed deci
   const m = listBackups(dir).manifests[0]; assert.ok(verifyBackup(dir, m).ok); const restoredFile = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), restoredFile)
   const R = Ledger.open(restoredFile, { clock: h.clock.now }); assert.equal(R.getTask(a).cancelled, 0); assert.equal(R.db.prepare("SELECT status FROM owner_challenges WHERE challenge_id=?").get(ch.challenge.challenge_id).status, 'open', 'the restored file really does contain the OPEN challenge')
   sealAfterRestore(R, { manifest: m }); const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence }); od.install()
+  // NF-3: a RESTORED ledger cannot know later revocations, so with no independent revocation source the owner-decision path is closed outright (the old assertion below needs the trusted source)
+  assert.equal(od.submit(env).code, 'OWNER.REVOCATION_RECONCILIATION_REQUIRED', 'fail closed until revocations are reconciled')
+  const trusted = { trusted: true, read: () => ({ ledger_id: R.meta('ledger_id'), revoked_key_ids: [], as_of: h.clock.now(), trusted: true }) }; od.revocationSource = trusted; assert.equal(od.reconcileRevocations().ok, true)
   const r = od.submit(env); assert.equal(r.ok, false); assert.equal(r.code, 'OWNER.CHALLENGE_PREDATES_RESTORE', 'the pre-restore envelope / challenge is dead'); assert.equal(R.getTask(a).cancelled, 0); assert.equal(R.meta(ENFORCEMENT_KEY), '1', 'enforcement re-asserted on controller start')
-  const R2 = Ledger.open(restoredFile, { clock: h.clock.now }); assert.equal(R2.ownerActionVerifier, null); assert.throws(() => R2.transition(a, R2.resumeTarget(a), { owner_action_id: 'bare' }), /LEDGER.OWNER_ACTION_UNAUTHENTICATED/, 'the restored ledger enforces at the database level too'); R2.close()
+  const R2 = Ledger.openFixture(restoredFile, { clock: h.clock.now }); assert.equal(R2.ownerActionVerifier, null) /* hookless handle (fixture): the DATABASE enforces */; assert.throws(() => R2.transition(a, R2.resumeTarget(a), { owner_action_id: 'bare' }), /LEDGER.OWNER_ACTION_UNAUTHENTICATED/, 'the restored ledger enforces at the database level too'); R2.close()
   // the task's fencing token advanced with the restore, so even a challenge replayed with the old token is stale; a NEW challenge + signature after the restore works
   const ch2 = issueChallenge(R, h.policy, { taskId: a, action: 'cancel', channel: 'cli' }); assert.ok(ch2.ok); assert.notEqual(ch2.document.restore_epoch, ch.document.restore_epoch); assert.ok(ch2.document.fencing_token > ch.document.fencing_token)
   const env2 = signOwnerDecision({ document: ch2.document, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }); assert.equal(od.submit(env2.envelope).applied, true); assert.equal(R.getTask(a).cancelled, 1)

@@ -4,6 +4,8 @@
 
 **SIMULATED and INACTIVE.** No bot token, no live Telegram call, no enrollment, no network change, no activation. All code is under `scripts/developer-harness-v3/ops/**` plus the additive ledger V6; nothing in `authority/**`, `lifecycle/lifecycle.mjs`, `.github/**`, `.claude/**`, V2 policy or the pins was edited.
 
+> **Final targeted remediation (doc 57).** §4a (notifications) gains the durable unconfirmed-notification model, `/notices` and the undelivered-critical line (NF-1); §4b gains inbound polling health (NF-5); §2 gains schema V8 (sticky revocation, monotonic budgets, maintenance incidents); §5 gains first-open enforcement, trusted revocation reconciliation and the fixture-isolation rule (NF-3, NF-4); §6 gains incidents and hung-job registration (NF-7, NF-8); §7 gains retained-exclusion shutdown (NF-7).
+
 ## 1. Shape
 ```
 ledger (V1-V6, controller-owned)  ──►  ops/projection  (read-only handle, one deferred read txn per answer)

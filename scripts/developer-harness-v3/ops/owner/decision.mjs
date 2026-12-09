@@ -21,6 +21,8 @@ class Refuse extends Error { constructor(code, more = []) { super(code); this.co
 const ID = /^oa-[0-9a-f]{40}$/
 export const ENFORCEMENT_KEY = OWNER_ENFORCEMENT_KEY
 const REVOKED = (k) => `ops:owner_key_revoked:${k}`
+const RECON_FOR = 'ops:revocation_reconciled_for' // the restore epoch the revocation list was last reconciled for (NF-3)
+const RECON_AT = 'ops:revocation_reconciled_at'
 
 /**
  * DENY-ALL (S-M2): the durable, sticky enforcement state WITHOUT any ability to accept a decision. Installed whenever a controller starts without a usable decision verifier (missing configuration,
@@ -36,9 +38,13 @@ export function installDenyAll(ledger, reason = 'NO_OWNER_DECISIONS_CONFIGURED')
 
 export class OwnerDecisions {
   #applying = null
-  /** @param {{ledger:object, engine?:object, policy:object, ownerKeyIds:string[], validate?:Function}} o  `validate` = the verifier of the authority in use (TEST configurations only). */
-  constructor({ ledger, engine = null, policy, ownerKeyIds = [], validate = undefined }) {
-    Object.assign(this, { L: ledger, engine, policy, validate, ownerKeyIds: new Set((ownerKeyIds ?? []).filter((k) => typeof k === 'string' && k)) })
+  /**
+   * @param {{ledger:object, engine?:object, policy:object, ownerKeyIds:string[], validate?:Function, revocationSource?:{trusted:boolean, read:Function, record?:Function}|null, revocationMaxAgeMs?:number}} o
+   * `validate` = the verifier of the authority in use (TEST configurations only). `revocationSource` = an INDEPENDENTLY maintained, trusted record of revoked owner key ids (the same trust shape as the ledger-freshness
+   * witness: `trusted`, bound to this ledger's id, with an as-of time). The controller only READS it (and may mirror a local revocation into it); who maintains it is the owner's key custody — a D3.9 obligation.
+   */
+  constructor({ ledger, engine = null, policy, ownerKeyIds = [], validate = undefined, revocationSource = null, revocationMaxAgeMs = 3600_000 }) {
+    Object.assign(this, { L: ledger, engine, policy, validate, revocationSource, revocationMaxAgeMs, ownerKeyIds: new Set((ownerKeyIds ?? []).filter((k) => typeof k === 'string' && k)) })
   }
 
   /** Turn authentication ON for this ledger: the in-process hook AND the sticky database-level enforcement. Idempotent; called on EVERY controller start (a ledger restored from an older backup would otherwise lack the flag). */
@@ -48,7 +54,7 @@ export class OwnerDecisions {
     const enforced = this.L.meta(ENFORCEMENT_KEY) === '1'
     if (!enforced) { installDenyAll(this.L, 'ENFORCEMENT_FLAG_NOT_PERSISTED'); throw new Error('OWNER.ENFORCEMENT_NOT_ESTABLISHED') }
     // no usable owner key -> the controller runs in an explicit DENY-ALL state: every submission is refused (NO_OWNER_KEYS_CONFIGURED), nothing is ever accepted by default
-    return { enforced, owner_keys: this.#activeKeys().length, mode: this.#activeKeys().length ? 'enforcing' : 'deny_all', reason: this.#activeKeys().length ? null : 'NO_OWNER_KEYS_CONFIGURED' }
+    return { enforced, owner_keys: this.#activeKeys().length, mode: this.#activeKeys().length ? 'enforcing' : 'deny_all', reason: this.#activeKeys().length ? null : 'NO_OWNER_KEYS_CONFIGURED', revocation: this.#revocationNeeded() ? 'reconciliation_required' : 'ok' }
   }
   #activeKeys() { return [...this.ownerKeyIds].filter((k) => !this.L.meta(REVOKED(k))) }
   /**
@@ -56,7 +62,46 @@ export class OwnerDecisions {
    * OWNER_EVIDENCE_TTL (10 min) and never longer than its challenge (≤ 15 min) — is refused from this moment, including a replay acknowledgement. Revocation is a controller decision; the
    * signer's own key custody (emergencyDeactivate) stops NEW signatures but cannot recall an envelope that was already issued.
    */
-  revokeOwnerKey(keyId, reason = 'REVOKED') { this.L.setMeta(REVOKED(String(keyId)), `${this.L.now()}:${String(reason).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 40)}`); return { revoked: true, remaining_active_keys: this.#activeKeys().length } }
+  revokeOwnerKey(keyId, reason = 'REVOKED') {
+    const id = String(keyId); const why = String(reason).replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 40)
+    // STICKY (NF-3): the database refuses to delete, update or replace a revocation row, so a second revocation is a no-op — never an overwrite — and the original record is kept
+    if (!this.L.meta(REVOKED(id))) this.L.setMeta(REVOKED(id), `${this.L.now()}:${why}`)
+    try { this.revocationSource?.record?.(id, why) } catch { /* best-effort mirror into the independent source: its failure never un-revokes anything */ }
+    return { revoked: true, remaining_active_keys: this.#activeKeys().length }
+  }
+  /**
+   * TRUSTED REVOCATION RECONCILIATION (NF-3). A ledger cannot know about revocations made AFTER its backup, so a restored ledger's own list proves nothing. It may accept owner decisions again only after the
+   * independently maintained revocation source has been read successfully: trusted, bound to THIS ledger, fresh. Its revocations are merged INTO the sticky list (never replacing anything). Any doubt keeps the
+   * owner-decision path closed. This is not a new root of trust: it reuses the witness trust shape (ledger-freshness boundary), and this controller never writes the source's authority.
+   * @returns {{ok:true, merged:number, as_of:number}|{ok:false, code:string}}
+   */
+  reconcileRevocations() {
+    const src = this.revocationSource; if (!src || typeof src.read !== 'function') return { ok: false, code: 'OWNER.REVOCATION_SOURCE_NOT_CONFIGURED' }
+    let s; try { s = src.read() } catch { return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' } }
+    if (!s || typeof s !== 'object' || !Array.isArray(s.revoked_key_ids) || !Number.isFinite(s.as_of)) return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' }
+    if (src.trusted !== true || s.trusted !== true) return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNTRUSTED' }
+    if (s.ledger_id !== this.L.meta('ledger_id')) return { ok: false, code: 'OWNER.REVOCATION_SOURCE_LEDGER_MISMATCH' }
+    const now = this.L.now(); if (now - s.as_of > this.revocationMaxAgeMs || s.as_of > now + 60_000) return { ok: false, code: 'OWNER.REVOCATION_STATE_STALE' }
+    return this.L.tx(() => {
+      let merged = 0
+      for (const k of s.revoked_key_ids) { if (typeof k !== 'string' || !k || k.length > 120) continue; if (!this.L.meta(REVOKED(k))) { this.L.setMeta(REVOKED(k), `${now}:RECONCILED`); merged += 1 } }
+      this.L.setMeta(RECON_FOR, this.L.meta('restored_from') ?? 'none'); this.L.setMeta(RECON_AT, now)
+      return { ok: true, merged, as_of: s.as_of }
+    })
+  }
+  /** What (if anything) keeps the owner-decision path closed on the revocation side: a RESTORED ledger not yet reconciled, or a configured source that has not been read recently. Pure. */
+  #revocationNeeded() {
+    const L = this.L; const restored = L.meta('restored_from')
+    if (restored !== null && L.meta(RECON_FOR) !== restored) return 'restored'
+    if (this.revocationSource) { const at = Number(L.meta(RECON_AT) ?? NaN); if (!Number.isFinite(at) || L.now() - at > this.revocationMaxAgeMs) return 'stale' }
+    return null
+  }
+  /** Before a decision is considered: when reconciliation is needed try it once; @returns {string|null} the refusal code, or null when the revocation state is trustworthy. */
+  #revocationGate() {
+    if (!this.#revocationNeeded()) return null
+    if (!this.revocationSource) return 'OWNER.REVOCATION_RECONCILIATION_REQUIRED'
+    const r = this.reconcileRevocations(); return r.ok ? null : r.code
+  }
   #verifyBound(taskId, id) {
     const a = this.#applying; if (!a || a.taskId !== taskId || a.id !== id) return false // only the decision being applied right now, only for its own task
     const r = this.L.db.prepare('SELECT status, task_id FROM owner_challenges WHERE challenge_id=?').get(id)
@@ -66,7 +111,8 @@ export class OwnerDecisions {
   /** @returns {{ok:true, applied:boolean, duplicate?:boolean, action:string, task_id:string}|{ok:false, code:string, more:string[]}} */
   submit(envelope, { channel = 'dashboard', actor = 'owner-channel' } = {}) {
     let res
-    try { res = this.L.tx(() => this.#inTx(envelope)) } catch (e) { res = e instanceof Refuse ? { ok: false, code: e.code, more: e.more } : { ok: false, code: 'OWNER.INTERNAL_ERROR', more: [] } /* a raw exception message never leaves this module (S-I4): the code is fixed */ }
+    const gate = this.#revocationGate() // outside the transaction: a successful reconciliation merges revocations durably even if THIS decision is then refused for another reason
+    try { if (gate) throw new Refuse(gate); res = this.L.tx(() => this.#inTx(envelope)) } catch (e) { res = e instanceof Refuse ? { ok: false, code: e.code, more: e.more } : { ok: false, code: 'OWNER.INTERNAL_ERROR', more: [] } /* a raw exception message never leaves this module (S-I4): the code is fixed */ }
     const p = envelope?.payload
     audit(this.L, { channel, actor, action: 'owner_decision_submit', outcome: res.ok ? 'ok' : 'denied', code: res.ok ? (res.duplicate ? 'DUPLICATE_ACK_HISTORICAL' : null) : res.code, detail: { task_id: safeId(p?.task_id), action: p?.decision?.action, challenge: safeId(p?.decision?.owner_action_id), problems: res.more } })
     return res
@@ -76,6 +122,7 @@ export class OwnerDecisions {
     const L = this.L; const p = env?.payload
     if (!p || typeof p !== 'object' || p.evidence_type !== 'owner_decision') throw new Refuse('OWNER.NOT_AN_OWNER_DECISION')
     if (this.ownerKeyIds.size === 0) throw new Refuse('OWNER.NO_OWNER_KEYS_CONFIGURED') // no verifier -> fail closed
+    if (this.#revocationNeeded()) throw new Refuse('OWNER.REVOCATION_RECONCILIATION_REQUIRED') // re-checked inside the transaction (the state may have changed since the gate)
     if (!this.ownerKeyIds.has(env.signature?.key_id)) throw new Refuse('OWNER.KEY_NOT_AN_OWNER_KEY')
     if (this.L.meta(REVOKED(env.signature.key_id))) throw new Refuse('OWNER.KEY_REVOKED')
     const id = p.decision?.owner_action_id; const action = p.decision?.action

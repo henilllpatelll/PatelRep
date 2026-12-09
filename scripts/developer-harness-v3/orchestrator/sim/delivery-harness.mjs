@@ -110,7 +110,7 @@ function policyMaker({ authority, activate, extraKeys = [] }) {
  */
 // D3.7 (additive, used by release-harness.mjs): `ancestry` for the simulated merge API, reader `issuerExtensions`, a labelled `proposalLifecycle` reducer (PROPOSAL_UNDER_TEST, temp-only).
 export async function createDeliveryHarness({ root, testActivation = false, historicalLifecycle = null, activate = testActivation ? DELIVERY_ACTIONS : [], scenario = {}, gh = {}, facts = {}, cfg = {}, dcfg = {}, clock = new FixtureClock(), authority = null,
-  ancestry = null, issuerExtensions = [], proposalLifecycle = null, extraKeys = [], ...rest }) {
+  ancestry = null, issuerExtensions = [], proposalLifecycle = null, extraKeys = [], ledgerOptions = {}, ...rest }) {
   // D3.6 integration: P6v2/P6v3 and P7 are the repository's own lifecycle and authority now. Asking for a patched proposal copy is a mistake, not a configuration.
   if (Object.hasOwn(rest, 'proposal') || Object.hasOwn(rest, 'reducer') || (rest.lifecycle !== undefined && rest.lifecycle !== 'authoritative')) throw new Error('DELIVERY_HARNESS.PROPOSAL_INTEGRATED')
   if (historicalLifecycle !== null && historicalLifecycle !== 'pre-integration') throw new Error('DELIVERY_HARNESS.UNKNOWN_HISTORICAL_LIFECYCLE')
@@ -119,7 +119,7 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const auth = testActivation ? (authority ?? await testActivationAuthority()) : null
   if (proposalLifecycle && (historicalLifecycle || proposalLifecycle.label !== 'PROPOSAL_UNDER_TEST')) throw new Error('DELIVERY_HARNESS.PROPOSAL_LIFECYCLE_INVALID')
   const red = historicalLifecycle ? await proposalReducer([], { preIntegration: true }) : proposalLifecycle
-  const h = createHarness({ root, scenario, clock, cfg, makePolicy: policyMaker({ authority: auth, activate, extraKeys }), ledgerOptions: red ? { proposalReducer: red } : {} })
+  const h = createHarness({ root, scenario, clock, cfg, makePolicy: policyMaker({ authority: auth, activate, extraKeys }), ledgerOptions: { ...(red ? { proposalReducer: red } : {}), ...ledgerOptions } }) // `ledgerOptions` lets a test open the ledger OPERATIONALLY to prove the pre-start boundary (NF-4)
   const github = new SimGitHub({ dir: h.dirs.world, clock: clock.now, mainSha: BASE, scenario: gh, ancestry })
   const dfacts = createDeliveryFacts({ dir: h.dirs.world, ledger: h.ledger, contract: h.policy.contract, scenario: facts })
   const simFacts = createFacts({ sim_world_dir: h.dirs.world })
