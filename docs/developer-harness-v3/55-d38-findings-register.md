@@ -82,3 +82,14 @@ Stage legend as above. **Reviewed HEAD `6f66bd49a8c8635799781e6e707cf49f8ebdcd05
 | G-4 | Low | flapping inbound polling produced a failing alert and a recovery notice per cycle | one persisted incident, quiet-period recovery notice (2 h), class change still immediate, reminders ≤ 1 / day with the reopen count (§5) | `d38-g-boundaries`, `d38-final-telegram` · M64, M65 | an unreachable owner (R-D38-16) | R |
 | G-5 | Low | `/notices all` pagination silently fell back to important-only | `/notices [all] [cursor]`; continuation emits and accepts `all <cursor>` (§6) | `d38-g-boundaries` · M66, M67 | none known | R |
 | G-6 | Medium | ordinary DB write access can fabricate authority-SHAPED rows; V7 comments overstate "authenticated" | exact boundary documented and pinned by test; reachability scan found no untrusted input path to an authority write; V7 comments corrected here, bytes unchanged (§7) | `d38-g-boundaries` | hostile database writer = R-D38-11 / independent-controller requirement | R, L |
+
+## Protected Linux CI repair and final F-2 (failed CI run 48225388286; answered in doc 59)
+**Starting HEAD `018cda69f570f7e6887d88ab6f8c2b673e3c78c6`, code candidate `17ea801e9c9c963c26c22fe3783867f021528c2c`.** Same stage legend. Engineering dispositions, not acceptances.
+
+| ID | Sev | Finding | Remediation (doc 59) | Tests · mutations | Remaining risk | Stage |
+|---|---|---|---|---|---|---|
+| CI-1 | High (CI blocker) | four awaited operation deadlines were `unref`'d; on Node 22 the loop ended with the await pending (8 suites cancelled) | deadlines referenced and cleared on settle | `d38-ci-liveness` · M69–M72 | Linux Node 22 not reproduced locally | R |
+| CI-2 | High (CI blocker) | the P11 nested runner parsed only the spec reporter (TAP on Node 22 when piped) and resolved on `exit` | explicit spec reporter, `close`, the protected runner's strict judge, per-suite floors | `d38-ci-nested`, `d38-rem-p11` · M73, M74 | an empty file still reads `tests 1` | R |
+| CI-3 (F-2) | Low | alternating classes re-used a dedupe key and still advanced the reminder clock; bookkeeping preceded the enqueue | one alert per class per incident, monotonic key, reminders from the last enqueued alert, transactional enqueue | `d38-ci-reminders` · M75–M77 | enqueued, not delivered | R |
+| CI-4 | Low | an empty or unmatched mutation selection exited 0 | selection validated first (exit 2); success requires results | `d38-ci-mutation-check` · M78, M79 | none known | R |
+| F-1 | carried | privileged DB writer during the pre-seal recovery window can interfere with the restore seal's metadata check | none (carried under R-D38-11) | — | activation-blocking, pending explicit owner acceptance | A, L |
