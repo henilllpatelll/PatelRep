@@ -70,7 +70,8 @@ test('NF-4 / missing and failing verifier configuration: start-up stays enforced
 })
 
 test('NF-4 / historical-fixture compatibility is ISOLATED: refused outside the OS temp directory (before anything is created), absent from every production module, and it never CLEARS enforcement', () => {
-  const outside = path.join(V3, 'orchestrator', `must-not-exist-${process.pid}.sqlite`)
+  // a path that is genuinely OUTSIDE the OS temp directory even when this very tree is a copy under it (the mutation checker runs from a temp copy): the filesystem root's child
+  const outside = path.join(path.parse(os.tmpdir()).root, `dh38-must-not-exist-${process.pid}.sqlite`)
   refuses(() => Ledger.open(outside, { historicalFixture: true }), /LEDGER\.FIXTURE_OUTSIDE_TEMP/); assert.equal(existsSync(outside), false, 'nothing was created')
   refuses(() => Ledger.openFixture(outside), /LEDGER\.FIXTURE_OUTSIDE_TEMP/)
   const f = path.join(tmpd(), 'x.sqlite'); let L = Ledger.open(f, { clock: () => 1 }); L.close(); L = Ledger.openFixture(f, { clock: () => 1 }); assert.equal(L.meta(ENFORCEMENT_KEY), '1', 'opening as a fixture AFTER an operational open does not undo enforcement'); L.close()
