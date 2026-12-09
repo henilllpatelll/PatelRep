@@ -93,3 +93,11 @@ Stage legend as above. **Reviewed HEAD `6f66bd49a8c8635799781e6e707cf49f8ebdcd05
 | CI-3 (F-2) | Low | alternating classes re-used a dedupe key and still advanced the reminder clock; bookkeeping preceded the enqueue | one alert per class per incident, monotonic key, reminders from the last enqueued alert, transactional enqueue | `d38-ci-reminders` · M75–M77 | enqueued, not delivered | R |
 | CI-4 | Low | an empty or unmatched mutation selection exited 0 | selection validated first (exit 2); success requires results | `d38-ci-mutation-check` · M78, M79 | none known | R |
 | F-1 | carried | privileged DB writer during the pre-seal recovery window can interfere with the restore seal's metadata check | none (carried under R-D38-11) | — | activation-blocking, pending explicit owner acceptance | A, L |
+
+### Closeout (doc 60) — items H1 – H3 (distinct from the Phase 0.2 H1 / H2 obligations)
+H1 (CI figures corrected to 925 passed / 55 cancelled / 1 failed / 56 non-passing; no code) is recorded in doc 60 §1 and doc 59 §10.
+
+| ID | Sev | Finding | Disposition | Tests · mutations | Remaining risk | Stage |
+|---|---|---|---|---|---|---|
+| H2 (closeout) | Low (test gap) | removing the `L.tx(both)` enqueue + bookkeeping transaction did not fail `d38-ci-reminders` | two failure directions + real-bot coverage added to the existing suite (doc 60 §2); no operational change | `d38-ci-reminders` (12) · M80 | none known | R |
+| H3 (closeout) | Low | a legacy simulated incident (older key format) can reuse an existing alert key; the outbox dedupes it but bookkeeping advances, delaying one reminder up to 24 h | documented compatibility residual to resolve before activation incl. upgrade / restored-ledger handling (doc 60 §3); **not eliminated** | — | pending owner acceptance | A, L |

@@ -1,5 +1,7 @@
 # Developer Harness V3 — 52 D3.8 security analysis, residuals, protected proposals, gate tracking
 
+> **Closeout (doc 60, H3).** A simulated incident written by the older implementation can reuse an existing alert key; the outbox dedupes it but bookkeeping advances, delaying one reminder by up to 24 h. No live incident is known (V3 never activated). Documented compatibility residual to resolve before live activation (upgrade / restored-ledger handling), **pending owner acceptance**; not eliminated.
+>
 > **Protected CI repair (doc 59).** F-1 (a sufficiently privileged database writer during the restricted pre-seal recovery window can interfere with the restore seal's mutable metadata check) is recorded as a specific manifestation of **R-D38-11** and carried as a documented, **activation-blocking** residual **pending explicit owner acceptance** — not eliminated, not formally accepted, not independently closed. R-D38-13 … R-D38-16 and every other residual are unchanged.
 >
 > **Final targeted remediation (doc 57).** R-D38-9 is corrected (cookies are not port-scoped; the random hostname is not proven real-browser isolation); R-D38-10 / R-D38-11 gain the V8 revocation and budget guard rails and their limits; R-D38-13 … R-D38-16 are added. Nothing is closed.

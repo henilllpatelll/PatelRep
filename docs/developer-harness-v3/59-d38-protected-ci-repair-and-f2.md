@@ -73,3 +73,6 @@ Changed (16 files, no schema, no workflow): the four ops deadline modules, `ops/
 * **Formal acceptance:** after a green protected run and the narrow verification; F-1 needs the owner's explicit acceptance decision.
 * **Staging:** do not dispatch until CI Gate is green for the exact pushed head.
 * **Merge / activation:** not recommended and not authorized; the 43 gates and D3.9 requirements stand.
+
+## 10. Correction note (2026-12-09, doc 60 H1)
+The figures in §7 for the original failed Linux run ("801 of 981 passed", "180 non-passing") were **incorrect**; the retained text above is left as originally written. The independently recalculated results are 98 files · 981 tests · **925 passed · 55 cancelled · 1 failed · 0 skipped** · nine failing files · **56** non-passing tests (CI `48225388286`, job `148035688320`). The Windows Node 22.23.2 pre-fix reproduction (56 across the same nine files) matches the Linux counts per file, so the "unreconciled" remark is resolved. See doc 60 §1. The corrected candidate has not yet run on protected Linux CI.

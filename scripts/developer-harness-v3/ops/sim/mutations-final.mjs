@@ -49,4 +49,6 @@ export const FINAL_MUTATIONS = [
   ["M77 CI-3: the bookkeeping advances although the outbox enqueue failed (false 'alerted')", "ops/telegram/inbound-health.mjs", "catch { if (fallback) save(L, fallback); return { alert: null, alerted: false, alert_error: 'INBOUND.ALERT_ENQUEUE_FAILED' } }", "catch { save(L, { ...next, ...advance }); return { alert: null, alerted: false, alert_error: 'INBOUND.ALERT_ENQUEUE_FAILED' } }", 'd38-ci-reminders'],
   ["M78 CI-4: an empty mutation result set counts as success", "ops/sim/mutation-check.mjs", "Array.isArray(results) && results.length > 0 && results.length === expected", "Array.isArray(results) && results.length === expected", 'd38-ci-mutation-check'],
   ["M79 CI-4: an unknown mutation id is accepted into a selection", "ops/sim/mutation-check.mjs", "    else if (!known.has(id)) problems.push(`MUTATION.SELECTION_UNKNOWN_ID:${id}`)\n", "", 'd38-ci-mutation-check'],
+  // ---- D3.8 H2: the atomic enqueue + bookkeeping transaction is itself protected
+  ["M80 H2: the alert enqueue and its bookkeeping are no longer one transaction (a failure between them leaves a partial outbox/delivery row or false bookkeeping)", "ops/telegram/inbound-health.mjs", "try { if (typeof L.tx === 'function') L.tx(both); else both() } catch", "try { both() } catch", 'd38-ci-reminders'],
 ]

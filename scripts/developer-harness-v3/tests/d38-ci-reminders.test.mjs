@@ -87,3 +87,44 @@ test('through the REAL bot: alternating network failure / HTTP 401 / HTTP 409 po
   const k = keys(L); assert.equal(k.length, enqueued, 'every reported alert is an outbox row and vice versa'); assert.equal(new Set(k).size, k.length); assert.equal(rec(L).alerts, k.length)
   assert.ok(k.length >= 6 && k.length <= 9, `3 class-first alerts + ~one reminder per 24 h (got ${k.length})`); assert.ok(rec(L).alerted_classes.length === 3); h.close()
 })
+
+// ---- D3.8 H2 — the enqueue + bookkeeping transaction (`L.tx(both)` in inbound-health `commit`) is itself protected. The two failure directions the independent reviewer reproduced (removing the wrapper used to pass every test above):
+//   A. the enqueue WRITES the outbox + delivery rows and THEN fails;  B. the enqueue succeeds and the bookkeeping write (meta) THEN fails. Both must roll back completely; the alert stays due; the next successful poll enqueues exactly one.
+const counts = (L) => ({ outbox: L.db.prepare('SELECT COUNT(*) n FROM outbox').get().n, deliveries: L.db.prepare('SELECT COUNT(*) n FROM notification_deliveries').get().n, keys: keys(L).length })
+/** make the bookkeeping write (the `tg:inbound_health` meta row) throw while `armed.on` — the enqueue before it has already succeeded. `armed.once` = only the FIRST write fails (a transient fault); otherwise every write fails (the store is down) */
+const failBookkeeping = (L, armed) => { const orig = L.setMeta.bind(L); L.setMeta = (k, v) => { if (armed.on && k === 'tg:inbound_health') { if (armed.once) armed.on = false; throw new Error('bookkeeping write failed') } return orig(k, v) } }
+
+test('H2-A: the enqueue writes the outbox row AND the delivery rows and then fails — the whole transaction rolls back (no partial outbox/delivery row), the bookkeeping does not advance, the reminder stays due, and the next successful poll enqueues exactly one alert', () => {
+  const s = sim(); s.fail('HTTP.401'); const base = counts(s.L); assert.equal(base.keys, 1); const before = rec(s.L)
+  let armed = true; s.raise = (L, k, p) => { const id = raiseAlert(L, k, p); if (armed) throw new Error('failed after the outbox and delivery rows were written'); return id }
+  s.clock.advance(D.reminderMs); const f = s.fail('HTTP.401')
+  assert.equal(f.alerted, false); assert.equal(f.alert, null); assert.equal(f.alert_error, 'INBOUND.ALERT_ENQUEUE_FAILED')
+  assert.deepEqual(counts(s.L), base, 'no partial outbox or delivery row survived the failed enqueue'); const r = rec(s.L); assert.equal(r.alerts, before.alerts, 'the alert count did not advance'); assert.equal(r.alerted_at, before.alerted_at, 'the reminder clock did not restart'); assert.equal(r.consecutive_failures, before.consecutive_failures + 1, 'the failure itself is still recorded')
+  armed = false; s.clock.advance(MIN); const ok = s.fail('HTTP.401'); assert.equal(ok.alerted, true, 'the reminder was still due'); assert.match(ok.alert.key, /:auth_failed:2$/)
+  const after = counts(s.L); assert.equal(after.keys, 2); assert.equal(after.outbox, base.outbox + 1, 'exactly ONE new outbox row'); assert.ok(after.deliveries > base.deliveries, 'its delivery state is present'); assert.equal(rec(s.L).alerts, 2)
+  s.clock.advance(MIN); assert.equal(s.fail('HTTP.401').alerted, false, 'and it is not alerted again'); assert.equal(counts(s.L).keys, 2); s.L.close()
+})
+
+test('H2-B: the enqueue succeeds but the bookkeeping write fails — the outbox and delivery rows roll back with it, the bookkeeping is unchanged, the next attempt is not suppressed, and retrying is idempotent (one row, one key)', () => {
+  const s = sim(); const armed = { on: false }; failBookkeeping(s.L, armed); s.fail('HTTP.401'); const base = counts(s.L); const before = rec(s.L); assert.equal(base.keys, 1)
+  s.clock.advance(D.reminderMs); armed.on = true; armed.once = true; const f = s.fail('HTTP.401')
+  assert.equal(f.alerted, false); assert.equal(f.alert_error, 'INBOUND.ALERT_ENQUEUE_FAILED')
+  assert.deepEqual(counts(s.L), base, 'the committed-looking enqueue was rolled back with the failed bookkeeping'); assert.equal(rec(s.L).alerts, before.alerts); assert.equal(rec(s.L).alerted_at, before.alerted_at)
+  armed.once = false; armed.on = true; s.clock.advance(MIN); assert.throws(() => s.fail('HTTP.401'), /bookkeeping write failed/, 'the bookkeeping store is down: the fault surfaces (the bot reports it) rather than being swallowed'); assert.deepEqual(counts(s.L), base, 'even then nothing is left behind')
+  armed.on = false; s.clock.advance(MIN); const ok = s.fail('HTTP.401'); assert.equal(ok.alerted, true, 'not suppressed by the earlier attempts'); assert.match(ok.alert.key, /:auth_failed:2$/); assert.equal(counts(s.L).keys, 2); assert.equal(counts(s.L).outbox, base.outbox + 1)
+  assert.equal(rec(s.L).alerts, 2); s.clock.advance(MIN); assert.equal(s.fail('HTTP.401').alerted, false, 'idempotent: no second row for the same alert'); assert.equal(counts(s.L).keys, 2); s.L.close()
+})
+
+test('H2 through the REAL bot (real raiseAlert and fan-out, disposable ledger, fake Telegram): a polling failure whose alert enqueue or bookkeeping fails after writing leaves no partial row and the alert is enqueued exactly once on the next successful attempt — both directions', async () => {
+  const h = await botHarness(); const L = h.ledger; h.tg.transport.getUpdates = async () => ({ ok: false, kind: 'rejected', code: 'HTTP.401' })
+  const step = async () => { const bo = JSON.parse(L.meta('tg:poll_backoff') ?? 'null'); if (bo && bo.next_at > h.clock.now()) h.clock.advance(bo.next_at - h.clock.now() + 1); return h.bot.pollOnce() }
+  const first = await step(); assert.equal(first.alerted, true); const base = counts(L); assert.equal(base.keys, 1)
+  // B: the meta write after a successful real enqueue fails
+  const armed = { on: false }; failBookkeeping(L, armed); h.clock.advance(D.reminderMs); armed.on = true; armed.once = true; const b = await step()
+  assert.equal(b.alert_error, 'INBOUND.ALERT_ENQUEUE_FAILED'); assert.notEqual(b.alerted, true); assert.deepEqual(counts(L), base, 'B: nothing left behind'); assert.equal(rec(L).alerts, 1)
+  // A: the fan-out writes its rows and then the process-level enqueue fails (the delivery INSERT is the last write of raiseAlert)
+  const ins = L.db.prepare.bind(L.db); let trip = true; L.db.prepare = (sql) => { const st = ins(sql); if (trip && /INSERT INTO notification_deliveries/.test(sql)) { const run = st.run.bind(st); st.run = (...a) => { const r = run(...a); throw new Error('failed after the delivery row was written') }; } return st }
+  h.clock.advance(MIN); const a = await step(); assert.equal(a.alert_error, 'INBOUND.ALERT_ENQUEUE_FAILED'); assert.deepEqual(counts(L), base, 'A: the outbox row and the written delivery row rolled back'); assert.equal(rec(L).alerts, 1)
+  trip = false; L.db.prepare = ins; h.clock.advance(MIN); const ok = await step(); assert.equal(ok.alerted, true, 'not suppressed'); const end = counts(L); assert.equal(end.keys, 2); assert.equal(end.outbox, base.outbox + 1, 'exactly one new alert'); assert.equal(rec(L).alerts, 2)
+  h.clock.advance(MIN); const again = await step(); assert.notEqual(again.alerted, true); assert.equal(counts(L).keys, 2, 'idempotent'); h.close()
+})
