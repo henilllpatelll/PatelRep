@@ -83,4 +83,4 @@ live reader (own credential + account) ──► G-REMOTE-READER, G-PRODUCTION-R
 * **Blockers:** every live / protected / credential step (authorization); OS-enforced exclusion needs a reviewed native mechanism (doc 63 §2).
 
 ## 5. Commits of this pass (local only; nothing pushed)
-`42517eeb` H3 + mutation outcome integrity · `3137ebd0` R-45..R-48 · `fd8a5915` R-58 · `d1b039a3` R-52/R-55/R-56/R-61 · `3ad45fc7` P8v2 (R-51) · documentation commits follow (docs 61–65).
+`42517eeb` H3 + mutation outcome integrity · `3137ebd0` R-45..R-48 · `fd8a5915` R-58 · `d1b039a3` R-52/R-55/R-56/R-61 · `3ad45fc7` P8v2 (R-51) · `7f9c4221` docs 61–64 · `88cceafd` corrections found by the full registry run (final code candidate; evidence in doc 65: 1038/1038, 98/98 mutations DETECTED) · doc 65 commit.
