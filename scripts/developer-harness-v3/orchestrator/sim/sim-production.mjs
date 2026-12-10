@@ -8,7 +8,7 @@
 //   auto-rollback request    workflow_run on stabilization: only when `autoRollbackEnabled`, the incident is rollback-class and the database was not mutated
 //   production-rollback.yml  workflow_dispatch {target_version, automation_source_run_id}: provenance -> target resolution (a completed Release, on main) -> compatibility (no DB
 //                            change) -> API -> web -> verify; never a reverse migration; the open incident is QUARANTINED until a re-entry release
-// Faults (scenario.deploy[sha]): ok · api_fail · web_fail · smoke_fail · stale_identity · regression · flaky · db_incompatible · infra_before_production; scenario.rollbackFail; outage().
+// Faults (scenario.deploy[sha]): ok · api_fail · web_fail · smoke_fail · stale_identity · regression · flaky · db_incompatible · infra_before_production · no_artifact (D3.9); scenario.rollbackFail; outage().
 import path from 'node:path'
 import { atomicWriteJson, readJsonState } from '../../lib/atomic.mjs'
 import { isAncestor } from '../release/merge-lineage.mjs'
@@ -82,6 +82,7 @@ export class SimProduction {
     if (fault === 'smoke_fail' || fault === 'stale_identity') { if (fault === 'smoke_fail') this.s.runtime.health = 'degraded'; ev.disposition = 'failed_or_partial'; return this.#finish(run, 'failure', ev) }
     this.s.releases.push({ tag: v, sha: i.release_sha, draft: false }); ev.mutations.release_record = 'created'; ev.production_verified = true; ev.disposition = 'released'
     if (fault === 'regression' || fault === 'regression_with_migration') this.s.runtime.health = 'degraded'
+    if (fault === 'no_artifact') { run.status = 'completed'; run.conclusion = 'success'; run.completed_at = this.clock(); return } // D3.9 R-47: a SUCCESSFUL run whose evidence artifact never appears (upload lost); `ev` stays on run.plan for a later upload
     return this.#finish(run, 'success', ev)
   }
   #stabilize(src) {
@@ -118,6 +119,9 @@ export class SimProduction {
     const inc = this.s.incidents.find((x) => x.state === 'open'); if (inc) { inc.rollback_run_id = run.id; inc.quarantined = true }
     return this.#finish(run, 'success', ev)
   }
+
+  /** D3.9 R-47 test hook: the evidence artifact of a `no_artifact` release run is uploaded LATE (then the existing stabilization workflow runs on it, as it would after a re-upload). */
+  uploadLateArtifact(runId) { const run = this.s.runs.find((r) => r.id === runId && r.workflow === WORKFLOWS.release && r.status === 'completed'); if (!run?.plan?.ev || this.s.artifacts[runId]?.['production-release-evidence']) return false; this.#artifact(run.id, 'production-release-evidence', run.plan.ev); this.#stabilize(run); return true }
 
   /** Progress every run to now (deterministic; ONE production run at a time). */
   tick() {

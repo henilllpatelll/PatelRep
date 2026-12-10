@@ -44,16 +44,18 @@ export function installRecovery(C) {
         case 'reobserve': case 'wait_provider': L.setMeta(`recovery_reobserve:${rel.release_id}`, attempts.reobserve + 1); return this.wait(id, sub, s.code)
         case 'retry_release': {
           const req = `v3-rel-${hex(`${rel.release_id}:${attempts.retry_release + 2}`).slice(0, 24)}`
-          const rec = this.addRecovery(rel, 'retry_release', failure.class, { request_id: req, previous_request_id: this.requestOf(rel) })
-          L.tx(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); L.db.prepare("UPDATE releases SET state='planned', run_id=NULL, updated_at=? WHERE release_id=?").run(L.now(), rel.release_id)
+          // D3.9 R-45: the retry RESERVATION (the production_recoveries row that currentRequestId() turns into the new request id) and the release reset commit in ONE transaction. Before, the row was written
+          // first: a crash in between left `planned`-less state with a request id that was never dispatched and spent the whole retry budget (maxReleaseRequestsPerTarget = 2 -> one retry).
+          L.tx(() => { const rec = this.addRecovery(rel, 'retry_release', failure.class, { request_id: req, previous_request_id: this.requestOf(rel) })
+            L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); L.db.prepare("UPDATE releases SET state='planned', run_id=NULL, updated_at=? WHERE release_id=?").run(L.now(), rel.release_id)
             for (const tid of this.tasksOf(rel)) { const t = L.getTask(tid); if (t.state === 'production_incident' && !t.lifecycle.owner_hold) L.transition(tid, L.resumeTarget(tid)) } this.endRecovery(rec, 'succeeded', { note: 'a NEW request id after the reader proved the earlier run never reached production' }) })
           return P('release_retry_planned')
         }
         case 'observe_existing_rollback': this.addRecovery(rel, 'observe_existing_rollback', failure.class, { by: 'existing_automation', rollback_run_id: o.details.incident.rollback_run_id }); return P('observing_existing_rollback')
         case 'dispatch_rollback': this.addRecovery(rel, 'dispatch_rollback', failure.class, { request_id: `v3-rec-${hex(`${rel.release_id}:rollback:${attempts.dispatch_rollback + 1}`).slice(0, 24)}` }); return P('rollback_planned')
         case 'forward_fix': return this.startForwardFix(rel, failure, o)
-        case 'owner_blocker': this.setState(rel, 'suspended', { ...outcome, failure_class: failure.class, code: s.code }); return this.ownerBlock(this.tasksOf(rel), s.code.replace(/^RECOVERY\./, 'PRODUCTION_'))
-        default: this.setState(rel, 'suspended', { ...outcome, failure_class: failure.class, code: s.code }); return this.suspend(this.tasksOf(rel), s.code, [failure.class], s.terminal === true, 'Automatic production recovery stopped within its budgets. Production state and every attempt are recorded in production_recoveries; inspect them and resume with a fresh budget.')
+        case 'owner_blocker': return L.tx(() => { this.setState(rel, 'suspended', { ...outcome, failure_class: failure.class, code: s.code }); return this.ownerBlock(this.tasksOf(rel), s.code.replace(/^RECOVERY\./, 'PRODUCTION_')) }) // D3.9 R-46: one transaction
+        default: return L.tx(() => { this.setState(rel, 'suspended', { ...outcome, failure_class: failure.class, code: s.code }); return this.suspend(this.tasksOf(rel), s.code, [failure.class], s.terminal === true, 'Automatic production recovery stopped within its budgets. Production state and every attempt are recorded in production_recoveries; inspect them and resume with a fresh budget.') })
       }
     },
 
@@ -62,7 +64,7 @@ export function installRecovery(C) {
       if (rec.strategy === 'forward_fix') {
         const t = L.getTask(detail.corrective_task); if (!t) { this.endRecovery(rec, 'failed', { code: 'CORRECTIVE_TASK_MISSING' }); return P('forward_fix_failed') }
         if (t.state === 'completed') { this.endRecovery(rec, 'succeeded'); return P('forward_fix_completed') }
-        if (L.getSuspension(t.task_id)?.disposition === 'terminal' || t.state === 'blocked' || t.cancelled) { this.endRecovery(rec, 'failed', { code: 'CORRECTIVE_TASK_STOPPED' }); return this.suspend(this.tasksOf(rel), 'RECOVERY_EXHAUSTED:FORWARD_FIX', [t.state], true) }
+        if (L.getSuspension(t.task_id)?.disposition === 'terminal' || t.state === 'blocked' || t.cancelled) return L.tx(() => { this.endRecovery(rec, 'failed', { code: 'CORRECTIVE_TASK_STOPPED' }); return this.suspend(this.tasksOf(rel), 'RECOVERY_EXHAUSTED:FORWARD_FIX', [t.state], true) })
         return this.wait(id, sub, 'FORWARD_FIX_IN_PROGRESS')
       }
       if (!['observe_existing_rollback', 'dispatch_rollback'].includes(rec.strategy)) { this.endRecovery(rec, 'failed', { code: 'UNEXPECTED_OPEN_STRATEGY' }); return P('recovery_reset') }
@@ -71,9 +73,9 @@ export function installRecovery(C) {
           const a = await this.d.accept(this.d.verifier, 'issue_recovery_admission', { task_id: id, release_id: rel.release_id, recovery_id: rec.recovery_id })
           if (!a.ok) {
             if (/PRODUCTION_BUSY|UNREACHABLE|RATE_LIMITED/.test(a.code)) return this.wait(id, sub, a.code)
-            this.endRecovery(rec, 'refused', { code: a.code }) // unsafe (database changed), circuit open, the existing automation already acts, or no authority: the next decision picks the next-safest strategy
-            if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(a.code)) { this.setState(rel, 'suspended', { code: a.code }); return this.suspend(this.tasksOf(rel), 'RECOVERY_ADMISSION_AUTHORITY_MISSING', [a.code], true) }
-            return P('rollback_refused')
+            return L.tx(() => { this.endRecovery(rec, 'refused', { code: a.code }) // unsafe (database changed), circuit open, the existing automation already acts, or no authority: the next decision picks the next-safest strategy
+              if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(a.code)) { this.setState(rel, 'suspended', { code: a.code }); return this.suspend(this.tasksOf(rel), 'RECOVERY_ADMISSION_AUTHORITY_MISSING', [a.code], true) }
+              return P('rollback_refused') }) // D3.9 R-46: end row + state + suspension are one transaction
           }
           const v = verifyDocument(this.policy, 'recovery_admission', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id))
           if (!v.ok || v.document.recovery_id !== rec.recovery_id || v.document.request_id !== detail.request_id) return this.wait(id, sub, v.code ?? 'RECOVERY.ADMISSION_NOT_THIS_RECOVERY')
@@ -88,11 +90,11 @@ export function installRecovery(C) {
           if (r.status === 'refused') {
             const codes = r.decision?.reason_codes ?? []
             if (/EXISTING_ROLLBACK_PRESENT|PRODUCTION_BUSY/.test(r.code ?? '')) { if (/EXISTING/.test(r.code)) this.endRecovery(rec, 'refused', { code: r.code }); return this.wait(id, sub, r.code) }
-            this.endRecovery(rec, 'refused', { code: r.code, codes: codes.slice(0, 5) })
-            if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) { this.setState(rel, 'suspended', { code: 'RECOVERY_NOT_ACTIVATED' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_RECOVERY_NOT_ACTIVATED') } // production may be degraded and V3 may not act: the owner's existing runbook applies
-            return P('rollback_refused')
+            return L.tx(() => { this.endRecovery(rec, 'refused', { code: r.code, codes: codes.slice(0, 5) })
+              if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) { this.setState(rel, 'suspended', { code: 'RECOVERY_NOT_ACTIVATED' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_RECOVERY_NOT_ACTIVATED') } // production may be degraded and V3 may not act: the owner's existing runbook applies
+              return P('rollback_refused') })
           }
-          if (r.status === 'conflict') { this.endRecovery(rec, 'failed', { code: 'PRODUCTION_REMOTE_CONFLICT' }); this.setState(rel, 'suspended', { code: 'PRODUCTION_REMOTE_CONFLICT' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_REMOTE_CONFLICT') } // review M3
+          if (r.status === 'conflict') return L.tx(() => { this.endRecovery(rec, 'failed', { code: 'PRODUCTION_REMOTE_CONFLICT' }); this.setState(rel, 'suspended', { code: 'PRODUCTION_REMOTE_CONFLICT' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_REMOTE_CONFLICT') }) // review M3; D3.9 R-46: one transaction
           if (r.status === 'exhausted') return this.failRecovery(rel, rec, r.code ?? 'RECOVERY_EFFECT_ATTEMPTS_EXHAUSTED')
           if (r.status !== 'succeeded') return this.wait(id, sub, r.code ?? r.status)
         }
@@ -111,7 +113,7 @@ export function installRecovery(C) {
       if (this.L.db.prepare('SELECT state FROM releases WHERE release_id=?').get(rel.release_id).state === 'recovered') this.status(id, 'recovered', { release_id: rel.release_id, restored_version: v.document.restored_version, by: v.document.by, receipt_digest: v.digest })
       return r
     },
-    failRecovery(rel, rec, code) { this.endRecovery(rec, 'failed', { code }); this.setState(rel, 'suspended', { code }); return this.ownerBlock(this.tasksOf(rel), `PRODUCTION_RECOVERY_FAILED:${code}`) },
+    failRecovery(rel, rec, code) { return this.L.tx(() => { this.endRecovery(rec, 'failed', { code }); this.setState(rel, 'suspended', { code }); return this.ownerBlock(this.tasksOf(rel), `PRODUCTION_RECOVERY_FAILED:${code}`) }) }, // D3.9 R-46: one transaction
 
     /** A forward fix is a NEW, fully verified corrective task (same scope and acceptance as the original, never wider), depending on the merged original. Bounded per incident. */
     /** Review M2: `commit` (the recovery receipt's state change, after a rollback) is applied in the SAME transaction as the follow-up, and a final release is never re-stated. */

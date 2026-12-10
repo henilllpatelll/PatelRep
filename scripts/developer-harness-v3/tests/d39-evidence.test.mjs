@@ -23,7 +23,7 @@ test('classifyOutcome: only green-baseline + completed-red mutated is DETECTED; 
 })
 
 test('the D3.9 mutation set is pinned: M81 onward, contiguous after the D3.8 registry, every entry names an existing D3.9 suite, applies exactly once and changes its file', () => {
-  assert.equal(D39_MUTATIONS.length, 2); const ids = D39_MUTATIONS.map(([l]) => idOf(l)); assert.deepEqual(ids, Array.from({ length: D39_MUTATIONS.length }, (_, i) => `M${81 + i}`))
+  assert.equal(D39_MUTATIONS.length, 8); const ids = D39_MUTATIONS.map(([l]) => idOf(l)); assert.deepEqual(ids, Array.from({ length: D39_MUTATIONS.length }, (_, i) => `M${81 + i}`))
   assert.deepEqual(MUTATIONS.slice(80).map(([l]) => l), D39_MUTATIONS.map(([l]) => l), 'appended after the D3.8 registry, in order')
   for (const [label, rel, find, repl, suite] of D39_MUTATIONS) {
     assert.match(suite, /^d39-/, `${label}: protected by a D3.9 suite`); assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), `${label}: suite exists`)

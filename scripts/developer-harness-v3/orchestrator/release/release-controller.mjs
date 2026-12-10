@@ -112,12 +112,16 @@ export class ReleaseController {
   }
   async #tick() {
     const L = this.L; const out = []
+    // D3.9 R-46: every per-item loop below is individually CONTAINED (contain()): one item's exception is recorded, backs off, and after `maxStepFailures` becomes an observable suspension; it never aborts the tick
+    // or the other items, and never releases production ownership (an uncertain effect stays uncertain, a non-terminal release stays non-terminal).
     for (const i of L.db.prepare("SELECT * FROM action_intents WHERE action IN ('production_release','production_recovery') AND status='uncertain' ORDER BY created_at").all()) {
       if (!pollDue(L, i.task_id, `reconcile:${i.intent_id}`)) continue
-      const r = await this.effects.reconcile(i)
-      if (r.status === 'uncertain') { schedulePoll(L, i.task_id, `reconcile:${i.intent_id}`, { baseMs: 30_000, maxMs: 10 * 60_000, code: r.code, at: r.reset_at }); this.retain(i, r.code) }
-      else if (r.status === 'conflict') out.push({ task_id: i.task_id, ...this.ownerBlock([i.task_id], 'PRODUCTION_REMOTE_CONFLICT') })
-      out.push({ task_id: i.task_id, action: `release_reconcile:${r.status}` })
+      out.push({ task_id: i.task_id, ...(await this.contain(i.task_id, `reconcile:${i.intent_id}`, async () => {
+        const r = await this.effects.reconcile(i)
+        if (r.status === 'uncertain') { schedulePoll(L, i.task_id, `reconcile:${i.intent_id}`, { baseMs: 30_000, maxMs: 10 * 60_000, code: r.code, at: r.reset_at }); this.retain(i, r.code) }
+        else if (r.status === 'conflict') return { ...this.ownerBlock([i.task_id], 'PRODUCTION_REMOTE_CONFLICT'), action: `release_reconcile:${r.status}` }
+        return { progressed: r.status !== 'uncertain', action: `release_reconcile:${r.status}` }
+      }, { kind: 'release_reconcile_error', cause: 'RELEASE_RECONCILE_FAILING' })) })
     }
     // F-3: undecided merges AND decided merges whose follow-up was never applied (completion without a release / mobile owner block: the task is still `merged` although the decision needs no release —
     // a pre-atomic row, or a held suspension that ended). Both re-run decide(), which RE-DERIVES the decision from the reader's own read and acts on the freshly verified document, never on the row.
@@ -130,24 +134,46 @@ export class ReleaseController {
     if (!this.active().length) { const r = await this.plan(); if (r) out.push(r) }
     for (const rel of this.active()) {
       if (!pollDue(L, rel.anchor_task_id, `release:${rel.release_id}`)) continue
-      let r; try { r = await this.step(rel) } catch (e) { if (e?.code === 'SIM_CRASH') throw e; const code = String(e?.code ?? e?.message ?? 'ERROR').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60); L.recordRecovery(rel.anchor_task_id, 'release_step_error', { release_id: rel.release_id, code }); r = this.wait(rel.anchor_task_id, `release:${rel.release_id}`, code) }
+      const r = await this.contain(rel.anchor_task_id, `release:${rel.release_id}`, () => this.step(rel), { kind: 'release_step_error', cause: 'RELEASE_STEP_FAILING', ids: () => this.tasksOf(rel), detail: { release_id: rel.release_id } })
       out.push({ task_id: rel.anchor_task_id, release_id: rel.release_id, ...r })
     }
-    // review M4: a task of a VERIFIED-HEALTHY release that could not complete at that moment (owner hold, suspension) completes as soon as it can — never stranded
+    // review M4: a task of a VERIFIED-HEALTHY release that could not complete at that moment (owner hold, suspension) completes as soon as it can — never stranded (D3.9 R-48: d39-release-residuals)
     for (const x of L.db.prepare("SELECT rt.task_id, r.release_id FROM release_tasks rt JOIN releases r ON r.release_id=rt.release_id JOIN tasks t ON t.task_id=rt.task_id WHERE r.state='verified_healthy' AND t.state<>'completed' AND t.cancelled=0").all()) {
-      const rel = L.db.prepare('SELECT * FROM releases WHERE release_id=?').get(x.release_id); if (this.completeTask(rel, x.task_id, JSON.parse(rel.outcome_json).verification_digest)) out.push({ task_id: x.task_id, progressed: true, action: 'completed_after_hold' })
+      out.push({ task_id: x.task_id, ...(await this.contain(x.task_id, 'release_complete_sweep', () => {
+        const rel = L.db.prepare('SELECT * FROM releases WHERE release_id=?').get(x.release_id); return this.completeTask(rel, x.task_id, JSON.parse(rel.outcome_json).verification_digest) ? { progressed: true, action: 'completed_after_hold' } : NONE
+      }, { kind: 'release_sweep_error', cause: 'RELEASE_COMPLETION_SWEEP_FAILING' })) })
     }
     // a forward fix outlives the (terminal) release it repairs: its corrective task is monitored until it completes or stops (bounded by that task's own budgets)
     for (const rec of L.db.prepare("SELECT c.* FROM production_recoveries c WHERE c.strategy='forward_fix' AND c.state='started' ORDER BY c.created_at").all()) {
       const rel = L.db.prepare('SELECT * FROM releases WHERE release_id=?').get(rec.release_id); if (!TERMINAL_RELEASE.includes(rel.state)) continue
-      if (pollDue(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`)) { const r = await this.continueRecovery(rel, rec, null); if (!r.progressed) schedulePoll(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`, { baseMs: this.cfg.pollBaseMs, maxMs: this.cfg.pollMaxMs, code: 'FORWARD_FIX_IN_PROGRESS' }); out.push({ task_id: rel.anchor_task_id, ...r }) }
+      if (pollDue(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`)) out.push({ task_id: rel.anchor_task_id, ...(await this.contain(rel.anchor_task_id, `forward_fix:${rec.recovery_id}`, async () => { const r = await this.continueRecovery(rel, rec, null); if (!r.progressed) schedulePoll(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`, { baseMs: this.cfg.pollBaseMs, maxMs: this.cfg.pollMaxMs, code: 'FORWARD_FIX_IN_PROGRESS' }); return r }, { kind: 'release_forward_fix_error', cause: 'RELEASE_FORWARD_FIX_MONITOR_FAILING' })) })
     }
     // whoever reconciled it (this controller or the delivery controller), a RETAINED production effect keeps production owned as UNRESOLVED (never released by a timeout or a heartbeat)
     for (const i of L.db.prepare("SELECT intent_id FROM action_intents WHERE action IN ('production_release','production_recovery') AND status='uncertain'").all()) if (L.meta(`unresolved_effect:${i.intent_id}`)) L.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE kind='production' AND state='held'").run()
-    for (const r of L.db.prepare("SELECT * FROM release_reservations WHERE kind='production' AND state IN ('held','unresolved')").all()) await this.maybeReleaseOwnership(r)
+    for (const r of L.db.prepare("SELECT * FROM release_reservations WHERE kind='production' AND state IN ('held','unresolved')").all()) {
+      const rel = L.db.prepare('SELECT anchor_task_id FROM releases WHERE release_id=?').get(r.release_id)
+      await this.contain(rel?.anchor_task_id ?? null, `ownership:${r.reservation_id}`, async () => { await this.maybeReleaseOwnership(r); return NONE }, { kind: 'release_ownership_error', cause: 'RELEASE_OWNERSHIP_CHECK_FAILING' }) // a failure keeps production OWNED (the safe default)
+    }
     return { progressed: out.some((x) => x.progressed), steps: out, next_wakeup: this.d.nextWakeup() }
   }
   wait(taskId, subject, code, { at = null } = {}) { schedulePoll(this.L, taskId, subject, { baseMs: this.cfg.pollBaseMs, maxMs: this.cfg.pollMaxMs, code, at }); return { progressed: false, waiting: code } }
+  /**
+   * D3.9 R-46 — per-item containment. `fn`'s exception is recorded (`kind`, sanitized code, attempt), backs the item off, and after `maxStepFailures` consecutive failures (reset only by real progress) suspends `ids`
+   * with `cause` — an OBSERVABLE technical suspension. It never changes a release's state, so production ownership (released only for a TERMINAL release on an observed idle production) is never released by it.
+   * SIM_CRASH (a simulated process crash) is never swallowed. A null task id (an orphaned reservation) is recorded on the controller's own ledger meta only.
+   */
+  async contain(taskId, subject, fn, { kind, cause, ids = null, detail = {} }) {
+    const L = this.L; const key = `release_failures:${subject}:${taskId ?? 'none'}`
+    try { const r = await fn(); if (r?.progressed === true) L.db.prepare('DELETE FROM meta WHERE key=?').run(key); return r ?? NONE } catch (e) {
+      if (e?.code === 'SIM_CRASH') throw e
+      const code = String(e?.code ?? e?.message ?? 'ERROR').replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60); const n = Number(L.meta(key) ?? 0) + 1; L.setMeta(key, n)
+      if (taskId === null) return { progressed: false, waiting: code }
+      L.recordRecovery(taskId, kind, { subject, code, attempt: n, ...detail })
+      const w = this.wait(taskId, subject, code)
+      if (n >= this.cfg.maxStepFailures) { let who = null; try { who = typeof ids === 'function' ? ids() : ids } catch { who = null } const fresh = (who?.length ? who : [taskId]).filter((t) => !this.isSettled(t) && !L.getSuspension(t)); if (fresh.length) return this.suspend(fresh, cause, [subject.split(':')[0], code]) }
+      return w
+    }
+  }
 
   // ------------------------------------------------------------------ D3.7-C: the release decision of each merged change
   async decide(taskId) {
@@ -288,7 +314,8 @@ export class ReleaseController {
       if (rel.run_id !== run.run_id) L.db.prepare('UPDATE releases SET run_id=? WHERE release_id=?').run(run.run_id, rel.release_id)
       this.moveTasks(rel, 'production_release')
       if (run.status !== 'completed') return L.now() - rel.updated_at > this.cfg.releaseRunMaxMs ? this.toRecovery(rel, 'RELEASE_RUN_TOO_LONG', o.details) : this.wait(id, sub, `RELEASE_RUN_${String(run.status).toUpperCase()}`)
-      if (run.disposition == null && run.conclusion === 'success') return this.wait(id, sub, 'RELEASE_EVIDENCE_PENDING')
+      if (run.disposition == null && run.conclusion === 'success') return this.evidencePending(rel)
+      L.db.prepare("DELETE FROM meta WHERE key IN (?,?)").run(`release_evidence_pending:${rel.release_id}`, `release_evidence_escalated:${rel.release_id}`)
       if (run.disposition !== 'released') return this.toRecovery(rel, `RELEASE_${String(run.disposition).toUpperCase()}`, o.details)
       const a = await this.d.accept(this.d.verifier, 'issue_release_receipt', { task_id: id, release_id: rel.release_id })
       if (!a.ok) return /RUNTIME_NOT_THE_RELEASE|RELEASE_NOT_RELEASED|RECORD_MISSING/.test(a.code) ? this.toRecovery(rel, a.code, o.details) : this.wait(id, sub, a.code)
@@ -340,13 +367,26 @@ export class ReleaseController {
       if (to === 'production_verification') { if (L.getTask(tid).state === 'merged') L.transition(tid, 'production_release'); if (L.getTask(tid).state === 'production_release') L.transition(tid, 'production_verification') }
       if (to === 'production_incident' && ['merged', 'production_release', 'production_verification'].includes(t.state)) L.transition(tid, 'production_incident', { reason_code: 'PRODUCTION_HEALTH_FAILED' }) }
   }
+  /**
+   * D3.9 R-47 — a SUCCESSFUL release run whose evidence artifact is missing. Production may have changed, so the release stays `requested` (non-terminal: production stays OWNED; ownership is released only for a
+   * terminal release on an observed idle production) and keeps polling for the artifact. After `releaseEvidenceMaxMs` the wait is escalated ONCE, atomically: recorded, announced, and the live tasks owner-blocked
+   * RELEASE_EVIDENCE_MISSING. If the artifact appears later the release proceeds normally (a blocked task completes through the M4 sweep once the owner releases it). Never a timeout-based conclusion.
+   */
+  evidencePending(rel) {
+    const L = this.L; const key = `release_evidence_pending:${rel.release_id}`; let since = Number(L.meta(key) ?? 0); if (!since) { since = L.now(); L.setMeta(key, since) }
+    if (L.now() - since >= this.cfg.releaseEvidenceMaxMs && !L.meta(`release_evidence_escalated:${rel.release_id}`)) {
+      L.tx(() => { L.setMeta(`release_evidence_escalated:${rel.release_id}`, L.now()); L.recordRecovery(rel.anchor_task_id, 'release_evidence_missing', { release_id: rel.release_id, run_id: rel.run_id ?? null, since, production_owned: true })
+        this.status(rel.anchor_task_id, 'release_evidence_missing', { release_id: rel.release_id, code: 'RELEASE_EVIDENCE_MISSING' }); this.ownerBlock(this.tasksOf(rel), 'RELEASE_EVIDENCE_MISSING') })
+    }
+    return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, 'RELEASE_EVIDENCE_PENDING')
+  }
   admissionRefused(rel, code) {
     const id = rel.anchor_task_id; const sub = `release:${rel.release_id}`
-    if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(code)) { this.setState(rel, 'refused', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_AUTHORITY_MISSING', [code], true, 'The active policy has no reader-issued release_admission (proposal P8): no production release can be admitted.') }
-    if (/UNVERIFIED_INCLUDED_CHANGE|EXTERNAL_CHANGE_NOT_AUTHORIZED|RELEASE_TASK_NOT_IN_RANGE|RUNTIME_NOT_THE_MANAGED_RELEASE|TARGET_NOT_FORWARD_OF_PRODUCTION/.test(code)) { this.setState(rel, 'refused', { code }); return this.ownerBlock(this.tasksOf(rel), `RELEASE_RANGE_NOT_VERIFIABLE:${code}`) }
+    if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(code)) return this.L.tx(() => { this.setState(rel, 'refused', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_AUTHORITY_MISSING', [code], true, 'The active policy has no reader-issued release_admission (proposal P8): no production release can be admitted.') })
+    if (/UNVERIFIED_INCLUDED_CHANGE|EXTERNAL_CHANGE_NOT_AUTHORIZED|RELEASE_TASK_NOT_IN_RANGE|RUNTIME_NOT_THE_MANAGED_RELEASE|TARGET_NOT_FORWARD_OF_PRODUCTION/.test(code)) return this.L.tx(() => { this.setState(rel, 'refused', { code }); return this.ownerBlock(this.tasksOf(rel), `RELEASE_RANGE_NOT_VERIFIABLE:${code}`) })
     if (/RELEASE_TASKS_INCOMPLETE/.test(code)) return this.amendPlan(rel, code) // F-2: the listing is stale -> amended from current ledger facts within a durable budget, else an OBSERVABLE owner block
     if (/NOT_PLANNED/.test(code)) return this.planUnresolvable(rel, code)
-    const since = rel.created_at; if (this.L.now() - since > this.cfg.providerWaitMaxMs) { this.setState(rel, 'suspended', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_NOT_RECOVERED', [code]) }
+    const since = rel.created_at; if (this.L.now() - since > this.cfg.providerWaitMaxMs) return this.L.tx(() => { this.setState(rel, 'suspended', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_NOT_RECOVERED', [code]) })
     return this.wait(id, sub, code)
   }
   /** F-2 bounded replanning. The reader's completeness rule is untouched: this only re-lists, from the ledger's OWN current facts, the release_required merges up to the SAME target that the plan
@@ -363,17 +403,19 @@ export class ReleaseController {
     return P('release_plan_amended')
   }
   planUnresolvable(rel, code, detail = {}) {
-    this.setState(rel, 'refused', { code, ...detail })
-    this.L.recordRecovery(rel.anchor_task_id, 'release_plan_unresolvable', { release_id: rel.release_id, code, ...detail })
-    this.status(rel.anchor_task_id, 'release_plan_unresolvable', { release_id: rel.release_id, code })
-    return this.ownerBlock(this.tasksOf(rel).length ? this.tasksOf(rel) : [rel.anchor_task_id], `RELEASE_PLAN_INCOMPLETE_UNRESOLVABLE:${code}`)
+    return this.L.tx(() => { // D3.9 R-46: state, record, announcement and owner block commit together
+      this.setState(rel, 'refused', { code, ...detail })
+      this.L.recordRecovery(rel.anchor_task_id, 'release_plan_unresolvable', { release_id: rel.release_id, code, ...detail })
+      this.status(rel.anchor_task_id, 'release_plan_unresolvable', { release_id: rel.release_id, code })
+      return this.ownerBlock(this.tasksOf(rel).length ? this.tasksOf(rel) : [rel.anchor_task_id], `RELEASE_PLAN_INCOMPLETE_UNRESOLVABLE:${code}`)
+    })
   }
   effectRefused(rel, r) {
-    const codes = r.decision?.reason_codes ?? []
-    if (r.status === 'conflict') { this.setState(rel, 'suspended', { code: 'PRODUCTION_REMOTE_CONFLICT' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_REMOTE_CONFLICT') } // review M3
-    if (r.status === 'exhausted') { this.setState(rel, 'suspended', { code: r.code }); return this.suspend(this.tasksOf(rel), 'RELEASE_EFFECT_ATTEMPTS_EXHAUSTED', [r.code ?? 'unknown']) }
-    if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) { this.setState(rel, 'refused', { code: 'NOT_ACTIVATED', codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_NOT_ACTIVATED', codes.filter((c) => /^ACTIVATION|^ACTION/.test(c)), true, 'production_release is INACTIVE by policy. The change is merged and verified; release it through the existing owner-controlled Production Release workflow, or complete P8/P10 and the activation ceremony (D3.9).') }
-    if (r.decision) { this.setState(rel, 'refused', { codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_AUTHORITY_DENIED', codes.slice(0, 6), true) }
+    const codes = r.decision?.reason_codes ?? []; const T = (fn) => this.L.tx(fn) // D3.9 R-46: a terminal release state and its owner block / suspension are ONE transaction
+    if (r.status === 'conflict') return T(() => { this.setState(rel, 'suspended', { code: 'PRODUCTION_REMOTE_CONFLICT' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_REMOTE_CONFLICT') }) // review M3
+    if (r.status === 'exhausted') return T(() => { this.setState(rel, 'suspended', { code: r.code }); return this.suspend(this.tasksOf(rel), 'RELEASE_EFFECT_ATTEMPTS_EXHAUSTED', [r.code ?? 'unknown']) })
+    if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) return T(() => { this.setState(rel, 'refused', { code: 'NOT_ACTIVATED', codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_NOT_ACTIVATED', codes.filter((c) => /^ACTIVATION|^ACTION/.test(c)), true, 'production_release is INACTIVE by policy. The change is merged and verified; release it through the existing owner-controlled Production Release workflow, or complete P8/P10 and the activation ceremony (D3.9).') })
+    if (r.decision) return T(() => { this.setState(rel, 'refused', { codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_AUTHORITY_DENIED', codes.slice(0, 6), true) })
     if (/PRODUCTION_BUSY|PRODUCTION_CHANGED/.test(r.code ?? '')) { this.L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code) } // re-admitted from fresh facts
     return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code ?? 'RELEASE_REFUSED')
   }
@@ -383,8 +425,8 @@ export class ReleaseController {
     return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, o.code, { at: o.reset_at })
   }
   toRecovery(rel, code, details) {
-    this.L.tx(() => { this.setState(rel, 'recovery_required', { code, at: this.L.now() }); this.moveTasks(rel, 'production_incident') })
-    enqueueOutbox(this.L, { taskId: rel.anchor_task_id, kind: 'production_incident', dedupeKey: `production_incident:${rel.release_id}`, payload: { release_id: rel.release_id, target_sha: rel.target_sha, code, tasks: this.tasksOf(rel), simulated: true, automatic_recovery: 'deterministic classification first; existing rollback automation preferred' } })
+    this.L.tx(() => { this.setState(rel, 'recovery_required', { code, at: this.L.now() }); this.moveTasks(rel, 'production_incident') // D3.9 R-46: the incident notice commits with the state change
+      enqueueOutbox(this.L, { taskId: rel.anchor_task_id, kind: 'production_incident', dedupeKey: `production_incident:${rel.release_id}`, payload: { release_id: rel.release_id, target_sha: rel.target_sha, code, tasks: this.tasksOf(rel), simulated: true, automatic_recovery: 'deterministic classification first; existing rollback automation preferred' } }) })
     void details; return P('recovery_required')
   }
 }

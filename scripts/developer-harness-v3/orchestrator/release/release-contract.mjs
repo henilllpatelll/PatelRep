@@ -44,4 +44,7 @@ export const RELEASE_DEFAULTS = Object.freeze({
   maxReleaseRequestsPerTarget: 2, maxRecoveryAttemptsPerRelease: 2, maxRollbacksPerTargetPerDay: 1, maxForwardFixesPerIncident: 1,
   releaseRunMaxMs: 3 * 3600_000, unresolvedEffectAfterMs: 6 * 3600_000, providerWaitMaxMs: 6 * 3600_000,
   releaseStallEscalationMs: 24 * 3600_000, maxPlanAmendments: 2, maxFollowUpFailures: 5, // F-2/F-3: a planner wait longer than a day, a plan that stays incomplete after 2 amendments, a decision follow-up that fails 5 times in a row -> an OBSERVABLE owner block / suspension
+  // D3.9 R-47: a successful release run whose evidence artifact is still missing after this bound is escalated ONCE (owner block RELEASE_EVIDENCE_MISSING) while the release keeps waiting and keeps PRODUCTION OWNED.
+  // D3.9 R-46: consecutive exceptions of one release step / reconcile / sweep / forward-fix / ownership check before that item becomes an observable technical suspension (ownership is never released by it).
+  releaseEvidenceMaxMs: 6 * 3600_000, maxStepFailures: 5,
 })
