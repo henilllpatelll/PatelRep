@@ -10,6 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { FIXTURE_LOCK_NAME, acquireKernelLock, lockAddress, probeKernelLock } from '../orchestrator/exclusion/kernel-lock.mjs'
 import { BrokerFence, assertCurrentGeneration, currentGeneration, fencedAdapter, nextGeneration } from '../orchestrator/exclusion/generation.mjs'
+import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
 import { ProcessSupervisor, verifyTerminationProof } from '../orchestrator/exclusion/process-supervisor.mjs'
 import { acquireFixtureExclusion, acquireOsExclusion, checkExclusion } from '../orchestrator/exclusion/trusted-exclusion.mjs'
 import { composeLive } from '../orchestrator/live/live-launcher.mjs'
@@ -20,6 +21,7 @@ const name = () => `dh3-fixture-${randomBytes(6).toString('hex')}`
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'dh39-kernel-'))
 const waitFor = async (f, ms = 8000) => { const end = Date.now() + ms; while (Date.now() < end) { const v = f(); if (v) return v; await new Promise((r) => setTimeout(r, 25)) } return null }
 const supported = lockAddress(name()).ok
+const issuer = new GenerationIssuer() // D3.9-R A2: the independent generation authority (fixture); a caller never chooses a generation number
 
 test('kernel lock names: only the FIXTURE name space is reachable (the live name, path tricks and bad names are refused); an unsupported platform fails closed', () => {
   assert.equal(FIXTURE_LOCK_NAME.test('dh3-fixture-abc123'), true)
@@ -46,42 +48,47 @@ test('kernel lock ACROSS PROCESSES: a child holds it; the parent cannot acquire;
 })
 
 test('minted fixture exclusion: accepted only by a simulated / fixture configuration, refused by every live check; a look-alike is never an exclusion; acquireOsExclusion() and composeLive() STAY fail-closed (no live os_lock without account / ACL evidence)', { skip: !supported }, async () => {
-  const h = await rh(); const n = name(); const a = await acquireFixtureExclusion(h.ledger, n); assert.equal(a.ok, true, a.code); const x = a.exclusion
+  const h = await rh(); const n = name(); const a = await acquireFixtureExclusion(h.ledger, n, { issuer }); assert.equal(a.ok, true, a.code); const x = a.exclusion
   assert.deepEqual(checkExclusion(x, { simulated: true }), { ok: true, kind: 'os_fixture' }); assert.equal(checkExclusion(x, { simulated: false, prefix: 'RELEASE' }).code, 'RELEASE.SIMULATED_EXCLUSION_OUTSIDE_SIMULATION', 'never live')
   assert.equal(checkExclusion({ kind: 'os_fixture', verify: () => true }, { simulated: true, prefix: 'X' }).code, 'X.EXCLUSION_NOT_TRUSTED', 'a self-declared object'); assert.equal(checkExclusion({ ...x }, { simulated: true, prefix: 'X' }).code, 'X.EXCLUSION_NOT_TRUSTED', 'a copy')
   assert.deepEqual(acquireOsExclusion(), { ok: false, code: 'EXCLUSION.OS_LOCK_NOT_IMPLEMENTED' }); assert.ok(composeLive({ mode: 'live' }).problems.includes('EXCLUSION.OS_LOCK_NOT_IMPLEMENTED'))
-  assert.deepEqual(await acquireFixtureExclusion(h.ledger, n), { ok: false, code: 'EXCLUSION.HELD_BY_ANOTHER' }, 'one holder'); assert.equal((await acquireFixtureExclusion(h.ledger, 'Global\\live')).code, 'EXCLUSION.BAD_NAME')
+  assert.deepEqual(await acquireFixtureExclusion(h.ledger, n, { issuer }), { ok: false, code: 'EXCLUSION.HELD_BY_ANOTHER' }, 'one holder'); assert.equal((await acquireFixtureExclusion(h.ledger, 'Global\\live', { issuer })).code, 'EXCLUSION.BAD_NAME')
+  assert.deepEqual(await acquireFixtureExclusion(h.ledger, name()), { ok: false, code: 'EXCLUSION.GENERATION_ISSUER_REQUIRED' }, 'no exclusion without the generation authority')
   await a.release(); assert.equal(x.verify(), false, 'released'); h.close()
 })
 
 test('generation fencing: every acquisition starts a strictly newer generation; a TAKEOVER makes the old holder stale at once — its exclusion no longer verifies and the ledger refuses its authoritative writes (LEDGER.STALE_GENERATION)', { skip: !supported }, async () => {
-  const h = await rh(); const n = name(); const a = await acquireFixtureExclusion(h.ledger, n); assert.equal(a.generation, 1); assert.equal(currentGeneration(h.ledger), 1); assert.equal(a.exclusion.verify(), true); assert.equal(assertCurrentGeneration(h.ledger, 1).ok, true)
+  const h = await rh(); const n = name(); const iss = new GenerationIssuer(); const a = await acquireFixtureExclusion(h.ledger, n, { issuer: iss }); assert.equal(a.generation, 1); assert.equal(currentGeneration(h.ledger), 1); assert.equal(a.exclusion.verify(), true); assert.equal(assertCurrentGeneration(h.ledger, 1).ok, true)
   h.ledger.setMeta('probe', 'ok-while-current') // a write through the current holder
-  assert.equal(nextGeneration(h.ledger, 'takeover-after-proven-termination'), 2) // a successor generation is recorded (what a takeover does)
+  assert.throws(() => nextGeneration(h.ledger, 'no-issuer'), /GENERATION.ISSUER_REQUIRED/, 'a successor generation is never computed by the controller')
+  assert.equal(nextGeneration(h.ledger, 'takeover-after-proven-termination', { issuer: iss }), 2) // a successor generation is recorded (what a takeover does)
   assert.equal(a.exclusion.verify(), false, 'the old holder is stale although its kernel handle is still held'); assert.deepEqual(assertCurrentGeneration(h.ledger, 1), { ok: false, code: 'GENERATION.STALE' })
   assert.throws(() => h.ledger.setMeta('probe', 'stale-write'), (e) => e.code === 'LEDGER.STALE_GENERATION' || /STALE_GENERATION/.test(String(e.message)))
   assert.throws(() => h.ledger.tx(() => 1), /STALE_GENERATION/); assert.equal(checkExclusion(a.exclusion, { simulated: true, prefix: 'REL' }).code, 'REL.CONTROLLER_EXCLUSION_UNVERIFIED'); await a.release(); h.close()
 })
 
 test('broker fence: the broker remembers the highest generation it served — older, missing and malformed generations are refused BEFORE the adapter sees anything; the memory never goes down and survives a broker restart', () => {
-  const dir = tmp(); const file = path.join(dir, 'fence.json'); const f = new BrokerFence(file); const seen = []; const adapter = { call: async (op) => { seen.push(op); return 'ok' } }; const b = fencedAdapter(adapter, f)
+  const dir = tmp(); const file = path.join(dir, 'fence.json'); const iss = new GenerationIssuer(); const tok = (g) => { let t; while (!t || t.doc.generation < g) t = iss.issue({ ledgerIdentity: 'led-1', holder: 'h' }); return t }
+  const t3 = tok(3); const t4 = tok(4); const t1 = new GenerationIssuer({ keyId: iss.keyId }).issue({ ledgerIdentity: 'led-1', holder: 'h' })
+  assert.equal(new BrokerFence(file).admit(t3).code, 'GENERATION.FENCE_UNINITIALIZED', 'a missing store is not "highest 0"'); const f = BrokerFence.initialize(file, { authority: iss.authority, ledgerIdentity: 'led-1' }); const seen = []; const adapter = { call: async (op) => { seen.push(op); return 'ok' } }; const b = fencedAdapter(adapter, f)
   return (async () => {
-    assert.equal(await b.call('x', {}, { generation: 3 }), 'ok'); assert.equal(await b.call('x', {}, { generation: 3 }), 'ok', 'the same generation again'); assert.equal(await b.call('x', {}, { generation: 4 }), 'ok')
-    for (const g of [3, 1, 0, -1, undefined, '4', 4.5, null]) await assert.rejects(() => b.call('y', {}, { generation: g }), (e) => /^GENERATION\.(STALE|MISSING)$/.test(e.code), String(g)); assert.deepEqual(seen, ['x', 'x', 'x'], 'refused calls never reached the adapter')
-    const restarted = fencedAdapter(adapter, new BrokerFence(file)); await assert.rejects(() => restarted.call('y', {}, { generation: 3 }), (e) => e.code === 'GENERATION.STALE'); assert.equal(new BrokerFence(file).highest, 4)
-    assert.equal(new BrokerFence(path.join(dir, 'does-not-exist.json')).highest, 0)
+    assert.equal(await b.call('x', {}, { generation: t3 }), 'ok'); assert.equal(await b.call('x', {}, { generation: t3 }), 'ok', 'the same generation again'); assert.equal(await b.call('x', {}, { generation: t4 }), 'ok')
+    const forged = { doc: { ...t4.doc, generation: 99 }, signature: t4.signature }; const other = { ...iss.issue({ ledgerIdentity: 'led-OTHER', holder: 'h' }) }
+    for (const g of [t3, 3, 4, 2 ** 40, 0, -1, undefined, '4', 4.5, null, {}, forged, t1, other]) await assert.rejects(() => b.call('y', {}, { generation: g }), (e) => /^GENERATION\.(STALE|MISSING|UNAUTHENTICATED|MALFORMED|SIGNATURE_INVALID|WRONG_LEDGER)$/.test(e.code), JSON.stringify(g)?.slice(0, 60)); assert.deepEqual(seen, ['x', 'x', 'x'], 'refused calls never reached the adapter (a bare number, a forged or another issuer\'s token, another ledger\'s token)')
+    const restarted = fencedAdapter(adapter, new BrokerFence(file)); await assert.rejects(() => restarted.call('y', {}, { generation: t3 }), (e) => e.code === 'GENERATION.STALE'); assert.equal(new BrokerFence(file).highest, t4.doc.generation)
+    assert.equal(new BrokerFence(path.join(dir, 'does-not-exist.json')).highest, null, 'missing state is unusable, never 0'); assert.throws(() => BrokerFence.initialize(file, { authority: iss.authority }), /EEXIST/, 'initialization never overwrites')
+    const { writeFileSync: wf } = await import('node:fs'); wf(file, '{corrupt'); const c = new BrokerFence(file); assert.equal(c.highest, null); assert.equal(c.admit(tok(9)).code, 'GENERATION.FENCE_STATE_CORRUPT', 'corrupt broker state refuses everything (TRU-8)')
   })()
 })
 
 test('release controller with a REAL kernel fixture exclusion + a fenced broker: the golden path completes and every effect carries the holder\'s generation; after a takeover the stale controller reaches NOTHING (its dispatch is refused at the validator, its ledger writes at the write fence, and the broker would refuse its generation anyway)', { skip: !supported }, async () => {
-  const probe = await rh(); const n = name(); const ex = await acquireFixtureExclusion(probe.ledger, n); assert.equal(ex.ok, true); const x = ex.exclusion
-  const h = probe; const fence = new BrokerFence(); const real = h.github; const calls = []; const wrapped = fencedAdapter({ call: (op, args, o) => { calls.push(o.generation); return real.call(op, args, o) } }, fence)
-  h.release.effects.adapter = wrapped; h.release.exclusion = x; h.merge.exclusion = x; h.merge.effects.adapter = wrapped; h.merge.effects.generation = () => x.generation; h.release.effects.generation = () => x.generation
+  const probe = await rh(); const n = name(); const iss = new GenerationIssuer(); const ex = await acquireFixtureExclusion(probe.ledger, n, { issuer: iss }); assert.equal(ex.ok, true); const x = ex.exclusion
+  const h = probe; const fence = new BrokerFence(null, { authority: iss.authority, ledgerIdentity: h.ledger.meta('ledger_id') }); const real = h.github; const calls = []; const wrapped = fencedAdapter({ call: (op, args, o) => { calls.push(o.generation); return real.call(op, args, o) } }, fence)
+  h.release.effects.adapter = wrapped; h.release.exclusion = x; h.merge.exclusion = x; h.merge.effects.adapter = wrapped; h.merge.effects.generation = () => x.generationToken; h.release.effects.generation = () => x.generationToken
   const a = api(h); const r = await h.drive({ until: () => st(h, a) === 'completed' || !!h.ledger.getSuspension(a), maxRounds: 2500 }); assert.ok(r.done && st(h, a) === 'completed', `${st(h, a)} ${h.ledger.getSuspension(a)?.cause ?? ''}`)
-  assert.ok(calls.length >= 2 && calls.every((g) => g === 1), `every merge / release effect carried generation 1 (${calls.join(',')})`); assert.equal(fence.highest, 1)
-  nextGeneration(h.ledger, 'takeover'); assert.equal(x.verify(), false)
-  await assert.rejects(() => wrapped.call('dispatch_workflow', {}, { generation: 1 }).then(() => 'x'), () => true).catch(() => {}) // generation 1 is still the broker's highest: only a NEWER holder advances it
-  assert.equal(fence.admit(2).ok, true); await assert.rejects(() => wrapped.call('dispatch_workflow', {}, { generation: 1 }), (e) => e.code === 'GENERATION.STALE', 'once the broker has served the successor, the stale generation is refused at the broker as well')
+  assert.ok(calls.length >= 2 && calls.every((g) => g?.doc?.generation === 1), `every merge / release effect carried the signed generation-1 token (${calls.map((g) => g?.doc?.generation).join(',')})`); assert.equal(fence.highest, 1)
+  const successor = iss.issue({ ledgerIdentity: h.ledger.meta('ledger_id'), holder: 'takeover' }); assert.equal(h.ledger.appendGeneration(successor, iss.authority).ok, true); assert.equal(x.verify(), false)
+  assert.equal(fence.admit(successor).ok, true); await assert.rejects(() => wrapped.call('dispatch_workflow', {}, { generation: x.generationToken }), (e) => e.code === 'GENERATION.STALE', 'once the broker has served the successor, the stale generation is refused at the broker as well')
   await ex.release(); h.close()
 })
 

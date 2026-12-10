@@ -45,12 +45,13 @@ export const entryDigest = (e) => createHash('sha256').update(canonicalize({ seq
  * Verify a revocation list against its signed head. @param {{entries:object[], head:{doc:{count:number, head_digest:string}, signature:object}}} list  @param {Record<string,{public_key:string}>} ownerKeys
  * @returns {{ok:true, revoked:string[], count:number}|{ok:false, code:string}}
  */
-export function verifyRevocationChain(list, ownerKeys) {
+export function verifyRevocationChain(list, ownerKeys) { try { return verifyRevocationChainUnsafe(list, ownerKeys) } catch { return { ok: false, code: 'REVOCATION.MALFORMED' } } } // D3.9-R A3 (OWN-2): total — never throws
+function verifyRevocationChainUnsafe(list, ownerKeys) {
   if (!list || !Array.isArray(list.entries) || !list.head?.doc) return { ok: false, code: 'REVOCATION.MALFORMED' }
   if (!sigOk(REVOCATION_HEAD_DOMAIN, list.head.doc, list.head.signature, ownerKeys)) return { ok: false, code: 'REVOCATION.HEAD_NOT_SIGNED_BY_OWNER' }
   let prev = '0'.repeat(64); const revoked = []
   for (let i = 0; i < list.entries.length; i += 1) {
-    const e = list.entries[i]; const doc = { seq: e.seq, key_id: e.key_id, at: e.at, prev_digest: e.prev_digest }
+    const e = list.entries[i]; if (!isPlain(e)) return { ok: false, code: 'REVOCATION.MALFORMED' }; const doc = { seq: e.seq, key_id: e.key_id, at: e.at, prev_digest: e.prev_digest }
     if (e.seq !== i + 1) return { ok: false, code: 'REVOCATION.SEQUENCE_GAP' }
     if (e.prev_digest !== prev) return { ok: false, code: 'REVOCATION.CHAIN_BROKEN' }
     if (!sigOk(REVOCATION_DOMAIN, doc, e.signature, ownerKeys)) return { ok: false, code: 'REVOCATION.ENTRY_NOT_SIGNED_BY_OWNER' }
@@ -70,7 +71,8 @@ export function verifyRevocationChain(list, ownerKeys) {
  * What it cannot establish (kept explicit): an OLDER owner-signed head that omits later revocations is only detected against memory the consumer keeps (OwnerDecisions remembers the highest head it has seen).
  * @returns {{ok:true, revoked:string[], count:number, as_of:number, head_digest:string, head_signer:string}|{ok:false, code:string}}
  */
-export function verifyBoundRevocationChain(list, ownerKeys, { ledgerIdentity, now, maxAgeMs }) {
+export function verifyBoundRevocationChain(list, ownerKeys, { ledgerIdentity, now, maxAgeMs }) { try { return verifyBoundUnsafe(list, ownerKeys, { ledgerIdentity, now, maxAgeMs }) } catch { return { ok: false, code: 'REVOCATION.MALFORMED' } } }
+function verifyBoundUnsafe(list, ownerKeys, { ledgerIdentity, now, maxAgeMs }) {
   const r = verifyRevocationChain(list, ownerKeys); if (!r.ok) return r
   const doc = list.head.doc
   if (typeof ledgerIdentity !== 'string' || !ledgerIdentity || doc.ledger_identity !== ledgerIdentity) return { ok: false, code: 'REVOCATION.WRONG_CHAIN_IDENTITY' }
@@ -79,4 +81,116 @@ export function verifyBoundRevocationChain(list, ownerKeys, { ledgerIdentity, no
   if (r.revoked.includes(list.head.signature.key_id)) return { ok: false, code: 'REVOCATION.HEAD_SIGNER_REVOKED' }
   const seen = new Set(); for (const e of list.entries) { if (seen.has(e.signature.key_id)) return { ok: false, code: 'REVOCATION.ENTRY_SIGNED_AFTER_REVOCATION' }; seen.add(e.key_id) }
   return { ok: true, revoked: r.revoked, count: r.count, as_of: doc.as_of, head_digest: doc.head_digest, head_signer: list.head.signature.key_id }
+}
+
+// ================================================================================================ D3.9-R A3 (review SEC-02, SEC-12, OWN-1..OWN-4)
+// INDEPENDENT REVOCATION AUTHORITY. The chain above let ANY pinned owner key sign the head, so a revoked decision key could sign a fresh EMPTY head that omits its own revocation (SEC-02), and the anti-rollback memory lived in
+// the restorable ledger (OWN-1). The trust contract now is:
+//   * ROLES ARE DISJOINT. Revocation entries and heads are signed ONLY by REVOCATION-AUTHORITY keys; owner DECISION keys can never sign revocation material, and a configuration in which the two roles share a key id or a
+//     public key is refused (REVOCATION.AUTHORITY_ROLE_OVERLAP). A decision key therefore can never establish its own continued non-revocation.
+//   * TOTAL, BOUNDED VERIFICATION. Every field is type-checked before use; at most MAX_REVOCATION_ENTRIES entries; every failure is one fixed code; the verifier never throws (OWN-2).
+//   * AUTHENTICATED MONOTONICITY. The highest accepted head is held by a WITNESS OUTSIDE the restorable ledger (RevocationWitness: its own store, explicitly initialized with the ledger identity and the pinned authority
+//     keys). A new chain must EXTEND the witnessed head: the digest of its first `witness.count` entries must equal the witnessed head digest (continuity), a shorter chain is a rollback, an equal-length different chain
+//     or a non-extending longer chain is a fork. The witness re-verifies a chain ITSELF before it advances and never goes down.
+//   * FRESHNESS stays a separate requirement: a fresh head is necessary but NOT a substitute for continuity (a fresh head that omits a known revocation is a fork against the witness, not "new information").
+//   * AVAILABILITY: heads are re-attested by the revocation authority's AUTOMATED signer within `maxAgeMs` (issuer/revocation-authority.mjs fixture); the owner signs nothing hourly. While no fresh head is readable,
+//     owner decisions are refused (fail closed) — they are never accepted on a stale or unverifiable chain.
+// NOT established (B-INFRA / OWNER): the revocation authority's separate account and device, the witness account, real keys, the owner's signing algorithm. Fixture keys only.
+import { readFileSync as readFileSyncW, renameSync as renameSyncW, writeFileSync as writeFileSyncW } from 'node:fs'
+export const MAX_REVOCATION_ENTRIES = 10_000
+const ZERO = '0'.repeat(64)
+const isPlain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
+const exactKeys = (o, keys) => isPlain(o) && Object.keys(o).sort().join(',') === [...keys].sort().join(',')
+const okSig = (s) => exactKeys(s, ['alg', 'key_id', 'value']) && s.alg === 'ed25519' && typeof s.key_id === 'string' && s.key_id.length > 0 && s.key_id.length <= 128 && typeof s.value === 'string' && s.value.length <= 512
+const okKeySet = (k) => isPlain(k) && Object.keys(k).length > 0 && Object.keys(k).length <= 64 && Object.values(k).every((x) => isPlain(x) && typeof x.public_key === 'string' && x.public_key.length > 0 && x.public_key.length <= 512)
+/** The pinned identity of a revocation-authority key set (what a witness and an OwnerDecisions instance must agree on). */
+export const revocationAuthorityFingerprint = (keys) => (okKeySet(keys) ? createHash('sha256').update(canonicalize(Object.fromEntries(Object.entries(keys).map(([id, k]) => [id, k.public_key])))).digest('hex') : null)
+
+/** Role separation: no key id and no public key may serve both roles. `decisionKeys` = { key_id: { public_key? } } or an array of ids. @returns {string|null} */
+export function revocationRoleProblem(revocationKeys, decisionKeys) {
+  if (!okKeySet(revocationKeys)) return 'REVOCATION.AUTHORITY_NOT_CONFIGURED'
+  const dIds = Array.isArray(decisionKeys) ? decisionKeys : isPlain(decisionKeys) ? Object.keys(decisionKeys) : []
+  const dPubs = isPlain(decisionKeys) ? Object.values(decisionKeys).map((x) => x?.public_key).filter((x) => typeof x === 'string') : []
+  for (const [id, k] of Object.entries(revocationKeys)) if (dIds.includes(id) || dPubs.includes(k.public_key)) return 'REVOCATION.AUTHORITY_ROLE_OVERLAP'
+  return null
+}
+
+/**
+ * @param {unknown} list  @param {{revocationKeys:object, decisionKeys:object|string[], ledgerIdentity:string, now:number, maxAgeMs:number}} o
+ * @returns {{ok:true, revoked:string[], count:number, as_of:number, head_digest:string, head_signer:string, prefix:string[]}|{ok:false, code:string}}  `prefix[n]` = the chain digest after n entries
+ */
+export function verifyRevocationAuthorityChain(list, { revocationKeys, decisionKeys = [], ledgerIdentity, now, maxAgeMs }) {
+  try {
+    const role = revocationRoleProblem(revocationKeys, decisionKeys); if (role) return { ok: false, code: role }
+    if (!isPlain(list) || !Array.isArray(list.entries) || !isPlain(list.head)) return { ok: false, code: 'REVOCATION.MALFORMED' }
+    if (list.entries.length > MAX_REVOCATION_ENTRIES) return { ok: false, code: 'REVOCATION.TOO_LONG' }
+    const doc = list.head.doc
+    if (isPlain(doc) && typeof doc.ledger_identity !== 'string') return { ok: false, code: 'REVOCATION.WRONG_CHAIN_IDENTITY' } // an UNBOUND head (no / non-string identity) is about no ledger
+    if (!exactKeys(list.head, ['doc', 'signature']) || !exactKeys(doc, ['count', 'head_digest', 'ledger_identity', 'as_of']) || !okSig(list.head.signature)) return { ok: false, code: 'REVOCATION.MALFORMED' }
+    if (!Number.isSafeInteger(doc.count) || doc.count < 0 || typeof doc.head_digest !== 'string' || !/^[0-9a-f]{64}$/.test(doc.head_digest) || typeof doc.ledger_identity !== 'string' || !Number.isSafeInteger(doc.as_of)) return { ok: false, code: 'REVOCATION.MALFORMED' }
+    const dIds = Array.isArray(decisionKeys) ? decisionKeys : Object.keys(decisionKeys ?? {})
+    if (!Object.hasOwn(revocationKeys, list.head.signature.key_id)) return { ok: false, code: dIds.includes(list.head.signature.key_id) ? 'REVOCATION.SIGNER_NOT_REVOCATION_AUTHORITY' : 'REVOCATION.HEAD_NOT_SIGNED_BY_AUTHORITY' }
+    if (!sigOk(REVOCATION_HEAD_DOMAIN, doc, list.head.signature, revocationKeys)) return { ok: false, code: 'REVOCATION.HEAD_NOT_SIGNED_BY_AUTHORITY' }
+    let prev = ZERO; const revoked = []; const prefix = [ZERO]; const revokedSigners = new Set()
+    for (let i = 0; i < list.entries.length; i += 1) {
+      const e = list.entries[i]
+      if (!exactKeys(e, ['seq', 'key_id', 'at', 'prev_digest', 'signature']) || !okSig(e.signature) || !Number.isSafeInteger(e.seq) || typeof e.key_id !== 'string' || e.key_id.length === 0 || e.key_id.length > 128 || !Number.isSafeInteger(e.at) || typeof e.prev_digest !== 'string') return { ok: false, code: 'REVOCATION.MALFORMED' }
+      if (e.seq !== i + 1) return { ok: false, code: 'REVOCATION.SEQUENCE_GAP' }
+      if (e.prev_digest !== prev) return { ok: false, code: 'REVOCATION.CHAIN_BROKEN' }
+      if (!Object.hasOwn(revocationKeys, e.signature.key_id)) return { ok: false, code: dIds.includes(e.signature.key_id) ? 'REVOCATION.SIGNER_NOT_REVOCATION_AUTHORITY' : 'REVOCATION.ENTRY_NOT_SIGNED_BY_AUTHORITY' }
+      if (revokedSigners.has(e.signature.key_id)) return { ok: false, code: 'REVOCATION.ENTRY_SIGNED_AFTER_REVOCATION' }
+      if (!sigOk(REVOCATION_DOMAIN, { seq: e.seq, key_id: e.key_id, at: e.at, prev_digest: e.prev_digest }, e.signature, revocationKeys)) return { ok: false, code: 'REVOCATION.ENTRY_NOT_SIGNED_BY_AUTHORITY' }
+      revoked.push(e.key_id); revokedSigners.add(e.key_id); prev = entryDigest(e); prefix.push(prev)
+    }
+    if (doc.count !== list.entries.length) return { ok: false, code: list.entries.length < doc.count ? 'REVOCATION.TRUNCATED' : 'REVOCATION.EXTRA_ENTRIES' }
+    if (doc.head_digest !== prev) return { ok: false, code: 'REVOCATION.HEAD_MISMATCH' }
+    if (typeof ledgerIdentity !== 'string' || !ledgerIdentity || doc.ledger_identity !== ledgerIdentity) return { ok: false, code: 'REVOCATION.WRONG_CHAIN_IDENTITY' }
+    if (!Number.isSafeInteger(now) || doc.as_of > now + 60_000) return { ok: false, code: 'REVOCATION.HEAD_TIME_INVALID' }
+    if (!(Number.isSafeInteger(maxAgeMs) && maxAgeMs > 0 && now - doc.as_of <= maxAgeMs)) return { ok: false, code: 'REVOCATION.HEAD_STALE' }
+    if (revokedSigners.has(list.head.signature.key_id)) return { ok: false, code: 'REVOCATION.HEAD_SIGNER_REVOKED' }
+    return { ok: true, revoked, count: list.entries.length, as_of: doc.as_of, head_digest: doc.head_digest, head_signer: list.head.signature.key_id, prefix }
+  } catch { return { ok: false, code: 'REVOCATION.MALFORMED' } }
+}
+
+/** Continuity of a VERIFIED chain against a witnessed head {count, head_digest}. @returns {{ok:true}|{ok:false, code:string}} */
+export function revocationContinuity(v, head) {
+  if (!head) return { ok: true }
+  if (v.count < head.count) return { ok: false, code: 'REVOCATION.ROLLED_BACK' }
+  if (v.prefix[head.count] !== head.head_digest) return { ok: false, code: v.count === head.count ? 'REVOCATION.FORK' : 'REVOCATION.DISCONTINUOUS' }
+  return { ok: true }
+}
+
+const WITNESS_SCHEMA = 'patelrep.developer-harness-v3.revocation-witness'
+/**
+ * FIXTURE of the INDEPENDENT MONOTONIC WITNESS of revocation heads. Its store is NOT the ledger (a restore of the ledger cannot rewind it); it is explicitly initialized for ONE ledger identity and ONE pinned
+ * revocation-authority key set, re-verifies every chain itself before advancing, and never lowers its head. Missing / corrupt state refuses. LIVE: a separate account and store (G-LEDGER-FRESHNESS-WITNESS, B-INFRA).
+ */
+export class RevocationWitness {
+  #state
+  constructor(file) {
+    this.file = file
+    let j; try { j = JSON.parse(readFileSyncW(file, 'utf8')) } catch (e) { this.#state = { kind: e?.code === 'ENOENT' ? 'uninitialized' : 'corrupt' }; return }
+    const ok = isPlain(j) && j.schema === WITNESS_SCHEMA && typeof j.ledger_identity === 'string' && okKeySet(j.revocation_keys) && revocationAuthorityFingerprint(j.revocation_keys) === j.authority && (j.head === null || (isPlain(j.head) && Number.isSafeInteger(j.head.count) && j.head.count >= 0 && /^[0-9a-f]{64}$/.test(String(j.head.head_digest))))
+    this.#state = ok ? { kind: 'ok', ...j } : { kind: 'corrupt' }
+  }
+  static initialize(file, { ledgerIdentity, revocationKeys }) {
+    const authority = revocationAuthorityFingerprint(revocationKeys); if (!authority || typeof ledgerIdentity !== 'string' || !ledgerIdentity) throw Object.assign(new Error('REVOCATION.WITNESS_CONFIG_INVALID'), { code: 'REVOCATION.WITNESS_CONFIG_INVALID' })
+    writeFileSyncW(file, JSON.stringify({ schema: WITNESS_SCHEMA, ledger_identity: ledgerIdentity, authority, revocation_keys: revocationKeys, head: null }), { flag: 'wx' }); return new RevocationWitness(file)
+  }
+  /** @returns {{ok:true, head:{count:number, head_digest:string}|null, authority:string}|{ok:false, code:string}} */
+  read(ledgerIdentity) {
+    const s = this.#state; if (s.kind === 'uninitialized') return { ok: false, code: 'REVOCATION.WITNESS_UNINITIALIZED' }; if (s.kind !== 'ok') return { ok: false, code: 'REVOCATION.WITNESS_CORRUPT' }
+    if (s.ledger_identity !== ledgerIdentity) return { ok: false, code: 'REVOCATION.WITNESS_WRONG_LEDGER' }
+    return { ok: true, head: s.head ? { count: s.head.count, head_digest: s.head.head_digest } : null, authority: s.authority }
+  }
+  /** Verify `list` ITSELF (its own pinned keys) and advance to its head if it extends the witnessed one. Never lowers. @returns {{ok:true, advanced:boolean}|{ok:false, code:string}} */
+  advance(list, { now, maxAgeMs, decisionKeys = [] }) {
+    const s = this.#state; if (s.kind !== 'ok') return { ok: false, code: s.kind === 'uninitialized' ? 'REVOCATION.WITNESS_UNINITIALIZED' : 'REVOCATION.WITNESS_CORRUPT' }
+    const v = verifyRevocationAuthorityChain(list, { revocationKeys: s.revocation_keys, decisionKeys, ledgerIdentity: s.ledger_identity, now, maxAgeMs }); if (!v.ok) return v
+    const c = revocationContinuity(v, s.head); if (!c.ok) return c
+    if (s.head && v.count === s.head.count) return { ok: true, advanced: false }
+    const next = { ...s, head: { count: v.count, head_digest: v.head_digest, as_of: v.as_of } }; delete next.kind
+    try { writeFileSyncW(`${this.file}.tmp`, JSON.stringify(next)); renameSyncW(`${this.file}.tmp`, this.file) } catch { return { ok: false, code: 'REVOCATION.WITNESS_UNWRITABLE' } }
+    this.#state = { kind: 'ok', ...next }; return { ok: true, advanced: true }
+  }
 }

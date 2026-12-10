@@ -17,6 +17,8 @@ import { confirmResponse, effectSubject } from './effect-subjects.mjs'
 import { recordDiagnosis, remediationText } from './diagnostics.mjs'
 import { acquireStaging, advanceBase, branchFor, ensureDelivery, invalidateStaleMilestones, markStagingUnresolved, nextPoll, pollDue, reach, recordPr, releaseStaging, resolveStaging, schedulePoll, stagingOwner } from './state.mjs'
 import { withDeadline } from './watchdog.mjs'
+import { EffectRefused, admitEffect, ensureEffectGate } from '../effects/effect-gate.mjs'
+import { revertUnsentDispatch } from '../ledger/intents.mjs'
 import { basisOf as resultBasis, clearWithdrawal, deliveryEligibility, recordBasis, recordBasisFromPackage, supersededResult, withdrawEligibility, withdrawalOf } from './eligibility.mjs'
 import { PUBLISHER_AUTHOR } from '../issuer/delivery-issuer.mjs'
 
@@ -33,7 +35,8 @@ export class DeliveryController {
    * @param {{engine:object, verifier:object, publisherIssuer:object, ingress:object, publisher:{call:Function}, credential:object, facts:object, evaluateFn?:Function, cfg?:object}} o
    *   `publisher` + `credential`: the trusted publisher's write adapter and its credential. Neither is ever given to the implementer or to a worker.
    */
-  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {}, validateEvidence = undefined, sealGate = null }) {
+  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {}, validateEvidence = undefined, sealGate = null, effectGate = null, exclusion = null }) {
+    this.effectGate = effectGate; this.exclusion = exclusion // D3.9-R A1: the MANDATORY effect gate (bound to `exclusion`); absent = the tick is blocked and every dispatch refused
     Object.assign(this, { e: engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View, validateEvidence, cfg: { ...DELIVERY_DEFAULTS, ...cfg } })
     this.sealGate = sealGate // D3.9 F-1: when set, a RESTORED ledger without a verifying reader-signed seal makes NOTHING progress (restore/restore-seal.mjs)
     this.busy = false; this.started = false
@@ -144,17 +147,28 @@ export class DeliveryController {
     const a = await authorizeIntent(this.ctx(), { taskId: i.task_id, action: i.action, idempotencyKey: key, params, evaluatorParams: this.evaluatorParams(i.action, params), validateParams: this.validator(i.action), supersedes: i.intent_id })
     return a.ok ? this.dispatch(a.intent, 'dispatch') : { status: 'refused', code: a.code, decision: a.decision }
   }
+  /** D3.9-R A1 (SEC-01): the mandatory gate plus the legacy extra boundary guard (`sealGate.guard`, when present) — before reauthorization, after it, and at the transport. */
+  admitEffect(action) { const a = admitEffect(this.effectGate, action); if (!a.ok) return a; const g = this.sealGate?.guard?.() ?? { ok: true }; return g.ok ? a : { ok: false, code: g.code } }
   async dispatch(i, mode) {
     const L = this.L; const params = JSON.parse(i.params_json)
+    { const e = await ensureEffectGate(this.effectGate); const g = e.ok ? this.admitEffect(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate (seal re-verified with the reader) BEFORE anything is marked dispatched
     const r = await reauthorize(this.ctx(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
+    { const g = this.admitEffect(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } } // after the ASYNCHRONOUS reauthorization
     let out
     try {
-      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => this.publisher.call(API[i.action], apiArgs(i.action, params), { signal, credential: this.credential }))
+      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {
+        const g = this.admitEffect(i.action); if (!g.ok) throw new EffectRefused(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
+        return this.publisher.call(API[i.action], apiArgs(i.action, params), { signal, credential: this.credential, ...(g.generation ? { generation: g.generation } : {}) })
+      })
       // security review OPT-2 + F2: success needs the ACTION-SPECIFIC positive confirmation of the exact remote object (an empty or unrelated object is NOT proof); anything else is uncertain and is reconciled from authenticated reads
       out = w.timedOut ? { ok: false, code: 'WATCHDOG.NETWORK_TIMEOUT' } : confirmResponse(i.action, params, w.value)
       if (w.timedOut && i.action === 'dispatch_staging_candidate') markStagingUnresolved(L, i.task_id) // review O3: hold shared staging as UNRESOLVED until proof
-    } catch (e) { if (e?.code === 'SIM_CRASH') throw e; out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null } }
+    } catch (e) {
+      if (e?.code === 'SIM_CRASH') throw e
+      if (e instanceof EffectRefused) { revertUnsentDispatch(L, i.intent_id, e.code); return { status: 'refused', code: e.code, intent_id: i.intent_id } }
+      out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null }
+    }
     const rec = recordOutcome(L, i.intent_id, { success: out.ok, outcome: out.ok ? { simulated: true } : { code: out.code } })
     if (!out.ok && out.reset_at) schedulePoll(L, i.task_id, 'delivery', { baseMs: this.cfg.pollBaseMs, maxMs: this.cfg.pollMaxMs, at: out.reset_at, code: 'GITHUB.RATE_LIMITED' })
     return { status: rec.status ?? 'uncertain', intent_id: i.intent_id, code: out.code ?? null }
@@ -180,7 +194,7 @@ export class DeliveryController {
   async tick() {
     if (this.busy) return { progressed: false, busy: true }
     this.busy = true
-    try { this.start(); const g = this.sealGate ? await this.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; this.obsCache = new Map(); return await this.#tick() } finally { this.busy = false }
+    try { this.start(); const e = await ensureEffectGate(this.effectGate); if (!e.ok) return { progressed: false, steps: [], blocked: e.code }; const g = this.sealGate ? await this.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; this.obsCache = new Map(); return await this.#tick() } finally { this.busy = false }
   }
   async #tick() {
     const L = this.L; const out = []

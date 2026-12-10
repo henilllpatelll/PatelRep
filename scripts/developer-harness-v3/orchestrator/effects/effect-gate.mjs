@@ -1,0 +1,74 @@
+// Developer Harness V3 (D3.9-R A1, review SEC-01 / TRU-4 / TRU-12) — the MANDATORY EFFECT GATE. Every effect-capable dispatch path (publication, PR create / update / ready, CI rerun, staging dispatch, merge,
+// production release, production recovery) passes it:
+//   1. at the TICK (ensure): containment recorded, restore seal verified with the reader, exclusion verified;
+//   2. AFTER the asynchronous reauthorization (admit): nothing awaited since may still hold, so everything is checked again;
+//   3. AT THE TRANSPORT (gatedCall): synchronously, in the same JavaScript turn as the adapter call — the ADMISSION LINEARIZATION POINT for new dispatch.
+// Members (all mandatory — a missing one is a refusal, never an implicit success): the containment switch (a containment.mjs instance), the restore seal gate (a RestoreSealGate instance), the controller's exclusion
+// (minted by trusted-exclusion.mjs; a fencing kind must carry its issuer-signed generation token, which is what the broker verifies). Action authorization is the evaluator's reauthorization (delivery/authorize.mjs),
+// which every dispatch path runs before step 2.
+// A refusal at step 2 or 3 is PROVEN not sent (the adapter was never invoked in this process): the intent returns to `intended` (intents.mjs revertUnsentDispatch) and nothing is recorded as sent.
+// NOT claimed: that a local check is atomic against another OS PROCESS changing the switch or the generation after step 3 — a request admitted at step 3 is an ACCEPTED external request and is reconciled; containment
+// never reverses an external effect. Independent enforcement at the remote needs the BROKER to check the switch and the generation itself (brokerGuardedAdapter below is that contract, fixture-only; the live broker
+// is B-INFRA).
+import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { isContainment } from '../containment/containment.mjs'
+import { RestoreSealGate } from '../restore/restore-seal.mjs'
+
+import { EFFECT_GATE_BRAND as GATES } from './brands.mjs'
+export class EffectRefused extends Error { constructor(code) { super(code); this.code = code; this.notSent = true } }
+
+/**
+ * @param {{containment:object, sealGate:RestoreSealGate, exclusion:()=>object, simulated?:boolean}} o  `exclusion` is a GETTER (the controller's current exclusion object)
+ * @returns {Readonly<{simulated:boolean, problems:string[], ensure:()=>Promise<{ok:boolean, code?:string}>, admit:(action:string)=>{ok:true, generation:object|null}|{ok:false, code:string}}>}
+ */
+export function createEffectGate({ containment = null, sealGate = null, exclusion = null, simulated = false } = {}) {
+  const problems = []
+  if (!isContainment(containment)) problems.push('EFFECT_GATE.CONTAINMENT_NOT_CONFIGURED')
+  if (!(sealGate instanceof RestoreSealGate)) problems.push('EFFECT_GATE.RESTORE_SEAL_NOT_CONFIGURED')
+  if (typeof exclusion !== 'function') problems.push('EFFECT_GATE.EXCLUSION_NOT_CONFIGURED')
+  const sim = simulated === true
+  const exclusionNow = () => {
+    let x; try { x = exclusion() } catch { return { ok: false, code: 'EFFECT_GATE.EXCLUSION_UNAVAILABLE' } }
+    const c = checkExclusion(x, { simulated: sim, prefix: 'EFFECT_GATE' }); if (!c.ok) return c
+    if (c.kind !== 'simulated' && !(x.generationToken && typeof x.generationToken === 'object')) return { ok: false, code: 'EFFECT_GATE.GENERATION_UNAUTHENTICATED' }
+    return { ok: true, generation: c.kind === 'simulated' ? null : x.generationToken }
+  }
+  const gate = Object.freeze({
+    simulated: sim,
+    problems: Object.freeze(problems),
+    async ensure() {
+      if (problems.length) return { ok: false, code: problems[0] }
+      const c = await containment.ensure(); if (!c.ok) return { ok: false, code: c.code }
+      const s = await sealGate.ensure(); if (!s.ok) return { ok: false, code: s.code }
+      const x = exclusionNow(); return x.ok ? { ok: true } : { ok: false, code: x.code }
+    },
+    admit() {
+      if (problems.length) return { ok: false, code: problems[0] }
+      let c; try { c = containment.guard() } catch { c = { ok: false, code: 'CONTAINMENT.ENGAGED' } } if (!c?.ok) return { ok: false, code: c?.code ?? 'CONTAINMENT.ENGAGED' }
+      let s; try { s = sealGate.guard() } catch { s = { ok: false, code: 'RESTORE.SEAL_NOT_VERIFIED' } } if (!s?.ok) return { ok: false, code: s?.code ?? 'RESTORE.SEAL_NOT_VERIFIED' }
+      return exclusionNow()
+    },
+  })
+  GATES.add(gate); return gate
+}
+/** Only a gate built by createEffectGate counts (a look-alike `{admit:()=>({ok:true})}` is not a gate). */
+export const isEffectGate = (g) => GATES.has(g)
+/** @returns {{ok:true, generation:object|null}|{ok:false, code:string}} */
+export const admitEffect = (gate, action) => (isEffectGate(gate) ? gate.admit(action) : { ok: false, code: 'EFFECT_GATE.NOT_CONFIGURED' })
+/** THE TRANSPORT BOUNDARY: admit synchronously, then call — no await in between. A refusal throws EffectRefused (notSent: the adapter was never invoked). */
+export function gatedCall(gate, action, call) { const a = admitEffect(gate, action); if (!a.ok) throw new EffectRefused(a.code); return call(a) }
+/** The tick: a missing gate blocks the tick (never an implicit pass). */
+export const ensureEffectGate = async (gate) => (isEffectGate(gate) ? gate.ensure() : { ok: false, code: 'EFFECT_GATE.NOT_CONFIGURED' })
+
+/**
+ * The BROKER-SIDE contract (fixture): a broker in front of the real transport checks the containment switch ITSELF (its own EmergencyContainment instance on the owner-controlled file) and the generation token against
+ * ITS OWN fence before forwarding anything. This is what makes containment and fencing meaningful against a controller that is wrong about its own state. Live broker accounts / installation: B-INFRA.
+ */
+export function brokerGuardedAdapter(adapter, { containment, fence }) {
+  if (!isContainment(containment) || !fence || typeof fence.admit !== 'function') throw Object.assign(new Error('BROKER.NOT_CONFIGURED'), { code: 'BROKER.NOT_CONFIGURED' })
+  return Object.freeze({ call: async (op, args, opts = {}) => {
+    const c = containment.guard(); if (!c.ok) throw Object.assign(new Error('BROKER.CONTAINMENT_ENGAGED'), { code: 'BROKER.CONTAINMENT_ENGAGED', rejectedBeforeEffect: true })
+    const a = fence.admit(opts.generation); if (!a.ok) throw Object.assign(new Error(a.code), { code: a.code, rejectedBeforeEffect: true })
+    return adapter.call(op, args, opts)
+  } })
+}

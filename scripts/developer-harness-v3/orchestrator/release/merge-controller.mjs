@@ -14,6 +14,7 @@ import { acceptKept, dropKept } from './kept-documents.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from './release-contract.mjs'
 import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { ensureEffectGate } from '../effects/effect-gate.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
@@ -21,11 +22,12 @@ export const MERGE_DEFAULTS = Object.freeze({ pollBaseMs: 60_000, pollMaxMs: 15 
 
 export class MergeController {
   /** @param {{delivery:import('../delivery/controller.mjs').DeliveryController, merger:{call:Function}, credential:object, cfg?:object, contract?:object}} o  `credential` = the merge-scoped credential (merger only). */
-  constructor({ delivery, merger, credential, exclusion = null, cfg = {}, contract = REPOSITORY_RELEASE_CONTRACT }) {
+  constructor({ delivery, merger, credential, exclusion = null, cfg = {}, contract = REPOSITORY_RELEASE_CONTRACT, effectGate = null }) {
+    this.effectGate = effectGate // D3.9-R A1: MANDATORY (createEffectGate bound to THIS controller's exclusion); absent = the tick is blocked and every dispatch refused
     this.d = delivery; this.cfg = { ...MERGE_DEFAULTS, ...cfg }; this.contract = contract; this.busy = false; this.exclusion = exclusion // D3.9 R-61: the merge path requires the same verified single-controller exclusion
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => this.ctx(), observe: (op, p, e) => delivery.observe(op, p, e), adapter: merger, credentials: Object.freeze({ merge_pull_request: credential }),
       api: Object.freeze({ merge_pull_request: Object.freeze({ op: 'merge_pull', args: (p) => ({ number: p.pr_number, sha: p.head_sha, merge_method: p.merge_method }) }) }),
-      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generation, guard: () => this.d.sealGate?.guard?.() ?? { ok: true } })
+      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generationToken, guard: () => this.d.sealGate?.guard?.() ?? { ok: true }, gate: () => this.effectGate })
   }
   get L() { return this.d.L }
   get policy() { return this.d.policy }
@@ -82,7 +84,7 @@ export class MergeController {
   async tick() {
     if (this.busy) return { progressed: false, busy: true }
     this.busy = true
-    try { this.requireExclusion(); this.d.start(); const g = this.d.sealGate ? await this.d.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; return await this.#tick() } finally { this.busy = false } // D3.9 F-1: the SAME gate as the delivery controller
+    try { this.requireExclusion(); this.d.start(); const e = await ensureEffectGate(this.effectGate); if (!e.ok) return { progressed: false, steps: [], blocked: e.code }; const g = this.d.sealGate ? await this.d.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; return await this.#tick() } finally { this.busy = false } // D3.9 F-1: the SAME gate as the delivery controller
   }
   async #tick() {
     const L = this.L; const out = []

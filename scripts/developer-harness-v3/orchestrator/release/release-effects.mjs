@@ -7,7 +7,8 @@
 import { authorizeIntent, reauthorize } from '../delivery/authorize.mjs'
 import { confirmResponse, effectSubject } from '../delivery/effect-subjects.mjs'
 import { withDeadline } from '../delivery/watchdog.mjs'
-import { getIntent, recordOutcome, reconcileIntent } from '../ledger/intents.mjs'
+import { getIntent, recordOutcome, reconcileIntent, revertUnsentDispatch } from '../ledger/intents.mjs'
+import { EffectRefused, admitEffect, ensureEffectGate } from '../effects/effect-gate.mjs'
 import { RELEASE_ACTION_IDENTITY } from './release-contract.mjs'
 
 const codeOf = (e) => String(e?.code ?? e?.status ?? 'ERROR').replace(/[^A-Z0-9_.:-]/gi, '').slice(0, 60)
@@ -17,7 +18,7 @@ export class ReleaseEffects {
    * @param {{L:object, ctx:Function, observe:Function, adapter:{call:Function}, credentials:object, api:object, validator:Function, evaluatorParams:Function, cfg:object}} o
    *   `credentials[action]` — the role credential (merge / production_release / production_recovery); held here ONLY, never given to a worker, a session or the environment.
    */
-  constructor({ L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg, generation = null, guard = null }) { Object.assign(this, { L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg, generation, guard }) } // `guard`: () => {ok} — the synchronous emergency-containment check at the dispatch boundary (D3.9) // `generation`: () => the holder's generation (D3.9 fencing at the broker boundary)
+  constructor({ L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg, generation = null, guard = null, gate = null }) { Object.assign(this, { L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg, generation, guard, gate }) } // `gate`: () => the controller's MANDATORY effect gate (D3.9-R A1; absent = every dispatch refused) // `guard`: () => {ok} — the synchronous emergency-containment check at the dispatch boundary (D3.9) // `generation`: () => the holder's generation (D3.9 fencing at the broker boundary)
   context() { return { ...this.ctx(), actionIdentity: RELEASE_ACTION_IDENTITY } }
 
   async effect(taskId, action, key, params) {
@@ -42,18 +43,32 @@ export class ReleaseEffects {
     const a = await authorizeIntent(this.context(), { taskId: i.task_id, action: i.action, idempotencyKey: `${i.idempotency_key}#s${n + 1}`, params, evaluatorParams: this.evaluatorParams(i.action, params), validateParams: this.validator(i.action), supersedes: i.intent_id })
     return a.ok ? this.dispatch(a.intent, 'dispatch') : { status: 'refused', code: a.code, decision: a.decision }
   }
+  /** The mandatory gate (D3.9-R A1) plus the legacy extra boundary guard (`guard`, e.g. an additional test gate) — both must pass. */
+  #admit(action) {
+    const a = admitEffect(this.gate?.(), action); if (!a.ok) return a
+    const g = this.guard?.() ?? { ok: true }; return g.ok ? a : { ok: false, code: g.code }
+  }
   async dispatch(i, mode) {
     const L = this.L; const params = JSON.parse(i.params_json); const api = this.api[i.action]
     if (!api) return { status: 'refused', code: 'RELEASE.ACTION_HAS_NO_ADAPTER', intent_id: i.intent_id }
-    { const g = this.guard?.() ?? { ok: true }; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // D3.9 emergency containment: checked BEFORE reauthorization marks anything dispatched — the intent stays `intended`, nothing is sent, nothing is recorded as sent
+    { const e = await ensureEffectGate(this.gate?.()); const g = e.ok ? this.#admit(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate BEFORE reauthorization marks anything dispatched — the intent stays `intended`, nothing is sent
     // the dispatch boundary: the evaluator AND the exact-target validator run again NOW (for a merge the validator re-reads currentEligibility(task))
     const r = await reauthorize(this.context(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
+    // D3.9-R A1 (SEC-01): everything awaited during reauthorization may have changed — the gate runs AGAIN, and once more at the transport itself (gatedCall). A refusal here is a PROVEN non-dispatch.
+    { const g = this.#admit(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } }
     let out
     try {
-      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => this.adapter.call(api.op, api.args(params), { signal, credential: this.credentials[i.action], generation: this.generation?.() ?? undefined }))
+      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {
+        const g = this.#admit(i.action); if (!g.ok) throw new EffectRefused(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
+        return this.adapter.call(api.op, api.args(params), { signal, credential: this.credentials[i.action], generation: this.generation?.() ?? g.generation ?? undefined })
+      })
       out = w.timedOut ? { ok: false, code: 'WATCHDOG.NETWORK_TIMEOUT' } : confirmResponse(i.action, params, w.value)
-    } catch (e) { if (e?.code === 'SIM_CRASH') throw e; out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null } }
+    } catch (e) {
+      if (e?.code === 'SIM_CRASH') throw e
+      if (e instanceof EffectRefused) { revertUnsentDispatch(L, i.intent_id, e.code); return { status: 'refused', code: e.code, intent_id: i.intent_id } }
+      out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null }
+    }
     // every failure — including an explicit remote error — is UNCERTAIN here (a `failed` outcome needs a signed rejection-before-effect observation, ledger rule)
     const rec = recordOutcome(L, i.intent_id, { success: out.ok, outcome: out.ok ? { simulated: true } : { code: out.code } })
     return { status: rec.status ?? 'uncertain', intent_id: i.intent_id, code: out.code ?? null, reset_at: out.reset_at ?? null }

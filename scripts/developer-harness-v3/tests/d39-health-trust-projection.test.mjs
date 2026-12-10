@@ -10,9 +10,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { rh, api } from './d37-helpers.mjs'
 import { EmergencyContainment } from '../orchestrator/containment/containment.mjs'
+const ctmp = () => { const d = mkdtempSync(path.join(os.tmpdir(), 'dh39-ctl-')); EmergencyContainment.initialize(d); return d } // D3.9-R A1: a containment directory is valid only once INITIALIZED
 import { RestoreSealGate } from '../orchestrator/restore/restore-seal.mjs'
 import { sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { acquireFixtureExclusion, describeExclusion, mintSimulatedExclusion } from '../orchestrator/exclusion/trusted-exclusion.mjs'
+import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
+import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { nextGeneration } from '../orchestrator/exclusion/generation.mjs'
 import { observeTrustControls, trackContainment, trackSealGate, TRUST_KIND, TRUST_SUBJECTS } from '../ops/trust-observer.mjs'
 import { observeAll, recordObservation } from '../ops/observer.mjs'
@@ -31,7 +34,7 @@ const rawSeal = (h) => async () => h.delivery.verifier.handle('observe_restore_s
 
 /** A harness whose controls are WIRED the way a controller would wire them: tracked containment, tracked seal gate, a simulated exclusion. Nothing is observed until `pass()`. */
 async function wired({ restore = false } = {}) {
-  const h = await rh(); const dir = tmp(); const file = path.join(dir, 'kill-switch')
+  const h = await rh(); const dir = ctmp(); const file = path.join(dir, 'kill-switch')
   if (restore) { api(h); await h.drive({ until: () => one(h, 'SELECT COUNT(*) n FROM evidence').n >= 2, maxRounds: 600 }); sealAfterRestore(h.ledger, { manifest: MANIFEST() }); await rawSeal(h)() }
   const containment = trackContainment(new EmergencyContainment({ file, ledger: h.ledger, now: h.clock.now }), { now: h.clock.now })
   const gate = trackSealGate(new RestoreSealGate({ ledger: h.ledger, policy: h.delivery.policy, fetchSeal: rawSeal(h), now: h.clock.now, reverifyMs: 0 }), h.ledger, { now: h.clock.now })
@@ -112,14 +115,14 @@ test('FRESHNESS is the time of the last CHECK: an observer pass without a contro
 test('a control that cannot be read, was never checked, is not configured, or reports without a check time is UNAVAILABLE / UNKNOWN — never healthy', async () => {
   const h = await rh()
   const throwing = { status() { throw new Error('boom') } }
-  const noTime = new EmergencyContainment({ file: path.join(tmp(), 'k'), ledger: h.ledger, now: h.clock.now }); await noTime.ensure() // an UNWRAPPED gate: status() has no check time
+  const noTime = new EmergencyContainment({ file: path.join(ctmp(), 'k'), ledger: h.ledger, now: h.clock.now }); await noTime.ensure() // an UNWRAPPED gate: status() has no check time
   observeTrustControls(h.ledger, { containment: throwing, restoreSeal: throwing, exclusion: undefined }, { now: h.clock.now() })
   let t = trust(h); assert.deepEqual([t.containment.trust, t.containment.value], ['unavailable', 'unknown']); assert.equal(t.restore_seal.trust, 'unavailable'); assert.deepEqual([t.exclusion.trust, t.exclusion.value], ['unavailable', 'none_configured'])
   h.clock.advance(MIN); observeTrustControls(h.ledger, { containment: noTime, restoreSeal: undefined, exclusion: mintSimulatedExclusion() }, { now: h.clock.now() })
   t = trust(h); assert.equal(t.containment.trust, 'unavailable'); assert.match(JSON.stringify(h.ledger.db.prepare("SELECT payload_json FROM controller_observations WHERE subject='trust:containment' ORDER BY obs_id DESC LIMIT 1").get()), /CHECK_TIME_UNKNOWN/)
   assert.equal(t.restore_seal.trust, 'unavailable'); assert.match(JSON.stringify(h.ledger.db.prepare("SELECT payload_json FROM controller_observations WHERE subject='trust:restore_seal' ORDER BY obs_id DESC LIMIT 1").get()), /NOT_CONFIGURED/)
   // a tracked control that has not been checked yet reports UNKNOWN, not "clear"
-  const fresh = trackContainment(new EmergencyContainment({ file: path.join(tmp(), 'k2') }), { now: h.clock.now }); assert.deepEqual(fresh.status(), { state: 'unknown', checked_at: null })
+  const fresh = trackContainment(new EmergencyContainment({ file: path.join(ctmp(), 'k2') }), { now: h.clock.now }); assert.deepEqual(fresh.status(), { state: 'unknown', checked_at: null })
   const g = (await wired()); observeTrustControls(g.h.ledger, g.controls, { now: g.h.clock.now() }); assert.deepEqual([trust(g.h).containment.trust, trust(g.h).containment.value], ['unknown', 'unknown'], 'never checked -> unknown'); g.close(); h.close()
 })
 
@@ -135,18 +138,20 @@ test('the RESTORE-SEAL READER being unreachable is never a pass: on a RESTORED l
 })
 
 test('EXCLUSION: a kernel-backed FIXTURE is simulated, never live-acceptable; losing it, a takeover by a newer generation (the LEDGER contradicts the report) and a self-declared look-alike are restrictive; no os_lock can appear', async () => {
-  const h = await rh(); const a = await acquireFixtureExclusion(h.ledger, `dh3-fixture-${randomBytes(6).toString('hex')}`); assert.equal(a.ok, true, a.code)
+  const ISS139 = new GenerationIssuer(); const h = await rh(); const a = await acquireFixtureExclusion(h.ledger, `dh3-fixture-${randomBytes(6).toString('hex')}`, { issuer: ISS139 }); assert.equal(a.ok, true, a.code)
   assert.deepEqual(describeExclusion(a.exclusion), { configured: true, kind: 'os_fixture', held: true, generation: a.generation })
   observeTrustControls(h.ledger, { exclusion: a.exclusion }, { now: h.clock.now() }); let t = trust(h).exclusion
   assert.deepEqual([t.value, t.trust, t.kind, t.generation, t.acceptable_for_live, t.os_backed], ['held', 'simulated', 'os_fixture', a.generation, false, false])
   // a takeover: a NEWER generation exists in the append-only ledger while the report still says "held at generation g"
-  h.clock.advance(MIN); nextGeneration(h.ledger, 'another-holder'); observeTrustControls(h.ledger, { exclusion: { ...a.exclusion } }, { now: h.clock.now() }) // a copy is not minted -> untrusted
+  // D3.9-R A2: after a takeover the STALE holder's handle can record nothing (TRU-2) — the new holder (its own handle, its own kernel lock, the issuer's next generation) records what follows
+  h.clock.advance(MIN); const L2 = Ledger.openFixture(h.ledger.file, { clock: h.clock.now }); const b = await acquireFixtureExclusion(L2, `dh3-fixture-${randomBytes(6).toString('hex')}`, { issuer: ISS139 }); assert.equal(b.ok, true, b.code)
+  assert.deepEqual(observeTrustControls(h.ledger, { exclusion: a.exclusion }, { now: h.clock.now() }).exclusion, { ok: false, code: 'TRUST.OBSERVER_THREW' }, 'the stale holder records nothing (its handle is fenced)'); observeTrustControls(L2, { exclusion: { ...a.exclusion } }, { now: h.clock.now() }) // a copy is not minted -> untrusted
   t = trust(h).exclusion; assert.deepEqual([t.value, t.trust], ['untrusted', 'invalid'])
-  recordObservation(h.ledger, { kind: TRUST_KIND, subject: TRUST_SUBJECTS.exclusion, observedAt: h.clock.now() + 1, freshUntil: h.clock.now() + 3 * MIN, payload: { state: 'held', kind: 'os_fixture', generation: a.generation, checked_at: h.clock.now() + 1 } })
+  recordObservation(L2, { kind: TRUST_KIND, subject: TRUST_SUBJECTS.exclusion, observedAt: h.clock.now() + 1, freshUntil: h.clock.now() + 3 * MIN, payload: { state: 'held', kind: 'os_fixture', generation: a.generation, checked_at: h.clock.now() + 1 } })
   t = trust(h).exclusion; assert.deepEqual([t.value, t.trust], ['lost', 'invalid']); assert.match(t.note, /newer controller generation/); assert.ok(trust(h).overall.restrictive.includes('exclusion_lost'))
-  await a.release(); const x = mintSimulatedExclusion({ held: () => false }); h.clock.advance(MIN); observeTrustControls(h.ledger, { exclusion: x }, { now: h.clock.now() }); assert.deepEqual([trust(h).exclusion.value, trust(h).exclusion.trust], ['lost', 'simulated'], 'a holder that no longer holds it is LOST')
-  const lit = { kind: 'os_lock', verify: () => true }; h.clock.advance(MIN); observeTrustControls(h.ledger, { exclusion: lit }, { now: h.clock.now() }); t = trust(h).exclusion
-  assert.deepEqual([t.value, t.trust, t.os_backed, t.acceptable_for_live], ['untrusted', 'invalid', false, false], 'a self-declared os_lock is never an exclusion'); h.close()
+  await a.release(); const x = mintSimulatedExclusion({ held: () => false }); h.clock.advance(MIN); observeTrustControls(L2, { exclusion: x }, { now: h.clock.now() }); assert.deepEqual([trust(h).exclusion.value, trust(h).exclusion.trust], ['lost', 'simulated'], 'a holder that no longer holds it is LOST')
+  const lit = { kind: 'os_lock', verify: () => true }; h.clock.advance(MIN); observeTrustControls(L2, { exclusion: lit }, { now: h.clock.now() }); t = trust(h).exclusion
+  assert.deepEqual([t.value, t.trust, t.os_backed, t.acceptable_for_live], ['untrusted', 'invalid', false, false], 'a self-declared os_lock is never an exclusion'); await b.release(); L2.close(); h.close()
 })
 
 test('SELF-CLAIMS are ignored: a controller-written payload that says independent / verified / healthy changes nothing; a report from the FUTURE and a malformed payload are INVALID', async () => {

@@ -106,10 +106,11 @@ export function restoreSealOf(L, now, cfg = {}) {
 }
 
 export function exclusionOf(L, now, cfg = {}) {
-  const obs = latestObservation(L, TRUST_KIND, TRUST_SUBJECTS.exclusion); const gen = currentGeneration(L) // the generation log is append-only ledger state
+  const obs = latestObservation(L, TRUST_KIND, TRUST_SUBJECTS.exclusion)
+  let gen = null; try { gen = currentGeneration(L) } catch { gen = null } // the generation log is append-only ledger state; an unreadable / corrupt log is never read as "no generation" (D3.9-R A2)
   const pr = obs ? parsePayload(obs, now, ['held', 'lost', 'untrusted', 'none', 'unavailable'], (p) => ['simulated', 'os_fixture', 'os_lock', 'untrusted', 'none'].includes(p.kind) && (p.generation === null || Number.isSafeInteger(p.generation))) : { ok: false }
-  // a report that says "held at generation g" while the ledger already records a NEWER generation is contradicted: another holder took over (or the report is old)
-  const takenOver = pr.ok && pr.p.state === 'held' && Number.isSafeInteger(pr.p.generation) && gen > pr.p.generation
+  // a report that says "held at generation g" while the ledger already records a NEWER generation is contradicted: another holder took over (or the report is old). A corrupt log contradicts every "held".
+  const takenOver = pr.ok && pr.p.state === 'held' && (gen === null || (Number.isSafeInteger(pr.p.generation) && gen > pr.p.generation))
   const untrusted = pr.ok && pr.p.state === 'untrusted'
   const t = trustState({ present: !!obs, valid: pr.ok && !takenOver && !untrusted, fresh: pr.ok && freshOf(obs, pr.p, now), unavailable: pr.ok && (pr.p.state === 'none' || pr.p.state === 'unavailable'), simulated: simulatedNow() || (pr.ok && pr.p.kind !== 'os_lock'), component: 'exclusion' })
   const lost = takenOver || (pr.ok && pr.p.state === 'lost'); const held = pr.ok && pr.p.state === 'held' && !takenOver

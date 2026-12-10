@@ -86,4 +86,15 @@ export class RestoreSealGate {
     this.#cache = { epoch: rs.epoch, at: t }; if (L.meta('restore_seal_refused')) L.db.prepare('DELETE FROM meta WHERE key=?').run('restore_seal_refused')
     return { ok: true }
   }
+  /**
+   * D3.9-R A1 — the SYNCHRONOUS transport-boundary check used by the mandatory effect gate: passes only when THIS gate verified the seal (with the reader) for the epoch the append-only history shows NOW, within
+   * `boundaryMs`. A restore that happened after the last verification, an expired verification or a gate that never verified refuses (RESTORE.SEAL_NOT_VERIFIED) — the next tick re-verifies with the reader.
+   */
+  guard() {
+    const c = this.#cache; if (!c) return { ok: false, code: 'RESTORE.SEAL_NOT_VERIFIED' }
+    let rs; try { rs = restoreHistory(this.L) } catch { return { ok: false, code: 'RESTORE.SEAL_NOT_VERIFIED' } }
+    const age = this.now() - c.at
+    return rs.epoch === c.epoch && age >= 0 && age <= Math.max(this.reverifyMs, SEAL_BOUNDARY_MS) ? { ok: true } : { ok: false, code: 'RESTORE.SEAL_NOT_VERIFIED' }
+  }
 }
+export const SEAL_BOUNDARY_MS = 5 * 60_000

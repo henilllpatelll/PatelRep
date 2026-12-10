@@ -250,3 +250,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
   },
 })
 export const RELEASE_READER_EXTENSION = createReleaseReaderExtension()
+/**
+ * D3.9-R A1: the restore-seal READ alone (same handler, ONE operation) for configurations without the full release reader (the D3.6 delivery harness). The mandatory effect gate always asks a reader for the seal;
+ * without one every tick is refused (RESTORE.SEAL_READER_UNAVAILABLE) — this grants nothing but that read.
+ */
+export const RESTORE_SEAL_READER_EXTENSION = Object.freeze({ ops: Object.freeze({ delivery_verifier: Object.freeze(['observe_restore_seal']) }), handle: (op, params, cap) => (op === 'observe_restore_seal' ? RELEASE_READER_EXTENSION.handle(op, params, cap) : Promise.resolve({ ok: false, code: 'ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY' })) })

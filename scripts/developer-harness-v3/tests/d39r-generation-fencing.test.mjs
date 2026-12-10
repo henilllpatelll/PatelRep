@@ -1,0 +1,109 @@
+// D3.9-R A2 (review SEC-03, TRU-1, TRU-2, TRU-3, TRU-8) — LEDGER-WIDE generation fencing. The write boundary is the ledger handle's SQLite authorizer + façade: every write compiles only inside a transaction validated
+// AFTER `BEGIN IMMEDIATE`. Generations are chosen and signed by the independent issuer (fixture), never by the controller. SIMULATED: one process, one account — a privileged writer of the FILE is out of reach of any
+// application code (account / ACL boundary, B-INFRA) and is not claimed here.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { mkdtempSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Ledger } from '../orchestrator/ledger/ledger.mjs'
+import { GENERATION_KIND, currentGeneration, nextGeneration, readGenerationLog, verifyGenerationToken } from '../orchestrator/exclusion/generation.mjs'
+import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
+import { acquireFixtureExclusion } from '../orchestrator/exclusion/trusted-exclusion.mjs'
+import { fencingCredentialOf } from '../orchestrator/exclusion/fencing-registry.mjs'
+import { lockAddress } from '../orchestrator/exclusion/kernel-lock.mjs'
+import { enqueueOutbox } from '../orchestrator/ledger/intents.mjs'
+import { withDeadline } from '../orchestrator/delivery/watchdog.mjs'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url)); const ROOT = path.resolve(HERE, '..')
+const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'dh39r-a2-'))
+const nm = () => `dh3-fixture-${randomBytes(6).toString('hex')}`
+const supported = lockAddress(nm()).ok
+const refused = (f, re = /STALE_GENERATION|WRITE_FENCE|not authorized/) => { try { f(); return false } catch (e) { return re.test(String(e?.code ?? '') + String(e?.message ?? '')) } }
+/** Every class of authoritative mutation, through the ordinary APIs AND through raw SQL on the handle. */
+const WRITES = {
+  setMeta: (L) => L.setMeta('probe', String(Math.random())),
+  tx: (L) => L.tx(() => L.db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES ('p','x')").run()),
+  raw_insert: (L) => L.db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES ('raw','x')").run(),
+  raw_update: (L) => L.db.prepare("UPDATE meta SET value='y' WHERE key='ledger_id' AND 0").run(),
+  raw_exec: (L) => L.db.exec("INSERT OR REPLACE INTO meta(key,value) VALUES ('exec','x')"),
+  returning: (L) => L.db.prepare("INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (NULL,'probe','{}',1) RETURNING recovery_id").get(),
+  recovery: (L) => L.recordRecovery(null, 'probe', {}),
+  outbox: (L) => enqueueOutbox(L, { kind: 'probe', dedupeKey: `p-${Math.random()}`, payload: {} }),
+  ddl: (L) => L.db.exec('CREATE TABLE IF NOT EXISTS evil(x)'),
+  pragma: (L) => L.db.exec('PRAGMA user_version = 99'),
+  fake_generation: (L) => L.db.prepare('INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (NULL,?,?,1)').run(GENERATION_KIND, '{"generation":99}'),
+}
+const allRefused = (L, label) => { for (const [k, w] of Object.entries(WRITES)) assert.equal(refused(() => w(L)), true, `${label}: ${k} must be refused`) }
+
+test('A2 TRU-1 / TRU-2 / TRU-3: a RELEASED handle, a STALE handle and a FRESH handle on a fenced ledger write NOTHING — every mutation class, ordinary API and raw SQL alike; reads still work', { skip: !supported }, async () => {
+  const dir = tmp(); const file = path.join(dir, 'l.db'); const iss = new GenerationIssuer()
+  const L1 = Ledger.openFixture(file); for (const [k, w] of Object.entries(WRITES)) { if (k === 'fake_generation' || k === 'pragma' || k === 'ddl') continue; assert.doesNotThrow(() => w(L1), `an UNFENCED ledger writes normally (${k})`) }
+  const a = await acquireFixtureExclusion(L1, nm(), { issuer: iss }); assert.equal(a.ok, true, a.code); assert.equal(L1.fenceState().state, 'armed')
+  assert.doesNotThrow(() => WRITES.setMeta(L1)); assert.doesNotThrow(() => WRITES.raw_insert(L1)); assert.doesNotThrow(() => WRITES.outbox(L1), 'the CURRENT holder writes through every path')
+  const L3 = Ledger.openFixture(file); assert.equal(L3.fenceState().state, 'closed', 'TRU-3: a fresh handle on a fenced ledger starts closed'); allRefused(L3, 'fresh handle')
+  assert.equal(L3.meta('ledger_id'), L1.meta('ledger_id'), 'reads are unaffected')
+  await a.release(); assert.equal(L1.fenceState().state, 'closed'); allRefused(L1, 'released handle (TRU-1: never back to unfenced)')
+  const L2 = Ledger.openFixture(file); const b = await acquireFixtureExclusion(L2, nm(), { issuer: iss }); assert.equal(b.ok, true); assert.equal(b.generation, 2)
+  assert.doesNotThrow(() => WRITES.setMeta(L2)); allRefused(L1, 'released handle after a newer holder'); allRefused(L3, 'fresh handle after a newer holder')
+  // takeover: L2 becomes stale through the ledger (another handle appends the issuer's successor token)
+  const L4 = Ledger.openFixture(file); const t = iss.issue({ ledgerIdentity: L4.meta('ledger_id'), holder: 'takeover' }); assert.equal(L4.appendGeneration(t, iss.authority).ok, true)
+  assert.equal(b.exclusion.verify(), false); allRefused(L2, 'STALE handle (TRU-2: raw SQL included)'); assert.equal(L2.fenceState().code, 'LEDGER.STALE_GENERATION')
+  allRefused(L4, 'appending a generation does not arm the appending handle')
+  await b.release(); for (const L of [L1, L2, L3, L4]) L.close()
+})
+
+test('A2: generations are chosen and SIGNED by the issuer — a caller-chosen number, a forged / other-issuer / other-ledger / replayed / older token, and a log that changed issuer are all refused at the write lock', { skip: !supported }, async () => {
+  const dir = tmp(); const L = Ledger.openFixture(path.join(dir, 'l.db')); const id = L.meta('ledger_id'); const iss = new GenerationIssuer(); const evil = new GenerationIssuer({ keyId: iss.keyId })
+  assert.throws(() => nextGeneration(L, 'h'), /GENERATION.ISSUER_REQUIRED/)
+  const t1 = iss.issue({ ledgerIdentity: id, holder: 'a' }); assert.equal(L.appendGeneration(t1, iss.authority).ok, true); assert.equal(currentGeneration(L), 1)
+  const code = (t, auth = iss.authority) => L.appendGeneration(t, auth).code
+  assert.equal(code(t1), 'GENERATION.NOT_NEWER', 'a replayed token'); assert.equal(code({ doc: { ...t1.doc, generation: 7 }, signature: t1.signature }), 'GENERATION.SIGNATURE_INVALID', 'a raised number')
+  assert.equal(code(evil.issue({ ledgerIdentity: id, holder: 'x' })), 'GENERATION.SIGNATURE_INVALID', 'another key under the same id'); assert.equal(code(evil.issue({ ledgerIdentity: id, holder: 'x' }), evil.authority), 'GENERATION.AUTHORITY_MISMATCH', 'the first record pins the issuer')
+  assert.equal(code(iss.issue({ ledgerIdentity: 'led-other', holder: 'x' })), 'GENERATION.WRONG_LEDGER'); assert.equal(code(7), 'GENERATION.UNAUTHENTICATED'); assert.equal(code(null), 'GENERATION.MISSING'); assert.equal(code({ doc: {}, signature: {} }), 'GENERATION.MALFORMED')
+  assert.equal(currentGeneration(L), 1, 'nothing was recorded'); assert.equal(verifyGenerationToken(t1, iss.authority, { ledgerIdentity: id }).ok, true)
+  // an issuer's state file makes it monotonic across restarts; missing / corrupt state refuses to issue
+  const f = path.join(dir, 'issuer.json'); const p1 = GenerationIssuer.create({ file: f, keyId: 'gi' }); p1.issue({ ledgerIdentity: id, holder: 'a' }); assert.equal(p1.highest, 1)
+  assert.throws(() => new GenerationIssuer({ file: path.join(dir, 'missing.json') }), /ISSUER_UNINITIALIZED/); assert.throws(() => GenerationIssuer.create({ file: f, keyId: 'gi' }), /EEXIST/, 'initialization never overwrites')
+  L.close()
+})
+
+test('A2 TRU-8: a corrupt, non-increasing or re-issued generation log is never read as "no generation": currentGeneration throws, readers see it corrupt, every handle (current holder included) is closed, nothing can append', { skip: !supported }, async () => {
+  for (const [label, detail] of [['malformed json', '{not json'], ['number only', '{"generation":5}'], ['lower generation', null]]) {
+    const dir = tmp(); const file = path.join(dir, 'l.db'); const iss = new GenerationIssuer(); const L = Ledger.openFixture(file); const a = await acquireFixtureExclusion(L, nm(), { issuer: iss }); assert.equal(a.ok, true)
+    const tamper = new (await import('node:sqlite')).DatabaseSync(file) // a PRIVILEGED writer of the file (outside every application boundary: only the account / ACL boundary can stop this one)
+    const lower = (() => { const g = new GenerationIssuer(); const t = g.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'z' }); return JSON.stringify({ generation: 1, holder: 'z', token: t, authority: 'f'.repeat(64) }) })()
+    tamper.prepare('INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (NULL,?,?,1)').run(GENERATION_KIND, detail ?? lower); tamper.close()
+    assert.equal(readGenerationLog(L.db).state, 'corrupt', label); assert.throws(() => currentGeneration(L), /GENERATION.LOG_CORRUPT/, label)
+    assert.equal(refused(() => L.setMeta('x', '1')), true, `${label}: the holder is fenced off (fail closed)`); assert.equal(a.exclusion.verify(), false)
+    const L2 = Ledger.openFixture(file); assert.equal(L2.fenceState().state, 'closed'); assert.match(L2.appendGeneration(iss.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'n' }), iss.authority).code, /GENERATION.LOG_/, `${label}: nothing builds on a corrupt log`)
+    await a.release(); L.close(); L2.close()
+  }
+})
+
+test('A2: the generation is validated AT THE WRITE LOCK on every write — a takeover between two writes of the holder refuses the second one; standalone writes (watchdog rows, outbox) are fenced too', { skip: !supported }, async () => {
+  const dir = tmp(); const file = path.join(dir, 'l.db'); const iss = new GenerationIssuer(); const L = Ledger.openFixture(file); const a = await acquireFixtureExclusion(L, nm(), { issuer: iss })
+  await withDeadline(L, { opId: 'op-1', kind: 'probe', ms: 1000 }, async () => 1) // a standalone watchdog row written by the current holder
+  const other = Ledger.openFixture(file); assert.equal(other.appendGeneration(iss.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'B' }), iss.authority).ok, true)
+  await assert.rejects(() => withDeadline(L, { opId: 'op-2', kind: 'probe', ms: 1000 }, async () => 1), /STALE_GENERATION/, 'the watchdog START row is refused: the operation never runs'); assert.equal(refused(() => enqueueOutbox(L, { kind: 'p', dedupeKey: 'k', payload: {} })), true)
+  assert.equal(L.db.prepare("SELECT COUNT(*) n FROM operation_deadlines WHERE op_id='op-2'").get().n, 0)
+  await a.release(); L.close(); other.close()
+})
+
+test('A2: arming needs a MINTED exclusion — a look-alike, a copy, an exclusion of ANOTHER ledger or a released one cannot arm a handle; only the exclusion that armed a handle can release it', { skip: !supported }, async () => {
+  const dir = tmp(); const iss = new GenerationIssuer(); const L = Ledger.openFixture(path.join(dir, 'a.db')); const M = Ledger.openFixture(path.join(dir, 'b.db'))
+  const a = await acquireFixtureExclusion(L, nm(), { issuer: iss }); const fresh = Ledger.openFixture(path.join(dir, 'a.db'))
+  for (const x of [{ ...a.exclusion }, { kind: 'os_fixture', verify: () => true, generation: 1 }, null, new Proxy(a.exclusion, {})]) assert.equal(fresh.armFence(x).code, 'LEDGER.FENCE_CREDENTIAL_INVALID')
+  assert.equal(fencingCredentialOf({ ...a.exclusion }), null); assert.equal(M.armFence(a.exclusion).code, 'LEDGER.FENCE_WRONG_LEDGER')
+  fresh.disarmFence({ ...a.exclusion }); assert.equal(L.fenceState().state, 'armed', 'a copy cannot disarm'); assert.equal(fresh.armFence(a.exclusion).ok, true, 'the minted holder may arm a second handle of its own ledger')
+  await a.release(); assert.equal(fresh.armFence(a.exclusion).code, 'LEDGER.STALE_GENERATION', 'a released exclusion arms nothing'); for (const x of [L, M, fresh]) x.close()
+})
+
+test('A2 inventory: the ONLY writable SQLite connection to a ledger is opened in ledger/ledger.mjs (issuer stores are their own files; backup / disaster recovery open read-only); the old caller-settable `writeFence` hook is gone', () => {
+  const hits = []; const walk = (d) => { for (const e of readdirSync(d)) { const p = path.join(d, e); if (statSync(p).isDirectory()) { if (e !== 'tests' && e !== 'node_modules') walk(p) } else if (e.endsWith('.mjs')) { const s = readFileSync(p, 'utf8'); for (const m of s.matchAll(/new DatabaseSync\(([^)]*)\)/g)) hits.push(`${path.relative(ROOT, p).replace(/\\/g, '/')}: ${m[1]}`) } } }
+  walk(ROOT)
+  assert.deepEqual(hits.sort(), ['orchestrator/issuer/delivery-issuer.mjs: storeFile', 'orchestrator/issuer/issuer-core.mjs: storeFile', 'orchestrator/ledger/backup.mjs: file, { readOnly: true }', 'orchestrator/ledger/disaster-recovery.mjs: file, { readOnly: true }', 'orchestrator/ledger/ledger.mjs: file', 'orchestrator/ledger/ledger.mjs: file, { readOnly: true }'])
+  const src = readFileSync(path.join(ROOT, 'orchestrator/ledger/ledger.mjs'), 'utf8'); assert.equal(/writeFence/.test(src), false, 'no caller-settable fence hook'); assert.match(src, /setAuthorizer/)
+})

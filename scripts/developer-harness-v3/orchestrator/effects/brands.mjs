@@ -1,0 +1,4 @@
+// Developer Harness V3 (D3.9-R A1 / A5) — module-private BRANDS for the mandatory trust controls. No imports: the live adapter ports (orchestrator/live/**, which may reach no file-system or network module) check that a
+// containment switch / an effect gate was constructed by its trusted module without importing that module. A look-alike object is never in these sets.
+export const CONTAINMENT_BRAND = new WeakSet()
+export const EFFECT_GATE_BRAND = new WeakSet()

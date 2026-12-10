@@ -83,8 +83,9 @@ export async function createReleaseHarness({ root, config = 'p8', p9 = false, pr
   L = h.ledger
   const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: prod }); h.github.attachProduction(production)
   const credentials = Object.freeze({ merge: Object.freeze({ scope: 'merge', simulated: true }), production_release: Object.freeze({ scope: 'production_release', simulated: true }), production_recovery: Object.freeze({ scope: 'production_recovery', simulated: true }) })
-  const merge = new MergeController({ delivery: h.delivery, merger: h.github, credential: credentials.merge, exclusion, cfg: { simulated: true, ...mcfg }, ...(contract ? { contract } : {}) })
-  const release = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials, exclusion, cfg: { simulated: true, ...rcfg }, forwardFix, ...(contract ? { contract } : {}) })
+  const merge = new MergeController({ delivery: h.delivery, merger: h.github, credential: credentials.merge, exclusion, cfg: { simulated: true, ...mcfg }, ...(contract ? { contract } : {}), effectGate: h.trust.gateFor(() => merge.exclusion) })
+  const release = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials, exclusion, cfg: { simulated: true, ...rcfg }, forwardFix, ...(contract ? { contract } : {}), effectGate: h.trust.gateFor(() => release.exclusion) })
+  h.delivery.exclusion = exclusion // one controller process, one exclusion (D3.9-R A1: the delivery gate is bound to it)
   /** engine -> delivery -> merge -> release, deterministically; the fixture clock jumps to the next persisted wake-up when nothing is runnable. */
   async function drive({ until = () => false, maxRounds = 600, stepMs = 60_000, onRound = null } = {}) {
     const log = []

@@ -10,7 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { ownerHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision } from './d38-helpers.mjs'
 import { createBackup, listBackups, sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
-import { REVOCATION_DOMAIN, REVOCATION_HEAD_DOMAIN, entryDigest, verifyBoundRevocationChain } from '../orchestrator/restore/witness.mjs'
+import { REVOCATION_DOMAIN, REVOCATION_HEAD_DOMAIN, RevocationWitness, entryDigest, verifyBoundRevocationChain } from '../orchestrator/restore/witness.mjs'
 import { canonicalize } from '../lib/canonical.mjs'
 
 const MIN = 60_000; const HOUR = 60 * MIN
@@ -27,6 +27,12 @@ function chainFor(ledgerId, now, revoked = [], { by = 'rev-1', head = {}, headBy
   return { entries, head: { doc, signature: sig(REVOCATION_HEAD_DOMAIN, doc, PAIR[headBy], headBy) } }
 }
 const tmpd = () => mkdtempSync(path.join(os.tmpdir(), 'dh39-rc-'))
+/** D3.9-R A3: EXTEND an accepted chain (append-only history) with more revocations and a fresh head — what a real revocation authority publishes. */
+function extend(base, ledgerId, now, more, by = 'rev-1') {
+  const entries = base.entries.map((e) => ({ ...e })); let prev = entries.length ? entryDigest(entries.at(-1)) : '0'.repeat(64)
+  for (const k of more) { const e = { seq: entries.length + 1, key_id: k, at: now, prev_digest: prev }; e.signature = sig(REVOCATION_DOMAIN, { seq: e.seq, key_id: e.key_id, at: e.at, prev_digest: e.prev_digest }, PAIR[by], by); entries.push(e); prev = entryDigest(e) }
+  const doc = { count: entries.length, head_digest: prev, ledger_identity: ledgerId, as_of: now }; return { entries, head: { doc, signature: sig(REVOCATION_HEAD_DOMAIN, doc, PAIR[by], by) } }
+}
 const cancelled = (h, a) => h.ledger.getTask(a).cancelled
 
 /** The owner harness + a blocked task + a signed `cancel` decision (needs no engine, so "accepted" is directly observable as a cancelled task) + a controllable chain source. */
@@ -36,9 +42,11 @@ async function scenario({ chainOpts = {} } = {}) {
   const id = () => h.ledger.meta('ledger_id')
   state.list = chainFor(id(), h.clock.now(), [])
   const source = { read() { state.reads += 1; if (state.down) throw new Error('unreadable'); if (state.script) return state.script(state.reads); return state.list } }
-  const make = (over = {}) => { const od = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => source.read(), ownerKeys: KEYS, ...chainOpts }, ...over }); od.install(); return od }
+  // D3.9-R A3: the chain is signed by the REVOCATION AUTHORITY keys (rev-1 / rev-2, disjoint from the owner's decision key) and its highest head is held by an EXTERNAL witness (outside the restorable ledger)
+  const witness = RevocationWitness.initialize(path.join(tmpd(), 'revocation-witness.json'), { ledgerIdentity: id(), revocationKeys: KEYS })
+  const make = (over = {}) => { const od = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => source.read(), revocationKeys: KEYS, witness, ...chainOpts }, ...over }); od.install(); return od }
   const set = (revoked, o = {}) => { state.list = chainFor(id(), h.clock.now(), revoked, o); return state.list }
-  return { h, a, env, state, make, set, id, od: make(), close: () => h.close() }
+  return { h, a, env, state, make, set, id, witness, od: make(), close: () => h.close() }
 }
 async function restored() {
   const h = await ownerHarness(); const a = api(h, 'rr'); h.block(a); const dir = tmpd(); assert.ok(createBackup(h.ledger, dir, { freeMb: () => 1e9, minFreeMb: 0 }).ok); const m = listBackups(dir).manifests[0]
@@ -46,7 +54,8 @@ async function restored() {
   const ch = issueChallenge(R, h.policy, { taskId: a, action: 'cancel', channel: 'dashboard' }); assert.ok(ch.ok, JSON.stringify(ch))
   const env = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }).envelope
   const state = { list: chainFor(R.meta('ledger_id'), h.clock.now(), []) }
-  const make = () => { const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => state.list, ownerKeys: KEYS } }); od.install(); return od }
+  const witness = RevocationWitness.initialize(path.join(tmpd(), 'revocation-witness.json'), { ledgerIdentity: R.meta('ledger_id'), revocationKeys: KEYS })
+  const make = () => { const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => state.list, revocationKeys: KEYS, witness } }); od.install(); return od }
   return { h, R, a, env, state, make, close: () => { R.close(); h.close() } }
 }
 const refuse = (od, env, code) => { const r = od.submit(env); assert.deepEqual([r.ok, r.code], [false, code], JSON.stringify(r)); return r }
@@ -105,11 +114,11 @@ test('the specific verifier codes: wrong identity, stale, future, revoked head s
 test('REPLAY / ROLLBACK / CONFLICT: an older (shorter) owner-signed chain, the same count with a different head, and a longer chain that DROPS a revocation this ledger already took from a chain are all refused; the highest head is remembered DURABLY (a new instance still refuses)', async () => {
   const x = await scenario(); const first = x.set(['k-1', 'k-2']); assert.equal(x.od.reconcileRevocations().ok, true)
   x.set(['k-1']); let r = x.od.reconcileRevocations(); assert.deepEqual([r.ok, r.code], [false, 'OWNER.REVOCATION_CHAIN_ROLLED_BACK'])
-  x.h.clock.advance(1000); x.set(['k-1', 'k-2']); r = x.od.reconcileRevocations(); assert.deepEqual([r.ok, r.code, r.more], [false, 'OWNER.REVOCATION_CHAIN_CONFLICT', ['SAME_COUNT_DIFFERENT_HEAD']], 'the SAME revocations, the same count, a different signed head (a re-signed fork)')
+  x.h.clock.advance(1000); x.set(['k-1', 'k-2']); r = x.od.reconcileRevocations(); assert.deepEqual([r.ok, r.code, r.more], [false, 'OWNER.REVOCATION_CHAIN_CONFLICT', ['REVOCATION.FORK']], 'the SAME revocations, the same count, a different signed head (a re-signed fork) — decided by the EXTERNAL witness (D3.9-R A3; was SAME_COUNT_DIFFERENT_HEAD from the ledger memory)')
   x.set(['k-1', 'k-3']); r = x.od.reconcileRevocations(); assert.equal(r.ok, false); assert.equal(r.code, 'OWNER.REVOCATION_CHAIN_CONFLICT', 'same count, different content (a fork)')
-  x.set(['k-1', 'k-9', 'k-10']); r = x.od.reconcileRevocations(); assert.deepEqual([r.ok, r.code, r.more], [false, 'OWNER.REVOCATION_CHAIN_CONFLICT', ['DROPS_A_KNOWN_REVOCATION']], 'longer, but k-2 is gone')
+  x.set(['k-1', 'k-9', 'k-10']); r = x.od.reconcileRevocations(); assert.deepEqual([r.ok, r.code, r.more], [false, 'OWNER.REVOCATION_CHAIN_CONFLICT', ['REVOCATION.DISCONTINUOUS']], 'longer, but k-2 is gone — it does not EXTEND the witnessed head (D3.9-R A3; was DROPS_A_KNOWN_REVOCATION)')
   x.state.list = first; const fresh = x.make(); assert.equal(fresh.reconcileRevocations().ok, true, 'the identical chain again is fine'); x.set(['k-1']); assert.equal(x.make().reconcileRevocations().code, 'OWNER.REVOCATION_CHAIN_ROLLED_BACK', 'a NEW instance (restart) still remembers the highest head')
-  x.set(['k-1', 'k-2', 'k-3']); const g = x.od.reconcileRevocations(); assert.deepEqual([g.ok, g.merged], [true, 1], JSON.stringify(g)); assert.match(x.h.ledger.meta('ops:owner_key_revoked:k-3'), /:CHAIN$/)
+  x.state.list = extend(first, x.id(), x.h.clock.now(), ['k-3']); const g = x.od.reconcileRevocations(); assert.deepEqual([g.ok, g.merged], [true, 1], JSON.stringify(g)); assert.match(x.h.ledger.meta('ops:owner_key_revoked:k-3'), /:CHAIN$/) // D3.9-R A3: growth = an EXTENSION of the witnessed history
   x.od.install() // the ledger's enforcement hook belongs to the LAST installed instance: make this one the active one again
   const fin = x.od.submit(x.env); assert.equal(fin.ok, true, `a growing chain that includes everything known is accepted: ${JSON.stringify(fin)}`); x.close()
 })
@@ -118,9 +127,12 @@ test('CONSUMPTION boundary (the race): a revocation published AFTER admission bu
   const x = await scenario(); const G = x.id(); const rev = () => chainFor(G, x.h.clock.now(), [x.h.ownerKeyId]); const clean = () => chainFor(G, x.h.clock.now(), [])
   const open = () => x.h.ledger.db.prepare('SELECT status FROM owner_challenges WHERE task_id=?').all(x.a).map((r) => r.status)
   x.state.script = (n) => (n <= 1 ? clean() : rev()); const r = x.od.submit(x.env); assert.deepEqual([r.ok, r.code], [false, 'OWNER.KEY_REVOKED'], JSON.stringify(r)); assert.equal(cancelled(x.h, x.a), 0); assert.deepEqual(open(), ['open'], 'the challenge was not consumed')
-  x.state.reads = 0; x.state.script = (n) => (n <= 2 ? clean() : rev()) // admission read, in-transaction read, then the ENFORCEMENT HOOK read
-  const r2 = x.od.submit(x.env); assert.equal(r2.ok, false); assert.equal(r2.code, 'OWNER.APPLY_REFUSED'); assert.equal(cancelled(x.h, x.a), 0); assert.deepEqual(open(), ['open'], 'the whole transaction rolled back (evidence not consumed, challenge not consumed)')
-  x.state.script = null; x.set([]); const r3 = x.od.submit(x.env); assert.equal(r3.ok, true, JSON.stringify(r3)); assert.equal(cancelled(x.h, x.a), 1); x.close()
+  // D3.9-R A3 (OWN-1): a published revocation can never be UN-published — the external witness refuses the older clean chain (it used to be accepted again here)
+  x.state.script = null; x.set([]); refuse(x.od, x.env, 'OWNER.REVOCATION_CHAIN_ROLLED_BACK'); assert.equal(cancelled(x.h, x.a), 0); x.close()
+  const y = await scenario(); const Gy = y.id(); const openY = () => y.h.ledger.db.prepare('SELECT status FROM owner_challenges WHERE task_id=?').all(y.a).map((r) => r.status)
+  y.state.reads = 0; y.state.script = (n) => (n <= 2 ? chainFor(Gy, y.h.clock.now(), []) : chainFor(Gy, y.h.clock.now(), [y.h.ownerKeyId])) // admission read, in-transaction read, then the ENFORCEMENT HOOK read
+  const r2 = y.od.submit(y.env); assert.equal(r2.ok, false); assert.equal(r2.code, 'OWNER.APPLY_REFUSED'); assert.equal(cancelled(y.h, y.a), 0); assert.deepEqual(openY(), ['open'], 'the whole transaction rolled back (evidence not consumed, challenge not consumed)'); y.close()
+  const z = await scenario(); z.set([]); const r3 = z.od.submit(z.env); assert.equal(r3.ok, true, JSON.stringify(r3)); assert.equal(cancelled(z.h, z.a), 1, 'with no revocation ever published the same decision is applied'); z.close()
 })
 
 test('ATOMIC single use is preserved: one decision, one effect — a duplicate is a historical acknowledgement and never a second effect; an outage of the chain refuses even the acknowledgement (fail closed), and a different envelope for the same challenge is refused', async () => {
@@ -139,12 +151,15 @@ test('a controller-authored assertion is NOT a substitute: with a chain configur
 
 test('a MISCONFIGURED chain fails closed (every decision refused), never open: no read function, no owner keys, a key entry without a public key, wrong shapes; the configuration is private and cannot be reassigned', async () => {
   const x = await scenario()
-  for (const [name, cfg] of [['no read', { ownerKeys: KEYS }], ['no keys', { read: () => x.state.list, ownerKeys: {} }], ['array keys', { read: () => x.state.list, ownerKeys: [KEYS['rev-1']] }], ['key without public_key', { read: () => x.state.list, ownerKeys: { 'rev-1': {} } }], ['null keys', { read: () => x.state.list, ownerKeys: null }]]) {
+  const W = x.witness; const ownerPub = x.h.policy.trusted_keys[x.h.ownerKeyId].public_key
+  for (const [name, cfg] of [['legacy owner-keyed chain (D3.9-R A3: refused)', { read: () => x.state.list, ownerKeys: KEYS, witness: W }], ['no witness', { read: () => x.state.list, revocationKeys: KEYS }], ['a look-alike witness', { read: () => x.state.list, revocationKeys: KEYS, witness: { read: () => ({ ok: true, head: null }), advance: () => ({ ok: true }) } }],
+    ['revocation key id = the owner decision key id', { read: () => x.state.list, revocationKeys: { [x.h.ownerKeyId]: { public_key: REV1.public_key } }, witness: W }], ['revocation key = the owner decision PUBLIC key', { read: () => x.state.list, revocationKeys: { 'rev-x': { public_key: ownerPub } }, witness: W }],
+    ['no read', { revocationKeys: KEYS, witness: W }], ['no keys', { read: () => x.state.list, ownerKeys: {} }], ['array keys', { read: () => x.state.list, ownerKeys: [KEYS['rev-1']] }], ['key without public_key', { read: () => x.state.list, ownerKeys: { 'rev-1': {} } }], ['null keys', { read: () => x.state.list, ownerKeys: null }]]) {
     const od = new OwnerDecisions({ ledger: x.h.ledger, engine: x.h.engine, policy: x.h.policy, ownerKeyIds: [x.h.ownerKeyId], validate: x.h.authority?.evidence?.validateEvidence, revocationChain: cfg }); const ins = od.install()
     assert.equal(ins.revocation, 'reconciliation_required', name); const r = od.submit(x.env); assert.deepEqual([name, r.ok, r.code], [name, false, 'OWNER.REVOCATION_CHAIN_MISCONFIGURED']); assert.equal(cancelled(x.h, x.a), 0)
   }
   for (const k of Object.getOwnPropertyNames(x.od)) assert.ok(!/chain|recon|revocationSource/i.test(k), `no settable chain / reconciliation property (${k})`)
-  x.od.revocationChain = { read: () => chainFor(x.id(), x.h.clock.now(), []), ownerKeys: KEYS }; x.state.list = chainFor(x.id(), x.h.clock.now(), [x.h.ownerKeyId]); refuse(x.od, x.env, 'OWNER.KEY_REVOKED'); x.close()
+  x.od.revocationChain = { read: () => chainFor(x.id(), x.h.clock.now(), []), revocationKeys: KEYS, witness: x.witness }; x.state.list = chainFor(x.id(), x.h.clock.now(), [x.h.ownerKeyId]); refuse(x.od, x.env, 'OWNER.KEY_REVOKED'); x.close()
 })
 
 test('the chain is consulted on EVERY submission (not once): a revocation published after a successful reconcile is honoured by the very next decision; with no chain configured the legacy behaviour is unchanged (installing without a source still requires reconciliation only for restored ledgers)', async () => {

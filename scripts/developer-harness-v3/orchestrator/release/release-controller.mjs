@@ -23,6 +23,7 @@ import { planRelease, releaseMembers } from './release-planner.mjs'
 import { currentRequestId } from '../issuer/release-reader.mjs'
 import { installRecovery } from './release-recovery.mjs'
 import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { ensureEffectGate } from '../effects/effect-gate.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
@@ -33,14 +34,15 @@ export class ReleaseController {
   /**
    * @param {{delivery:object, adapter:{call:Function}, credentials:{production_release:object, production_recovery:object}, exclusion:{kind:string, verify:Function}, cfg?:object, forwardFix?:{derivedTasks:boolean}}} o
    */
-  constructor({ delivery, adapter, credentials, exclusion, cfg = {}, forwardFix = { derivedTasks: false }, contract = REPOSITORY_RELEASE_CONTRACT }) {
+  constructor({ delivery, adapter, credentials, exclusion, cfg = {}, forwardFix = { derivedTasks: false }, contract = REPOSITORY_RELEASE_CONTRACT, effectGate = null }) {
+    this.effectGate = effectGate // D3.9-R A1: MANDATORY (createEffectGate bound to THIS controller's exclusion); absent = the tick is blocked and every dispatch refused
     this.d = delivery; this.cfg = { ...RELEASE_DEFAULTS, networkDeadlineMs: 120_000, maxEffectAttempts: 2, ...cfg }; this.exclusion = exclusion; this.forwardFix = forwardFix; this.contract = contract; this.busy = false; this.started = false
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => ({ ...delivery.ctx(), facts: { ...delivery.evalFacts(), release: (t) => this.releaseFacts(t), recovery: (t) => this.recoveryFacts(t) } }),
       observe: (op, p, e) => delivery.observe(op, p, e), adapter, credentials: Object.freeze({ production_release: credentials.production_release, production_recovery: credentials.production_recovery }),
       api: Object.freeze({
         production_release: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { release_sha: p.release_sha, version_bump: p.version_bump, automation_source_run_id: p.request_id, ...(p.reentry_source_run_id ? { reentry_source_run_id: p.reentry_source_run_id } : {}), ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }),
         production_recovery: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { target_version: p.target_version, automation_source_run_id: p.request_id, ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }) }),
-      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generation, guard: () => this.d.sealGate?.guard?.() ?? { ok: true } })
+      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generationToken, guard: () => this.d.sealGate?.guard?.() ?? { ok: true }, gate: () => this.effectGate })
   }
   get L() { return this.d.L }
   get policy() { return this.d.policy }
@@ -115,7 +117,7 @@ export class ReleaseController {
   async tick() {
     if (this.busy) return { progressed: false, busy: true }
     this.busy = true
-    try { this.start(); const g = this.d.sealGate ? await this.d.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; return await this.#tick() } finally { this.busy = false } // D3.9 F-1: a restored ledger without a verifying reader seal does nothing
+    try { this.start(); const e = await ensureEffectGate(this.effectGate); if (!e.ok) return { progressed: false, steps: [], blocked: e.code }; const g = this.d.sealGate ? await this.d.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; return await this.#tick() } finally { this.busy = false } // D3.9-R A1: the mandatory effect gate (containment, restore seal, exclusion) first; D3.9 F-1 extra gate after
   }
   async #tick() {
     const L = this.L; const out = []

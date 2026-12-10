@@ -16,7 +16,7 @@ import { checkChallengeDoc, challengeIdOf } from './document.mjs'
 import { describeAction, restoreEpoch, restoreState } from './challenge.mjs'
 import { safeId } from '../redact.mjs'
 import { OWNER_ENFORCEMENT_KEY } from '../../orchestrator/ledger/ledger.mjs'
-import { verifyBoundRevocationChain } from '../../orchestrator/restore/witness.mjs'
+import { RevocationWitness, revocationAuthorityFingerprint, revocationContinuity, revocationRoleProblem, verifyRevocationAuthorityChain } from '../../orchestrator/restore/witness.mjs'
 import { recordObservation } from '../observer.mjs'
 
 class Refuse extends Error { constructor(code, more = []) { super(code); this.code = code; this.more = more } }
@@ -48,7 +48,7 @@ export function installDenyAll(ledger, reason = 'NO_OWNER_DECISIONS_CONFIGURED')
 export class OwnerDecisions {
   #applying = null
   #src = null; #maxAgeMs = 3600_000
-  #chain = null // PRIVATE (D3.9): { read, ownerKeys, maxAgeMs, bad } — the OWNER-SIGNED revocation chain source. Never reassignable after construction.
+  #chain = null // PRIVATE (D3.9, D3.9-R A3): { read, revocationKeys, witness, maxAgeMs, bad, why } — the REVOCATION-AUTHORITY chain source and its external witness. Never reassignable after construction.
   #recon = null // PRIVATE (G-1): { ledgerId, epoch, source, at, as_of } — the one authoritative record that a trusted revocation source was read for THIS initialization. Never persisted, never settable by a caller.
   /**
    * @param {{ledger:object, engine?:object, policy:object, ownerKeyIds:string[], validate?:Function, revocationSource?:{trusted:boolean, read:Function, record?:Function}|null, revocationMaxAgeMs?:number}} o
@@ -62,9 +62,17 @@ export class OwnerDecisions {
     this.#src = revocationSource; this.#maxAgeMs = revocationMaxAgeMs
     // D3.9: `revocationChain` = { read(): {entries, head}, ownerKeys: { [key_id]: { public_key } }, maxAgeMs? }. When configured it is the ONLY revocation authority consulted: the chain is verified cryptographically (owner signatures, hash chain,
     // signed head bound to THIS ledger and fresh) and the controller-asserted `revocationSource.trusted` flag is ignored. A malformed configuration fails closed (every decision refused), never open.
+    // D3.9-R A3 (SEC-02 / OWN-1): `revocationChain` = { read(), revocationKeys: { [key_id]: { public_key } }, witness: RevocationWitness, maxAgeMs? }. The chain is signed by the REVOCATION AUTHORITY, never by an owner
+    // decision key: a configuration whose revocation keys overlap ANY key of the policy (decision or issuer) or this instance's owner key ids, the legacy owner-keyed shape (`ownerKeys`), a missing / foreign witness or a
+    // witness pinned to other keys is MISCONFIGURED and fails closed (every decision refused).
     if (revocationChain !== null && revocationChain !== undefined) {
-      const k = revocationChain.ownerKeys; const okKeys = k && typeof k === 'object' && !Array.isArray(k) && Object.keys(k).length > 0 && Object.values(k).every((x) => x && typeof x.public_key === 'string' && x.public_key.length > 0)
-      this.#chain = Object.freeze({ read: typeof revocationChain.read === 'function' ? revocationChain.read : null, ownerKeys: okKeys ? Object.freeze({ ...k }) : null, maxAgeMs: Number.isSafeInteger(revocationChain.maxAgeMs) && revocationChain.maxAgeMs > 0 ? revocationChain.maxAgeMs : revocationMaxAgeMs, bad: typeof revocationChain.read !== 'function' || !okKeys })
+      const rc = revocationChain; const k = rc.revocationKeys; const why = []
+      if (typeof rc.read !== 'function') why.push('NO_READ')
+      if (Object.hasOwn(rc, 'ownerKeys')) why.push('LEGACY_OWNER_KEYED_CHAIN')
+      const role = revocationRoleProblem(k, this.#decisionKeys()); if (role) why.push(role)
+      if (!(rc.witness instanceof RevocationWitness)) why.push('NO_WITNESS')
+      this.#chain = Object.freeze({ read: typeof rc.read === 'function' ? rc.read : null, revocationKeys: role ? null : Object.freeze({ ...k }), authority: role ? null : revocationAuthorityFingerprint(k), witness: rc.witness instanceof RevocationWitness ? rc.witness : null,
+        maxAgeMs: Number.isSafeInteger(rc.maxAgeMs) && rc.maxAgeMs > 0 ? rc.maxAgeMs : revocationMaxAgeMs, bad: why.length > 0, why: Object.freeze(why) })
     }
   }
 
@@ -79,6 +87,8 @@ export class OwnerDecisions {
     return { enforced, owner_keys: this.#activeKeys().length, mode: this.#activeKeys().length ? 'enforcing' : 'deny_all', reason: this.#activeKeys().length ? null : 'NO_OWNER_KEYS_CONFIGURED', revocation: this.#revocationNeeded() ? 'reconciliation_required' : 'ok' }
   }
   #activeKeys() { return [...this.ownerKeyIds].filter((k) => !this.L.meta(REVOKED(k))) }
+  /** Every key the revocation authority must NOT share (D3.9-R A3): the policy's trusted keys (decision and issuer roles) plus this instance's owner key ids. */
+  #decisionKeys() { const out = {}; for (const [id, x] of Object.entries(this.policy?.trusted_keys ?? {})) out[id] = { public_key: x?.public_key }; for (const id of this.ownerKeyIds) out[id] ??= {}; return out }
   /**
    * Controller-side revocation of an owner key id (S-I5). Effective IMMEDIATELY and durably (it survives a restart): an envelope already signed with the key — whose lifetime is at most
    * OWNER_EVIDENCE_TTL (10 min) and never longer than its challenge (≤ 15 min) — is refused from this moment, including a replay acknowledgement. Revocation is a controller decision; the
@@ -132,11 +142,16 @@ export class OwnerDecisions {
    */
   #readChain() {
     const c = this.#chain; const L = this.L
-    if (!c || c.bad) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_MISCONFIGURED' }
+    if (!c || c.bad) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_MISCONFIGURED', more: [...(c?.why ?? [])] }
     let list; try { list = c.read() } catch { return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' } }
     if (!list || typeof list !== 'object') return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' }
-    const now = L.now(); const v = verifyBoundRevocationChain(list, c.ownerKeys, { ledgerIdentity: L.meta('ledger_id'), now, maxAgeMs: c.maxAgeMs })
+    const now = L.now(); const ledgerId = L.meta('ledger_id'); const decisionKeys = this.#decisionKeys()
+    const v = verifyRevocationAuthorityChain(list, { revocationKeys: c.revocationKeys, decisionKeys, ledgerIdentity: ledgerId, now, maxAgeMs: c.maxAgeMs })
     if (!v.ok) return { ok: false, code: v.code === 'REVOCATION.WRONG_CHAIN_IDENTITY' ? 'OWNER.REVOCATION_CHAIN_WRONG_IDENTITY' : v.code === 'REVOCATION.HEAD_STALE' || v.code === 'REVOCATION.HEAD_TIME_INVALID' ? 'OWNER.REVOCATION_STATE_STALE' : 'OWNER.REVOCATION_CHAIN_INVALID', more: [v.code] }
+    // D3.9-R A3 (OWN-1): the AUTHORITATIVE monotonic memory is the external witness — a restore of the ledger cannot rewind it. The chain must EXTEND the witnessed head (continuity), and the witness then advances itself.
+    const w = c.witness.read(ledgerId); if (!w.ok) return { ok: false, code: 'OWNER.REVOCATION_WITNESS_UNAVAILABLE', more: [w.code] }
+    if (w.authority !== c.authority) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_MISCONFIGURED', more: ['WITNESS_PINS_OTHER_AUTHORITY'] }
+    const cont = revocationContinuity(v, w.head); if (!cont.ok) return { ok: false, code: cont.code === 'REVOCATION.ROLLED_BACK' ? 'OWNER.REVOCATION_CHAIN_ROLLED_BACK' : 'OWNER.REVOCATION_CHAIN_CONFLICT', more: [cont.code] }
     let last = null; try { const r = L.db.prepare('SELECT payload_json FROM controller_observations WHERE kind=? AND subject=? ORDER BY obs_id DESC LIMIT 1').get(HEAD_KIND, HEAD_SUBJECT); last = r ? JSON.parse(r.payload_json) : null } catch { return { ok: false, code: 'OWNER.REVOCATION_CHAIN_MEMORY_UNREADABLE' } }
     if (last && Number.isSafeInteger(last.count)) {
       if (v.count < last.count) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_ROLLED_BACK', more: [`${v.count}<${last.count}`] }
@@ -144,6 +159,7 @@ export class OwnerDecisions {
     }
     const merged = L.db.prepare("SELECT key, value FROM meta WHERE key LIKE 'ops:owner_key_revoked:%'").all().filter((r) => String(r.value).endsWith(`:${CHAIN_TAG}`)).map((r) => r.key.slice('ops:owner_key_revoked:'.length))
     if (merged.some((k) => !v.revoked.includes(k))) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_CONFLICT', more: ['DROPS_A_KNOWN_REVOCATION'] } // a fork that omits a revocation this ledger already took from a chain
+    const adv = c.witness.advance(list, { now, maxAgeMs: c.maxAgeMs, decisionKeys }); if (!adv.ok) return { ok: false, code: 'OWNER.REVOCATION_WITNESS_UNAVAILABLE', more: [adv.code] } // the witness re-verifies the chain ITSELF and never goes down
     return v
   }
   /** D3.9 reconciliation against the OWNER-SIGNED chain (see #readChain). Same shape and same fail-closed integrity rules as the legacy path; the result is remembered only in the private #recon, bound to ledger, restore epoch, source and read time. */

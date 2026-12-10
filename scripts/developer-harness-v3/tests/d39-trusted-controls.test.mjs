@@ -7,26 +7,29 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { EmergencyContainment, composeGates } from '../orchestrator/containment/containment.mjs'
-import { closureDigest, validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
+import { closureDigest, executableDigest, validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
 import { REVOCATION_DOMAIN, REVOCATION_HEAD_DOMAIN, entryDigest, restoreAdmission, verifyCheckpoint, verifyRevocationChain } from '../orchestrator/restore/witness.mjs'
 import { canonicalize } from '../lib/canonical.mjs'
-import { rh, api, st, prodDispatches } from './d37-helpers.mjs'
+import { rh, api, st, prodDispatches, toMergeEligible } from './d37-helpers.mjs'
 
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'dh39-ctl-'))
+const ctmp = () => { const d = tmp(); EmergencyContainment.initialize(d); return d } // D3.9-R A1: a containment directory is valid only once INITIALIZED
 const one = (h, sql, ...a) => h.ledger.db.prepare(sql).get(...a)
 
 // ------------------------------------------------------------------------------------------------ containment
 test('containment: the switch is a FILE; present in any form (JSON, garbage, a directory) engages it; missing does not; status is truthful (unknown until checked); engagement and release are recorded ONCE', async () => {
-  const h = await rh(); const dir = tmp(); const file = path.join(dir, 'kill-switch'); const c = new EmergencyContainment({ file, ledger: h.ledger, now: h.clock.now })
+  const h = await rh(); const dir = ctmp(); const file = path.join(dir, 'kill-switch'); const c = new EmergencyContainment({ file, ledger: h.ledger, now: h.clock.now })
   assert.deepEqual(c.status(), { state: 'unknown' }, 'never a claimed "clear" before the first check'); assert.deepEqual(await c.ensure(), { ok: true }); assert.deepEqual(c.status(), { state: 'clear' })
   writeFileSync(file, JSON.stringify({ reason: 'owner: suspected credential exposure', at: 1234 })); assert.deepEqual(await c.ensure(), { ok: false, code: 'CONTAINMENT.ENGAGED' }); await c.ensure(); assert.deepEqual(c.status(), { state: 'engaged', reason: 'owner: suspected credential exposure', since: 1234 })
   assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='containment_engaged'").n, 1, 'recorded once per engagement'); rmSync(file); assert.deepEqual(await c.ensure(), { ok: true }); assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='containment_released'").n, 1)
   writeFileSync(file, 'not json at all'); assert.equal((await c.ensure()).ok, false, 'garbage still engages (fail closed)'); rmSync(file); mkdirSync(file); assert.equal((await c.ensure()).ok, false, 'a directory in its place still engages'); assert.deepEqual(c.status(), { state: 'engaged', reason: 'CONTAINMENT.SWITCH_UNREADABLE', since: null }); rmSync(file, { recursive: true })
-  assert.equal(new EmergencyContainment({ file: path.join(dir, 'no', 'such', 'dir', 'x') }).guard().ok, true, 'a missing directory is "not set", not an engagement'); h.close()
+  // D3.9-R A1 (SEC-01 / TRU-4) — INTENTIONAL, AUTHORIZED SEMANTIC CHANGE: this line used to assert that a missing directory is "not set" (clear). Only a positively established absent switch in a VALID
+  // INITIALIZED directory is clear now; a missing directory ENGAGES (fail closed). Recorded in doc 69 §3 (A1).
+  assert.deepEqual(new EmergencyContainment({ file: path.join(dir, 'no', 'such', 'dir', 'x') }).guard(), { ok: false, code: 'CONTAINMENT.ENGAGED', reason: 'CONTAINMENT.DIRECTORY_UNAVAILABLE' }, 'a missing directory engages'); h.close()
 })
 
 test('containment gate: while engaged the delivery, merge and release ticks make NOTHING progress (CONTAINMENT.ENGAGED), no intent / evidence / task state changes; releasing the switch lets the SAME flow complete', async () => {
-  const h = await rh(); const dir = tmp(); const file = path.join(dir, 'kill-switch'); const c = new EmergencyContainment({ file, ledger: h.ledger, now: h.clock.now }); h.delivery.sealGate = composeGates(c)
+  const h = await rh(); const dir = ctmp(); const file = path.join(dir, 'kill-switch'); const c = new EmergencyContainment({ file, ledger: h.ledger, now: h.clock.now }); h.delivery.sealGate = composeGates(c)
   const a = api(h); await h.drive({ until: () => st(h, a) === 'merged', maxRounds: 1500 }); assert.equal(st(h, a), 'merged')
   writeFileSync(file, JSON.stringify({ reason: 'drill', at: h.clock.now() })); const before = [one(h, 'SELECT COUNT(*) n FROM action_intents').n, one(h, 'SELECT COUNT(*) n FROM evidence').n, one(h, 'SELECT COUNT(*) n FROM releases').n, st(h, a)]
   for (let i = 0; i < 5; i += 1) for (const t of [h.delivery, h.merge, h.release]) { const r = await t.tick(); assert.equal(r.progressed, false); assert.equal(r.blocked, 'CONTAINMENT.ENGAGED') }
@@ -35,9 +38,9 @@ test('containment gate: while engaged the delivery, merge and release ticks make
 })
 
 test('containment at the DISPATCH BOUNDARY: a switch engaged AFTER the tick gate passed still stops the effect — nothing is sent, nothing is recorded as sent (the intent stays `intended`, production ownership is retained), and the same effect dispatches once the switch is released', async () => {
-  const h = await rh(); const dir = tmp(); const file = path.join(dir, 'kill-switch'); const c = new EmergencyContainment({ file }); h.delivery.sealGate = { ensure: async () => ({ ok: true }), guard: () => c.guard() } // the tick gate is stale-clear; only the boundary guard sees the switch
-  const a = api(h); writeFileSync(file, JSON.stringify({ reason: 'late', at: 1 }))
-  // the merge intent is the first effect after delivery; run until a merge dispatch would be attempted
+  const h = await rh(); const dir = ctmp(); const file = path.join(dir, 'kill-switch'); const c = new EmergencyContainment({ file }); h.delivery.sealGate = { ensure: async () => ({ ok: true }), guard: () => c.guard() } // the tick gate is stale-clear; only the boundary guard sees the switch
+  // D3.9-R A1: delivery publications are gated too now (SEC-01: they had no guard), so the switch is engaged only once the task is merge-eligible — the merge intent is the first effect after that
+  const a = api(h); await toMergeEligible(h, a); writeFileSync(file, JSON.stringify({ reason: 'late', at: 1 }))
   for (let i = 0; i < 400 && !one(h, "SELECT 1 x FROM action_intents WHERE action='merge_pull_request'"); i += 1) { await h.engine.tick(); await h.delivery.tick(); await h.merge.tick(); h.clock.advance(60_000) }
   for (let i = 0; i < 40; i += 1) { await h.merge.tick(); h.clock.advance(1_000) } // short steps: the merge authorization must not simply EXPIRE while contained
   const mi = h.ledger.db.prepare("SELECT status, dispatched_at FROM action_intents WHERE action='merge_pull_request'").all(); assert.ok(mi.length >= 1, 'a merge intent exists'); assert.ok(mi.every((x) => x.status === 'intended' && x.dispatched_at === null), 'never marked dispatched'); assert.equal(h.github.s.ops.filter((o) => o.op === 'merge_pull').length, 0, 'nothing was sent')
@@ -45,16 +48,21 @@ test('containment at the DISPATCH BOUNDARY: a switch engaged AFTER the tick gate
 })
 
 // ------------------------------------------------------------------------------------------------ runtime + closure
-test('trusted runtime: the pinned Node version AND executable, no runtime-altering option, no code-injecting environment, no fixture / historical mode names, and the EXACT closure digest — every deviation is a named refusal; an absent pin refuses', () => {
-  const root = tmp(); mkdirSync(path.join(root, 'code', 'sub'), { recursive: true }); writeFileSync(path.join(root, 'code', 'a.mjs'), 'export const a = 1\r\n'); writeFileSync(path.join(root, 'code', 'sub', 'b.mjs'), 'export const b = 2\n'); writeFileSync(path.join(root, 'contract.json'), '{}\n')
+test('trusted runtime: the pinned Node version AND executable (path + raw-byte sha256), EXACTLY the pinned options, only allowed environment names, no fixture / historical mode names, and the EXACT raw-byte closure digest — every deviation is a named refusal; an absent pin refuses', () => {
+  const root = tmp(); mkdirSync(path.join(root, 'code', 'sub'), { recursive: true }); writeFileSync(path.join(root, 'code', 'a.mjs'), 'export const a = 1\n'); writeFileSync(path.join(root, 'code', 'sub', 'b.mjs'), 'export const b = 2\n'); writeFileSync(path.join(root, 'contract.json'), '{}\n')
   const paths = ['code', 'contract.json']; const digest = closureDigest(root, paths); assert.match(digest, /^[0-9a-f]{64}$/)
-  const pin = { node_version: 'v24.19.0', exec_path: 'C:\\Program Files\\nodejs\\node.exe', closure: { paths, digest } }; const base = { pin, root, env: { PATH: 'x' }, execArgv: [], version: 'v24.19.0', execPath: 'c:/program files/nodejs/node.exe', platform: 'win32' }
-  assert.deepEqual(validateRuntime(base), { ok: true, problems: [] }, 'CRLF vs LF checkouts give the same closure digest and the path compare is case/separator-insensitive on win32')
+  const execPath = process.execPath; const exec_sha256 = executableDigest(execPath); assert.match(exec_sha256, /^[0-9a-f]{64}$/)
+  const pin = { node_version: process.version, exec_path: execPath, exec_sha256, exec_argv: [], env_allow: [], closure: { paths, digest } }; const base = { pin, root, env: { PATH: 'x' }, execArgv: [], version: process.version, execPath: execPath.toUpperCase().replace(/\\/g, '/'), platform: 'win32' }
+  if (process.platform !== 'win32') base.execPath = execPath
+  assert.deepEqual(validateRuntime(base), { ok: true, problems: [], assurance: 'verified_at_check_time' }, 'the path compare is case / separator-insensitive on win32; the assurance is check-time only')
   const bad = (o) => validateRuntime({ ...base, ...o }).problems
-  assert.deepEqual(bad({ pin: null }), ['RUNTIME.PIN_MISSING']); assert.deepEqual(bad({ pin: { ...pin, closure: { paths, digest: 'short' } } }), ['RUNTIME.PIN_MISSING'])
-  assert.deepEqual(bad({ version: 'v22.23.2' }), ['RUNTIME.NODE_VERSION:v22.23.2'], 'the alternate Node 22 is not the authorized runtime'); assert.deepEqual(bad({ execPath: 'C:\\Users\\x\\pi-node\\node.exe' }), ['RUNTIME.EXECUTABLE_NOT_PINNED']); assert.deepEqual(bad({ pin: { ...pin, exec_path: undefined } }), ['RUNTIME.EXECUTABLE_PIN_MISSING'])
+  assert.deepEqual(bad({ pin: null }), ['RUNTIME.PIN_MISSING']); assert.deepEqual(bad({ pin: { ...pin, closure: { paths, digest: 'short' } } }), ['RUNTIME.PIN_MISSING']); assert.deepEqual(bad({ pin: { ...pin, extra: 1 } }), ['RUNTIME.PIN_UNKNOWN_FIELD'])
+  assert.deepEqual(bad({ version: 'v22.23.2' }), ['RUNTIME.NODE_VERSION:v22.23.2'], 'the alternate Node 22 is not the authorized runtime'); assert.ok(bad({ execPath: 'C:\\Users\\x\\pi-node\\node.exe' }).includes('RUNTIME.EXECUTABLE_NOT_PINNED')); assert.deepEqual(bad({ pin: { ...pin, exec_path: undefined } }), ['RUNTIME.EXECUTABLE_PIN_MISSING'])
+  assert.deepEqual(bad({ pin: { ...pin, exec_sha256: undefined } }), ['RUNTIME.EXECUTABLE_DIGEST_PIN_MISSING']); assert.deepEqual(bad({ pin: { ...pin, exec_sha256: 'f'.repeat(64) } }), ['RUNTIME.EXECUTABLE_DIGEST_MISMATCH'], 'another binary at the pinned path')
   for (const a of ['--require', '--import', '--loader', '--experimental-vm-modules', '--inspect', '--inspect-brk=9229', '--eval', '--conditions=x']) assert.deepEqual(bad({ execArgv: [a] }), [`RUNTIME.OPTION_REFUSED:${a}`], a)
   for (const k of ['NODE_OPTIONS', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS', 'node_options', 'DH3_FIXTURE_MODE', 'HISTORICAL_FIXTURE', 'X_SIMULATED_X']) assert.ok(bad({ env: { [k]: '1' } }).some((p) => p.startsWith('RUNTIME.ENV_REFUSED:')), k)
+  // D3.9-R A5 — INTENTIONAL change: the closure digest is over RAW BYTES now (it used to normalize CRLF -> LF); an edited line ending is a change
+  writeFileSync(path.join(root, 'code', 'a.mjs'), 'export const a = 1\r\n'); assert.deepEqual(bad({}), ['RUNTIME.CLOSURE_DIGEST_MISMATCH'], 'raw bytes: a CRLF rewrite is detected'); writeFileSync(path.join(root, 'code', 'a.mjs'), 'export const a = 1\n'); assert.equal(validateRuntime(base).ok, true)
   writeFileSync(path.join(root, 'code', 'a.mjs'), 'export const a = 2\n'); assert.deepEqual(bad({}), ['RUNTIME.CLOSURE_DIGEST_MISMATCH'], 'an edited file'); writeFileSync(path.join(root, 'code', 'a.mjs'), 'export const a = 1\n'); assert.equal(validateRuntime(base).ok, true)
   writeFileSync(path.join(root, 'code', 'extra.mjs'), 'x'); assert.deepEqual(bad({}), ['RUNTIME.CLOSURE_DIGEST_MISMATCH'], 'an added file'); rmSync(path.join(root, 'code', 'extra.mjs')); rmSync(path.join(root, 'code', 'sub', 'b.mjs')); assert.deepEqual(bad({}), ['RUNTIME.CLOSURE_DIGEST_MISMATCH'], 'a removed file')
   assert.notEqual(closureDigest(root, ['code']), closureDigest(root, ['code', 'missing']), 'a missing pinned path changes the digest')

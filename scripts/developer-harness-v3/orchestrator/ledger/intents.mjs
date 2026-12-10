@@ -205,6 +205,18 @@ export function recordOutcome(ledger, id, { success, outcome = null, rejection =
   })
 }
 export const markUncertain = (ledger, id) => setStatus(ledger, id, ['dispatched'], 'uncertain')
+/**
+ * D3.9-R A1: the mandatory effect gate refused AFTER reauthorization marked the intent dispatched but BEFORE the transport was invoked (same process, same synchronous turn as the would-be call: the adapter never ran).
+ * That is a PROVEN non-dispatch, so the intent returns to `intended` (its single-use evidence stays consumed by it; the next dispatch re-validates everything). Anything else — a refusal we cannot prove happened before
+ * the transport — never comes here: it stays `dispatched` and becomes `uncertain`. If this write itself is refused (a fenced handle), the intent stays `dispatched` and is reconciled as possibly sent (fail closed).
+ */
+export const revertUnsentDispatch = (ledger, id, code) => ledger.tx(() => {
+  const i = ledger.db.prepare('SELECT task_id, status FROM action_intents WHERE intent_id=?').get(id)
+  if (!i || i.status !== 'dispatched') return { ok: false, code: 'INTENT.BAD_TRANSITION' }
+  ledger.db.prepare("UPDATE action_intents SET status='intended', dispatched_at=NULL, updated_at=? WHERE intent_id=? AND status='dispatched'").run(ledger.now(), id)
+  ledger.recordRecovery(i.task_id, 'effect_refused_before_transport', { intent_id: id, code: String(code ?? '').slice(0, 60) })
+  return { ok: true }
+})
 
 /**
  * Reconcile an UNCERTAIN intent from an AUTHENTICATED observation (verifyRemoteObservation). Every accepted observation is recorded durably (so the absence rule spans restarts).

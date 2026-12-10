@@ -17,7 +17,12 @@ import { generateIssuerKey } from '../issuer/key-custody.mjs'
 import { resolveGit, trustedGit } from '../../authority/trusted-git.mjs'
 import { Ledger } from '../ledger/ledger.mjs'
 import { DeliveryIssuer } from '../issuer/delivery-issuer.mjs'
+import { RESTORE_SEAL_READER_EXTENSION } from '../issuer/release-reader.mjs'
 import { DeliveryController } from '../delivery/controller.mjs'
+import { EmergencyContainment } from '../containment/containment.mjs'
+import { RestoreSealGate } from '../restore/restore-seal.mjs'
+import { createEffectGate } from '../effects/effect-gate.mjs'
+import { mintSimulatedExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { durableViewClass } from '../delivery/authorize.mjs'
 import { createFacts } from './facts-sim.mjs'
 import { createDeliveryFacts } from './sim-delivery-facts.mjs'
@@ -110,7 +115,7 @@ function policyMaker({ authority, activate, extraKeys = [] }) {
  */
 // D3.7 (additive, used by release-harness.mjs): `ancestry` for the simulated merge API, reader `issuerExtensions`, a labelled `proposalLifecycle` reducer (PROPOSAL_UNDER_TEST, temp-only).
 export async function createDeliveryHarness({ root, testActivation = false, historicalLifecycle = null, activate = testActivation ? DELIVERY_ACTIONS : [], scenario = {}, gh = {}, facts = {}, cfg = {}, dcfg = {}, clock = new FixtureClock(), authority = null,
-  ancestry = null, issuerExtensions = [], proposalLifecycle = null, extraKeys = [], ledgerOptions = {}, p10WorkflowBlobs = [], ...rest }) {
+  ancestry = null, issuerExtensions = [], proposalLifecycle = null, extraKeys = [], ledgerOptions = {}, p10WorkflowBlobs = [], exclusion = mintSimulatedExclusion(), ...rest }) {
   // D3.6 integration: P6v2/P6v3 and P7 are the repository's own lifecycle and authority now. Asking for a patched proposal copy is a mistake, not a configuration.
   if (Object.hasOwn(rest, 'proposal') || Object.hasOwn(rest, 'reducer') || (rest.lifecycle !== undefined && rest.lifecycle !== 'authoritative')) throw new Error('DELIVERY_HARNESS.PROPOSAL_INTEGRATED')
   if (historicalLifecycle !== null && historicalLifecycle !== 'pre-integration') throw new Error('DELIVERY_HARNESS.UNKNOWN_HISTORICAL_LIFECYCLE')
@@ -126,11 +131,18 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const issuers = {}; const ro = []
   for (const identity of ['delivery_verifier', 'trusted_publisher', 'task_ingress']) {
     const l = Ledger.openReadOnly(h.dirs.ledger, { clock: clock.now }); ro.push(l)
-    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: issuerExtensions, p10WorkflowBlobs })
+    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: [...issuerExtensions, RESTORE_SEAL_READER_EXTENSION], p10WorkflowBlobs }) // D3.9-R A1: the mandatory gate's seal reader (appended: a full release reader, when given, answers first)
   }
   const credential = Object.freeze({ scope: 'publisher', simulated: true }) // held by the publisher adapter ONLY; never placed in a worker, a session or the environment
   const delivery = new DeliveryController({ engine: h.engine, verifier: issuers.delivery_verifier, publisherIssuer: issuers.trusted_publisher, ingress: issuers.task_ingress, publisher: github, credential, facts: dfacts,
-    evaluateFn: auth ? auth.evaluate : realEvaluate, ...(auth ? { View: durableViewClass(auth.evidence.EvidenceLedger), validateEvidence: auth.evidence.validateEvidence } : {}), cfg: dcfg })
+    evaluateFn: auth ? auth.evaluate : realEvaluate, ...(auth ? { View: durableViewClass(auth.evidence.EvidenceLedger), validateEvidence: auth.evidence.validateEvidence } : {}), cfg: dcfg, exclusion })
+  // D3.9-R A1: the MANDATORY effect gate with REAL members — an initialized containment directory (switch absent = clear), the restore seal gate asking the delivery READER, the minted simulated exclusion.
+  // `simulated: true` is a property of the gate: the live launcher refuses a simulated gate, and a simulated exclusion is never accepted by a non-simulated one.
+  const containmentDir = path.join(root, 'containment'); mkdirSync(containmentDir, { recursive: true }); if (!existsSync(path.join(containmentDir, '.dh3-containment-initialized'))) EmergencyContainment.initialize(containmentDir)
+  const containment = new EmergencyContainment({ file: path.join(containmentDir, 'kill-switch'), ledger: h.ledger, now: clock.now })
+  const sealGate = new RestoreSealGate({ ledger: h.ledger, policy: h.policy, fetchSeal: async () => issuers.delivery_verifier.handle('observe_restore_seal', {}), now: clock.now })
+  const trust = Object.freeze({ containment, sealGate, containmentFile: containment.file, gateFor: (getExclusion) => createEffectGate({ containment, sealGate, exclusion: getExclusion, simulated: true }) })
+  delivery.effectGate = trust.gateFor(() => delivery.exclusion)
   const close = () => { for (const i of Object.values(issuers)) i.close(); for (const l of ro) l.close(); h.close() }
   /** Drive engine + delivery deterministically, advancing the fixture clock to the next wake-up when nothing is runnable. Stops when `until()` holds or nothing is scheduled. */
   async function drive({ until = () => false, maxRounds = 400, stepMs = 60_000, onRound = null } = {}) {
@@ -148,5 +160,5 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   }
   const label = `${testActivation ? 'INTEGRATED_TEST_ACTIVATION' : 'AUTHORITATIVE'}${red ? '+PRE_INTEGRATION_LIFECYCLE' : ''}`
   writeFileSync(path.join(root, 'SIMULATED.txt'), `Produced by the D3.6 delivery simulation (${label}). No network, GitHub, staging, model or production key was involved.\n`)
-  return { ...h, github, dfacts, issuers, delivery, credential, authority: auth, drive, close: () => close(), label }
+  return { ...h, github, dfacts, issuers, delivery, credential, authority: auth, drive, close: () => close(), label, trust }
 }
