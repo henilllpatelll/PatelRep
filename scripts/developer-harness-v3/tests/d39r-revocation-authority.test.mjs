@@ -51,7 +51,8 @@ test('A3 OWN-2: the verifier is TOTAL and BOUNDED — every malformed, missing, 
   const mut = (f) => { const x = structuredClone(good); f(x); return x }
   const inputs = [null, undefined, 7, 'x', [], {}, { entries: null, head: good.head }, { entries: [null], head: good.head }, { entries: [7], head: good.head }, { entries: [{ seq: 1 }], head: good.head }, mut((x) => { x.entries[0].seq = '1' }), mut((x) => { x.entries[0].signature = null }),
     mut((x) => { x.entries[0].signature.alg = 'rsa' }), mut((x) => { x.entries[0].extra = 1 }), mut((x) => { x.head.doc.count = -1 }), mut((x) => { x.head.doc.head_digest = 'zz' }), mut((x) => { x.head.doc.as_of = 'now' }), mut((x) => { x.head.signature = {} }), mut((x) => { x.head = [] }),
-    mut((x) => { x.head.doc.extra = true }), mut((x) => { x.head.signature.value = 'A'.repeat(600) }), { entries: Array.from({ length: MAX_REVOCATION_ENTRIES + 1 }, () => ({})), head: good.head }, Object.create({ entries: [], head: good.head })]
+    mut((x) => { x.head.doc.extra = true }), mut((x) => { x.head.signature.value = 'A'.repeat(600) }), { entries: Array.from({ length: MAX_REVOCATION_ENTRIES + 1 }, () => ({})), head: good.head }, Object.create({ entries: [], head: good.head }),
+    Object.defineProperty({ entries: [] }, 'head', { enumerable: true, get() { throw new Error('a hostile getter') } }) /* reaches the backstop: the verifier must still return a fixed code (M222) */]
   for (const x of inputs) { let r; assert.doesNotThrow(() => { r = v(x) }); assert.equal(r.ok, false); assert.match(r.code, /^REVOCATION\.[A-Z_]+$/) }
 })
 
