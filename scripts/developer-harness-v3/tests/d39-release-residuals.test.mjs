@@ -36,7 +36,9 @@ test('R-47: a successful release run whose evidence artifact is missing waits WI
   // (the harness jumps the fixture clock to the next persisted wake-up, so the bound is checked against the recorded times rather than by holding the clock)
   await h.drive({ until: () => st(h, a) === 'blocked', maxRounds: 400 }); assert.equal(st(h, a), 'blocked'); assert.match(blockCodes(h, a), /RELEASE_EVIDENCE_MISSING/)
   const escalatedAt = Number(one(h, "SELECT value v FROM meta WHERE key LIKE 'release_evidence_escalated:%'").v)
-  assert.ok(escalatedAt - since >= RELEASE_DEFAULTS.releaseEvidenceMaxMs, 'never escalated inside the bound'); assert.ok(escalatedAt - since <= RELEASE_DEFAULTS.releaseEvidenceMaxMs + RELEASE_DEFAULTS.pollMaxMs, 'escalated within one poll interval of the bound')
+  assert.ok(escalatedAt - since >= RELEASE_DEFAULTS.releaseEvidenceMaxMs, 'never escalated inside the bound'); // the escalation fires at the first release poll at or after the bound: one poll interval is at most pollMaxMs plus schedulePoll's documented +20 % jitter (delivery/state.mjs), and the harness advances
+  // its fixture clock in 60 s steps. (The first D3.9 version of this assertion omitted the jitter and failed intermittently in the full registry run; corrected to the specified bound, controller unchanged.)
+  assert.ok(escalatedAt - since <= RELEASE_DEFAULTS.releaseEvidenceMaxMs + Math.ceil(RELEASE_DEFAULTS.pollMaxMs * 1.2) + 60_000, `escalated within one jittered poll interval of the bound (${escalatedAt - since - RELEASE_DEFAULTS.releaseEvidenceMaxMs} ms over)`)
   assert.equal(one(h, 'SELECT state FROM releases').state, 'requested'); assert.equal(reservation(h), 'held')
   assert.equal(count(h, "SELECT COUNT(*) c FROM recovery_history WHERE kind='release_evidence_missing'"), 1); assert.equal(count(h, "SELECT COUNT(*) c FROM outbox WHERE kind='delivery_status' AND payload_json LIKE '%release_evidence_missing%'"), 1)
   h.clock.advance(3 * RELEASE_DEFAULTS.releaseEvidenceMaxMs); await h.drive({ maxRounds: 60 })

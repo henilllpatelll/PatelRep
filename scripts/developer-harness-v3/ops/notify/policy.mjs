@@ -17,7 +17,7 @@ export const MILESTONES = Object.freeze({
   published: [DASH, S.INFO, 'candidate published'], ci_verified: [DASH, S.INFO, 'CI verified'], staging_verified: [DASH, S.INFO, 'staging verified'], base_updated: [DASH, S.INFO, 'delivery base updated'],
   merge_eligible: [DASH, S.INFO, 'merge eligible (ledger)'], merge_eligibility_withdrawn: [DASH, S.INFO, 'merge eligibility withdrawn'], merge_eligibility_restored: [DASH, S.INFO, 'merge eligibility restored'],
   merged: [OWNER, S.MILESTONE, 'merged'], release_decision: [DASH, S.INFO, 'release decision'], release_planned: [DASH, S.INFO, 'release planned'], release_plan_amended: [DASH, S.INFO, 'release plan amended'],
-  release_plan_stalled: [OWNER, S.ATTENTION, 'release plan stalled'], release_plan_unresolvable: [OWNER, S.ATTENTION, 'release plan unresolvable'], release_requested: [DASH, S.INFO, 'release requested'],
+  release_plan_stalled: [OWNER, S.ATTENTION, 'release plan stalled'], release_evidence_missing: [OWNER, S.ATTENTION, 'release evidence missing'] /* D3.9 R-47: owner decision; production stays owned */, release_plan_unresolvable: [OWNER, S.ATTENTION, 'release plan unresolvable'], release_requested: [DASH, S.INFO, 'release requested'],
   released: [OWNER, S.MILESTONE, 'released'], production_verified_healthy: [OWNER, S.MILESTONE, 'production verified healthy'], recovery_decision: [DASH, S.INFO, 'recovery decision'],
   rollback_requested: [OWNER, S.INCIDENT, 'rollback requested'], recovered: [OWNER, S.MILESTONE, 'production recovered'], forward_fix_created: [OWNER, S.ATTENTION, 'forward-fix task created'],
   effect_unresolved: [OWNER, S.ATTENTION, 'external effect unresolved'],

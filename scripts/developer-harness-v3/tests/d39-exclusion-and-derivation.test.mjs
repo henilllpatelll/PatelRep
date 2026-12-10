@@ -39,6 +39,7 @@ test('R-56: the live launcher composition FAILS CLOSED — open gates, any injec
   const f = composeLive({ mode: 'live', ledgerFile: path.join(os.tmpdir(), 'x', 'ledger.db'), root: ':memory:', stateDir: 'relative/dir', adapters: { reader: { kind: 'simulated' }, publisher: { label: 'SIMULATED publisher' }, merger: null } })
   for (const p of ['LIVE.FIXTURE_PATH:ledgerFile', 'LIVE.FIXTURE_PATH:root', 'LIVE.FIXTURE_PATH:stateDir', 'LIVE.SIMULATED_ADAPTER:reader', 'LIVE.SIMULATED_ADAPTER:publisher', 'LIVE.SIMULATED_ADAPTER:merger']) assert.ok(f.problems.includes(p), p)
   assert.equal(composeLive({ simulated: true, mode: 'live' }).problems.includes('LIVE.MODE_NOT_LIVE'), true)
+  const u = composeLive({ mode: 'live', historicalFixture: true, openFixture: true, anything: 1 }); for (const k of ['historicalFixture', 'openFixture', 'anything']) assert.ok(u.problems.includes(`LIVE.UNKNOWN_OPTION:${k}`), `deny by default: ${k}`)
   for (const x of [null, 7, 'live', []]) assert.equal(composeLive(x).ok, false)
 })
 
