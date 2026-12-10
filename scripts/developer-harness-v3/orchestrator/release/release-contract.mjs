@@ -20,6 +20,9 @@ export const REPOSITORY_RELEASE_CONTRACT = Object.freeze({
   repository: 'henilllpatelll/PatelRep',
   allowed_merge_methods: Object.freeze(['merge']),
   strict_up_to_date: true,
+  // D3.9 R-49 / F-4 + R-62: the production workflows' V3 request-expiry mode (proposal P10). `request_expiry_input:false` = TODAY's workflows (no such input exists; the dispatch inputs are unchanged and an unresolved dispatch can never be
+  // proven absent). `workflow_blobs` = the OWNER-PINNED git blob ids of the P10 workflow definitions; only a workflow the reader sees at a pinned blob counts as an enforced fence. Both stay empty / false until the owner integrates P10.
+  p10: Object.freeze({ request_expiry_input: false, workflow_blobs: Object.freeze([]) }),
   automated_version_bump: 'patch', // the only bump any automation dispatches today; minor/major is an owner decision
   // Paths whose change requires a production release (API + web are deployed by production-release.yml; migrations are applied by it).
   deployable_globs: Object.freeze(['apps/api/**', 'apps/web/**', 'supabase/migrations/**', 'railway.toml', 'vercel.json', 'package.json', 'package-lock.json']),
@@ -37,6 +40,8 @@ export const EXPECTED_API_URL = 'https://noble-cooperation-production.up.railway
 export const DOCUMENT_PREFIX = Object.freeze({ merge_receipt: 'mrc', release_decision: 'rdc', release_admission: 'rad', release_receipt: 'rrc', production_verification: 'pvf', recovery_admission: 'cad', recovery_receipt: 'crc' })
 export const DOCUMENT_DOMAIN = Object.freeze(Object.fromEntries(Object.keys(DOCUMENT_PREFIX).map((k) => [k, `patelrep-developer-harness-v3-${k.replace(/_/g, '-')}\n`])))
 
+/** D3.9 R-49: a request admitted under the P10 expiry fence is valid for `requestValidityMs`; a late run is refused by the WORKFLOW itself (first step) after `valid_until`, so absence is provable `graceMs` later from `minReads` spaced reads. */
+export const FENCE_DEFAULTS = Object.freeze({ requestValidityMs: 30 * 60_000, graceMs: 5 * 60_000, minReads: 2, gapMs: 60_000 })
 export const RELEASE_DEFAULTS = Object.freeze({
   pollBaseMs: 60_000, pollMaxMs: 15 * 60_000,
   stabilizationWindowMs: 15 * 60_000, // after the release receipt: the existing stabilization workflow (≈2.5 min) plus at least one Deploy Health cycle (15 min cron)

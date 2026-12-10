@@ -64,7 +64,7 @@ export function confirmResponse(action, params, v) {
   }
 }
 
-export function observeEffect(action, params, view, { dispatchedAt = null } = {}) {
+export function observeEffect(action, params, view, { dispatchedAt = null, ...opts } = {}) {
   const p = params ?? {}
   let subject; try { subject = effectSubject(action, p) } catch { return { subject: `unknown:${String(action).slice(0, 40)}`, state: 'conflict', details: { underivable_subject: true } } }
   switch (action) {
@@ -117,8 +117,10 @@ export function observeEffect(action, params, view, { dispatchedAt = null } = {}
       const ours = runs.filter((x) => (rel ? x.inputs?.release_sha === p.release_sha && x.inputs?.version_bump === p.version_bump : x.inputs?.target_version === p.target_version))
       const r = ours[0]
       // present = a run of the TRUSTED workflow carrying our request id and our exact inputs; another run with our id but other inputs is a conflict; nothing is ABSENT by time (observation.mjs)
+      // D3.9 R-49: the request-expiry FENCE the reader itself verified (never a claim of the requester): the production workflow's definition is at an OWNER-PINNED blob and refuses a request after `valid_until`
+      const wf = view?.production?.workflow_fence?.[rel ? 'release' : 'rollback']; const fence = wf?.request_expiry === true && typeof wf.blob_sha === 'string' && (opts.p10WorkflowBlobs ?? []).includes(wf.blob_sha) && Number.isSafeInteger(p.valid_until) ? { kind: 'workflow_request_expiry', valid_until: p.valid_until, blob_sha: wf.blob_sha } : null
       return { subject, state: runs.length === 0 ? 'absent' : ours.length === 1 && runs.length === 1 ? 'present' : 'conflict', remote_version: r ? `${r.id}.${r.attempt ?? 1}` : 'none',
-        details: { runs: runs.map((x) => x.id).slice(0, 10), run_id: r?.id ?? null, status: r?.status ?? null, conclusion: r?.conclusion ?? null } }
+        details: { runs: runs.map((x) => x.id).slice(0, 10), run_id: r?.id ?? null, status: r?.status ?? null, conclusion: r?.conclusion ?? null, ...(fence ? { fence } : {}) } }
     }
     default: return { subject: `unknown:${String(action).slice(0, 40)}`, state: 'conflict', details: { unknown_action: true } }
   }

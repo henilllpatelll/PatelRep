@@ -17,7 +17,8 @@ import { mintSimulatedExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { ReleaseController } from '../release/release-controller.mjs'
 import { RELEASE_ACTIONS } from '../release/release-contract.mjs'
 import { DELIVERY_ACTIONS, createDeliveryHarness, disposableCopy, proposalReducer, testActivationAuthority } from './delivery-harness.mjs'
-import { SimProduction } from './sim-production.mjs'
+import { SIM_P10_BLOB, SimProduction } from './sim-production.mjs'
+import { REPOSITORY_RELEASE_CONTRACT } from '../release/release-contract.mjs'
 import { FixtureClock } from './harness.mjs'
 
 export const P8 = 'P8-d37-merge-release-recovery-authority.patch'
@@ -69,13 +70,15 @@ export const simulatedExclusion = () => mintSimulatedExclusion() // D3.9 R-56: m
  * @param {{root:string, config?:'p8'|'authoritative_test'|'authoritative', p9?:boolean, prod?:object, gh?:object, scenario?:object, facts?:object, dcfg?:object, mcfg?:object, rcfg?:object,
  *   clock?:FixtureClock, forwardFix?:object, exclusion?:object, allowedMergeMethods?:string[]}} o
  */
-export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract = undefined, extraKeys = [], ledgerOptions = {} }) {
+export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract: contractIn = undefined, p10 = false, extraKeys = [], ledgerOptions = {} }) {
+  // D3.9 R-49: `p10` = the SIMULATED P10 request-expiry mode: the contract declares the input and pins the simulated workflow blob (the repository contract declares neither)
+  const contract = p10 ? Object.freeze({ ...(contractIn ?? REPOSITORY_RELEASE_CONTRACT), p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([SIM_P10_BLOB]) }) }) : contractIn
   if (config !== 'authoritative' && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('RELEASE_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
   const authority = config === 'p8' ? await p8Authority() : config === 'p8v2' ? await p8v2Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
   const activate = config === 'authoritative' ? [] : [...DELIVERY_ACTIONS, ...RELEASE_ACTIONS]
   let L = null
   const ancestry = (sha) => { const r = L?.db.prepare('SELECT base_sha, tree_digest FROM candidates WHERE candidate_sha=? ORDER BY candidate_id DESC LIMIT 1').get(sha); return r ? { base: r.base_sha, tree: r.tree_digest } : null }
-  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})],
+  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})], p10WorkflowBlobs: contract?.p10?.workflow_blobs ?? [],
     ...(p9 ? { proposalLifecycle: await p9Reducer() } : {}), ledgerOptions })
   L = h.ledger
   const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: prod }); h.github.attachProduction(production)

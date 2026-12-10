@@ -21,7 +21,7 @@
 import { canonicalize, digestOf } from '../../lib/canonical.mjs'
 import { isSatisfying } from '../../authority/evidence.mjs'
 import { consumeAll, isSingleUse } from './evidence-store.mjs'
-import { ABSENCE_RULE_NO_CAS, NO_CAS_ACTIONS, NO_TIME_ABSENCE_ACTIONS, OBSERVATION_DEFAULTS, absenceProven, isVerifiedObservation } from '../delivery/observation.mjs'
+import { ABSENCE_RULE_NO_CAS, NO_CAS_ACTIONS, NO_TIME_ABSENCE_ACTIONS, OBSERVATION_DEFAULTS, absenceProven, fenceAbsenceProven, isVerifiedObservation } from '../delivery/observation.mjs'
 import { effectSubject } from '../delivery/effect-subjects.mjs'
 
 const RETRYABLE = new Set(['failed', 'reconciled_absent'])
@@ -229,7 +229,12 @@ export function reconcileIntent(ledger, id, { observation, policy = null, outcom
     const live = ledger.db.prepare("SELECT 1 FROM operation_deadlines WHERE op_id LIKE ? AND state IN ('running','unresolved')").get(`effect:${i.intent_id}:%`)
     if (live) return { ok: false, code: 'INTENT.RECONCILIATION_PENDING', problems: ['OBSERVATION.EFFECT_STILL_IN_FLIGHT'] }
     // D3.7: no conclusive non-execution signal exists for these effects — time-based absence would let a late server-side run and a re-dispatch BOTH deploy production
-    if (NO_TIME_ABSENCE_ACTIONS.includes(i.action)) return { ok: false, code: 'INTENT.RECONCILIATION_PENDING', problems: ['OBSERVATION.ABSENCE_NOT_PROVABLE_FOR_ACTION'] }
+    // D3.9 R-49: the ONLY exception is the workflow-enforced request-expiry fence (proposal P10) attested by the reader's own signed observation; without it these effects stay uncertain forever
+    if (NO_TIME_ABSENCE_ACTIONS.includes(i.action)) {
+      let params = null; try { params = JSON.parse(i.params_json ?? 'null') } catch { params = null }
+      if (!fenceAbsenceProven(rows, observation, params).proven) return { ok: false, code: 'INTENT.RECONCILIATION_PENDING', problems: ['OBSERVATION.ABSENCE_NOT_PROVABLE_FOR_ACTION'] }
+      return setStatus(ledger, id, ['uncertain'], 'reconciled_absent', outcome)
+    }
     // the settle window starts at the LATER of the dispatch and the END OF OUR OWN REQUEST — ordinary settlement, late settlement, or the end of the process that made it. No ABSENT read taken before
     // that counts. (The end of a CLIENT never proves the server-side operation cannot still complete: it only starts the window, and the reads that follow decide.)
     const ended = ledger.db.prepare("SELECT MAX(settled_at) m FROM operation_deadlines WHERE op_id LIKE ? AND state IN ('settled','settled_late','process_ended')").get(`effect:${i.intent_id}:%`)?.m ?? 0

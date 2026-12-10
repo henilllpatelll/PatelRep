@@ -5,7 +5,7 @@
 // emission below is refused (ISSUER.NOT_AN_ISSUER_OF_TYPE / ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY) — nothing here can produce merge or release authority today.
 import { digestOf } from '../../lib/canonical.mjs'
 import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
-import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
+import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
@@ -159,7 +159,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (needed.some((tid) => !listed.some((y) => y.task_id === tid))) return refuse('ISSUER.RELEASE_TASKS_INCOMPLETE')
         if (listed.some((y) => !range.includes(y.merge_commit_sha) && !isAncestor(r.view.commits, y.merge_commit_sha, rt.sha))) return refuse('ISSUER.RELEASE_TASK_NOT_IN_RANGE')
         const fields = { release_id: rel.release_id, request_id: currentRequestId(cap.ledger, rel), target_sha: rel.target_sha, workflow: WORKFLOWS.release, version_bump: REPOSITORY_RELEASE_CONTRACT.automated_version_bump, tasks: included, external,
-          range, production_before: { sha: rt.sha, version: rt.version }, previous_release: p.releases.at(-1), reentry_source_run_id: inc?.rollback_run_id != null ? String(inc.rollback_run_id) : null } // review O3: never the string 'null'
+          range, production_before: { sha: rt.sha, version: rt.version }, previous_release: p.releases.at(-1), reentry_source_run_id: inc?.rollback_run_id != null ? String(inc.rollback_run_id) : null,
+          ...(contract.p10?.request_expiry_input === true ? { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs } : {}) } // R-49: the P10 workflow refuses this request after valid_until // review O3: never the string 'null'
         return document(cap, 'release_admission', fields, x, `release_admission:${rel.release_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: rel.target_sha })
       }
       // ---------------------------------------------------------------- release receipt: the trusted workflow run of OUR request, released, the exact runtime, the managed record
@@ -208,7 +209,7 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (day.length >= RELEASE_DEFAULTS.maxRollbacksPerTargetPerDay) return refuse('ISSUER.ROLLBACK_CIRCUIT_OPEN') // the loop guard: one automated rollback to a target per day
         if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
         const req = JSON.parse(rec.detail_json).request_id
-        return document(cap, 'recovery_admission', { release_id: rel.release_id, recovery_id: rec.recovery_id, request_id: req, workflow: WORKFLOWS.rollback, target_version: target.tag, target_sha: target.sha, failed_sha: rel.target_sha, incident_id: inc.id }, x, `recovery_admission:${rec.recovery_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: target.sha })
+        return document(cap, 'recovery_admission', { release_id: rel.release_id, recovery_id: rec.recovery_id, request_id: req, workflow: WORKFLOWS.rollback, target_version: target.tag, target_sha: target.sha, failed_sha: rel.target_sha, incident_id: inc.id, ...(contract.p10?.request_expiry_input === true ? { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs } : {}) }, x, `recovery_admission:${rec.recovery_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: target.sha })
       }
       // ---------------------------------------------------------------- recovery receipt: a rollback (ours or the existing automation's) restored the known-good runtime
       case 'issue_recovery_receipt': {

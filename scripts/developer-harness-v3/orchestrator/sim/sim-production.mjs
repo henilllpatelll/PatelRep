@@ -17,6 +17,7 @@ import { WORKFLOWS } from '../release/release-contract.mjs'
 export const V3_RELEASER = 'patelrep-v3-releaser[bot]'
 export const V3_RECOVERY = 'patelrep-v3-recovery[bot]'
 export const EXISTING_AUTOMATION = 'patelrep-app[bot]'
+export const SIM_P10_BLOB = 'a1'.repeat(20) // the simulated git blob id of the P10 workflow definitions (labelled; the real ids are owner-pinned in the contract)
 const DEFAULTS = Object.freeze({ releaseMs: 12 * 60_000, stabilizationMs: 3 * 60_000, rollbackMs: 8 * 60_000, deployHealthEveryMs: 15 * 60_000, autoRollbackEnabled: true, v3Mode: false })
 const next = (v) => { const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(v); return `v${m[1]}.${m[2]}.${Number(m[3]) + 1}` }
 
@@ -38,6 +39,8 @@ export class SimProduction {
     const run = { id: (this.s.n.run += 1), workflow, event: 'workflow_dispatch', inputs: { ...inputs }, actor, attempt: 1, status: 'queued', conclusion: null, created_at: this.clock() }
     this.s.runs.push(run); this.s.ops.push({ op: 'dispatch', workflow, at: this.clock(), inputs: { ...inputs } }); this.save(); return run.id
   }
+  /** P10 (simulated): a request carrying `admission_valid_until` is refused when the run STARTS after it. */
+  #expired(run) { const v = run.inputs.admission_valid_until; return this.sc.v3Mode === true && this.sc.requestExpiry !== false && v !== undefined && (run.started_at ?? this.clock()) > Number(v) }
   #artifact(runId, name, value) { (this.s.artifacts[runId] ??= {})[name] = value }
   #openIncident() { return this.s.incidents.find((i) => i.state === 'open') ?? null }
   #provenance(run) {
@@ -57,6 +60,7 @@ export class SimProduction {
       mutations: { database: 'not_proven', api: 'not_started', web: 'not_started', release_record: 'not_created' }, production_verified: false, disposition: 'refused_before_release_eligibility' }
     run.plan = { ev }
     if (!prov.ok) return { refuse: 'PROVENANCE_REFUSED' }
+    if (this.#expired(run)) return { refuse: 'REQUEST_EXPIRED' } // P10 (simulated): the workflow's FIRST step refuses a request after its valid_until — before any production access
     const inc = this.#openIncident()
     if (inc && i.reentry_source_run_id !== String(inc.rollback_run_id)) return { refuse: 'REENTRY_REQUIRED' } // an open automated-rollback incident blocks every automated release without re-entry
     const pr = g.prs.find((p) => p.merged && p.merge_commit_sha === i.release_sha)
@@ -110,6 +114,7 @@ export class SimProduction {
     const ev = { schema: 'patelrep.production-rollback-evidence.v1', simulated: true, source: { mode: prov.mode, automation_source_run_id: i.automation_source_run_id ?? null }, before_runtime: { state: 'proven', sha: this.s.runtime.sha, version: this.s.runtime.version },
       target: { requested_version: i.target_version, resolved: !!target, version: target?.tag ?? null, sha: target?.sha ?? null }, mutations: { database: 'not_mutated_by_workflow', release_record: 'not_created_by_workflow' }, after_runtime: { state: 'unproven' }, disposition: 'refused_before_production_access' }
     if (!prov.ok) return this.#finish(run, 'failure', ev)
+    if (this.#expired(run)) { ev.disposition = 'refused_request_expired'; return this.#finish(run, 'failure', ev) }
     if (!target || !isAncestor(this.github.s.commits, target.sha, this.github.s.main)) { ev.disposition = 'refused_before_target_resolution'; return this.#finish(run, 'failure', ev) }
     const failed = this.s.runs.filter((r) => r.workflow === WORKFLOWS.release && r.status === 'completed').at(-1); const fev = failed ? this.s.artifacts[failed.id]?.['production-release-evidence'] : null
     if (fev && fev.mutations.database !== 'no_change') { ev.disposition = 'refused_before_deployment'; return this.#finish(run, 'failure', ev) } // compatibility: never a reverse migration
@@ -146,7 +151,7 @@ export class SimProduction {
     if (this.s.down) throw Object.assign(new Error('PRODUCTION.UNREACHABLE'), { code: 'PRODUCTION.UNREACHABLE' })
     this.tick(); const s = structuredClone(this.s); const vis = (r) => r.workflow !== WORKFLOWS.stabilization || r.completed_at <= this.clock()
     const rt = s.runtime
-    return { simulated: true, at: this.clock(), releases: s.releases, runs: s.runs.filter(vis), artifacts: Object.fromEntries(Object.entries(s.artifacts).filter(([id]) => vis(s.runs.find((r) => String(r.id) === String(id)) ?? {}))), incidents: s.incidents, deploy_health: s.deploy_health.slice(-20),
+    return { simulated: true, at: this.clock(), workflow_fence: this.sc.v3Mode === true && this.sc.requestExpiry !== false ? { release: { request_expiry: true, blob_sha: SIM_P10_BLOB }, rollback: { request_expiry: true, blob_sha: SIM_P10_BLOB } } : {}, releases: s.releases, runs: s.runs.filter(vis), artifacts: Object.fromEntries(Object.entries(s.artifacts).filter(([id]) => vis(s.runs.find((r) => String(r.id) === String(id)) ?? {}))), incidents: s.incidents, deploy_health: s.deploy_health.slice(-20),
       runtime: { api: { status: rt.health === 'ok' ? 'ok' : 'degraded', db: rt.db, environment: 'production', release_sha: rt.sha, release_version: rt.version }, ready: { status: rt.health === 'ok' ? 'ready' : 'not_ready', database: rt.schema, release_sha: rt.sha, release_version: rt.version }, web: { release_sha: rt.web_sha, release_version: rt.web_version, api_url: this.sc.apiUrlDrift ? 'https://retired-api.example.invalid' : 'https://noble-cooperation-production.up.railway.app' } } }
   }
 }

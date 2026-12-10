@@ -92,13 +92,14 @@ export function installRecovery(C) {
           L.tx(() => { L.setMeta(`recovery_admission:${rec.recovery_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id }))
             L.db.prepare('UPDATE production_recoveries SET target_sha=? WHERE recovery_id=?').run(v.document.target_sha, rec.recovery_id); dropKept(L, 'recovery_admission', rec.recovery_id) })
         }
-        const ri = L.db.prepare("SELECT * FROM action_intents WHERE task_id=? AND action='production_recovery' AND idempotency_key=?").get(id, `recovery:${rec.recovery_id}`)
+        const ri = L.db.prepare("SELECT * FROM action_intents WHERE task_id=? AND action='production_recovery' AND (idempotency_key=? OR idempotency_key LIKE ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id, `recovery:${rec.recovery_id}`, `recovery:${rec.recovery_id}:%`)
         if (!ri || !['succeeded', 'reconciled_succeeded'].includes(ri.status)) {
           const a = this.recoveryAdmission(rec.recovery_id).document
-          const r = await this.effects.effect(id, 'production_recovery', `recovery:${rec.recovery_id}`, { repository: L.getTask(id).repository, workflow: WORKFLOWS.rollback, target_sha: a.target_sha, target_version: a.target_version, request_id: a.request_id, admission_digest: this.recoveryAdmission(rec.recovery_id).digest })
+          const r = await this.effects.effect(id, 'production_recovery', `recovery:${rec.recovery_id}${a.valid_until !== undefined ? `:${a.valid_until}` : ''}`, { repository: L.getTask(id).repository, workflow: WORKFLOWS.rollback, target_sha: a.target_sha, target_version: a.target_version, request_id: a.request_id, admission_digest: this.recoveryAdmission(rec.recovery_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}) })
           if (['uncertain', 'in_flight'].includes(r.status)) { this.status(id, 'rollback_requested', { release_id: rel.release_id, recovery_id: rec.recovery_id, target: a.target_version }); return P('rollback_requested') }
           if (r.status === 'refused') {
             const codes = r.decision?.reason_codes ?? []
+            if (/ADMISSION_EXPIRED/.test(r.code ?? '')) { L.db.prepare('DELETE FROM meta WHERE key=?').run(`recovery_admission:${rec.recovery_id}`); return this.wait(id, sub, r.code) } // R-49: re-admitted with a fresh validity
             if (/EXISTING_ROLLBACK_PRESENT|PRODUCTION_BUSY/.test(r.code ?? '')) { if (/EXISTING/.test(r.code)) this.endRecovery(rec, 'refused', { code: r.code }); return this.wait(id, sub, r.code) }
             return L.tx(() => { this.endRecovery(rec, 'refused', { code: r.code, codes: codes.slice(0, 5) })
               if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) { this.setState(rel, 'suspended', { code: 'RECOVERY_NOT_ACTIVATED' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_RECOVERY_NOT_ACTIVATED') } // production may be degraded and V3 may not act: the owner's existing runbook applies

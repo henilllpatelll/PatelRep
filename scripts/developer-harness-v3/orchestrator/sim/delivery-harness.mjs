@@ -110,7 +110,7 @@ function policyMaker({ authority, activate, extraKeys = [] }) {
  */
 // D3.7 (additive, used by release-harness.mjs): `ancestry` for the simulated merge API, reader `issuerExtensions`, a labelled `proposalLifecycle` reducer (PROPOSAL_UNDER_TEST, temp-only).
 export async function createDeliveryHarness({ root, testActivation = false, historicalLifecycle = null, activate = testActivation ? DELIVERY_ACTIONS : [], scenario = {}, gh = {}, facts = {}, cfg = {}, dcfg = {}, clock = new FixtureClock(), authority = null,
-  ancestry = null, issuerExtensions = [], proposalLifecycle = null, extraKeys = [], ledgerOptions = {}, ...rest }) {
+  ancestry = null, issuerExtensions = [], proposalLifecycle = null, extraKeys = [], ledgerOptions = {}, p10WorkflowBlobs = [], ...rest }) {
   // D3.6 integration: P6v2/P6v3 and P7 are the repository's own lifecycle and authority now. Asking for a patched proposal copy is a mistake, not a configuration.
   if (Object.hasOwn(rest, 'proposal') || Object.hasOwn(rest, 'reducer') || (rest.lifecycle !== undefined && rest.lifecycle !== 'authoritative')) throw new Error('DELIVERY_HARNESS.PROPOSAL_INTEGRATED')
   if (historicalLifecycle !== null && historicalLifecycle !== 'pre-integration') throw new Error('DELIVERY_HARNESS.UNKNOWN_HISTORICAL_LIFECYCLE')
@@ -126,7 +126,7 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const issuers = {}; const ro = []
   for (const identity of ['delivery_verifier', 'trusted_publisher', 'task_ingress']) {
     const l = Ledger.openReadOnly(h.dirs.ledger, { clock: clock.now }); ro.push(l)
-    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: issuerExtensions })
+    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: issuerExtensions, p10WorkflowBlobs })
   }
   const credential = Object.freeze({ scope: 'publisher', simulated: true }) // held by the publisher adapter ONLY; never placed in a worker, a session or the environment
   const delivery = new DeliveryController({ engine: h.engine, verifier: issuers.delivery_verifier, publisherIssuer: issuers.trusted_publisher, ingress: issuers.task_ingress, publisher: github, credential, facts: dfacts,

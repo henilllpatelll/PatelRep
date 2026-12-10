@@ -38,8 +38,8 @@ export class ReleaseController {
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => ({ ...delivery.ctx(), facts: { ...delivery.evalFacts(), release: (t) => this.releaseFacts(t), recovery: (t) => this.recoveryFacts(t) } }),
       observe: (op, p, e) => delivery.observe(op, p, e), adapter, credentials: Object.freeze({ production_release: credentials.production_release, production_recovery: credentials.production_recovery }),
       api: Object.freeze({
-        production_release: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { release_sha: p.release_sha, version_bump: p.version_bump, automation_source_run_id: p.request_id, ...(p.reentry_source_run_id ? { reentry_source_run_id: p.reentry_source_run_id } : {}) } }) }),
-        production_recovery: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { target_version: p.target_version, automation_source_run_id: p.request_id } }) }) }),
+        production_release: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { release_sha: p.release_sha, version_bump: p.version_bump, automation_source_run_id: p.request_id, ...(p.reentry_source_run_id ? { reentry_source_run_id: p.reentry_source_run_id } : {}), ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }),
+        production_recovery: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { target_version: p.target_version, automation_source_run_id: p.request_id, ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }) }),
       validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg })
   }
   get L() { return this.d.L }
@@ -86,7 +86,8 @@ export class ReleaseController {
         const f = await this.releaseFacts(t); if (!f?.ok) return { ok: false, code: f?.code ?? 'RELEASE.NOT_PLANNED' }
         const a = this.admission(f.facts.release_id)
         if (!own || own.release_id !== f.facts.release_id) return { ok: false, code: 'RELEASE.PRODUCTION_NOT_OWNED' }
-        if (p.release_sha !== f.facts.target_sha || p.request_id !== f.facts.request_id || p.workflow !== WORKFLOWS.release || p.version_bump !== a.document.version_bump || (p.reentry_source_run_id ?? null) !== a.document.reentry_source_run_id || p.admission_digest !== a.digest) return { ok: false, code: 'RELEASE.TARGET_MISMATCH' }
+        if (p.release_sha !== f.facts.target_sha || p.request_id !== f.facts.request_id || p.workflow !== WORKFLOWS.release || p.version_bump !== a.document.version_bump || (p.reentry_source_run_id ?? null) !== a.document.reentry_source_run_id || p.admission_digest !== a.digest || (p.valid_until ?? null) !== (a.document.valid_until ?? null)) return { ok: false, code: 'RELEASE.TARGET_MISMATCH' }
+        if (p.valid_until !== undefined && this.L.now() >= p.valid_until) return { ok: false, code: 'RELEASE.ADMISSION_EXPIRED' } // R-49: never dispatch an expired request (the workflow would refuse it anyway)
         const o = await this.observeProduction(t.task_id, f.facts.release_id); if (!o.ok) return { ok: false, code: o.code }
         if (o.details.busy) return { ok: false, code: 'RELEASE.PRODUCTION_BUSY' }
         if (o.details.runtime.sha !== a.document.production_before.sha) return { ok: false, code: 'RELEASE.PRODUCTION_CHANGED_SINCE_ADMISSION' }
@@ -95,7 +96,8 @@ export class ReleaseController {
       if (action === 'production_recovery') {
         const f = await this.recoveryFacts(t); if (!f?.ok) return { ok: false, code: f?.code ?? 'RECOVERY.NOT_PLANNED' }
         if (!own || own.release_id !== f.facts.release_id) return { ok: false, code: 'RECOVERY.PRODUCTION_NOT_OWNED' }
-        if (p.target_sha !== f.facts.target_sha || p.target_version !== f.facts.target_version || p.request_id !== f.facts.request_id || p.workflow !== WORKFLOWS.rollback || p.admission_digest !== f.facts.admission_digest) return { ok: false, code: 'RECOVERY.TARGET_MISMATCH' }
+        if (p.target_sha !== f.facts.target_sha || p.target_version !== f.facts.target_version || p.request_id !== f.facts.request_id || p.workflow !== WORKFLOWS.rollback || p.admission_digest !== f.facts.admission_digest || (p.valid_until ?? null) !== (this.recoveryAdmission(f.facts.recovery_id)?.document?.valid_until ?? null)) return { ok: false, code: 'RECOVERY.TARGET_MISMATCH' }
+        if (p.valid_until !== undefined && this.L.now() >= p.valid_until) return { ok: false, code: 'RECOVERY.ADMISSION_EXPIRED' }
         const o = await this.observeProduction(t.task_id, f.facts.release_id); if (!o.ok) return { ok: false, code: o.code }
         if (o.details.busy) return { ok: false, code: 'RECOVERY.PRODUCTION_BUSY' }
         if (o.details.incident?.rollback_run_id) return { ok: false, code: 'RECOVERY.EXISTING_ROLLBACK_PRESENT' } // the existing automation acted meanwhile: never a second rollback
@@ -154,7 +156,7 @@ export class ReleaseController {
       if (pollDue(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`)) out.push({ task_id: rel.anchor_task_id, ...(await this.contain(rel.anchor_task_id, `forward_fix:${rec.recovery_id}`, async () => { const r = await this.continueRecovery(rel, rec, null); if (!r.progressed) schedulePoll(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`, { baseMs: this.cfg.pollBaseMs, maxMs: this.cfg.pollMaxMs, code: 'FORWARD_FIX_IN_PROGRESS' }); return r }, { kind: 'release_forward_fix_error', cause: 'RELEASE_FORWARD_FIX_MONITOR_FAILING' })) })
     }
     // whoever reconciled it (this controller or the delivery controller), a RETAINED production effect keeps production owned as UNRESOLVED (never released by a timeout or a heartbeat)
-    for (const i of L.db.prepare("SELECT intent_id FROM action_intents WHERE action IN ('production_release','production_recovery') AND status='uncertain'").all()) if (L.meta(`unresolved_effect:${i.intent_id}`)) L.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE kind='production' AND state='held'").run()
+    for (const i of L.db.prepare("SELECT * FROM action_intents WHERE action IN ('production_release','production_recovery') AND status='uncertain'").all()) if (L.meta(`unresolved_effect:${i.intent_id}`)) { L.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE kind='production' AND state='held'").run(); this.announceUnresolved(i) } // R-49: observable, once
     for (const r of L.db.prepare("SELECT * FROM release_reservations WHERE kind='production' AND state IN ('held','unresolved')").all()) {
       const rel = L.db.prepare('SELECT anchor_task_id FROM releases WHERE release_id=?').get(r.release_id)
       await this.contain(rel?.anchor_task_id ?? null, `ownership:${r.reservation_id}`, async () => { await this.maybeReleaseOwnership(r); return NONE }, { kind: 'release_ownership_error', cause: 'RELEASE_OWNERSHIP_CHECK_FAILING' }) // a failure keeps production OWNED (the safe default)
@@ -321,7 +323,18 @@ export class ReleaseController {
   }
   retain(i, code) {
     this.d.retainUnresolved(i, code)
-    if (this.L.meta(`unresolved_effect:${i.intent_id}`)) this.L.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE kind='production' AND state='held'").run() // production stays owned while an effect may still land
+    if (this.L.meta(`unresolved_effect:${i.intent_id}`)) { this.L.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE kind='production' AND state='held'").run(); this.announceUnresolved(i) } // production stays owned while an effect may still land
+  }
+  /**
+   * D3.9 R-49 / F-4: an unresolved production dispatch is never a silent stall. ONCE, atomically, the live tasks of its release are owner-blocked PRODUCTION_EFFECT_UNRESOLVED and the retained effect is recorded and
+   * announced. Production stays OWNED: nothing releases it except the reader's own evidence (a `present` run, or the workflow-enforced request-expiry fence of proposal P10, observation.mjs fenceAbsenceProven); an owner
+   * decision to unblock the TASKS never touches the reservation. Releasing an unresolved reservation by an owner decision is a protected owner-action design (doc 66 §R-49), deliberately not built.
+   */
+  announceUnresolved(i) {
+    const L = this.L; const key = `unresolved_effect_blocked:${i.intent_id}`; if (L.meta(key)) return
+    const rel = L.db.prepare('SELECT * FROM releases WHERE anchor_task_id=? ORDER BY created_at DESC LIMIT 1').get(i.task_id); const ids = rel ? this.tasksOf(rel) : []
+    L.tx(() => { L.setMeta(key, L.now()); L.recordRecovery(i.task_id, 'production_effect_unresolved', { intent_id: i.intent_id, action: i.action, production_owned: true })
+      this.status(i.task_id, 'production_effect_unresolved', { release_id: rel?.release_id ?? null, code: 'PRODUCTION_EFFECT_UNRESOLVED' }); this.ownerBlock(ids.length ? ids : [i.task_id], 'PRODUCTION_EFFECT_UNRESOLVED') })
   }
 
   // ------------------------------------------------------------------ D3.7-D/E: one release, step by step
@@ -345,13 +358,14 @@ export class ReleaseController {
         L.tx(() => { L.setMeta(`release_admission:${rel.release_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id })); dropKept(L, 'release_admission', `${rel.release_id}:${this.requestOf(rel)}`) })
       }
       const a = this.admission(rel.release_id).document
-      const params = { repository: L.getTask(id).repository, workflow: WORKFLOWS.release, release_sha: rel.target_sha, version_bump: a.version_bump, request_id: this.requestOf(rel), reentry_source_run_id: a.reentry_source_run_id, admission_digest: this.admission(rel.release_id).digest }
-      const r = await this.effects.effect(id, 'production_release', `release:${rel.release_id}:${params.request_id}`, params)
+      const params = { repository: L.getTask(id).repository, workflow: WORKFLOWS.release, release_sha: rel.target_sha, version_bump: a.version_bump, request_id: this.requestOf(rel), reentry_source_run_id: a.reentry_source_run_id, admission_digest: this.admission(rel.release_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}) }
+      const r = await this.effects.effect(id, 'production_release', `release:${rel.release_id}:${params.request_id}${params.valid_until !== undefined ? `:${params.valid_until}` : ''}`, params) // R-49: a re-admitted (new valid_until) request is a NEW intent, never a reuse of an expired one
       if (['uncertain', 'in_flight', 'succeeded'].includes(r.status)) { this.setState(rel, 'requested'); this.status(id, 'release_requested', { release_id: rel.release_id, target_sha: rel.target_sha, request_id: params.request_id }); return P('release_requested') }
       return this.effectRefused(rel, r)
     }
     if (rel.state === 'requested') {
       const ri = intent('production_release'); if (ri?.status === 'uncertain') return this.wait(id, sub, 'RELEASE_REQUEST_RECONCILING')
+      if (ri?.status === 'reconciled_absent') return this.requestProvenAbsent(rel, ri) // D3.9 R-49: only possible through the workflow-enforced expiry fence (P10)
       const o = await this.observeProduction(id, rel.release_id); if (!o.ok) return this.observeFailed(rel, o)
       const run = o.details.release; if (!run) return this.wait(id, sub, 'RELEASE_RUN_NOT_VISIBLE')
       if (rel.run_id !== run.run_id) L.db.prepare('UPDATE releases SET run_id=? WHERE release_id=?').run(run.run_id, rel.release_id)
@@ -379,6 +393,22 @@ export class ReleaseController {
     }
     if (['unhealthy', 'recovery_required', 'recovering'].includes(rel.state)) return this.recover(rel)
     return NONE
+  }
+  /**
+   * D3.9 R-49 — the reader PROVED the production dispatch never ran (workflow request-expiry fence, observation.mjs). The release is re-planned under a NEW REQUEST ID (the same `retry_release` reservation
+   * the R-45 path uses, one transaction): the fenced request id can only ever produce a run the workflow refuses as expired, so it can never be mistaken for the live run. Bounded by `maxAbsentRetries`
+   * (counted in the durable recovery rows): a dispatch that keeps getting lost is an owner question, not a loop. Production stays OWNED throughout.
+   */
+  requestProvenAbsent(rel, ri) {
+    const L = this.L; const done = this.recoveries(rel).filter((r) => r.strategy === 'retry_release').length
+    if (done >= (this.cfg.maxAbsentRetries ?? 2)) return L.tx(() => { this.setState(rel, 'suspended', { code: 'DISPATCH_REPEATEDLY_ABSENT' }); L.recordRecovery(rel.anchor_task_id, 'release_dispatch_repeatedly_absent', { release_id: rel.release_id, attempts: done })
+      this.status(rel.anchor_task_id, 'release_dispatch_repeatedly_absent', { release_id: rel.release_id, code: 'DISPATCH_REPEATEDLY_ABSENT' }); return this.ownerBlock(this.tasksOf(rel), 'PRODUCTION_DISPATCH_REPEATEDLY_ABSENT') })
+    const req = `v3-rel-${hex(`${rel.release_id}:${done + 2}`).slice(0, 24)}`
+    L.tx(() => { const rec = this.addRecovery(rel, 'retry_release', 'dispatch_proven_absent', { request_id: req, previous_request_id: this.requestOf(rel), proven_by: 'workflow_request_expiry_fence', intent_id: ri.intent_id })
+      L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); L.db.prepare("UPDATE releases SET state='planned', run_id=NULL, updated_at=? WHERE release_id=?").run(L.now(), rel.release_id)
+      this.endRecovery(rec, 'succeeded', { note: 'a NEW request id after the reader proved the earlier dispatch never ran (workflow-enforced expiry)' })
+      this.status(rel.anchor_task_id, 'release_request_proven_absent', { release_id: rel.release_id, code: `attempt${done + 1}` }) })
+    return P('release_request_reissued')
   }
   /** Every task of the release reaches `completed` in ONE transaction with the verified-healthy release (the DB trigger refuses any completion without it). */
   verifiedHealthy(rel, v) {
@@ -466,7 +496,7 @@ export class ReleaseController {
     if (r.status === 'exhausted') return T(() => { this.setState(rel, 'suspended', { code: r.code }); return this.suspend(this.tasksOf(rel), 'RELEASE_EFFECT_ATTEMPTS_EXHAUSTED', [r.code ?? 'unknown']) })
     if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) return T(() => { this.setState(rel, 'refused', { code: 'NOT_ACTIVATED', codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_NOT_ACTIVATED', codes.filter((c) => /^ACTIVATION|^ACTION/.test(c)), true, 'production_release is INACTIVE by policy. The change is merged and verified; release it through the existing owner-controlled Production Release workflow, or complete P8/P10 and the activation ceremony (D3.9).') })
     if (r.decision) return T(() => { this.setState(rel, 'refused', { codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_AUTHORITY_DENIED', codes.slice(0, 6), true) })
-    if (/PRODUCTION_BUSY|PRODUCTION_CHANGED/.test(r.code ?? '')) { this.L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code) } // re-admitted from fresh facts
+    if (/PRODUCTION_BUSY|PRODUCTION_CHANGED|ADMISSION_EXPIRED/.test(r.code ?? '')) { this.L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code) } // re-admitted from fresh facts
     return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code ?? 'RELEASE_REFUSED')
   }
   observeFailed(rel, o) {

@@ -27,6 +27,8 @@ export const NO_CAS_ACTIONS = Object.freeze(['update_pull_request_metadata', 're
  * merges at most once, so the D3.6 absence rule (settle window after the end of OUR request, spaced reads) is safe for it.
  */
 export const NO_TIME_ABSENCE_ACTIONS = Object.freeze(['production_release', 'production_recovery'])
+/** D3.9 R-49: the rule for the ONE way a production dispatch's absence can be proven — the WORKFLOW refuses a request after its `valid_until` (proposal P10, the reader verified the pinned definition). */
+export const FENCE_RULE = Object.freeze({ graceMs: 5 * 60_000, minReads: 2, gapMs: 60_000 })
 const STATES = ['present', 'absent', 'conflict', 'rejected']
 const SUBJECT = (x) => typeof x === 'string' && /^[a-z_]{2,40}:[A-Za-z0-9._:/#@+-]{1,200}$/.test(x)
 const detailOk = (d) => { try { return isPlainObject(d) && Buffer.byteLength(canonicalize(d)) <= 32768 } catch { return false } }
@@ -77,6 +79,25 @@ export function verifyRemoteObservation(envelopeIn, { policy, now, expect = {}, 
     VERIFIED.add(observation)
     return { ok: true, observation, digest: digestOf(p) }
   } catch { return { ok: false, problems: ['OBSERVATION.VALIDATION_ERROR'] } }
+}
+
+/**
+ * D3.9 R-49 — absence of a production dispatch by the WORKFLOW-ENFORCED request expiry fence. Never from time alone: the CURRENT verified `absent` observation must carry the reader's own fence statement
+ * (`details.fence`: kind workflow_request_expiry, the request's own `valid_until`, a pinned workflow blob), and every counted read must be taken at least `graceMs` AFTER `valid_until` (a run that starts later is
+ * refused by the workflow's first step before it can touch production), at least `minReads` distinct reads spaced `gapMs`, with no `present` or `conflict` ever seen.
+ * @param {{state:string, read_id:string, observed_at:number}[]} rows  @param {{state:string, details?:object}} observation  @param {{valid_until?:number}} params
+ * @returns {{proven:boolean, code:string}}
+ */
+export function fenceAbsenceProven(rows, observation, params, rule = FENCE_RULE) {
+  if (observation?.state !== 'absent') return { proven: false, code: 'OBSERVATION.FENCE_NEEDS_ABSENT_READ' }
+  const f = observation.details?.fence; const vu = params?.valid_until
+  if (!f || f.kind !== 'workflow_request_expiry' || !Number.isSafeInteger(vu) || f.valid_until !== vu || typeof f.blob_sha !== 'string') return { proven: false, code: 'OBSERVATION.FENCE_NOT_ATTESTED' }
+  if (rows.some((r) => r.state === 'present')) return { proven: false, code: 'OBSERVATION.PRESENT_SEEN' }
+  if (rows.some((r) => r.state === 'conflict')) return { proven: false, code: 'OBSERVATION.CONFLICT_SEEN' }
+  const reads = new Map(); for (const r of rows) if (r.state === 'absent' && r.observed_at >= vu + rule.graceMs && !reads.has(r.read_id)) reads.set(r.read_id, r.observed_at)
+  if (reads.size < rule.minReads) return { proven: false, code: 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN' }
+  const t = [...reads.values()].sort((a, b) => a - b); if (t.at(-1) - t[0] < rule.gapMs) return { proven: false, code: 'OBSERVATION.FENCE_READS_TOO_CLOSE' }
+  return { proven: true, code: 'OBSERVATION.FENCE_ABSENCE_PROVEN' }
 }
 
 /**
