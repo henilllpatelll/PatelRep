@@ -32,6 +32,23 @@ const TTL_MS = { publication_receipt: 6 * 3600_000, ci_gate: 6 * 3600_000, stagi
 const refuse = (code, ...more) => ({ ok: false, code, more })
 /** D3.7: the ONLY signing domains an extension may use (signed release documents). Never the observation, evidence or delivery-package domains: those stay with this class's own ops. */
 export const EXTENSION_DOMAINS = Object.freeze(['merge-receipt', 'release-decision', 'release-admission', 'release-receipt', 'production-verification', 'recovery-admission', 'recovery-receipt'].map((d) => `patelrep-developer-harness-v3-${d}\n`))
+/**
+ * D3.9 R-52 — the PER-OPERATION signing allowlist for extension operations, owned by the issuer (an extension declares which ops it handles but can never widen what an op may sign). Each op may emit
+ * only the evidence types listed, sign only the document domains listed, and produce a signed observation only when `observation` is true. An extension op without an entry is refused before it runs.
+ * The CONCENTRATION of all these types in the one reader key (doc 47 R-52 / F-8) is an owner decision at P8 review and an issuer-account question (G-ISSUER-ACCOUNTS); this table bounds a buggy or
+ * confused op, not a compromised in-process extension (which sits inside the signer's process until the reader runs as its own account).
+ */
+const DOC = (k) => `patelrep-developer-harness-v3-${k}\n`
+export const EXTENSION_GRANTS = Object.freeze({
+  issue_merge_receipt: Object.freeze({ evidence: Object.freeze(['merge_receipt']), domains: Object.freeze([DOC('merge-receipt')]), observation: false }),
+  issue_release_decision: Object.freeze({ evidence: Object.freeze(['release_decision']), domains: Object.freeze([DOC('release-decision')]), observation: false }),
+  observe_production: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
+  issue_release_admission: Object.freeze({ evidence: Object.freeze(['release_admission']), domains: Object.freeze([DOC('release-admission')]), observation: false }),
+  issue_release_receipt: Object.freeze({ evidence: Object.freeze(['release_receipt']), domains: Object.freeze([DOC('release-receipt')]), observation: false }),
+  issue_production_verification: Object.freeze({ evidence: Object.freeze(['production_verification']), domains: Object.freeze([DOC('production-verification')]), observation: false }),
+  issue_recovery_admission: Object.freeze({ evidence: Object.freeze(['recovery_admission']), domains: Object.freeze([DOC('recovery-admission')]), observation: false }),
+  issue_recovery_receipt: Object.freeze({ evidence: Object.freeze(['recovery_receipt']), domains: Object.freeze([DOC('recovery-receipt')]), observation: false }),
+})
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
 const h = (s) => createHash('sha256').update(s).digest('hex')
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
@@ -51,16 +68,20 @@ export class DeliveryIssuer {
     const ext = this.extensions.find((e) => e.ops?.[this.identity]?.includes(op))
     if (!DELIVERY_OPS[this.identity].includes(op) && !ext) return refuse('ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
     try {
-      if (ext) return await ext.handle(op, params, this.#capability())
+      if (ext) { const grant = EXTENSION_GRANTS[op]; if (!grant) return refuse('ISSUER.EXTENSION_OP_NOT_GRANTED'); return await ext.handle(op, params, this.#capability(op, grant)) }
       const fn = this[`op_${op}`]; return fn ? await fn.call(this, params) : refuse('ISSUER.UNKNOWN_OPERATION')
     } catch (e) { return refuse(e?.rate_limited ? 'GITHUB.RATE_LIMITED' : 'ISSUER.INTERNAL_ERROR', String(e?.code ?? e?.message ?? '').slice(0, 60), e?.reset_at ?? null) }
   }
   /** What an extension may use: the issuer's own derivations, signing (domain-separated) and the single-emission rule. No raw key, no write handle on the controller's ledger. */
-  #capability() {
-    return Object.freeze({ identity: this.identity, keyId: this.keyId, policy: this.policy, ledger: this.ledger, reader: this.reader, facts: this.facts, clock: this.clock,
+  /** D3.9 R-52: the capability is bound to ONE operation's grant (EXTENSION_GRANTS): emit only its evidence types, sign only its document domains, observe only if granted. Reading is not restricted. */
+  #capability(op, grant) {
+    const no = (code) => () => refuse(code)
+    return Object.freeze({ identity: this.identity, keyId: this.keyId, policy: this.policy, ledger: this.ledger, reader: this.reader, facts: this.facts, clock: this.clock, op,
       task: (id, o) => this.#task(id, o), remote: (x) => this.#remote(x), ownedPr: (x, r) => this.#ownedPr(x, r), binds: (x) => this.#binds(x), candidateAgrees: (t, c, b) => this.#candidateAgrees(t, c, b),
-      observation: (f) => this.#observation(f), emit: (type, key, t, fields) => this.#emit(type, key, t, fields), ownIssued: (type, key) => this.#ownIssued(type, key),
-      signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
+      observation: grant.observation === true ? (f) => this.#observation(f) : no('ISSUER.OBSERVATION_NOT_GRANTED_FOR_OP'),
+      emit: (type, key, t, fields) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
+      ownIssued: (type, key) => this.#ownIssued(type, key),
+      signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
   }
   /**
    * D3.9 R-58 — the issuer's OWN durable record that IT issued evidence of `type` for `subjectKey` (or one of its bounded successors `#rN`), read from the issuer's own store — never from the controller's ledger.

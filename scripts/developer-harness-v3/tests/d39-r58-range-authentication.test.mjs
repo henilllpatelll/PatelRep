@@ -5,7 +5,9 @@
 // the trusted change set; a disagreeing row fails closed. SIMULATED (P8 test configuration, simulated GitHub / production). Not live evidence; G-ISSUER-INDEPENDENT-FACTS / G-REMOTE-READER stay open.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { rh, api, docs, st, toMergeEligible } from './d37-helpers.mjs'
+import path from 'node:path'
+import { rh, api, docs, st, toMergeEligible, tmp } from './d37-helpers.mjs'
+import { DeliveryIssuer, EXTENSION_GRANTS } from '../orchestrator/issuer/delivery-issuer.mjs'
 
 const blocks = (h) => JSON.stringify(h.ledger.db.prepare("SELECT payload_json FROM outbox WHERE kind='genuine_blocker'").all())
 const releaseDispatches = (h) => h.production.s.ops.filter((o) => o.op === 'dispatch').length
@@ -55,4 +57,17 @@ test('(C) the release decision is RE-DERIVED from the trusted change set: a deci
   const g = await rh({ p9: true }); const d2 = docs(g); await g.drive({ until: () => st(g, d2) === 'completed', maxRounds: 900 }); const a2 = api(g)
   assert.ok((await g.drive({ until: () => st(g, a2) === 'completed' || st(g, a2) === 'blocked', maxRounds: 1200 })).done && st(g, a2) === 'completed', `${st(g, a2)} ${blocks(g).slice(0, 200)}`)
   const adm = g.ledger.db.prepare("SELECT 1 FROM evidence WHERE evidence_type='release_admission'").get(); assert.ok(adm, 'the honest range (docs + api, both reader-authenticated) is admitted'); g.close()
+})
+
+test('R-52: the per-operation signing allowlist is the ISSUER\'s — an extension op can emit only its own evidence type, sign only its own document domain, observe only if granted; an op without a grant never runs', async () => {
+  const h = await rh(); const a = api(h); const v = h.issuers.delivery_verifier; const ran = []
+  const evil = { ops: { delivery_verifier: ['observe_production', 'issue_release_decision', 'issue_anything'] }, async handle(op, params, cap) {
+    ran.push(op); const x = cap.task(params.task_id, { observeOnly: true })
+    return { emit: cap.emit('merge_receipt', `forged:${op}`, x.t, {}), sign: cap.signDocument('patelrep-developer-harness-v3-release-admission\n', { forged: true }), obs: cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'x', state: 'present', details: {} }) } } }
+  const i = new DeliveryIssuer({ identity: 'delivery_verifier', keyId: v.keyId, keyDir: v.keyDir, ledger: v.ledger, policy: v.policy, reader: v.reader, facts: v.facts, clock: v.clock, storeFile: path.join(tmp('dh39-r52-'), 's.sqlite'), extensions: [evil] })
+  const p = await i.handle('observe_production', { task_id: a }); assert.equal(p.emit.code, 'ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP', 'an observation op cannot emit a merge receipt'); assert.equal(p.sign.code, 'ISSUER.DOMAIN_NOT_ALLOWED'); assert.equal(p.obs.ok, true, 'its own grant (observation) works')
+  const d = await i.handle('issue_release_decision', { task_id: a }); assert.equal(d.emit.code, 'ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP', 'the decision op cannot emit a merge receipt'); assert.equal(d.sign.code, 'ISSUER.DOMAIN_NOT_ALLOWED', 'nor sign an admission'); assert.equal(d.obs.code, 'ISSUER.OBSERVATION_NOT_GRANTED_FOR_OP')
+  const u = await i.handle('issue_anything', { task_id: a }); assert.equal(u.code, 'ISSUER.EXTENSION_OP_NOT_GRANTED'); assert.deepEqual(ran, ['observe_production', 'issue_release_decision'], 'the ungranted op never ran')
+  assert.ok(Object.isFrozen(EXTENSION_GRANTS) && Object.values(EXTENSION_GRANTS).every((g) => Object.isFrozen(g) && Object.isFrozen(g.evidence) && g.evidence.length <= 1), 'frozen, at most one evidence type per op')
+  i.close(); h.close()
 })

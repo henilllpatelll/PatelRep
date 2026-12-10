@@ -47,4 +47,6 @@ export const RELEASE_DEFAULTS = Object.freeze({
   // D3.9 R-47: a successful release run whose evidence artifact is still missing after this bound is escalated ONCE (owner block RELEASE_EVIDENCE_MISSING) while the release keeps waiting and keeps PRODUCTION OWNED.
   // D3.9 R-46: consecutive exceptions of one release step / reconcile / sweep / forward-fix / ownership check before that item becomes an observable technical suspension (ownership is never released by it).
   releaseEvidenceMaxMs: 6 * 3600_000, maxStepFailures: 5,
+  // D3.9 R-55: derivation depth at which an automatic forward fix stops (1 = a corrective task never spawns another one automatically). Derived-task AUTHORITY itself stays an owner policy (G-DERIVED-TASK-AUTHORITY).
+  maxDerivedTaskDepth: 1,
 })

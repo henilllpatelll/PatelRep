@@ -15,6 +15,15 @@ import { chooseStrategy, classifyFailure } from './recovery-policy.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const hex = (s) => createHash('sha256').update(s).digest('hex')
+/** D3.9 R-55: walk `requirements.derived_from` to the ROOT original. depth 0 = an original task. `broken` = a cycle, a missing ancestor or an implausible chain (fail closed: owner decision). */
+export function derivationRoot(L, task, max = 16) {
+  let t = task; let depth = 0; const seen = new Set([task.task_id])
+  while (t?.requirements?.derived_from?.task_id) {
+    const up = L.getTask(t.requirements.derived_from.task_id); if (!up || seen.has(up.task_id) || depth >= max) return { task: t, depth: depth + 1, broken: true }
+    seen.add(up.task_id); t = up; depth += 1
+  }
+  return { task: t, depth, broken: false }
+}
 const fixPath = (p) => (typeof p === 'string' && /\.[a-z0-9]+$/i.test(p) ? p.replace(/(\.[a-z0-9]+)$/i, '.fix$1') : `${p ?? 'apps/api/fix'}.fix`)
 
 export function installRecovery(C) {
@@ -122,9 +131,12 @@ export function installRecovery(C) {
       const stop = (code, then) => L.tx(() => { commit(); if (!afterRollback) this.setState(rel, 'suspended', { code }); return then() })
       if (this.forwardFix?.derivedTasks !== true) return stop('FORWARD_FIX_AUTHORITY_REQUIRED', () => this.ownerBlock(ids, 'FORWARD_FIX_AUTHORITY_REQUIRED'))
       if (this.recoveries(rel).filter((r) => r.strategy === 'forward_fix').length >= this.cfg.maxForwardFixesPerIncident) return stop('RECOVERY_EXHAUSTED:FORWARD_FIX', () => this.suspend(ids, 'RECOVERY_EXHAUSTED:FORWARD_FIX', [failure.class], true))
+      // D3.9 R-55: the per-incident bound above never limited a CHAIN across releases (a fix of a fix of a fix...). The derivation depth of the task being repaired is bounded too: at `maxDerivedTaskDepth`
+      // (default 1: the original's fix may not itself spawn another fix automatically) the next corrective step is an owner decision. Scope / acceptance are always the ROOT original's (never wider).
+      const root = derivationRoot(L, orig); if (root.depth >= this.cfg.maxDerivedTaskDepth || root.broken) return stop('FORWARD_FIX_DEPTH_EXCEEDED', () => this.ownerBlock(ids, root.broken ? 'FORWARD_FIX_DERIVATION_UNVERIFIABLE' : 'FORWARD_FIX_DEPTH_EXCEEDED'))
       const tip = await this.d.evalFacts().targetTip(); if (!tip.ok) return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, tip.code) // nothing committed: retried (the rollback row is still `started`)
       let r; try { r = L.tx(() => { commit(); const s = L.submitTask({ repository: orig.repository, base_sha: tip.sha, requirements: { text: `Forward fix for release ${rel.release_id} (${failure.class}) of: ${String(orig.requirements.text ?? '').slice(0, 300)}`, derived_from: { task_id: orig.task_id, release_id: rel.release_id, failure_class: failure.class }, ...(orig.requirements.sim_path ? { sim_path: fixPath(orig.requirements.sim_path) } : {}) },
-        scope: orig.scope, acceptance: orig.acceptance, risk_class: orig.risk_class, policy_revision: this.policy.revision, environment_id: orig.environment_id ?? undefined, security_review_required: orig.lifecycle.security_review_required, dependencies: [{ task_id: orig.task_id, requires: 'merged' }] })
+        scope: root.task.scope, acceptance: root.task.acceptance, risk_class: orig.risk_class, policy_revision: this.policy.revision, environment_id: orig.environment_id ?? undefined, security_review_required: orig.lifecycle.security_review_required, dependencies: [{ task_id: orig.task_id, requires: 'merged' }] })
         if (!s.ok) throw Object.assign(new Error('FORWARD_FIX_SUBMIT_REFUSED'), { problems: s.problems })
         this.addRecovery(rel, 'forward_fix', failure.class, { corrective_task: s.task.task_id, after_rollback: afterRollback, base: tip.sha })
         if (!afterRollback) this.setState(rel, 'failed', { code: 'FORWARD_FIX_STARTED', failure_class: failure.class }) // this release identity is spent; the fix is a NEWER target

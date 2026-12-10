@@ -20,6 +20,7 @@ import { RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, WORKFLOWS } from './rele
 import { planRelease, releaseMembers } from './release-planner.mjs'
 import { currentRequestId } from '../issuer/release-reader.mjs'
 import { installRecovery } from './release-recovery.mjs'
+import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
@@ -46,8 +47,8 @@ export class ReleaseController {
   /** R-32: a live controller must hold a VERIFIED single-controller exclusion before any recovery or production operation (and keep holding it at every dispatch). */
   start() {
     if (this.started) return
-    if (!this.exclusion || typeof this.exclusion.verify !== 'function' || this.exclusion.verify() !== true) throw Object.assign(new Error('RELEASE.CONTROLLER_EXCLUSION_UNVERIFIED'), { code: 'RELEASE.CONTROLLER_EXCLUSION_UNVERIFIED' })
-    if (this.exclusion.kind !== 'os_lock' && this.cfg.simulated !== true) throw Object.assign(new Error('RELEASE.SIMULATED_EXCLUSION_OUTSIDE_SIMULATION'), { code: 'RELEASE.SIMULATED_EXCLUSION_OUTSIDE_SIMULATION' }) // a simulated lock is never accepted live
+    // D3.9 R-56 / F-6: the exclusion must be MINTED by the trusted exclusion module (a self-declared {kind:'os_lock'} is refused); a simulated one is accepted only in simulation; a live os_lock cannot be acquired yet
+    const x = checkExclusion(this.exclusion, { simulated: this.cfg.simulated === true, prefix: 'RELEASE' }); if (!x.ok) throw Object.assign(new Error(x.code), { code: x.code })
     this.d.start(); this.started = true
   }
 
@@ -75,7 +76,7 @@ export class ReleaseController {
   }
   validator(action) {
     return async (p, t) => {
-      if (this.exclusion?.verify?.() !== true) return { ok: false, code: 'RELEASE.CONTROLLER_EXCLUSION_LOST' }
+      if (!checkExclusion(this.exclusion, { simulated: this.cfg.simulated === true, prefix: 'RELEASE' }).ok) return { ok: false, code: 'RELEASE.CONTROLLER_EXCLUSION_LOST' }
       const own = this.L.db.prepare("SELECT * FROM release_reservations WHERE kind='production' AND state='held'").get()
       if (action === 'production_release') {
         const f = await this.releaseFacts(t); if (!f?.ok) return { ok: false, code: f?.code ?? 'RELEASE.NOT_PLANNED' }
