@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { captureProvenance, sealArtifact, DIGEST_NOTE, PROVENANCE_SCHEMA } from '../ops/sim/provenance.mjs'
 import { MUTATIONS } from '../ops/sim/mutation-check.mjs'
 import { FINAL_MUTATIONS } from '../ops/sim/mutations-final.mjs'
+import { D39_MUTATIONS } from '../ops/sim/mutations-d39.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'); const REPO = path.resolve(V3, '../..'); const DOCS = path.join(REPO, 'docs/developer-harness-v3')
 const doc = (n) => readFileSync(path.join(DOCS, readFileSyncName(n)), 'utf8')
@@ -31,7 +32,8 @@ test('NF-9 / new evidence records exact HEAD, tree, the clean-state flag, comman
 })
 
 test('NF-9 / the mutation registry is intact: every mutation (M01 - M80) names an existing suite, applies exactly ONCE to its file and actually changes it; the final-remediation set includes the X02 equivalent and the reviewer\'s original X02 target', () => {
-  assert.equal(MUTATIONS.length, 80); const labels = MUTATIONS.map((m) => m[0].slice(0, 3)); assert.equal(new Set(labels).size, labels.length, 'labels are unique'); assert.deepEqual(labels, Array.from({ length: 80 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`))
+  // D3.9 (intentional, stronger): the D3.8 registry stays EXACTLY M01 - M80 in order; D3.9 appends its own set (pinned in d39-evidence) and the whole registry stays contiguous.
+  assert.equal(MUTATIONS.length, 80 + D39_MUTATIONS.length); const labels = MUTATIONS.map((m) => m[0].slice(0, 3)); assert.equal(new Set(labels).size, labels.length, 'labels are unique'); assert.deepEqual(labels.slice(0, 80), Array.from({ length: 80 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`), 'the D3.8 registry M01 - M80 is intact'); assert.deepEqual(labels, Array.from({ length: MUTATIONS.length }, (_, i) => `M${String(i + 1).padStart(2, '0')}`))
   for (const [label, rel, find, repl, suite] of MUTATIONS) {
     assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), `${label}: suite ${suite} exists`); const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: the find text occurs exactly once in ${rel}`); assert.notEqual(find, repl, `${label}: the mutation changes something`)
   }

@@ -8,6 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { captureProvenance, sealArtifact } from './provenance.mjs'
 import { FINAL_MUTATIONS } from './mutations-final.mjs'
+import { D39_MUTATIONS } from './mutations-d39.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 export const MUTATIONS = [
@@ -46,8 +47,22 @@ export const MUTATIONS = [
   ['M32 consolidation absorbs into already-SENT leads', 'ops/notify/fanout.mjs', "const live = cls.group_key === BILLING_GROUP ? BILLING_LIVE : UNSENT", "const live = BILLING_LIVE", 'd38-rem-notify'],
   ['M33 a critical event is suppressed over budget', 'ops/notify/fanout.mjs', "if (!isCritical(cls.severity)) {", "if (true) {", 'd38-rem-notify'],
   ['M34 recovery summary never produced', 'ops/notify/recovery.mjs', "if (h.summary_due === 1) {", "if (false) {", 'd38-rem-notify'],
-  ...FINAL_MUTATIONS, // D3.8 final targeted remediation (M35-M79)
+  ...FINAL_MUTATIONS, // D3.8 final targeted remediation (M35-M80)
+  ...D39_MUTATIONS, // D3.9 bounded engineering (M81-)
 ]
+
+/**
+ * D3.9 evidence integrity: classify ONE mutation run. Only a suite that ran to completion GREEN unmutated and ran to completion RED mutated is DETECTED. A run killed by the timeout or failing to spawn (status null /
+ * error) is INTERRUPTED — previously `null !== 0` counted it as DETECTED. A red or interrupted baseline proves nothing about the mutation (BASELINE_RED / BASELINE_INTERRUPTED; previously reported as SURVIVED).
+ * @param {{status:number|null, error?:unknown}} baseline  @param {{status:number|null, error?:unknown}} mutated  @returns {'DETECTED'|'SURVIVED'|'INTERRUPTED'|'BASELINE_RED'|'BASELINE_INTERRUPTED'}
+ */
+export function classifyOutcome(baseline, mutated) {
+  const interrupted = (r) => !r || r.status === null || r.status === undefined || Boolean(r.error)
+  if (interrupted(baseline)) return 'BASELINE_INTERRUPTED'
+  if (baseline.status !== 0) return 'BASELINE_RED'
+  if (interrupted(mutated)) return 'INTERRUPTED'
+  return mutated.status !== 0 ? 'DETECTED' : 'SURVIVED'
+}
 
 /** A mutation's id is the leading `M<digits>` of its label (never a fixed-width slice: M100 must not collide with M10). */
 export const idOf = (label) => /^(M\d+)\b/.exec(label)?.[1] ?? null
@@ -87,9 +102,9 @@ export function run(only = null) {
       if (only && !only.includes(idOf(label))) continue
       const file = path.join(base, rel); const orig = readFileSync(file, 'utf8'); const hits = orig.split(find).length - 1
       if (hits !== 1) { results.push({ label, suite, outcome: hits === 0 ? 'NOT_APPLIED' : 'AMBIGUOUS_MATCH', matches: hits }); continue }
-      if (!(suite in baseline)) baseline[suite] = test(suite).status
+      if (!(suite in baseline)) { const b = test(suite); baseline[suite] = { status: b.status, error: b.error ? String(b.error.code ?? 'SPAWN_ERROR') : null } }
       writeFileSync(file, orig.replace(find, () => repl)); const r = test(suite); writeFileSync(file, orig)
-      const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; results.push({ label, suite, outcome: baseline[suite] === 0 && r.status !== 0 ? 'DETECTED' : 'SURVIVED', baseline_exit_status: baseline[suite], exit_status: r.status, failing_tests: Number(fails ?? NaN), failing_test_names: names(r.stdout) })
+      const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; results.push({ label, suite, outcome: classifyOutcome(baseline[suite], r), baseline_exit_status: baseline[suite].status, exit_status: r.status, signal: r.signal ?? null, failing_tests: Number(fails ?? NaN), failing_test_names: names(r.stdout) })
     }
   } finally { rmSync(tmp, { recursive: true, force: true }) }
   return results
