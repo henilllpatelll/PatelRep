@@ -383,7 +383,9 @@ export class ReleaseController {
   admissionRefused(rel, code) {
     const id = rel.anchor_task_id; const sub = `release:${rel.release_id}`
     if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(code)) return this.L.tx(() => { this.setState(rel, 'refused', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_AUTHORITY_MISSING', [code], true, 'The active policy has no reader-issued release_admission (proposal P8): no production release can be admitted.') })
-    if (/UNVERIFIED_INCLUDED_CHANGE|EXTERNAL_CHANGE_NOT_AUTHORIZED|RELEASE_TASK_NOT_IN_RANGE|RUNTIME_NOT_THE_MANAGED_RELEASE|TARGET_NOT_FORWARD_OF_PRODUCTION/.test(code)) return this.L.tx(() => { this.setState(rel, 'refused', { code }); return this.ownerBlock(this.tasksOf(rel), `RELEASE_RANGE_NOT_VERIFIABLE:${code}`) })
+    // D3.9 R-58: the reader's own range authentication failing (RANGE_RECEIPT_NOT_ISSUED_BY_READER, RANGE_MERGE_NOT_REDERIVABLE, RANGE_MERGE_LINEAGE_REFUSED, RANGE_MERGE_NOT_ON_MAIN, RANGE_DECISION_ROW_MISMATCH)
+    // is an integrity question for the owner, exactly like an unverified included change; RANGE_CANDIDATE_FACTS_UNAVAILABLE is transient and stays a bounded wait below.
+    if (/UNVERIFIED_INCLUDED_CHANGE|EXTERNAL_CHANGE_NOT_AUTHORIZED|RELEASE_TASK_NOT_IN_RANGE|RUNTIME_NOT_THE_MANAGED_RELEASE|TARGET_NOT_FORWARD_OF_PRODUCTION|RANGE_(RECEIPT_NOT_ISSUED_BY_READER|MERGE_NOT_REDERIVABLE|MERGE_LINEAGE_REFUSED|MERGE_NOT_ON_MAIN|DECISION_ROW_MISMATCH)/.test(code)) return this.L.tx(() => { this.setState(rel, 'refused', { code }); return this.ownerBlock(this.tasksOf(rel), `RELEASE_RANGE_NOT_VERIFIABLE:${code}`) })
     if (/RELEASE_TASKS_INCOMPLETE/.test(code)) return this.amendPlan(rel, code) // F-2: the listing is stale -> amended from current ledger facts within a durable budget, else an OBSERVABLE owner block
     if (/NOT_PLANNED/.test(code)) return this.planUnresolvable(rel, code)
     const since = rel.created_at; if (this.L.now() - since > this.cfg.providerWaitMaxMs) return this.L.tx(() => { this.setState(rel, 'suspended', { code }); return this.suspend(this.tasksOf(rel), 'RELEASE_ADMISSION_NOT_RECOVERED', [code]) })

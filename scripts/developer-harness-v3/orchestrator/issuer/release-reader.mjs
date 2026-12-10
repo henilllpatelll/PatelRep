@@ -34,6 +34,31 @@ async function document(cap, kind, fields, x, subjectKey, extra = {}) {
 }
 const releaseRow = (cap, id) => (idOf(id) ? cap.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(id) ?? null : null)
 
+/**
+ * D3.9 R-58 / historical F-1 — a release-range commit counts as a VERIFIED V3 merge only when the READER can authenticate it itself. The controller-written `merge_receipts` / `release_decisions` rows are an INDEX
+ * (which task, which candidate to look at), never the trust basis:
+ *   (A) provenance — the reader's OWN issuer store holds the merge_receipt it issued for exactly `merge_receipt:<task>:<candidate>:<merge commit>`, its envelope re-verified under the active policy key; a row the
+ *       controller inserted for a commit the reader never receipted (an external change relabelled as V3) has no such entry;
+ *   (B) fresh re-derivation from the reader's own read — the merged PR record for this merge commit, opened by the V3 publisher from that candidate into main; the merge lineage of the REMOTE commit against its first
+ *       parent and the TRUSTED candidate tree (git facts, not the row); the commit on main;
+ *   (C) the release decision is re-derived from the trusted change set (exactly as issue_release_decision derives it), never read from the row; a recorded row that disagrees fails closed. The row must still
+ *       exist (the F-2/F-3 ordering rule: a merge is admitted only after its decision was recorded and followed up).
+ * @returns {{ok:true, decision:string}|{ok:false, code:string}}
+ */
+function authenticateRangeMerge(cap, view, rc, m, contract) {
+  if (!cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${m}`)) return { ok: false, code: 'ISSUER.RANGE_RECEIPT_NOT_ISSUED_BY_READER' }
+  const pr = view.prs.find((p) => p.merged === true && p.merge_commit_sha === m)
+  if (!pr || pr.head_sha !== rc.candidate_sha || pr.base_ref !== 'main' || pr.author !== 'patelrep-v3-publisher[bot]') return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_REDERIVABLE' }
+  const c = view.commits?.[m]; const base = c?.parents?.[0]; if (!base) return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_REDERIVABLE' }
+  const t = cap.ledger.getTask(rc.task_id); if (!t) return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_REDERIVABLE' }
+  const f = cap.facts.candidate({ repository: t.repository, base_sha: base, candidate_sha: rc.candidate_sha }); if (!f?.ok || f.candidate_sha !== rc.candidate_sha || !Array.isArray(f.paths)) return { ok: false, code: 'ISSUER.RANGE_CANDIDATE_FACTS_UNAVAILABLE' }
+  if (!contract.allowed_merge_methods.some((method) => verifyMergeLineage({ method, expectedBase: base, candidate: rc.candidate_sha, candidateTree: f.tree_digest, commit: { sha: m, ...c } }).ok)) return { ok: false, code: 'ISSUER.RANGE_MERGE_LINEAGE_REFUSED' }
+  if (!isAncestor(view.commits, m, view.main)) return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_ON_MAIN' }
+  const row = cap.ledger.db.prepare('SELECT decision FROM release_decisions WHERE merge_commit_sha=?').get(m); if (!row) return { ok: false, code: 'ISSUER.INCLUDED_DECISION_MISSING' }
+  const decision = classifyChange(f.paths).decision; if (row.decision !== decision) return { ok: false, code: 'ISSUER.RANGE_DECISION_ROW_MISMATCH' }
+  return { ok: true, decision }
+}
+
 /** The reader is configured with the SAME trusted repository contract as the controllers (never from a request). */
 export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CONTRACT } = {}) => Object.freeze({
   ops: Object.freeze({ delivery_verifier: RELEASE_READER_OPS }),
@@ -92,8 +117,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         const listed = cap.ledger.db.prepare('SELECT * FROM release_tasks WHERE release_id=?').all(rel.release_id)
         const included = []; const external = []
         for (const m of range) {
-          const rc = cap.ledger.db.prepare('SELECT task_id FROM merge_receipts WHERE merge_commit_sha=?').get(m)
-          if (rc) { const d = cap.ledger.db.prepare("SELECT decision FROM release_decisions WHERE merge_commit_sha=?").get(m); if (!d) return refuse('ISSUER.INCLUDED_DECISION_MISSING'); included.push({ task_id: rc.task_id, merge_commit_sha: m, decision: d.decision }); continue }
+          const rc = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE merge_commit_sha=?').get(m)
+          if (rc) { const v = authenticateRangeMerge(cap, r.view, rc, m, contract); if (!v.ok) return refuse(v.code, m.slice(0, 12)); included.push({ task_id: rc.task_id, merge_commit_sha: m, decision: v.decision }); continue }
           const pr = r.view.prs.find((q) => q.merged && q.merge_commit_sha === m)
           const gate = (n, sha) => r.view.checks.some((k) => k.name === n && k.head_sha === sha && k.conclusion === 'success')
           // Opus review M1: a change V3 did not merge (even a gated human PR) is never deployed on V3's authority — its paths (migrations, auth, billing) were never classified by V3. Owner decision until P10 defines it.

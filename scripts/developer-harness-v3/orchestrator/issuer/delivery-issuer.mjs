@@ -59,8 +59,26 @@ export class DeliveryIssuer {
   #capability() {
     return Object.freeze({ identity: this.identity, keyId: this.keyId, policy: this.policy, ledger: this.ledger, reader: this.reader, facts: this.facts, clock: this.clock,
       task: (id, o) => this.#task(id, o), remote: (x) => this.#remote(x), ownedPr: (x, r) => this.#ownedPr(x, r), binds: (x) => this.#binds(x), candidateAgrees: (t, c, b) => this.#candidateAgrees(t, c, b),
-      observation: (f) => this.#observation(f), emit: (type, key, t, fields) => this.#emit(type, key, t, fields),
+      observation: (f) => this.#observation(f), emit: (type, key, t, fields) => this.#emit(type, key, t, fields), ownIssued: (type, key) => this.#ownIssued(type, key),
       signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
+  }
+  /**
+   * D3.9 R-58 — the issuer's OWN durable record that IT issued evidence of `type` for `subjectKey` (or one of its bounded successors `#rN`), read from the issuer's own store — never from the controller's ledger.
+   * The stored envelope is re-verified (type, identity and Ed25519 signature under the ACTIVE policy key of this identity), so a row the store did not get from #emit is worthless. @returns {object|null} the payload.
+   * Residual (G-ISSUER-ACCOUNTS): until the issuer runs as its own OS account, its store file is protected only by the same account boundary as the controller's ledger; the signature check bounds what a
+   * writer without the key can achieve (no forged entry verifies), not what the key holder can.
+   */
+  #ownIssued(type, subjectKey) {
+    if (typeof subjectKey !== 'string' || subjectKey.length > 400 || !Object.hasOwn(this.policy.contract.evidence_types, type)) return null
+    const rows = this.store.prepare("SELECT envelope_json FROM issued WHERE subject_key=? OR (subject_key LIKE ? ESCAPE '\\' AND length(subject_key) <= ?)").all(subjectKey, `${subjectKey.replace(/[\\%_]/g, (c) => `\\${c}`)}#r%`, subjectKey.length + 4)
+    for (const r of rows) {
+      try {
+        const env = JSON.parse(r.envelope_json); const p = env?.payload; const k = this.policy.trusted_keys[env?.signature?.key_id]
+        if (!p || p.evidence_type !== type || p.issuer_identity !== this.identity || !k || k.identity !== this.identity || env.signature.alg !== 'ed25519') continue
+        if (edVerify(null, signingMessage(p), createPublicKey({ key: Buffer.from(k.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(env.signature.value, 'base64'))) return p
+      } catch { /* an unreadable entry proves nothing */ }
+    }
+    return null
   }
 
   // ------------------------------------------------------------------ shared derivations
