@@ -202,7 +202,7 @@ export function resumeRecovery({ liveFile, hook = null, now = Date.now }) {
 /**
  * Make a restored ledger SAFE to resume (idempotent): nothing it contains may authorize a repeat external effect or a stale session. One transaction.
  */
-export function sealAfterRestore(L, { manifest }) {
+export function sealAfterRestore(L, { manifest, admission = null }) { // D3.9-R A4: `admission` = the independent restore authority's signed admission of THIS restore; without one the ledger is still made safe but is never sealed (no epoch)
   return L.tx(() => {
     if (L.meta('restored_from') === manifest.sha256) return { duplicate: true }
     const now = L.now()
@@ -218,7 +218,7 @@ export function sealAfterRestore(L, { manifest }) {
       if (r.ok) advanced.push(t.task_id)
     }
     L.setMeta('restored_from', manifest.sha256); L.setMeta('restored_at', now)
-    L.recordRecovery(null, 'ledger_restored', { from: manifest.file, sha256: manifest.sha256, authority_seq: manifest.authority_seq, intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced.length })
+    L.recordRecovery(null, 'ledger_restored', { from: manifest.file, sha256: manifest.sha256, authority_seq: manifest.authority_seq, intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced.length, ...(admission ? { admission } : {}) })
     return { intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced }
   })
 }

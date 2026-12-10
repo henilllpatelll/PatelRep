@@ -16,6 +16,8 @@
 import { digestOf } from '../../lib/canonical.mjs'
 import { verifyRemoteObservation } from '../delivery/observation.mjs'
 import { enqueueOutbox } from '../ledger/intents.mjs'
+import { verifyRestoreAdmission } from './restore-admission.mjs'
+import { buildInventory, checkInventory, inventoryCounts } from './seal-inventory.mjs'
 
 export const SEAL_REPOSITORY_TASK = 'repository'
 export const SEAL_SUBJECT = (epoch) => `restore_seal:${epoch}`
@@ -24,9 +26,11 @@ export const SEAL_REVERIFY_MS = 60_000
 /** The restore state as the APPEND-ONLY history shows it (same derivation as ops/owner/challenge.mjs restoreState, without importing the ops layer). */
 export function restoreHistory(L) {
   const rows = L.db.prepare("SELECT detail_json FROM recovery_history WHERE kind='ledger_restored' AND task_id IS NULL ORDER BY recovery_id").all(); const meta = L.meta('restored_from'); const count = rows.length
-  if (count === 0 && meta === null) return { restored: false, count: 0, epoch: 'none', manifest_sha256: null }
-  let sha = null; try { const d = JSON.parse(rows.at(-1)?.detail_json ?? 'null'); if (typeof d?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(d.sha256)) sha = d.sha256 } catch { sha = null }
-  return { restored: true, count, epoch: `r${count}:${String(sha ?? meta ?? 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64)}`, manifest_sha256: sha }
+  if (count === 0 && meta === null) return { restored: false, count: 0, epoch: 'none', manifest_sha256: null, admission: null, restore_seq: null }
+  let sha = null; let admission = null; try { const d = JSON.parse(rows.at(-1)?.detail_json ?? 'null'); if (typeof d?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(d.sha256)) sha = d.sha256; admission = d?.admission ?? null } catch { sha = null; admission = null }
+  // D3.9-R A4 (SEC-04): the epoch is the INDEPENDENT authority's restore sequence from the admission the latest restore carries — never the count of controller-writable history rows (appending a row re-baselined the seal)
+  const seq = Number.isSafeInteger(admission?.doc?.restore_seq) && admission.doc.restore_seq > 0 ? admission.doc.restore_seq : null; const tag = String(sha ?? meta ?? 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64)
+  return { restored: true, count, epoch: seq !== null ? `a${seq}:${tag}` : `unadmitted:${count}:${tag}`, manifest_sha256: sha, admission, restore_seq: seq }
 }
 const evidenceFacts = (L, at) => {
   const rows = L.db.prepare('SELECT evidence_id, payload_digest, invalidated_at, consumed_at FROM evidence WHERE accepted_at <= ? ORDER BY evidence_id').all(at)
@@ -38,18 +42,24 @@ const authoritySeq = (L) => L.db.prepare('SELECT COALESCE(MAX(seq),0) s FROM aut
  * What the READER signs, computed from ITS OWN read-only handle. @returns {{ok:true, epoch:string, details:object}|{ok:false, code:string}}
  * Refused when the ledger was never restored, or when the restore is NOT sealed yet (usable pre-seal evidence exists): a seal is a statement about a sealed ledger.
  */
-export function buildSealDetails(L, at) {
+export function buildSealDetails(L, at, { authorities = [], witness = null } = {}) {
   const rs = restoreHistory(L); if (!rs.restored) return { ok: false, code: 'RESTORE.NOT_RESTORED' }
   const ev = evidenceFacts(L, at); if (ev.usable !== 0) return { ok: false, code: 'RESTORE.NOT_YET_SEALED' }
   const id = L.meta('ledger_id'); if (typeof id !== 'string' || !id) return { ok: false, code: 'RESTORE.LEDGER_IDENTITY_MISSING' }
-  return { ok: true, epoch: rs.epoch, details: { ledger_identity: id, restore_epoch: rs.epoch, manifest_sha256: rs.manifest_sha256, seal_at: at, pre_seal_evidence_count: ev.count, pre_seal_evidence_digest: ev.digest, authority_seq: authoritySeq(L), witness_checkpoint_id: null } }
+  // D3.9-R A4: only an ADMITTED restore is sealed (the independent authority's signed admission for THIS ledger and THIS backup), and the seal commits to the COMPLETE authority state (seal-inventory.mjs)
+  if (rs.restore_seq === null) return { ok: false, code: 'RESTORE.EPOCH_NOT_ADMITTED' }
+  const a = verifyRestoreAdmission(rs.admission, { authorities, ledgerIdentity: id, manifestSha256: rs.manifest_sha256 ?? undefined }); if (!a.ok) return { ok: false, code: a.code }
+  let wv = null; if (witness) { const w = witness(id); if (!w?.ok) return { ok: false, code: 'RESTORE.WITNESS_UNAVAILABLE' }; wv = w.head ? { count: w.head.count, head_digest: w.head.head_digest } : { count: 0, head_digest: null } }
+  const inventory = buildInventory(L)
+  return { ok: true, epoch: rs.epoch, inventory, details: { ledger_identity: id, restore_epoch: rs.epoch, manifest_sha256: rs.manifest_sha256, seal_at: at, pre_seal_evidence_count: ev.count, pre_seal_evidence_digest: ev.digest, authority_seq: authoritySeq(L), witness_checkpoint_id: null,
+    restore_seq: a.restore_seq, admission_digest: a.digest, inventory_digest: digestOf(inventory), inventory_counts: inventoryCounts(inventory), revocation_witness: wv } }
 }
 
 /**
  * Verify a seal envelope against the CURRENT ledger. @returns {{ok:true, epoch:string, seal_at:number}|{ok:false, code:string}}
  * `L` is the controller's own handle: nothing it holds is trusted — the signature, the identity and the recomputed evidence set decide.
  */
-export function verifyRestoreSeal(L, policy, envelope, { now = L.now() } = {}) {
+export function verifyRestoreSeal(L, policy, envelope, { now = L.now(), inventory = null, witness = null } = {}) {
   const rs = restoreHistory(L); if (!rs.restored) return { ok: true, epoch: 'none', seal_at: 0, unrestored: true }
   if (!envelope) return { ok: false, code: 'RESTORE.SEAL_MISSING' }
   const v = verifyRemoteObservation(envelope, { policy, now, expect: { task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(rs.epoch) }, maxAgeMs: Number.MAX_SAFE_INTEGER })
@@ -62,6 +72,12 @@ export function verifyRestoreSeal(L, policy, envelope, { now = L.now() } = {}) {
   if (ev.usable !== 0) return { ok: false, code: 'RESTORE.SEAL_EVIDENCE_REVIVED' } // an invalidated pre-seal row is usable again
   if (ev.count !== d.pre_seal_evidence_count || ev.digest !== d.pre_seal_evidence_digest) return { ok: false, code: 'RESTORE.SEAL_EVIDENCE_ALTERED' } // inserted, back-dated, removed or rewritten
   if (authoritySeq(L) < d.authority_seq) return { ok: false, code: 'RESTORE.SEAL_AUTHORITY_REWOUND' }
+  // D3.9-R A4: the seal names the ADMITTED restore (sequence + admission digest of the restore the history shows NOW) and the reader's inventory of the complete authority state, re-checked against the ledger
+  if (!Number.isSafeInteger(d.restore_seq) || d.restore_seq !== rs.restore_seq || d.admission_digest !== digestOf(rs.admission)) return { ok: false, code: 'RESTORE.SEAL_WRONG_EPOCH' }
+  if (!inventory || digestOf(inventory) !== d.inventory_digest) return { ok: false, code: 'RESTORE.SEAL_INVENTORY_MISMATCH' }
+  const c = checkInventory(L, policy, inventory, { sealAt: d.seal_at }); if (!c.ok) return { ok: false, code: c.code, table: c.table }
+  // the external monotonic revocation witness (outside the restorable ledger) may only have moved FORWARD since the seal; it is required whenever the seal recorded it
+  if (d.revocation_witness) { const w = typeof witness === 'function' ? witness(d.ledger_identity) : null; if (!w?.ok) return { ok: false, code: 'RESTORE.WITNESS_UNAVAILABLE' }; if ((w.head?.count ?? 0) < d.revocation_witness.count) return { ok: false, code: 'RESTORE.WITNESS_BEHIND_SEAL' } }
   return { ok: true, epoch: rs.epoch, seal_at: d.seal_at }
 }
 
@@ -71,7 +87,7 @@ export function verifyRestoreSeal(L, policy, envelope, { now = L.now() } = {}) {
  */
 export class RestoreSealGate {
   #cache = null; #status = null
-  constructor({ ledger, policy, fetchSeal, now = () => ledger.now(), reverifyMs = SEAL_REVERIFY_MS }) { Object.assign(this, { L: ledger, policy, fetchSeal, now, reverifyMs }) }
+  constructor({ ledger, policy, fetchSeal, now = () => ledger.now(), reverifyMs = SEAL_REVERIFY_MS, witness = null }) { Object.assign(this, { L: ledger, policy, fetchSeal, now, reverifyMs, witness }) } // `witness(ledgerIdentity)`: a READ of the external revocation witness (D3.9-R A4)
   /**
    * The gate ALWAYS consults the reader — also for a ledger that looks unrestored: the reader remembers every epoch it sealed, so a ledger whose restore history AND mirrors were erased is answered with the reader's
    * seal and refused (RESTORE.SEAL_HISTORY_ERASED). `fetchSeal(epoch|null)` returns the reader's raw answer `{ok, envelope?, code?}`; an unreachable reader is a refusal (fail closed), never a pass.
@@ -82,7 +98,7 @@ export class RestoreSealGate {
     let a; try { a = await this.fetchSeal(rs.restored ? rs.epoch : null) } catch { a = { ok: false, code: 'RESTORE.SEAL_READER_UNAVAILABLE' } }
     let r
     if (!rs.restored) r = a?.ok === true && a.envelope ? { ok: false, code: 'RESTORE.SEAL_HISTORY_ERASED' } : a?.ok === false && a.code === 'RESTORE.NOT_RESTORED' ? { ok: true } : { ok: false, code: 'RESTORE.SEAL_READER_UNAVAILABLE' }
-    else r = verifyRestoreSeal(L, this.policy, a?.ok === true ? a.envelope : null, { now: t })
+    else r = verifyRestoreSeal(L, this.policy, a?.ok === true ? a.envelope : null, { now: t, inventory: a?.ok === true ? a.inventory ?? null : null, witness: this.witness })
     this.#status = { ok: r.ok === true, code: r.ok ? null : String(r.code).slice(0, 60), restored: rs.restored, epoch: rs.epoch, checked_at: t } // D3.9-R A7: the gate's OWN last result, for the health observer
     if (!r.ok) { this.#cache = null; if (L.meta('restore_seal_refused') !== r.code) L.tx(() => { L.setMeta('restore_seal_refused', r.code); L.recordRecovery(null, 'restore_seal_refused', { code: r.code, epoch: rs.epoch }); enqueueOutbox(L, { taskId: null, kind: 'delivery_status', dedupeKey: `restore_seal_refused:${rs.epoch}:${r.code}`, payload: { milestone: 'restore_seal_refused', code: r.code, epoch: rs.epoch, simulated: true } }) }); return { ok: false, code: r.code } } // the refusal, its history and its notification in ONE transaction (A7)
     this.#cache = { epoch: rs.epoch, at: t }; if (L.meta('restore_seal_refused')) L.db.prepare('DELETE FROM meta WHERE key=?').run('restore_seal_refused')

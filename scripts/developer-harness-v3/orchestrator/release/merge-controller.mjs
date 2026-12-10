@@ -154,6 +154,8 @@ export class MergeController {
       L.db.prepare("INSERT INTO delivery_milestones(task_id,milestone,candidate_sha,tree_digest,base_sha,evidence_ref,reached_at) VALUES (?, 'merged', ?, ?, ?, ?, ?)").run(taskId, doc.candidate_sha, doc.candidate_tree, doc.base_sha, a.evidence_id, L.now())
       const r = L.transition(taskId, 'merged'); if (!r.ok) throw new Error(`MERGE.TRANSITION_REFUSED:${r.problems[0]}`)
       dropKept(L, 'merge_receipt', `${taskId}:${t.head_sha}`)
+      // D3.9-R A9 (SEC-14): the reader-SIGNED receipt document stays with the row (same transaction), so every later linkage check binds the row's merge_commit_sha to what the reader signed
+      L.setMeta(`merge_receipt_document:${taskId}:${doc.merge_commit_sha}`, JSON.stringify({ document: a.issued.document, document_signature: a.issued.document_signature, document_digest: a.issued.document_digest }))
       L.recordRecovery(taskId, 'merged', { merge_commit: doc.merge_commit_sha, method: doc.method, independent_actor: doc.independent_actor })
       this.alignMergedDependents(taskId, doc)
       return r

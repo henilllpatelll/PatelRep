@@ -30,7 +30,7 @@ test('A8 SEC-10 reproduction (fixed): a nonzero exit is NOT a detection — fail
 
 test('A8: the historical registry M01-M201 is preserved; every amendment quotes its historical tuple EXACTLY, keeps label and suite, states a reason, and a mismatching amendment is refused (no silent redefinition)', () => {
   assert.equal(HISTORICAL_MUTATIONS.length, 201); assert.deepEqual(HISTORICAL_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: 201 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`))
-  assert.deepEqual([...AMENDED_IDS].sort(), ['M135', 'M136', 'M141', 'M143', 'M144', 'M145', 'M146', 'M150', 'M200'])
+  assert.deepEqual([...AMENDED_IDS].sort(), ['M130', 'M131', 'M135', 'M136', 'M141', 'M143', 'M144', 'M145', 'M146', 'M150', 'M200']) // D3.9-R checkpoint 3: M130 / M131 amended (A4 rewrote the reader's seal answers)
   for (const a of AMENDMENTS) { const h = HISTORICAL_MUTATIONS.find(([l]) => idOf(l) === a.id); assert.deepEqual(a.original, h, a.id); assert.equal(a.amended[0], h[0]); assert.equal(a.amended[4], h[4]); assert.ok(a.reason.length >= 20); assert.notEqual(a.amended[2], h[2], `${a.id}: an amendment changes the anchor`) }
   assert.throws(() => applyAmendments(HISTORICAL_MUTATIONS, [{ ...AMENDMENTS[0], original: [...AMENDMENTS[0].original.slice(0, 4), 'other-suite'] }]), /AMENDMENT_ORIGINAL_MISMATCH/)
   assert.throws(() => applyAmendments(HISTORICAL_MUTATIONS, [{ ...AMENDMENTS[0], amended: [...AMENDMENTS[0].amended.slice(0, 4), 'other-suite'] }]), /AMENDMENT_INVALID/, 'an amendment cannot move a mutation to another suite')

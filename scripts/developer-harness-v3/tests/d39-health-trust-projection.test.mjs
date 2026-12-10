@@ -35,7 +35,7 @@ const rawSeal = (h) => async () => h.delivery.verifier.handle('observe_restore_s
 /** A harness whose controls are WIRED the way a controller would wire them: tracked containment, tracked seal gate, a simulated exclusion. Nothing is observed until `pass()`. */
 async function wired({ restore = false } = {}) {
   const h = await rh(); const dir = ctmp(); const file = path.join(dir, 'kill-switch')
-  if (restore) { api(h); await h.drive({ until: () => one(h, 'SELECT COUNT(*) n FROM evidence').n >= 2, maxRounds: 600 }); sealAfterRestore(h.ledger, { manifest: MANIFEST() }); await rawSeal(h)() }
+  if (restore) { api(h); await h.drive({ until: () => one(h, 'SELECT COUNT(*) n FROM evidence').n >= 2, maxRounds: 600 }); sealAfterRestore(h.ledger, { manifest: MANIFEST(), admission: h.admitRestore(MANIFEST()) }); await rawSeal(h)() }
   const containment = trackContainment(new EmergencyContainment({ file, ledger: h.ledger, now: h.clock.now }), { now: h.clock.now })
   const gate = trackSealGate(new RestoreSealGate({ ledger: h.ledger, policy: h.delivery.policy, fetchSeal: rawSeal(h), now: h.clock.now, reverifyMs: 0 }), h.ledger, { now: h.clock.now })
   const exclusion = mintSimulatedExclusion()
@@ -127,7 +127,7 @@ test('a control that cannot be read, was never checked, is not configured, or re
 })
 
 test('the RESTORE-SEAL READER being unreachable is never a pass: on a RESTORED ledger the gate refuses (shown refused, restrictive); on an unrestored one the gate reports the reader unavailable and the projection shows UNAVAILABLE, never "not restored"', async () => {
-  const h = await rh(); api(h); await h.drive({ until: () => one(h, 'SELECT COUNT(*) n FROM evidence').n >= 2, maxRounds: 600 }); sealAfterRestore(h.ledger, { manifest: MANIFEST() })
+  const h = await rh(); api(h); await h.drive({ until: () => one(h, 'SELECT COUNT(*) n FROM evidence').n >= 2, maxRounds: 600 }); sealAfterRestore(h.ledger, { manifest: MANIFEST(), admission: h.admitRestore(MANIFEST()) })
   const down = async () => { throw new Error('reader down') }
   const gate = trackSealGate(new RestoreSealGate({ ledger: h.ledger, policy: h.delivery.policy, fetchSeal: down, now: h.clock.now, reverifyMs: 0 }), h.ledger, { now: h.clock.now })
   const r = await gate.ensure(); assert.equal(r.ok, false); observeTrustControls(h.ledger, { restoreSeal: gate }, { now: h.clock.now() })

@@ -59,15 +59,24 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 export class DeliveryIssuer {
   /** @param {{identity:string, keyId:string, keyDir:string, ledger:object, policy:object, reader:{view:Function, jobLog:Function}, facts:{candidate:Function}, clock?:Function, storeFile:string}} o  `ledger` MUST be read-only. */
   /** `extensions` (D3.7): [{ops:{identity:[op]}, handle(op, params, capability)}] — further READER operations built on the SAME derivation, signing and emission rules (no sign-this operation). */
-  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [], p10WorkflowBlobs = [] }) {
+  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [], p10WorkflowBlobs = null, restoreAuthorities = [], revocationWitness = null }) {
+    // D3.9-R A4: `restoreAuthorities` = the PINNED public keys of the independent restore admission authority (none = no restore is ever sealed: fail closed); `revocationWitness(ledgerIdentity)` = a read of the external witness
+    this.restoreAuthorities = Object.freeze([...restoreAuthorities].map((a) => Object.freeze({ key_id: a.key_id, public_key: a.public_key }))); this.revocationWitness = typeof revocationWitness === 'function' ? revocationWitness : null
     if (!DELIVERY_OPS[identity]) throw new Error('ISSUER.IDENTITY_HAS_NO_OPERATIONS')
-    Object.assign(this, { identity, keyId, keyDir, ledger, policy, reader, facts, clock, extensions: Object.freeze([...extensions]), p10WorkflowBlobs: Object.freeze([...p10WorkflowBlobs]) })
+    // D3.9-R A9 (REL-3): the fence pin is DERIVED from the release contract the reader extension was built with; an explicit pin that disagrees with it (or two extensions that disagree) refuses construction
+    const pins = extensions.map((e) => e?.p10WorkflowBlobs).filter(Array.isArray).map((a) => [...a].sort().join(','))
+    if (p10WorkflowBlobs !== null) pins.push([...p10WorkflowBlobs].sort().join(','))
+    if (new Set(pins).size > 1) throw Object.assign(new Error('ISSUER.P10_PIN_INCONSISTENT'), { code: 'ISSUER.P10_PIN_INCONSISTENT' })
+    const pin = p10WorkflowBlobs ?? extensions.map((e) => e?.p10WorkflowBlobs).find(Array.isArray) ?? []
+    Object.assign(this, { identity, keyId, keyDir, ledger, policy, reader, facts, clock, extensions: Object.freeze([...extensions]), p10WorkflowBlobs: Object.freeze([...pin]) })
     this.store = new DatabaseSync(storeFile)
     this.store.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS issued (subject_key TEXT PRIMARY KEY, evidence_id TEXT NOT NULL, envelope_json TEXT NOT NULL, issued_at INTEGER NOT NULL) STRICT')
     // D3.9 R-50: the signed DOCUMENT an envelope was issued for is stored with it (same transaction), so a duplicate emission re-serves the envelope TOGETHER WITH ITS OWN document (never a newer document that cannot be linked to it)
     this.store.exec('CREATE TABLE IF NOT EXISTS issued_documents (evidence_id TEXT PRIMARY KEY, document_json TEXT NOT NULL) STRICT')
     // D3.9 F-1: the signed restore seals (ONE per restore epoch; the first request for an epoch IS the seal — the controller can never obtain a "fresher" one)
     this.store.exec('CREATE TABLE IF NOT EXISTS restore_seals (epoch TEXT PRIMARY KEY, envelope_json TEXT NOT NULL, sealed_at INTEGER NOT NULL) STRICT')
+    // D3.9-R A4: the reader's inventory of the complete authority state for each sealed epoch (committed to by the signed seal's inventory_digest)
+    this.store.exec('CREATE TABLE IF NOT EXISTS restore_seal_inventories (epoch TEXT PRIMARY KEY, inventory_json TEXT NOT NULL) STRICT')
     // D3.9: the reader's freshness-witness checkpoints (strictly increasing checkpoint_seq; the reader never signs a ledger whose authority position went backwards)
     this.store.exec('CREATE TABLE IF NOT EXISTS ledger_checkpoints (checkpoint_seq INTEGER PRIMARY KEY, authority_seq INTEGER NOT NULL, ledger_identity TEXT NOT NULL, envelope_json TEXT NOT NULL) STRICT')
   }
@@ -92,7 +101,8 @@ export class DeliveryIssuer {
       emitDocument: (type, key, t, fields, bundle) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields, bundle) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
       ownIssued: (type, key) => this.#ownIssued(type, key),
       checkpoints: grant.checkpoints === true ? Object.freeze({ latest: () => this.#cpLatest(), put: (details, env) => this.#cpPut(details, env) }) : null,
-      restoreSeals: grant.restoreSeals === true ? Object.freeze({ get: (epoch) => this.#sealGet(epoch), latest: () => this.#sealLatest(), put: (epoch, env, at) => this.#sealPut(epoch, env, at) }) : null,
+      restoreSeals: grant.restoreSeals === true ? Object.freeze({ get: (epoch) => this.#sealGet(epoch), latest: () => this.#sealLatest(), put: (epoch, env, at, inv) => this.#sealPut(epoch, env, at, inv), inventory: (epoch) => this.#sealInventory(epoch) }) : null,
+      restoreAuthorities: grant.restoreSeals === true ? this.restoreAuthorities : Object.freeze([]), revocationWitness: grant.restoreSeals === true ? this.revocationWitness : null,
       signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
   }
   /**
@@ -174,11 +184,27 @@ export class DeliveryIssuer {
   #cpLatest() { try { const r = this.store.prepare('SELECT checkpoint_seq, authority_seq, ledger_identity FROM ledger_checkpoints ORDER BY checkpoint_seq DESC LIMIT 1').get(); return r ? { checkpoint_seq: r.checkpoint_seq, authority_seq: r.authority_seq, ledger_identity: r.ledger_identity } : null } catch { return null } }
   #cpPut(d, env) { this.store.prepare('INSERT INTO ledger_checkpoints(checkpoint_seq,authority_seq,ledger_identity,envelope_json) VALUES (?,?,?,?)').run(d.checkpoint_seq, d.authority_seq, d.ledger_identity, JSON.stringify(env)) }
   #sealGet(epoch) { try { const r = this.store.prepare('SELECT envelope_json FROM restore_seals WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.envelope_json) : null } catch { return null } }
-  /** The newest sealed epoch (by the restore COUNT encoded in it, `r<count>:<manifest>`): the reader's monotone memory of what it has sealed. */
-  #sealLatest() { try { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => ({ epoch: r.epoch, count: Number(/^r(\d+):/.exec(r.epoch)?.[1] ?? -1), envelope: JSON.parse(r.envelope_json) })); return rows.sort((a, b) => b.count - a.count)[0] ?? null } catch { return null } }
-  #sealPut(epoch, envelope, at) { this.store.prepare('INSERT OR IGNORE INTO restore_seals(epoch,envelope_json,sealed_at) VALUES (?,?,?)').run(String(epoch), JSON.stringify(envelope), at) }
+  /** The newest sealed epoch (by the ADMITTED restore sequence encoded in it, `a<seq>:<manifest>` — D3.9-R A4): the reader's monotone memory of what it has sealed. A store row it cannot parse counts as the highest (fail closed). */
+  #sealLatest() { try { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => ({ epoch: r.epoch, seq: /^a(\d+):/.test(r.epoch) ? Number(/^a(\d+):/.exec(r.epoch)[1]) : Number.MAX_SAFE_INTEGER, envelope: JSON.parse(r.envelope_json) })); return rows.sort((a, b) => b.seq - a.seq)[0] ?? null } catch { return null } }
+  #sealPut(epoch, envelope, at, inventory) {
+    this.store.exec('BEGIN IMMEDIATE')
+    try { this.store.prepare('INSERT OR IGNORE INTO restore_seals(epoch,envelope_json,sealed_at) VALUES (?,?,?)').run(String(epoch), JSON.stringify(envelope), at); if (inventory) this.store.prepare('INSERT OR IGNORE INTO restore_seal_inventories(epoch,inventory_json) VALUES (?,?)').run(String(epoch), JSON.stringify(inventory)); this.store.exec('COMMIT') } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* rolled back */ } throw e }
+  }
+  #sealInventory(epoch) { try { const r = this.store.prepare('SELECT inventory_json FROM restore_seal_inventories WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.inventory_json) : null } catch { return null } }
   /** The document bundle stored with an issued envelope (null for a pre-R-50 entry or an envelope issued without one). */
   #keptBundle(evidenceId) { try { const r = this.store.prepare('SELECT document_json FROM issued_documents WHERE evidence_id=?').get(evidenceId); return r ? JSON.parse(r.document_json) : null } catch { return null } }
+  /** REL-9: does the reader's OWN store hold the admission document it issued for this request (same digest, request id, valid_until), under an envelope that re-verifies as its own? */
+  #ownAdmissionAgrees(action, params) {
+    const kind = action === 'production_release' ? 'release_admission' : action === 'production_recovery' ? 'recovery_admission' : null; if (!kind || typeof params?.admission_digest !== 'string') return false
+    try {
+      for (const r of this.store.prepare("SELECT d.evidence_id, d.document_json, i.subject_key FROM issued_documents d JOIN issued i ON i.evidence_id=d.evidence_id WHERE json_extract(d.document_json,'$.document_digest')=?").all(params.admission_digest)) {
+        const b = JSON.parse(r.document_json); const doc = b?.document
+        if (!doc || doc.kind !== kind || digestOf(doc) !== params.admission_digest || doc.request_id !== params.request_id || doc.valid_until !== params.valid_until) continue
+        if (this.#ownIssued(kind, r.subject_key)) return true
+      }
+    } catch { /* an unreadable store proves nothing */ }
+    return false
+  }
   #binds(x) { return { base_sha: x.base, candidate_sha: x.c.candidate_sha, tree_digest: x.c.tree_digest, patch_digest: x.c.patch_digest } }
   /** The remote facts of the task's delivery, from ONE read. */
   #remote(x) {
@@ -198,7 +224,10 @@ export class DeliveryIssuer {
     if (pd !== i.params_digest) return refuse('ISSUER.INTENT_PARAMS_INCONSISTENT') // security review OPT-6: the reader never signs a digest it did not recompute
     const t = this.ledger.getTask(i.task_id); const view = this.reader.view()
     if (['production_release', 'production_recovery'].includes(i.action) && view.production_unreachable !== false) return refuse('READER.PRODUCTION_UNREACHABLE') // never sign an 'absent' we could not see
-    const o = observeEffect(i.action, JSON.parse(i.params_json), view, { dispatchedAt: i.dispatched_at, p10WorkflowBlobs: this.p10WorkflowBlobs })
+    // D3.9-R A9 (REL-9): the fence's `valid_until` must be the one the READER ITSELF admitted for this request (its own issued admission document, found by the admitted digest), never only the controller's
+    // params — a request whose params disagree with the reader's own admission gets no fence (absence stays unprovable: fail closed)
+    const params = JSON.parse(i.params_json); const admitted = params.valid_until === undefined || this.#ownAdmissionAgrees(i.action, params)
+    const o = observeEffect(i.action, params, view, { dispatchedAt: i.dispatched_at, p10WorkflowBlobs: admitted ? this.p10WorkflowBlobs : [] })
     return this.#observation({ repository: t.repository, task_id: i.task_id, intent_id, params_digest: i.params_digest, candidate_sha: i.candidate_sha, ...o })
   }
   op_observe_delivery({ task_id }) {

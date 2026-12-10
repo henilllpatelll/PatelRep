@@ -36,3 +36,9 @@ test('A7: a LOST exclusion stays restrictive when the next report is UNAVAILABLE
   h.clock.advance(MIN); recordObservation(h.ledger, { kind: TRUST_KIND, subject: TRUST_SUBJECTS.exclusion, observedAt: now + 2 * MIN, freshUntil: now + 5 * MIN, payload: { state: 'held', kind: 'simulated', generation: null, checked_at: now + 2 * MIN } })
   t = trustControlsOf(h.ledger, now + 2 * MIN); assert.equal(t.exclusion.value, 'held'); h.close()
 })
+
+test('OPS-2: a TRUE adverse flag is never rendered in the reassuring colour on the dashboard (emergency / engaged / lost / refused render as an alert); an ordinary true stays ordinary', async () => {
+  const { tree } = await import('../ops/dashboard/pages.mjs')
+  for (const k of ['emergency', 'engaged', 'exclusion_lost', 'seal_refused', 'production_effect_unresolved']) { const h = tree({ [k]: true }); assert.match(h, /class="bad">YES/, k); assert.doesNotMatch(h, /class="good"/, k) }
+  assert.match(tree({ simulated: true }), /class="good">yes/); assert.match(tree({ emergency: false }), /<td>no<\/td>/)
+})

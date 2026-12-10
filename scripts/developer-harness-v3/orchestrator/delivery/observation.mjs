@@ -45,6 +45,9 @@ export const observationMessage = (payload) => Buffer.from(`${OBSERVATION_DOMAIN
 const VERIFIED = new WeakSet()
 /** True only for objects produced by verifyRemoteObservation in THIS process. */
 export const isVerifiedObservation = (o) => typeof o === 'object' && o !== null && VERIFIED.has(o)
+const ENVELOPES = new WeakMap()
+/** D3.9-R A4: the signed envelope a VERIFIED observation came from (null for anything else) — so a transition it authorized can be journaled and re-verified independently later. */
+export const envelopeOf = (o) => (isVerifiedObservation(o) ? ENVELOPES.get(o) ?? null : null)
 
 /**
  * @param {object} envelopeIn untrusted
@@ -76,7 +79,7 @@ export function verifyRemoteObservation(envelopeIn, { policy, now, expect = {}, 
     }
     if (problems.length) return { ok: false, problems: [...new Set(problems)] }
     const observation = Object.freeze({ ...p, details: Object.freeze(structuredClone(p.details ?? {})), key_id: env.signature.key_id })
-    VERIFIED.add(observation)
+    VERIFIED.add(observation); ENVELOPES.set(observation, Object.freeze(env))
     return { ok: true, observation, digest: digestOf(p) }
   } catch { return { ok: false, problems: ['OBSERVATION.VALIDATION_ERROR'] } }
 }

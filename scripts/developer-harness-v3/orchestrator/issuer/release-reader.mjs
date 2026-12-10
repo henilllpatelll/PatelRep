@@ -5,7 +5,7 @@
 // emission below is refused (ISSUER.NOT_AN_ISSUER_OF_TYPE / ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY) — nothing here can produce merge or release authority today.
 import { digestOf } from '../../lib/canonical.mjs'
 import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
-import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
+import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, MERGE_ORDER_LIMITS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
 import { SEAL_REPOSITORY_TASK, SEAL_SUBJECT, buildSealDetails, restoreHistory } from '../restore/restore-seal.mjs'
 import { CHECKPOINT_SUBJECT, buildCheckpoint } from '../restore/witness.mjs'
@@ -73,6 +73,7 @@ function authenticateRangeMerge(cap, view, rc, m, contract) {
 /** The reader is configured with the SAME trusted repository contract as the controllers (never from a request). */
 export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CONTRACT } = {}) => Object.freeze({
   ops: Object.freeze({ delivery_verifier: RELEASE_READER_OPS }),
+  p10WorkflowBlobs: Object.freeze([...(contract.p10?.workflow_blobs ?? [])]), // D3.9-R A9 (REL-3): the OWNER-PINNED P10 blobs the issuer's fence uses come from this contract (DeliveryIssuer checks consistency)
   async handle(op, params, cap) {
     // D3.9 F-1: repository-level, no task: the READER's own read-only view of the restored ledger, signed ONCE per restore epoch and kept in the reader's store
     // D3.9 witness: a signed checkpoint of the ledger the reader reads; strictly increasing; a rolled-back ledger is never signed
@@ -86,12 +87,13 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
       // (2) otherwise a seal is issued ONLY for a strict SUCCESSOR epoch (more restores than any epoch ever sealed): a rewound or rewritten history (fewer / equal restores, another manifest) is never sealed — the
       //     reader returns the newest seal it holds and the controller's verification fails on the epoch; (3) a new seal is built from the reader's own read-only view and must describe a SEALED ledger.
       const rs = restoreHistory(cap.ledger); const prior = rs.restored ? cap.restoreSeals.get(rs.epoch) : null
-      if (prior) return { ok: true, envelope: prior, duplicate: true }
+      if (prior) return { ok: true, envelope: prior, duplicate: true, inventory: cap.restoreSeals.inventory(rs.epoch) }
       // a ledger that LOOKS unrestored (history and mirrors erased) while the reader holds a seal is answered with that seal: the controller's verification then refuses it (the reader remembers; the ledger cannot make it forget)
-      const latest = cap.restoreSeals.latest(); if (latest && (!rs.restored || rs.count <= latest.count)) return { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true }
-      const built = buildSealDetails(cap.ledger, cap.clock()); if (!built.ok) return refuse(built.code)
+      // D3.9-R A4: a new seal only for a STRICT SUCCESSOR of the highest ADMITTED restore sequence the reader ever sealed (no re-baselining by history rows; an unadmitted epoch is never sealed)
+      const latest = cap.restoreSeals.latest(); if (latest && (!rs.restored || (rs.restore_seq ?? -1) <= latest.seq)) return { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, inventory: cap.restoreSeals.inventory(latest.epoch) }
+      const built = buildSealDetails(cap.ledger, cap.clock(), { authorities: cap.restoreAuthorities ?? [], witness: cap.revocationWitness ?? null }); if (!built.ok) return refuse(built.code)
       const o = cap.observation({ repository: contract.repository, task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(built.epoch), state: 'present', remote_version: built.epoch.slice(0, 80), details: built.details }); if (!o.ok) return o
-      cap.restoreSeals.put(built.epoch, o.envelope, built.details.seal_at); return { ok: true, envelope: o.envelope, duplicate: false }
+      cap.restoreSeals.put(built.epoch, o.envelope, built.details.seal_at, built.inventory); return { ok: true, envelope: o.envelope, duplicate: false, inventory: built.inventory }
     }
     const x = cap.task(params.task_id, { observeOnly: op === 'observe_production' || op === 'observe_merge_order' }); if (!x.ok) return x
     switch (op) {
@@ -136,16 +138,25 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
       // ---------------------------------------------------------------- D3.9 R-54: the order in which V3 merges LANDED ON MAIN, from the reader's own read of the remote first-parent chain — never the controller's recording order
       case 'observe_merge_order': {
         const r = cap.remote(x); const chain = firstParentChain(r.view.commits, r.view.main); const index = new Map(chain.map((s, i) => [s, i]))
-        const order = []; const unordered = []
-        for (const rc of cap.ledger.db.prepare('SELECT task_id, candidate_sha, merge_commit_sha FROM merge_receipts ORDER BY rowid LIMIT 2000').all()) {
+        // D3.9-R A9 (REL-2): only the WINDOW after the production runtime (the reader's own read) is ranked — receipts at or before it are already in production and are counted, never listed. Without a readable
+        // runtime on the chain there is no window (everything is considered, still bounded below). Every receipt row is scanned (no recording-order LIMIT: a newer merge can never fall off the end).
+        const p = prodOf(r.view); const rt = p ? runtimeOf(p) : null; const w = rt && index.has(rt.sha) ? index.get(rt.sha) : -1
+        const after = params.after_index === undefined ? w : params.after_index; if (!Number.isSafeInteger(after) || after < w) return refuse('ISSUER.MERGE_ORDER_BAD_CURSOR')
+        const order = []; const unordered = []; let before = 0
+        for (const rc of cap.ledger.db.prepare('SELECT task_id, candidate_sha, merge_commit_sha FROM merge_receipts ORDER BY rowid').all()) {
           // a receipt the reader did not issue itself, or a merge commit that is not on main's first-parent chain, has NO independent position (it is reported, never ranked)
           const i = index.get(rc.merge_commit_sha)
+          if (i !== undefined && i <= w) { before += 1; continue }
+          if (i === undefined && rt && w >= 0 && isAncestor(r.view.commits, rc.merge_commit_sha, rt.sha)) { before += 1; continue } // older than the chain the reader walked, and already in production
           if (!cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${rc.merge_commit_sha}`)) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_RECEIPT_NOT_ISSUED_BY_READER' })
           else if (i === undefined) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_MERGE_NOT_ON_MAIN' })
-          else order.push({ merge_commit_sha: rc.merge_commit_sha, index: i })
+          else if (i > after) order.push({ merge_commit_sha: rc.merge_commit_sha, index: i })
         }
-        order.sort((a, b) => a.index - b.index)
-        return cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'merge_order:main', state: 'present', remote_version: r.view.main, details: { main: r.view.main, chain_length: chain.length, order: order.slice(0, 500), unordered: unordered.slice(0, 100) } })
+        if (unordered.length > MERGE_ORDER_LIMITS.unordered) return refuse('ISSUER.MERGE_ORDER_UNORDERED_OVERFLOW') // loud, never a silent truncation
+        order.sort((a, b) => a.index - b.index); const page = order.slice(0, MERGE_ORDER_LIMITS.page)
+        return cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'merge_order:main', state: 'present', remote_version: r.view.main, details: { main: r.view.main, chain_length: chain.length,
+          window: { production_sha: w >= 0 ? rt.sha : null, production_index: w, released_before: before }, order: page, unordered: params.after_index === undefined ? unordered : [],
+          ...(order.length > page.length ? { next_after_index: page.at(-1).index } : {}) } })
       }
       // ---------------------------------------------------------------- release admission: exact target, complete verified range, production compatible, nothing else running
       case 'issue_release_admission': {
@@ -238,7 +249,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (!rel || !rec || rel.anchor_task_id !== x.t.task_id) return refuse('ISSUER.RECOVERY_UNKNOWN')
         const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
         const run = releaseRunOf(p, rel, cap); const inc = run ? incidentOf(p, run.id) : null; const req = JSON.parse(rec.detail_json).request_id ?? null
-        const rb = p.runs.find((y) => y.workflow === WORKFLOWS.rollback && (req ? y.inputs?.automation_source_run_id === req : y.id === inc?.rollback_run_id))
+        // D3.9-R A9 (REL-4): among the runs of the CURRENT request id (rotated after a proven absence), a completed one is preferred over a stale / refused one, newest first — never simply the first listed
+        const rbs = p.runs.filter((y) => y.workflow === WORKFLOWS.rollback && (req ? y.inputs?.automation_source_run_id === req : y.id === inc?.rollback_run_id)).sort((a, b) => (b.status === 'completed') - (a.status === 'completed') || b.id - a.id); const rb = rbs[0]
         if (!rb || rb.status !== 'completed') return refuse('ISSUER.ROLLBACK_NOT_COMPLETED')
         const ev = artifact(p, rb.id, 'production-rollback-evidence'); if (!ev || ev.disposition !== 'restored' || ev.after_runtime?.state !== 'verified_target') return refuse('ISSUER.ROLLBACK_NOT_RESTORED', ev?.disposition ?? 'none')
         if (rec.target_sha && ev.target.sha !== rec.target_sha) return refuse('ISSUER.ROLLBACK_NOT_THE_ADMITTED_TARGET')

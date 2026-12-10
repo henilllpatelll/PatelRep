@@ -54,4 +54,8 @@ export const RELEASE_DEFAULTS = Object.freeze({
   releaseEvidenceMaxMs: 6 * 3600_000, maxStepFailures: 5,
   // D3.9 R-55: derivation depth at which an automatic forward fix stops (1 = a corrective task never spawns another one automatically). Derived-task AUTHORITY itself stays an owner policy (G-DERIVED-TASK-AUTHORITY).
   maxDerivedTaskDepth: 1,
+  // D3.9-R A9: a release whose dispatch keeps being refused before the transport is suspended after this bound (REL-1); the reader's merge order is read in at most this many signed pages (REL-2)
+  dispatchRefusedMaxMs: 6 * 3600_000, maxMergeOrderPages: 8,
 })
+/** D3.9-R A9 (REL-2): a merge-order page holds at most this many ranked receipts (≈76 canonical bytes each, well inside the 32 KB observation-details cap); more unordered entries than the cap is a loud refusal. */
+export const MERGE_ORDER_LIMITS = Object.freeze({ page: 250, unordered: 100 })

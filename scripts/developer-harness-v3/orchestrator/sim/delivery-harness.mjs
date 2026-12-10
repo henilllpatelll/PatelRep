@@ -14,6 +14,9 @@ import { buildPolicyBundle as realBundle, loadContractFile, loadPolicy as realLo
 import { evaluate as realEvaluate } from '../../authority/evaluator.mjs'
 import * as realEvidence from '../../authority/evidence.mjs'
 import { generateIssuerKey } from '../issuer/key-custody.mjs'
+import { RestoreAdmissionAuthority } from '../issuer/restore-admission-authority.mjs'
+import { AUTHORITY_STATE_FILES, D39_CHAIN, D39_CHAIN_OR_SUPERSEDED, authorityState, requireKnownAuthorityState } from './authority-state.mjs'
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { resolveGit, trustedGit } from '../../authority/trusted-git.mjs'
 import { Ledger } from '../ledger/ledger.mjs'
 import { DeliveryIssuer } from '../issuer/delivery-issuer.mjs'
@@ -57,15 +60,32 @@ export const inReconstructionScope = (f) => RECONSTRUCTION_SCOPE.some((r) => r.t
  * reverse-applied, last first — exactly the tree the proposals were cut against), then with `patches` applied on top. Returns the copy's root. Never touches the repository.
  */
 export function disposableCopy(patches, files, prefix = 'dh36-proposal-', { preIntegration = false } = {}) {
+  // D3.9-R A10 (SEC-09): the authority state is RECOGNIZED by digest (unknown / partially integrated -> refused). On a post-integration checkout a request for a historical chain proposal (or a pre-integration
+  // reconstruction) first reverses the integrated D3.9 chain ON THE COPY, digest-verified back to the pinned pre-integration bytes; nothing is ever applied twice. Other requests copy the integrated state as is.
+  const state = requireKnownAuthorityState(ROOT)
+  const rebase = state === 'post_integration' && (preIntegration || patches.some((p) => D39_CHAIN_OR_SUPERSEDED.includes(p)))
   const t = mkdtempSync(path.join(os.tmpdir(), prefix))
   const chain = preIntegration ? integratedChain().map((c) => ({ ...c, scoped: c.touches.filter(inReconstructionScope) })).filter((c) => c.scoped.length) : []
   const all = new Set(files); for (const c of chain) for (const f of c.scoped) all.add(f)
+  if (rebase) for (const f of AUTHORITY_STATE_FILES) all.add(f) // the reversal is verified over EVERY authority-state file
   // review O4: copies are LF-normalized (a Windows checkout with core.autocrlf=true has CRLF files; the patches are LF-exact)
   for (const rel of all) { if (!existsSync(path.join(ROOT, rel))) continue; mkdirSync(path.dirname(path.join(t, rel)), { recursive: true }); writeFileSync(path.join(t, rel), readFileSync(path.join(ROOT, rel), 'utf8').replace(/\r\n/g, '\n')) }
   const g = resolveGit(); if (!g.ok) throw new Error(`proposal copy: ${g.code}`) // the hardened, absolute, allow-listed git (never a bare `git` from PATH)
+  if (rebase) reverseD39Chain(t)
   for (const c of [...chain].reverse()) { try { trustedGit(g.exe, t, ['-c', 'core.autocrlf=false', 'apply', '--reverse', '-p1', ...c.scoped.map((f) => `--include=${f}`), path.join(PROPOSALS, c.file)]) } catch (e) { throw new Error(`integrated ${c.id} does not reverse-apply: ${e.message}`) } }
   for (const p of patches) { try { trustedGit(g.exe, t, ['-c', 'core.autocrlf=false', 'apply', '-p1', path.join(PROPOSALS, p)]) } catch (e) { throw new Error(`proposal ${p} does not apply: ${e.message}`) } }
   writeFileSync(path.join(t, 'PROPOSAL_UNDER_TEST.txt'), `Disposable copy${preIntegration ? ' (pre-integration base)' : ''} with ${patches.join(', ') || 'no patch'} applied for tests. NOT the repository's authority.\n`)
+  return t
+}
+/** D3.9-R A10: reverse the integrated D3.9 chain on the DISPOSABLE copy `t` (last first, scoped to the files present) and verify every authority-state file in it is back at the pinned pre-integration bytes. */
+export function reverseD39Chain(t) {
+  const g = resolveGit(); if (!g.ok) throw new Error(`proposal copy: ${g.code}`)
+  for (const c of [...D39_CHAIN].reverse()) {
+    const inc = [...new Set([...readFileSync(path.join(PROPOSALS, c.file), 'utf8').matchAll(/^diff --git a\/(\S+) b\//gm)].map((m) => m[1]))].filter((f) => existsSync(path.join(t, f)))
+    if (inc.length) { try { trustedGit(g.exe, t, ['-c', 'core.autocrlf=false', 'apply', '--reverse', '-p1', ...inc.map((f) => `--include=${f}`), path.join(PROPOSALS, c.file)]) } catch (e) { throw new Error(`integrated ${c.id} does not reverse-apply: ${e.message}`) } }
+  }
+  const present = AUTHORITY_STATE_FILES.filter((f) => existsSync(path.join(t, f))); const back = authorityState(t, { files: present })
+  if (!present.length || back.state !== 'pre_integration') throw Object.assign(new Error('AUTHORITY_STATE.REVERSAL_MISMATCH'), { code: 'AUTHORITY_STATE.REVERSAL_MISMATCH' })
   return t
 }
 /** The repository's OWN authority (P7 integrated), exposed for the test-activation configuration. Nothing is copied or patched. */
@@ -129,9 +149,14 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const dfacts = createDeliveryFacts({ dir: h.dirs.world, ledger: h.ledger, contract: h.policy.contract, scenario: facts })
   const simFacts = createFacts({ sim_world_dir: h.dirs.world })
   const issuers = {}; const ro = []
+  // D3.9-R A4: FIXTURE of the independent restore admission authority (its own store outside the ledger, its own key); the readers pin its public key. In this simulation it admits every restore it is asked about —
+  // live, it is an owner-authorized service (B-INFRA / B-PROT pin). A restore without its admission is never sealed.
+  const raFile = path.join(root, 'restore-authority.json'); const raKey = path.join(root, 'restore-authority.key.SIMULATED-TEST-KEY.pem')
+  if (!existsSync(raFile)) { writeFileSync(raKey, generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' }), { flag: 'wx' }); RestoreAdmissionAuthority.create({ file: raFile, privateKey: createPrivateKey(readFileSync(raKey)) }) }
+  const restoreAuthority = new RestoreAdmissionAuthority({ file: raFile, privateKey: createPrivateKey(readFileSync(raKey)) })
   for (const identity of ['delivery_verifier', 'trusted_publisher', 'task_ingress']) {
     const l = Ledger.openReadOnly(h.dirs.ledger, { clock: clock.now }); ro.push(l)
-    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: [...issuerExtensions, RESTORE_SEAL_READER_EXTENSION], p10WorkflowBlobs }) // D3.9-R A1: the mandatory gate's seal reader (appended: a full release reader, when given, answers first)
+    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a) }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: [...issuerExtensions, RESTORE_SEAL_READER_EXTENSION], p10WorkflowBlobs, restoreAuthorities: [restoreAuthority.authority] }) // D3.9-R A1: the mandatory gate's seal reader (appended: a full release reader, when given, answers first)
   }
   const credential = Object.freeze({ scope: 'publisher', simulated: true }) // held by the publisher adapter ONLY; never placed in a worker, a session or the environment
   const delivery = new DeliveryController({ engine: h.engine, verifier: issuers.delivery_verifier, publisherIssuer: issuers.trusted_publisher, ingress: issuers.task_ingress, publisher: github, credential, facts: dfacts,
@@ -162,5 +187,7 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   }
   const label = `${testActivation ? 'INTEGRATED_TEST_ACTIVATION' : 'AUTHORITATIVE'}${red ? '+PRE_INTEGRATION_LIFECYCLE' : ''}`
   writeFileSync(path.join(root, 'SIMULATED.txt'), `Produced by the D3.6 delivery simulation (${label}). No network, GitHub, staging, model or production key was involved.\n`)
-  return { ...h, github, dfacts, issuers, delivery, credential, authority: auth, drive, close: () => close(), label, trust, operationsAdapters }
+  /** D3.9-R A4: the fixture authority's signed admission of ONE restore of this ledger from `manifest` (pass it to sealAfterRestore). */
+  const admitRestore = (manifest) => restoreAuthority.admit({ ledgerIdentity: h.ledger.meta('ledger_id'), manifestSha256: manifest.sha256, at: clock.now() })
+  return { ...h, github, dfacts, issuers, delivery, credential, authority: auth, drive, close: () => close(), label, trust, operationsAdapters, restoreAuthority, admitRestore }
 }

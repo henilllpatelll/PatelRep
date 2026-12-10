@@ -1,0 +1,63 @@
+// Developer Harness V3 (D3.9-R A10: SEC-09, EVD-1, EVD-2) — which AUTHORITY STATE does this checkout hold, recognized by digest, never assumed.
+//
+// The protected chain P8v2 -> P9 -> P11 -> R31r1 is prepared, not integrated. Once the owner integrates it, the test harness used to RE-APPLY the historical proposals onto authority files that already contain them
+// ("proposal P8 does not apply", "integrated C1 does not reverse-apply") — 220 tests in 49 files turned red, and with them every D3.9 security suite. Two states are recognized EXACTLY (sha256 of every authority-state file):
+//   pre_integration   the repository authority as it is on this branch (the base the chain was cut against)
+//   post_integration  the same authority with exactly the chain applied (P8v2, P9, P11 and R31's protected hunks)
+// Anything else — a partially applied chain, an edited authority file, an unknown future state — is REFUSED (fail closed): no test configuration is built on an authority state nobody reviewed.
+// In the post-integration state a disposable proposal copy first REVERSES the chain on the copy (digest-verified back to the pinned pre-integration bytes) and only then applies the requested historical proposals: a
+// historical proposal test runs against exactly the bytes it was written for, and nothing is ever applied twice. No authoritative file is read for writing or changed.
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import path from 'node:path'
+
+/** The chain, in application order (reversed last-first). Files live in docs/developer-harness-v3/proposals; digests are pinned in the manifest. */
+export const D39_CHAIN = Object.freeze([
+  Object.freeze({ id: 'P8v2', file: 'P8v2-d39-merge-release-recovery-authority-admission-binding.patch' }),
+  Object.freeze({ id: 'P9', file: 'P9-d37-no-release-completion-lifecycle.patch' }),
+  Object.freeze({ id: 'P11', file: 'P11-d38-owner-identity.patch' }),
+  Object.freeze({ id: 'R31r1', file: 'R31r1-d39-publish-ready-delivery-target-after-chain-rebased.patch' }),
+])
+/** Historical proposals superseded by, or contained in, the chain: requesting them on a post-integration checkout means "on the pre-integration base", never "on top of the integrated chain". */
+export const D39_CHAIN_OR_SUPERSEDED = Object.freeze(['P8-d37-merge-release-recovery-authority.patch', ...D39_CHAIN.map((c) => c.file), 'R31-d39-publish-ready-delivery-target-after-chain.patch'])
+export const AUTHORITY_STATE_PINS = Object.freeze({
+  pre_integration: Object.freeze({
+    'scripts/developer-harness-v3/authority/contract.mjs': '9c461d4aef50ee45591b07d92e498655dbc1a237aefaf33204dd8e7d88e8b70f',
+    'scripts/developer-harness-v3/authority/evaluator.mjs': '162edb62bea6c2813f2b299d583b75a76297091af53a2089de07412120032766',
+    'scripts/developer-harness-v3/authority/evidence.mjs': '2b2fb59e00d7474fa32c4be5f8ce220cb5df625136a4d37e32ff39553fa7663d',
+    'scripts/developer-harness-v3/lifecycle/lifecycle.mjs': 'efff03ad26a2e02de1a0da9262db27768e7ce56b4560d27305463e5d52e431d3',
+    'docs/developer-harness-v3/authority-contract.json': '9de91ee11e48c3c62328afebced92c8aac632912e1d0d482f06b4e16eaebd903',
+    'docs/developer-harness-v3/task-lifecycle.json': '5e6b82a04b9753a7187aea65a5483c7fb28e77f5bdf727b31ca2c5d8dd02e549',
+    'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs': '51384ff5549dc57d3456df0daecc8f74c31e4181b297969b70e6c16e74b495d0',
+  }),
+  post_integration: Object.freeze({
+    'scripts/developer-harness-v3/authority/contract.mjs': 'f37e5ba8f7db2fee56c1ebaab67607fb80115178a83bfa23ed77069e2c95b9ba',
+    'scripts/developer-harness-v3/authority/evaluator.mjs': '89db7ba02386d7b35da07cd3bc42a6762abb05e53a7b52fb94202a404c49f936',
+    'scripts/developer-harness-v3/authority/evidence.mjs': '39bb7f0e352472f79f21926a37417826b98386d1ca1af7909734e8d59a798800',
+    'scripts/developer-harness-v3/lifecycle/lifecycle.mjs': '0c4935c0b7e6c29c46401ddf5bc8906a461ade29b7a60a9949194a5db14e0e57',
+    'docs/developer-harness-v3/authority-contract.json': '11e57f1120333bae406e31af92ea6bf2836f87640aeb8d0ac78e942609475d7b',
+    'docs/developer-harness-v3/task-lifecycle.json': 'f9772831e7b1110623dd477c812c4ca34d276e0141be14722bd5acc33eecc9ac',
+    'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs': 'acc6d8a3ba8f530397b02c4b989060c1d2ef9bd2bc04f5ee4b452223a5f6fe5a',
+  }),
+})
+export const AUTHORITY_STATE_FILES = Object.freeze(Object.keys(AUTHORITY_STATE_PINS.pre_integration))
+/** LF-normalized bytes (the pins are of the LF checkout; a CRLF checkout is recognized as the same state — EVD-5). */
+const fileDigest = (root, f) => { const p = path.join(root, f); if (!existsSync(p)) return null; return createHash('sha256').update(readFileSync(p, 'utf8').replace(/\r\n/g, '\n'), 'utf8').digest('hex') }
+
+/**
+ * @returns {{state:'pre_integration'|'post_integration'}|{state:'partial'|'unknown', code:string, files:string[]}} — partial: every file is in one of the two pinned states but they are MIXED (a half-applied chain);
+ * unknown: at least one file matches neither (an edited or unreviewed authority).
+ */
+export function authorityState(root, { files = AUTHORITY_STATE_FILES } = {}) {
+  const got = Object.fromEntries(files.map((f) => [f, fileDigest(root, f)]))
+  const pre = files.filter((f) => got[f] === AUTHORITY_STATE_PINS.pre_integration[f]); const post = files.filter((f) => got[f] === AUTHORITY_STATE_PINS.post_integration[f])
+  if (pre.length === files.length) return { state: 'pre_integration' }
+  if (post.length === files.length) return { state: 'post_integration' }
+  const neither = files.filter((f) => !pre.includes(f) && !post.includes(f))
+  return neither.length ? { state: 'unknown', code: 'AUTHORITY_STATE.UNKNOWN', files: neither } : { state: 'partial', code: 'AUTHORITY_STATE.PARTIALLY_INTEGRATED', files: post }
+}
+/** The recognized state or a thrown, fixed refusal. */
+export function requireKnownAuthorityState(root, o) {
+  const s = authorityState(root, o); if (s.state === 'pre_integration' || s.state === 'post_integration') return s.state
+  throw Object.assign(new Error(`${s.code}:${s.files.slice(0, 3).join(',')}`), { code: s.code })
+}

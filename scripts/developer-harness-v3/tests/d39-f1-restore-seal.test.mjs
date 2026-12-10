@@ -19,10 +19,12 @@ const triggersOn = (h, table) => h.ledger.db.prepare("SELECT name FROM sqlite_ma
 async function restored(c = 'a') {
   const h = await rh(); const a = api(h); await h.drive({ until: () => one(h, "SELECT COUNT(*) n FROM evidence").n >= 2, maxRounds: 600 })
   assert.ok(one(h, 'SELECT COUNT(*) n FROM evidence WHERE invalidated_at IS NULL AND consumed_at IS NULL').n >= 1, 'the ledger holds usable evidence before the restore')
-  sealAfterRestore(h.ledger, { manifest: MANIFEST(c) }); const env = await fetchSeal(h)(); assert.ok(env, 'the reader issued the seal')
+  sealAfterRestore(h.ledger, { manifest: MANIFEST(c), admission: h.admitRestore(MANIFEST(c)) }); const env = await fetchSeal(h)(); assert.ok(env, 'the reader issued the seal') // D3.9-R A4: the restore carries the independent authority's admission
   return { h, a, env }
 }
-const verify = (h, env) => verifyRestoreSeal(h.ledger, h.delivery.policy, env, { now: h.clock.now() })
+/** D3.9-R A4: the reader's inventory for the seal's epoch, read from the READER's store (the gate receives it with the seal). */
+const inventoryOf = (h, env) => { const ep = String(env?.payload?.subject ?? '').replace(/^restore_seal:/, ''); const r = h.issuers.delivery_verifier.store.prepare('SELECT inventory_json FROM restore_seal_inventories WHERE epoch=?').get(ep); return r ? JSON.parse(r.inventory_json) : null }
+const verify = (h, env) => verifyRestoreSeal(h.ledger, h.delivery.policy, env, { now: h.clock.now(), inventory: inventoryOf(h, env) })
 
 test('F-1 positive: a sealed restore is verified against the READER\'S signed seal (identity, epoch, the exact pre-seal evidence set, authority position); the seal is issued ONCE per epoch (the controller cannot ask for a fresher one)', async () => {
   const { h, env } = await restored(); const r = verify(h, env); assert.equal(r.ok, true, r.code)
@@ -81,7 +83,7 @@ test('F-1: a forged or altered seal is refused — details rewritten, signature 
 
 test('F-1 second restore: a NEW epoch needs a NEW seal — the old seal is refused, the gate blocks until the reader seals the new epoch', async () => {
   const { h, env } = await restored('a'); assert.equal(verify(h, env).ok, true)
-  sealAfterRestore(h.ledger, { manifest: MANIFEST('b') }); assert.equal(restoreHistory(h.ledger).count, 2)
+  sealAfterRestore(h.ledger, { manifest: MANIFEST('b'), admission: h.admitRestore(MANIFEST('b')) }); assert.equal(restoreHistory(h.ledger).count, 2)
   assert.equal(verify(h, env).code, 'RESTORE.SEAL_WRONG_EPOCH', 'the first seal does not cover the second restore')
   const env2 = await fetchSeal(h)(); assert.ok(env2 && env2.payload.subject !== env.payload.subject); assert.equal(verify(h, env2).ok, true); assert.deepEqual(await gateOf(h).ensure(), { ok: true }); h.close()
 })
@@ -99,7 +101,7 @@ test('F-1: a never-restored ledger and a reader holding no seal: the gate passes
 
 test('F-1 KNOWN RESIDUAL (stays open, activation-blocking): interference BEFORE the reader reads is sealed IN — the seal covers the altered state. Closing it needs the exclusive restore window enforced by the OS, the reader in its own account and the freshness witness', async () => {
   const h = await rh(); api(h); await h.drive({ until: () => one(h, 'SELECT COUNT(*) n FROM evidence').n >= 2, maxRounds: 600 })
-  sealAfterRestore(h.ledger, { manifest: MANIFEST('c') })
+  sealAfterRestore(h.ledger, { manifest: MANIFEST('c'), admission: h.admitRestore(MANIFEST('c')) })
   h.ledger.db.prepare("INSERT INTO evidence(evidence_id,task_id,evidence_type,issuer_identity,nonce,idempotency_id,payload_digest,envelope_json,candidate_sha,tree_digest,policy_revision,fencing_token,expires_at,accepted_at,invalidated_at) SELECT 'ev-preseal-forged', task_id, evidence_type, issuer_identity, 'n-pre', idempotency_id, payload_digest, envelope_json, candidate_sha, tree_digest, policy_revision, fencing_token, expires_at, accepted_at, accepted_at FROM evidence LIMIT 1").run()
   const env = await fetchSeal(h)(); assert.equal(verify(h, env).ok, true, 'NOT detected: this is the documented residual, not a pass of the security property'); assert.equal(env.payload.details.witness_checkpoint_id, null); h.close()
 })

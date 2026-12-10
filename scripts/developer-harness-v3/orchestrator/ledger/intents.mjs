@@ -21,7 +21,7 @@
 import { canonicalize, digestOf } from '../../lib/canonical.mjs'
 import { isSatisfying } from '../../authority/evidence.mjs'
 import { consumeAll, isSingleUse } from './evidence-store.mjs'
-import { ABSENCE_RULE_NO_CAS, NO_CAS_ACTIONS, NO_TIME_ABSENCE_ACTIONS, OBSERVATION_DEFAULTS, absenceProven, fenceAbsenceProven, isVerifiedObservation } from '../delivery/observation.mjs'
+import { ABSENCE_RULE_NO_CAS, NO_CAS_ACTIONS, NO_TIME_ABSENCE_ACTIONS, OBSERVATION_DEFAULTS, absenceProven, envelopeOf, fenceAbsenceProven, isVerifiedObservation } from '../delivery/observation.mjs'
 import { effectSubject } from '../delivery/effect-subjects.mjs'
 
 const RETRYABLE = new Set(['failed', 'reconciled_absent'])
@@ -234,9 +234,13 @@ export function reconcileIntent(ledger, id, { observation, policy = null, outcom
     if (i.status !== 'uncertain') return { ok: false, code: 'INTENT.BAD_TRANSITION' }
     if (ledger.db.prepare('SELECT 1 FROM remote_observations WHERE observation_id=?').get(observation.observation_id)) return { ok: false, code: 'INTENT.RECONCILIATION_INCONCLUSIVE', problems: ['OBSERVATION.REPLAYED'] } // each signed read counts ONCE
     recordObservation(ledger, i, observation)
+    // D3.9-R A4: on a RESTORED ledger the CONCLUSIVE reconciliation is journaled WITH the signed envelope of the read that concluded it (append-only key per observation, same transaction): the restore seal accepts a
+    // sealed `uncertain` intent's later reconciliation only when such a reader-signed read of THAT intent, taken after the seal, backs it (orchestrator/restore/seal-inventory.mjs). Inconclusive reads are never journaled.
+    const env = ledger.meta('restored_from') ? envelopeOf(observation) : null
+    const conclude = (to) => { const r = setStatus(ledger, id, ['uncertain'], to, outcome); if (r.ok && env) ledger.setMeta(`sealed_transition:${i.intent_id}:${observation.observation_id}`, JSON.stringify({ state: observation.state, envelope: env })); return r }
     if (observation.state === 'conflict') return { ok: false, code: 'INTENT.RECONCILIATION_CONFLICT', problems: ['OBSERVATION.REMOTE_INCONSISTENT'] }
     const rows = ledger.db.prepare('SELECT state, read_id, observed_at FROM remote_observations WHERE intent_id=?').all(i.intent_id)
-    if (rows.some((r) => r.state === 'present')) return setStatus(ledger, id, ['uncertain'], 'reconciled_succeeded', outcome)
+    if (rows.some((r) => r.state === 'present')) return conclude('reconciled_succeeded')
     // security review MAND-1: no read can prove absence while THIS process's own request for the effect may still land (its deadline passed but the call never settled)
     const live = ledger.db.prepare("SELECT 1 FROM operation_deadlines WHERE op_id LIKE ? AND state IN ('running','unresolved')").get(`effect:${i.intent_id}:%`)
     if (live) return { ok: false, code: 'INTENT.RECONCILIATION_PENDING', problems: ['OBSERVATION.EFFECT_STILL_IN_FLIGHT'] }
@@ -245,14 +249,14 @@ export function reconcileIntent(ledger, id, { observation, policy = null, outcom
     if (NO_TIME_ABSENCE_ACTIONS.includes(i.action)) {
       let params = null; try { params = JSON.parse(i.params_json ?? 'null') } catch { params = null }
       if (!fenceAbsenceProven(rows, observation, params).proven) return { ok: false, code: 'INTENT.RECONCILIATION_PENDING', problems: ['OBSERVATION.ABSENCE_NOT_PROVABLE_FOR_ACTION'] }
-      return setStatus(ledger, id, ['uncertain'], 'reconciled_absent', outcome)
+      return conclude('reconciled_absent')
     }
     // the settle window starts at the LATER of the dispatch and the END OF OUR OWN REQUEST — ordinary settlement, late settlement, or the end of the process that made it. No ABSENT read taken before
     // that counts. (The end of a CLIENT never proves the server-side operation cannot still complete: it only starts the window, and the reads that follow decide.)
     const ended = ledger.db.prepare("SELECT MAX(settled_at) m FROM operation_deadlines WHERE op_id LIKE ? AND state IN ('settled','settled_late','process_ended')").get(`effect:${i.intent_id}:%`)?.m ?? 0
     const a = absenceProven(rows, Math.max(i.dispatched_at ?? i.updated_at, ended), NO_CAS_ACTIONS.includes(i.action) ? ABSENCE_RULE_NO_CAS : undefined)
     if (!a.proven) return { ok: false, code: 'INTENT.RECONCILIATION_PENDING', problems: [a.code] }
-    return setStatus(ledger, id, ['uncertain'], 'reconciled_absent', outcome)
+    return conclude('reconciled_absent')
   })
 }
 /** A retry of the SAME intent: only for a proven-absent/failed effect, only while EVERY binding and the original authorization are still valid (expired or invalidated authorization is never reused). */

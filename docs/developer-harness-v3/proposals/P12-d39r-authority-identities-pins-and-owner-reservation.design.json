@@ -1,0 +1,48 @@
+{
+  "schema": "patelrep.developer-harness-v3.design-proposal",
+  "version": 1,
+  "id": "P12-design",
+  "status": "design_only_inert_not_a_patch",
+  "requires_independent_review": true,
+  "applies_after": ["P8v2", "P9", "P11", "R31r1"],
+  "never_substitute": { "P11": ["any task_ingress-issued owner_decision"] },
+  "purpose": "D3.9-R (SEC-02, SEC-03, SEC-04, SEC-05, SEC-11): the PROTECTED half of the authorities the ordinary code now verifies. No patch is cut: every item below must be cut against the integrated chain and independently reviewed; until then the ordinary code keeps every path INERT or fail-closed (no identity, no pin = refused).",
+  "items": [
+    {
+      "id": "P12.1-revocation-authority-identity",
+      "finding": "SEC-02 / OWN-1",
+      "contract_change": "identities gain `revocation_authority` (signs revocation-chain entries and heads ONLY). It issues no evidence type and holds no action. Its key set is DISJOINT from every decision, owner and issuer key (verifier refuses overlap: REVOCATION.ROLE_OVERLAP).",
+      "ordinary_code_already": "ops/owner/decision.mjs requires `revocationKeys` + RevocationWitness; restore/witness.mjs verifyRevocationAuthorityChain refuses role overlap and self-attestation.",
+      "live_dependency": "owner-held revocation device; witness account outside the controller (B-INFRA)"
+    },
+    {
+      "id": "P12.2-generation-and-exclusion-authority",
+      "finding": "SEC-03 / TRU-8",
+      "contract_change": "pin the independent generation authority's public key (key id + spki) and the kernel-exclusion helper digest; a generation token not signed by the pinned authority, or an exclusion not minted by the pinned helper, is refused at the ledger and at every broker.",
+      "ordinary_code_already": "exclusion/generation.mjs (signed tokens, issuer pinned by the first log record), ledger.mjs authorizer at BEGIN IMMEDIATE, BrokerFence explicit initialization.",
+      "live_dependency": "separate generation-authority account + broker processes holding their own fence store (B-INFRA)"
+    },
+    {
+      "id": "P12.3-restore-admission-authority",
+      "finding": "SEC-04 / TRU-11 / D3.8 F-1",
+      "contract_change": "pin the restore admission authority's public key; the reader's `restoreAuthorities` configuration is derived from the pin (today: a DeliveryIssuer constructor argument; none = no restore is ever sealed).",
+      "ordinary_code_already": "restore/restore-admission.mjs, restore/seal-inventory.mjs, restore-seal.mjs (epoch = admitted restore sequence; full-state inventory; witness check).",
+      "live_dependency": "owner-authorized restore service with its own store and key; exclusive restore window enforced by the OS (B-INFRA). F-1 stays activation-blocking."
+    },
+    {
+      "id": "P12.4-issuer-and-runtime-pins",
+      "finding": "SEC-05 / TRU-5 / TRU-9",
+      "contract_change": "owner-pinned digests: node executable sha256, exact exec_argv, env allowlist, closure digest (live/trusted-runtime.mjs pin schema), native Job Object helper digest (exclusion/native-job-contract.mjs), issuer key ids per role (R-52).",
+      "ordinary_code_already": "validateRuntime / assembleTrusted refuse self-attested runtime facts; nativeJobHelper() = not installed.",
+      "live_dependency": "pinned artifacts produced by a reviewed build (B-PROT + B-INFRA)"
+    },
+    {
+      "id": "P12.5-owner-reservation-action",
+      "finding": "SEC-11 / REL-6",
+      "contract_change": "owner_actions.release_reservation_disposition = { issuer: 'owner', single_use: true, binds: [intent_id, reservation_id, release_id, generation], dispositions: [observed_absent, observed_present, accept_unknown_keep_owned] }. observed_absent REQUIRES the reader's authenticated absence (P10 fence); observed_present REQUIRES the reader's authenticated matching effect; accept_unknown_keep_owned NEVER releases ownership. No disposition releases a reservation directly.",
+      "ordinary_code_already": "orchestrator/release/reservation-disposition.mjs: validateReservationDisposition (binding, single use, authenticated classes) and applyReservationDisposition (INERT unless P11 AND P12 are integrated and an authenticated owner channel is supplied).",
+      "live_dependency": "P11 integrated (owner identity) + the owner signer channel"
+    }
+  ],
+  "not_claimed": "No item is implemented in protected files. No identity, key or pin exists. Activation remains NO-GO; all 43 gates remain unclosed."
+}

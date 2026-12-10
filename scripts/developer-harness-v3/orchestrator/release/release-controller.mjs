@@ -24,6 +24,7 @@ import { currentRequestId } from '../issuer/release-reader.mjs'
 import { installRecovery } from './release-recovery.mjs'
 import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { ensureEffectGate } from '../effects/effect-gate.mjs'
+import { neverSentIntents, resolveUnresolvedReservations } from './reservation-disposition.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
@@ -140,7 +141,9 @@ export class ReleaseController {
       if (!pollDue(L, t.task_id, 'release_decision') || !suspensionAllowsRun(this.e, t.task_id)) continue
       out.push({ task_id: t.task_id, ...(await this.guarded(t.task_id, 'release_decision', () => this.decide(t.task_id))) })
     }
-    if (!this.active().length) { const r = await this.plan(); if (r) out.push(r) }
+    // D3.9-R A9 (REL-5): planning is CONTAINED like every other per-item step (a throwing plan never aborts the tick, the sweep, the forward-fix monitor or the ownership checks after it)
+    if (!this.active().length) { const pend = () => L.db.prepare("SELECT task_id FROM tasks WHERE state IN ('merged','production_incident') AND cancelled=0 ORDER BY task_id").all().map((x) => x.task_id); const subj = pend()[0] ?? null
+      const r = await this.contain(subj, 'release_plan', async () => (await this.plan()) ?? NONE, { kind: 'release_plan_error', cause: 'RELEASE_PLAN_FAILING', ids: pend }); if (r !== NONE) out.push(r) }
     for (const rel of this.active()) {
       if (!pollDue(L, rel.anchor_task_id, `release:${rel.release_id}`)) continue
       const r = await this.contain(rel.anchor_task_id, `release:${rel.release_id}`, () => this.step(rel), { kind: 'release_step_error', cause: 'RELEASE_STEP_FAILING', ids: () => this.tasksOf(rel), detail: { release_id: rel.release_id } })
@@ -158,7 +161,9 @@ export class ReleaseController {
       if (pollDue(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`)) out.push({ task_id: rel.anchor_task_id, ...(await this.contain(rel.anchor_task_id, `forward_fix:${rec.recovery_id}`, async () => { const r = await this.continueRecovery(rel, rec, null); if (!r.progressed) schedulePoll(L, rel.anchor_task_id, `forward_fix:${rec.recovery_id}`, { baseMs: this.cfg.pollBaseMs, maxMs: this.cfg.pollMaxMs, code: 'FORWARD_FIX_IN_PROGRESS' }); return r }, { kind: 'release_forward_fix_error', cause: 'RELEASE_FORWARD_FIX_MONITOR_FAILING' })) })
     }
     // whoever reconciled it (this controller or the delivery controller), a RETAINED production effect keeps production owned as UNRESOLVED (never released by a timeout or a heartbeat)
-    for (const i of L.db.prepare("SELECT * FROM action_intents WHERE action IN ('production_release','production_recovery') AND status='uncertain'").all()) if (L.meta(`unresolved_effect:${i.intent_id}`)) { L.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE kind='production' AND state='held'").run(); this.announceUnresolved(i) } // R-49: observable, once
+    for (const i of L.db.prepare("SELECT * FROM action_intents WHERE action IN ('production_release','production_recovery') AND status='uncertain'").all()) await this.contain(i.task_id, `unresolved:${i.intent_id}`, () => { if (L.meta(`unresolved_effect:${i.intent_id}`)) { L.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE kind='production' AND state='held'").run(); this.announceUnresolved(i) } return NONE }, { kind: 'release_unresolved_announce_error', cause: 'RELEASE_UNRESOLVED_ANNOUNCE_FAILING' }) // R-49: observable, once; D3.9-R A9 (REL-5): contained
+    // D3.9-R A9 (REL-6): an UNRESOLVED reservation whose retained effects the reader has since resolved (authenticated presence, or the P10 fence's absence) returns to HELD — never to released, never by time
+    await this.contain(null, 'reservation_resolution', () => { resolveUnresolvedReservations(L); return NONE }, { kind: 'release_reservation_resolution_error', cause: 'RELEASE_RESERVATION_RESOLUTION_FAILING' })
     for (const r of L.db.prepare("SELECT * FROM release_reservations WHERE kind='production' AND state IN ('held','unresolved')").all()) {
       const rel = L.db.prepare('SELECT anchor_task_id FROM releases WHERE release_id=?').get(r.release_id)
       await this.contain(rel?.anchor_task_id ?? null, `ownership:${r.reservation_id}`, async () => { await this.maybeReleaseOwnership(r); return NONE }, { kind: 'release_ownership_error', cause: 'RELEASE_OWNERSHIP_CHECK_FAILING' }) // a failure keeps production OWNED (the safe default)
@@ -249,6 +254,7 @@ export class ReleaseController {
     const o = await this.observeProduction(anchor)
     const plan = planRelease({ ...this.planInputs(), production: o.ok ? o.details : null, mergesInFlight: this.mergesInFlight() })
     if (plan.action === 'none') { this.clearStall(); return null }
+    if (plan.code !== 'RELEASE.MERGE_ORDER_UNKNOWN') L.db.prepare("DELETE FROM meta WHERE key LIKE 'release_order_unknown:%'").run() // D3.9-R A9 (REL-8): the counter is CONSECUTIVE — a read that places the receipts resets it
     if (plan.action === 'wait' && plan.code === 'RELEASE.MERGE_ORDER_UNKNOWN') { const r = this.orderUnknown(anchor, inp); if (r) return { task_id: anchor, ...r } }
     if (plan.action === 'wait') return { task_id: anchor, ...this.stallCheck(anchor, plan, tasks), ...this.wait(anchor, 'release_plan', plan.code) }
     this.clearStall()
@@ -261,7 +267,7 @@ export class ReleaseController {
         for (const x of plan.include) L.db.prepare('INSERT INTO release_tasks(release_id,task_id,merge_commit_sha) VALUES (?,?,?)').run(id, x.task_id, x.merge_commit_sha)
         L.db.prepare("INSERT INTO release_reservations(reservation_id,kind,release_id,state,acquired_at) VALUES (?,'production',?,'held',?)").run(`prd-${hex(`${id}:${now}`).slice(0, 20)}`, id, now) // DB-unique: one owner
       })
-    } catch (e) { return { task_id: anchor, ...this.wait(anchor, 'release_plan', /UNIQUE|constraint/i.test(String(e?.message)) ? 'RELEASE.PRODUCTION_OWNED_OR_TARGET_USED' : 'RELEASE.PLAN_WRITE_FAILED') } }
+    } catch (e) { const code = /UNIQUE|constraint/i.test(String(e?.message)) ? 'RELEASE.PRODUCTION_OWNED_OR_TARGET_USED' : 'RELEASE.PLAN_WRITE_FAILED'; return { task_id: anchor, ...this.stallCheck(anchor, { code }, tasks), ...this.wait(anchor, 'release_plan', code) } } // D3.9-R A9 (REL-1): this wait ESCALATES like every planner wait (an ownership that never frees is never silent)
     this.status(anchor, 'release_planned', { release_id: id, target_sha: plan.target.sha, tasks: plan.include.map((x) => x.task_id), reentry: plan.reentry })
     return { task_id: anchor, ...P('release_planned') }
   }
@@ -270,9 +276,19 @@ export class ReleaseController {
    * `recorded_at` order is never used to pick a release target or to list its members. An unavailable observation means "no independent order" and the planner waits (and its stall is escalated).
    */
   async refreshMergeOrder(taskId) {
-    const o = await this.d.observe('observe_merge_order', { task_id: taskId }, { task_id: taskId, subject: 'merge_order:main' })
-    this.mergeOrder = o.ok ? { ok: true, rank: new Map(o.observation.details.order.map((x) => [x.merge_commit_sha, x.index])), unordered: new Map(o.observation.details.unordered.map((x) => [x.merge_commit_sha, x.reason])), main: o.observation.details.main } : { ok: false, code: o.code, reset_at: o.reset_at }
-    return this.mergeOrder
+    // D3.9-R A9 (REL-2): the reader reports only the WINDOW after the production runtime on main's first-parent chain, in signed PAGES (`next_after_index`); every page must describe the SAME main. More pages
+    // than `maxMergeOrderPages` is a loud refusal (the planner waits and its stall escalates), never a silent truncation.
+    const rank = new Map(); const unordered = new Map(); let main = null; let after = null
+    for (let page = 0; page < (this.cfg.maxMergeOrderPages ?? 8); page += 1) {
+      const o = await this.d.observe('observe_merge_order', { task_id: taskId, ...(after !== null ? { after_index: after } : {}) }, { task_id: taskId, subject: 'merge_order:main' })
+      if (!o.ok) { this.mergeOrder = { ok: false, code: o.code, reset_at: o.reset_at }; return this.mergeOrder }
+      const d = o.observation.details; if (main !== null && d.main !== main) { this.mergeOrder = { ok: false, code: 'RELEASE.MERGE_ORDER_INCONSISTENT' }; return this.mergeOrder }
+      main = d.main; for (const x of d.order) rank.set(x.merge_commit_sha, x.index); if (page === 0) for (const x of d.unordered) unordered.set(x.merge_commit_sha, x.reason)
+      if (!Number.isSafeInteger(d.next_after_index)) { this.mergeOrder = { ok: true, rank, unordered, main }; return this.mergeOrder }
+      if (after !== null && d.next_after_index <= after) { this.mergeOrder = { ok: false, code: 'RELEASE.MERGE_ORDER_INCONSISTENT' }; return this.mergeOrder }
+      after = d.next_after_index
+    }
+    this.mergeOrder = { ok: false, code: 'RELEASE.MERGE_ORDER_TOO_LONG' }; return this.mergeOrder
   }
   /**
    * Merges that may still be about to land. A merge that was DISPATCHED or is UNCERTAIN may exist at the remote; an `intended` one counts only while it is still the live intent of a task that is waiting to merge — a
@@ -308,7 +324,7 @@ export class ReleaseController {
   }
   /** D3.9 R-53: the receipt row's evidence link (receipt-linkage.mjs); a verified link is immutable evidence, so only successes are cached. */
   linkage(rc, o) {
-    const k = `${rc.evidence_id}:${rc.receipt_digest}:${rc.candidate_sha}:${o?.currentHead ?? ''}`; this.linkOk ??= new Set(); if (this.linkOk.has(k)) return { ok: true }
+    const k = `${rc.evidence_id}:${rc.receipt_digest}:${rc.candidate_sha}:${rc.merge_commit_sha}:${o?.currentHead ?? ''}`; this.linkOk ??= new Set(); if (this.linkOk.has(k)) return { ok: true }
     const l = verifyReceiptLinkage(this.L, this.policy, rc, o); if (l.ok) this.linkOk.add(k); return l
   }
   clearStall() { this.L.db.prepare("DELETE FROM meta WHERE key LIKE 'release_stall:%' OR key LIKE 'release_stall_escalated:%'").run() }
@@ -328,9 +344,13 @@ export class ReleaseController {
   async maybeReleaseOwnership(r) {
     const rel = this.L.db.prepare('SELECT * FROM releases WHERE release_id=?').get(r.release_id)
     if (!TERMINAL_RELEASE.includes(rel.state) || r.state !== 'held') return
-    if (this.L.db.prepare("SELECT 1 FROM action_intents WHERE task_id=? AND action IN ('production_release','production_recovery') AND status IN ('intended','dispatched','uncertain')").get(rel.anchor_task_id)) return
+    // D3.9-R A9 (REL-1): an intent that was NEVER SENT (`intended`: never marked dispatched, or returned there by a proven pre-transport refusal) cannot land; one that MAY have been sent keeps production owned
+    const ns = neverSentIntents(this.L, rel); if (!ns) return
     const o = await this.observeProduction(rel.anchor_task_id, rel.release_id); if (!o.ok || o.details.busy) return // released ONLY on an observed idle production — never on a timeout or a heartbeat
-    this.L.db.prepare("UPDATE release_reservations SET state='released', released_at=?, release_basis=? WHERE reservation_id=? AND state='held'").run(this.L.now(), `observed_idle:${rel.state}`, r.reservation_id)
+    this.L.tx(() => {
+      for (const x of ns.retire) { this.L.setMeta(`intent_retired:${x.intent.intent_id}`, JSON.stringify({ release_id: rel.release_id, intent_class: x.intent_class, at: this.L.now() })); this.L.recordRecovery(x.intent.task_id, 'production_intent_retired', { intent_id: x.intent.intent_id, release_id: rel.release_id, intent_class: x.intent_class }) }
+      this.L.db.prepare("UPDATE release_reservations SET state='released', released_at=?, release_basis=? WHERE reservation_id=? AND state='held'").run(this.L.now(), `observed_idle:${rel.state}${ns.retire.length ? ':never_sent_retired' : ''}`, r.reservation_id)
+    })
   }
   retain(i, code) {
     this.d.retainUnresolved(i, code)
@@ -371,7 +391,7 @@ export class ReleaseController {
       const a = this.admission(rel.release_id).document
       const params = { repository: L.getTask(id).repository, workflow: WORKFLOWS.release, release_sha: rel.target_sha, version_bump: a.version_bump, request_id: this.requestOf(rel), reentry_source_run_id: a.reentry_source_run_id, admission_digest: this.admission(rel.release_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}) }
       const r = await this.effects.effect(id, 'production_release', `release:${rel.release_id}:${params.request_id}${params.valid_until !== undefined ? `:${params.valid_until}` : ''}`, params) // R-49: a re-admitted (new valid_until) request is a NEW intent, never a reuse of an expired one
-      if (['uncertain', 'in_flight', 'succeeded'].includes(r.status)) { this.setState(rel, 'requested'); this.status(id, 'release_requested', { release_id: rel.release_id, target_sha: rel.target_sha, request_id: params.request_id }); return P('release_requested') }
+      if (['uncertain', 'in_flight', 'succeeded'].includes(r.status)) { L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_dispatch_refused_since:${rel.release_id}`); this.setState(rel, 'requested'); this.status(id, 'release_requested', { release_id: rel.release_id, target_sha: rel.target_sha, request_id: params.request_id }); return P('release_requested') }
       return this.effectRefused(rel, r)
     }
     if (rel.state === 'requested') {
@@ -507,6 +527,12 @@ export class ReleaseController {
     if (r.status === 'exhausted') return T(() => { this.setState(rel, 'suspended', { code: r.code }); return this.suspend(this.tasksOf(rel), 'RELEASE_EFFECT_ATTEMPTS_EXHAUSTED', [r.code ?? 'unknown']) })
     if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) return T(() => { this.setState(rel, 'refused', { code: 'NOT_ACTIVATED', codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_NOT_ACTIVATED', codes.filter((c) => /^ACTIVATION|^ACTION/.test(c)), true, 'production_release is INACTIVE by policy. The change is merged and verified; release it through the existing owner-controlled Production Release workflow, or complete P8/P10 and the activation ceremony (D3.9).') })
     if (r.decision) return T(() => { this.setState(rel, 'refused', { codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_AUTHORITY_DENIED', codes.slice(0, 6), true) })
+    { // D3.9-R A9 (REL-1): a dispatch that keeps being refused BEFORE the transport (containment, gate, busy / changed production, expired admission) is never an indefinite silent hold of production ownership:
+      // after `dispatchRefusedMaxMs` the release is suspended (terminal) with an observable task suspension; its intent was never sent, so ownership then frees on an OBSERVED idle production (maybeReleaseOwnership)
+      const L = this.L; const key = `release_dispatch_refused_since:${rel.release_id}`; let since = Number(L.meta(key) ?? 0); if (!since) { since = L.now(); L.setMeta(key, since) }
+      if (L.now() - since > (this.cfg.dispatchRefusedMaxMs ?? this.cfg.providerWaitMaxMs)) return T(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(key); this.setState(rel, 'suspended', { code: 'DISPATCH_NOT_ADMITTED', last: r.code ?? null }); L.recordRecovery(rel.anchor_task_id, 'release_dispatch_not_admitted', { release_id: rel.release_id, code: r.code ?? null, since })
+        return this.suspend(this.tasksOf(rel).length ? this.tasksOf(rel) : [rel.anchor_task_id], 'RELEASE_DISPATCH_NOT_ADMITTED', [r.code ?? 'RELEASE_REFUSED']) })
+    }
     if (/PRODUCTION_BUSY|PRODUCTION_CHANGED|ADMISSION_EXPIRED/.test(r.code ?? '')) { this.L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code) } // re-admitted from fresh facts
     return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code ?? 'RELEASE_REFUSED')
   }

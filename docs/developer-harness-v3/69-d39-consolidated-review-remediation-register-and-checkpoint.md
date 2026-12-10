@@ -86,6 +86,10 @@ Root causes: **RC-A** a check at one moment is treated as holding at a later mom
 
 | 2 | the checkpoint-2 commit (child of `41486dc4`) | A8 (classification, amendments, signatures, D3.9-R mutations M202–M232), A7 (viewer-bounded freshness, sticky loss, overall status, incidents, simulated composition); 2 more suites (`d39r-mutation-classification` 5, `d39r-health-operations` 3); 2 tests added to existing suites (last-moment transport case; ledger-memory defense in depth) | dev run (NOT evidence) — see §4.3 | incremental strengthened run (NOT a binding run, uncommitted tree): 45 selected → 40 DETECTED, 4 UNRELATED_FAILURE (M194–M197, then signature-amended, see §4.3), 1 SURVIVED (M222; test strengthened, then DETECTED — §4.3) | A4, A9, A10, proposals, binding | §4.4.1 |
 
+| 3 | the checkpoint-3 commit (child of `a894cd7b`; identified in doc 70 §10.1) | reconciliation with the ORIGINAL review reports (both hashes verified; REL-1…9 and EVD-1…8 texts found and used); A4, A9, A10 ordinary code; OPS-2 (missed by A7) fixed; R31r1 (pure re-base), SEC-13 `d39r_chain`, P12 design, P10 design update | 3 new suites (`d39r-release-liveness` 14, `d39r-restore-integrity` 12, `d39r-post-integration-harness` 5) + OPS-2 test; dev runs NOT evidence | M233–M264 added; M130 / M131 amended; dev runs: A9 17/19 then 19/19 after two test strengthenings (M235, M238 — honest first result kept in doc 70), A4 16/16 | see doc 70 §9 | binding verification (doc 70 §10) |
+
+**Doc 69's "text-unavailable" registrations are superseded by doc 70 §3 (the original texts were found and reconciled; doc 69's EVD-4 mapping was wrong and is corrected there).**
+
 Known failing at checkpoint 1 (expected, owned by later packages, not hidden): `d38-final-evidence` and `d39-evidence` (mutation anchors → A8); `d39-r31-proposal` (R31 no longer applies to the changed tree → proposals package re-base).
 
 ### 4.1 What checkpoint 1 implements (A2, A1, A6, A3)

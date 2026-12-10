@@ -18,14 +18,16 @@ const age = (ms) => (ms == null ? '' : ms < 90_000 ? `${Math.round(ms / 1000)}s`
 export const chip = (f) => (!f ? '' : f.status === 'current' ? `<span class="chip c-current">current · ${e(age(f.age_ms))} old</span>` : f.status === 'stale' ? `<span class="chip c-stale">STALE · ${e(age(f.age_ms))}</span>` : '<span class="chip c-unknown">unknown</span>')
 
 /** Generic, bounded, escaped rendering of a nested plain value (used for detail panels). */
-export function tree(v, depth = 0) {
+/** D3.9-R (review OPS-2): a TRUE adverse flag (emergency, engaged, lost, refused, …) is never rendered in the reassuring colour. */
+export const ADVERSE_FLAG = /emergency|engaged|lost|refus|block|stale|unresolved|stall|revok|fail|incident|suspend|rolled_?back|degraded|untrusted|conflict|unsafe|missing|breach/i
+export function tree(v, depth = 0, key = '') {
   if (v === null || v === undefined) return '<span class="note">-</span>'
-  if (typeof v === 'boolean') return v ? '<span class="good">yes</span>' : 'no'
+  if (typeof v === 'boolean') return v ? (ADVERSE_FLAG.test(key) ? '<span class="bad">YES</span>' : '<span class="good">yes</span>') : 'no'
   if (typeof v === 'number') return e(v)
   if (typeof v === 'string') return T(v, 300)
   if (depth > 3) return '<span class="note">…</span>'
   if (Array.isArray(v)) return v.length ? `<ul>${v.slice(0, 25).map((x) => `<li>${tree(x, depth + 1)}</li>`).join('')}</ul>` : '<span class="note">none</span>'
-  if (typeof v === 'object') { if (typeof v.status === 'string' && 'value' in v && 'as_of' in v) return `${tree(v.value, depth + 1)} ${chip(v)}`; return `<table>${Object.entries(v).slice(0, 40).map(([k, x]) => `<tr><th>${T(k, 60)}</th><td>${tree(x, depth + 1)}</td></tr>`).join('')}</table>` }
+  if (typeof v === 'object') { if (typeof v.status === 'string' && 'value' in v && 'as_of' in v) return `${tree(v.value, depth + 1)} ${chip(v)}`; return `<table>${Object.entries(v).slice(0, 40).map(([k, x]) => `<tr><th>${T(k, 60)}</th><td>${tree(x, depth + 1, k)}</td></tr>`).join('')}</table>` }
   return ''
 }
 export const table = (head, rows) => `<table><tr>${head.map((h) => `<th>${e(h)}</th>`).join('')}</tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('') || `<tr><td colspan="${head.length}" class="note">none</td></tr>`}</table>`

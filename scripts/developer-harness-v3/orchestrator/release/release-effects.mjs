@@ -51,6 +51,7 @@ export class ReleaseEffects {
   async dispatch(i, mode) {
     const L = this.L; const params = JSON.parse(i.params_json); const api = this.api[i.action]
     if (!api) return { status: 'refused', code: 'RELEASE.ACTION_HAS_NO_ADAPTER', intent_id: i.intent_id }
+    if (L.meta(`intent_retired:${i.intent_id}`)) return { status: 'refused', code: 'RELEASE.INTENT_RETIRED', intent_id: i.intent_id } // D3.9-R A9 (REL-1): a retired never-sent intent is never dispatched
     { const e = await ensureEffectGate(this.gate?.()); const g = e.ok ? this.#admit(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate BEFORE reauthorization marks anything dispatched — the intent stays `intended`, nothing is sent
     // the dispatch boundary: the evaluator AND the exact-target validator run again NOW (for a merge the validator re-reads currentEligibility(task))
     const r = await reauthorize(this.context(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })

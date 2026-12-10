@@ -53,7 +53,7 @@ test('K-1 disaster recovery: after a rollback AND a process restart, the real po
   assert.ok(crashed); assert.equal(decisions(h, d), 0); assert.ok(keptRow(h), 'the signed document survived the rolled-back transaction'); const clock = h.clock; h.close()
   h = await rh({ root, clock, p9: true }) // restart on the persisted ledger
   const keptBefore = JSON.parse(keptRow(h).value); assert.equal(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(keptBefore.evidence_id).invalidated_at, null)
-  const sealed = sealAfterRestore(h.ledger, DR); assert.ok(sealed.evidence_withdrawn >= 1, 'the REAL disaster-recovery seal withdrew the unconsumed evidence'); assert.notEqual(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(keptBefore.evidence_id).invalidated_at, null)
+  const sealed = sealAfterRestore(h.ledger, { ...DR, admission: h.admitRestore(DR.manifest) }); assert.ok(sealed.evidence_withdrawn >= 1, 'the REAL disaster-recovery seal withdrew the unconsumed evidence'); assert.notEqual(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(keptBefore.evidence_id).invalidated_at, null)
   assert.ok((await h.drive({ until: until(h, d, 'completed'), maxRounds: 900 })).done && st(h, d) === 'completed', `${st(h, d)} ${h.ledger.getSuspension(d)?.cause}`)
   const row = h.ledger.db.prepare('SELECT evidence_id FROM release_decisions WHERE task_id=?').get(d)
   assert.notEqual(row.evidence_id, keptBefore.evidence_id, 'the decision names the SUCCESSOR evidence, never the invalidated one'); assert.equal(h.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(row.evidence_id).invalidated_at, null)
@@ -68,7 +68,7 @@ test('K-1 fail closed: with the evidence invalidated and NO fresh reader documen
   const real = h.release.completeWithoutRelease.bind(h.release); let n = 0
   h.release.completeWithoutRelease = (...a) => { n += 1; if (n === 1) throw boom(); return real(...a) }
   await h.drive({ until: () => n >= 1, maxRounds: 900 }); await h.drive({ maxRounds: 1 })
-  const kept = JSON.parse(keptRow(h).value); sealAfterRestore(h.ledger, DR)
+  const kept = JSON.parse(keptRow(h).value); sealAfterRestore(h.ledger, { ...DR, admission: h.admitRestore(DR.manifest) })
   const realAccept = h.delivery.accept.bind(h.delivery); h.delivery.accept = async () => ({ ok: false, code: 'ISSUER.UNAVAILABLE' }) // the reader cannot answer
   await h.drive({ maxRounds: 30 })
   assert.equal(decisions(h, d), 0, 'no decision row from an invalidated document'); assert.equal(st(h, d), 'merged'); assert.equal(completions(h, d), 0); assert.equal(keptRow(h), undefined, 'the stale signed document was dropped, not kept for later')

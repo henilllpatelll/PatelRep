@@ -93,6 +93,16 @@ export function installRecovery(C) {
             L.db.prepare('UPDATE production_recoveries SET target_sha=? WHERE recovery_id=?').run(v.document.target_sha, rec.recovery_id); dropKept(L, 'recovery_admission', rec.recovery_id) })
         }
         const ri = L.db.prepare("SELECT * FROM action_intents WHERE task_id=? AND action='production_recovery' AND (idempotency_key=? OR idempotency_key LIKE ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id, `recovery:${rec.recovery_id}`, `recovery:${rec.recovery_id}:%`)
+        // D3.9-R A9 (REL-4, ordinary-code half): the reader PROVED (P10 request-expiry fence) that the rollback request never ran -> the request id is ROTATED (never reused: a late run of the old id is the
+        // workflow's refused run and can never be mistaken for this one), re-admitted, bounded by `maxAbsentRetries`. The late-landing refused-run classification itself needs P10's workflow semantics.
+        if (ri?.status === 'reconciled_absent' && JSON.parse(ri.params_json ?? '{}').request_id === detail.request_id) {
+          const n = Number(detail.absent_rotations ?? 0)
+          if (n >= (this.cfg.maxAbsentRetries ?? 2)) return this.failRecovery(rel, rec, 'ROLLBACK_DISPATCH_REPEATEDLY_ABSENT')
+          const req = `v3-rec-${hex(`${rel.release_id}:rollback:${rec.attempt}:a${n + 1}`).slice(0, 24)}`
+          L.tx(() => { L.db.prepare('UPDATE production_recoveries SET detail_json=json_patch(detail_json, ?), updated_at=? WHERE recovery_id=?').run(JSON.stringify({ request_id: req, previous_request_id: detail.request_id, absent_rotations: n + 1 }), L.now(), rec.recovery_id)
+            L.db.prepare('DELETE FROM meta WHERE key=?').run(`recovery_admission:${rec.recovery_id}`); L.recordRecovery(id, 'recovery_request_proven_absent', { recovery_id: rec.recovery_id, intent_id: ri.intent_id, previous_request_id: detail.request_id, request_id: req }) })
+          return P('rollback_request_reissued')
+        }
         if (!ri || !['succeeded', 'reconciled_succeeded'].includes(ri.status)) {
           const a = this.recoveryAdmission(rec.recovery_id).document
           const r = await this.effects.effect(id, 'production_recovery', `recovery:${rec.recovery_id}${a.valid_until !== undefined ? `:${a.valid_until}` : ''}`, { repository: L.getTask(id).repository, workflow: WORKFLOWS.rollback, target_sha: a.target_sha, target_version: a.target_version, request_id: a.request_id, admission_digest: this.recoveryAdmission(rec.recovery_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}) })
