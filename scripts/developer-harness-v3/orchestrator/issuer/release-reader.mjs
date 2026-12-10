@@ -91,6 +91,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
       // ---------------------------------------------------------------- release decision: from the trusted change set of the VERIFIED merge (tree(merge) == tree(candidate), parent == base)
       case 'issue_release_decision': {
         const rc = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND candidate_sha=?').get(x.t.task_id, x.t.head_sha); if (!rc) return refuse('ISSUER.NO_MERGE_RECEIPT')
+        // D3.9 R-53: the receipt ROW is the controller's record; the decision is issued only for a merge the READER itself receipted (its own store), for exactly this task and candidate
+        if (rc.task_id !== x.t.task_id || rc.candidate_sha !== x.t.head_sha || !cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${rc.merge_commit_sha}`)) return refuse('ISSUER.RECEIPT_NOT_ISSUED_BY_READER')
         const f = cap.facts.candidate({ repository: x.t.repository, base_sha: rc.base_sha, candidate_sha: rc.candidate_sha }); if (!f?.ok || !Array.isArray(f.paths) || f.tree_digest !== rc.candidate_tree) return refuse('ISSUER.CHANGE_SET_UNAVAILABLE')
         const k = classifyChange(f.paths)
         return document(cap, 'release_decision', { merge_commit_sha: rc.merge_commit_sha, decision: k.decision, deployable: k.deployable.slice(0, 50), mobile: k.mobile.slice(0, 50), unclassified: k.unclassified.slice(0, 50), non_deployable_count: k.non_deployable.length, paths_digest: digestOf(f.paths) },
@@ -129,6 +131,7 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         const rel = releaseRow(cap, params.release_id); if (!rel || rel.anchor_task_id !== x.t.task_id || rel.kind !== 'release' || rel.state !== 'planned') return refuse('ISSUER.RELEASE_NOT_PLANNED_FOR_TASK')
         const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
         const anchor = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND merge_commit_sha=?').get(x.t.task_id, rel.target_sha); if (!anchor) return refuse('ISSUER.TARGET_NOT_A_VERIFIED_MERGE')
+        if (!cap.ownIssued('merge_receipt', `merge_receipt:${anchor.task_id}:${anchor.candidate_sha}:${anchor.merge_commit_sha}`)) return refuse('ISSUER.TARGET_RECEIPT_NOT_ISSUED_BY_READER') // D3.9 R-53: the anchor's receipt row is not proof by itself
         if (!isAncestor(r.view.commits, rel.target_sha, r.view.main)) return refuse('ISSUER.TARGET_NOT_ON_MAIN')
         if (!r.view.checks.some((k) => k.name === 'CI Gate' && k.head_sha === rel.target_sha && k.conclusion === 'success')) return refuse('ISSUER.TARGET_CI_NOT_GREEN')
         if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
@@ -138,6 +141,9 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (!inc && p.releases.at(-1).sha !== rt.sha) return refuse('ISSUER.RUNTIME_NOT_THE_MANAGED_RELEASE')
         const range = releaseRange(r.view.commits, rt.sha, rel.target_sha); if (!range || !range.length) return refuse('ISSUER.TARGET_NOT_FORWARD_OF_PRODUCTION')
         const listed = cap.ledger.db.prepare('SELECT * FROM release_tasks WHERE release_id=?').all(rel.release_id)
+        // D3.9 R-53: every LISTED member pairs a task with ITS OWN merge commit, and that merge is one the reader receipted itself (a controller-written release_tasks row proves nothing)
+        for (const y of listed) { const m = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE merge_commit_sha=?').get(y.merge_commit_sha)
+          if (!m || m.task_id !== y.task_id || !cap.ownIssued('merge_receipt', `merge_receipt:${m.task_id}:${m.candidate_sha}:${m.merge_commit_sha}`)) return refuse('ISSUER.RELEASE_MEMBER_NOT_AUTHENTICATED', y.task_id.slice(0, 40)) }
         const included = []; const external = []
         for (const m of range) {
           const rc = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE merge_commit_sha=?').get(m)

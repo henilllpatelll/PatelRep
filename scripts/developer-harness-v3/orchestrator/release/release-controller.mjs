@@ -16,6 +16,7 @@ import { suspendTechnically, suspensionAllowsRun } from '../suspension.mjs'
 import { pollDue, schedulePoll } from '../delivery/state.mjs'
 import { verifyDocument } from './documents.mjs'
 import { acceptKept, dropKept } from './kept-documents.mjs'
+import { verifyReceiptLinkage, verifyReleaseMembers } from './receipt-linkage.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
 import { RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, WORKFLOWS } from './release-contract.mjs'
 import { planRelease, releaseMembers } from './release-planner.mjs'
@@ -182,6 +183,8 @@ export class ReleaseController {
   // ------------------------------------------------------------------ D3.7-C: the release decision of each merged change
   async decide(taskId) {
     const L = this.L; const t = L.getTask(taskId); const rc = L.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND candidate_sha=?').get(taskId, t.head_sha)
+    // D3.9 R-53: a receipt row that does not link to the task's own accepted, reader-signed receipt evidence is never acted on (terminal technical suspension: an integrity question for the owner)
+    const link = this.linkage(rc, { currentHead: t.head_sha }); if (!link.ok) return this.suspend([taskId], 'RELEASE_RECEIPT_LINKAGE_BROKEN', [link.code], true, 'The merge receipt row of this task does not link to its own reader-signed receipt evidence (R-53). It is never acted on: inspect the ledger (G-ISSUER-INDEPENDENT-FACTS) before resuming.')
     // F-3 recovery: the reader-SIGNED document is kept (meta) the moment it is verified, BEFORE the transaction, and RE-VERIFIED on every use (signature, digest, evidence link, this merge). A retry after a
     // rolled-back follow-up therefore never depends on the issuer re-serving the same envelope (it re-serves the OLD envelope for a NEW document, which cannot be linked) and never waits out an evidence TTL.
     const mkey = `release_decision_signed:${taskId}:${rc.merge_commit_sha}`; let a = null; let v = null
@@ -270,8 +273,11 @@ export class ReleaseController {
   /** The ledger facts the planner (and the F-2 amendment) read. Receipts are sorted by the READER's merge order; without one they stay in recording order and `mergeOrder.ok` is false (the planner then waits). */
   planInputs() {
     const L = this.L; const all = L.db.prepare('SELECT * FROM merge_receipts ORDER BY recorded_at, rowid').all(); const mo = this.mergeOrder
-    const ranked = mo?.ok ? all.filter((r) => mo.rank.has(r.merge_commit_sha)).sort((a, b) => mo.rank.get(a.merge_commit_sha) - mo.rank.get(b.merge_commit_sha)) : all
-    const mergeOrder = mo?.ok ? { ok: true, unordered: all.filter((r) => !mo.rank.has(r.merge_commit_sha)).map((r) => r.task_id), reasons: Object.fromEntries(all.filter((r) => !mo.rank.has(r.merge_commit_sha)).map((r) => [r.task_id, mo.unordered.get(r.merge_commit_sha) ?? 'RANGE_MERGE_NOT_ON_MAIN'])) } : { ok: false, code: mo?.code ?? 'RELEASE.MERGE_ORDER_NOT_READ', unordered: [] }
+    // D3.9 R-53: a receipt row whose evidence link does not hold (missing / foreign / unsigned / wrong candidate) is never planned around — it joins the unordered set with its own reason
+    const linkBad = new Map(all.map((r) => [r, this.linkage(r)]).filter(([, l]) => !l.ok).map(([r, l]) => [r.merge_commit_sha, l.code]))
+    const placed = (r) => mo?.ok && mo.rank.has(r.merge_commit_sha) && !linkBad.has(r.merge_commit_sha)
+    const ranked = mo?.ok ? all.filter(placed).sort((a, b) => mo.rank.get(a.merge_commit_sha) - mo.rank.get(b.merge_commit_sha)) : all.filter((r) => !linkBad.has(r.merge_commit_sha))
+    const mergeOrder = mo?.ok ? { ok: true, unordered: all.filter((r) => !placed(r)).map((r) => r.task_id), reasons: Object.fromEntries(all.filter((r) => !placed(r)).map((r) => [r.task_id, linkBad.get(r.merge_commit_sha) ?? mo.unordered.get(r.merge_commit_sha) ?? 'RANGE_MERGE_NOT_ON_MAIN'])) } : { ok: false, code: mo?.code ?? 'RELEASE.MERGE_ORDER_NOT_READ', unordered: [] }
     return { mergeOrder, receipts: ranked, decisions: L.db.prepare('SELECT * FROM release_decisions').all(), releases: L.db.prepare('SELECT * FROM releases').all(), releaseTasks: L.db.prepare('SELECT * FROM release_tasks').all(),
       tasks: L.db.prepare('SELECT task_id, state, cancelled, lifecycle_json FROM tasks').all().map((t) => ({ task_id: t.task_id, state: t.state, cancelled: t.cancelled === 1, production_required: JSON.parse(t.lifecycle_json).production_required })) }
   }
@@ -283,9 +289,14 @@ export class ReleaseController {
     const L = this.L; const key = `release_order_unknown:${anchor}`; const n = Number(L.meta(key) ?? 0) + 1; L.setMeta(key, n)
     if (n < (this.cfg.maxOrderUnknownPolls ?? 3)) return null
     const ids = inp.mergeOrder.unordered.filter((id) => ['merged', 'production_incident'].includes(inp.tasks.find((t) => t.task_id === id)?.state)); if (!ids.length) return null
-    const reason = inp.mergeOrder.reasons[ids[0]] ?? 'RANGE_MERGE_NOT_ON_MAIN'
+    const reason = inp.mergeOrder.reasons[ids[0]] ?? 'RANGE_MERGE_NOT_ON_MAIN'; const code = /^RECEIPT\./.test(reason) ? reason : `ISSUER.${reason}`
     return L.tx(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(key); L.recordRecovery(anchor, 'release_merge_order_unknown', { tasks: ids.slice(0, 20), reasons: ids.slice(0, 20).map((i) => inp.mergeOrder.reasons[i]) })
-      this.status(anchor, 'release_merge_order_unknown', { code: reason }); return this.ownerBlock(ids, `RELEASE_RANGE_NOT_VERIFIABLE:ISSUER.${reason}`) })
+      this.status(anchor, 'release_merge_order_unknown', { code: reason }); return this.ownerBlock(ids, `RELEASE_RANGE_NOT_VERIFIABLE:${code}`) })
+  }
+  /** D3.9 R-53: the receipt row's evidence link (receipt-linkage.mjs); a verified link is immutable evidence, so only successes are cached. */
+  linkage(rc, o) {
+    const k = `${rc.evidence_id}:${rc.receipt_digest}:${rc.candidate_sha}:${o?.currentHead ?? ''}`; this.linkOk ??= new Set(); if (this.linkOk.has(k)) return { ok: true }
+    const l = verifyReceiptLinkage(this.L, this.policy, rc, o); if (l.ok) this.linkOk.add(k); return l
   }
   clearStall() { this.L.db.prepare("DELETE FROM meta WHERE key LIKE 'release_stall:%' OR key LIKE 'release_stall_escalated:%'").run() }
   /** F-2: a planner WAIT that outlives `releaseStallEscalationMs` is never silent: the pending tasks get an owner block naming the code (once per stall), and the stall is recorded. A forward fix in
@@ -324,6 +335,8 @@ export class ReleaseController {
     if (rel.state === 'planned') {
       const ri = intent('production_release'); if (ri && ri.status === 'uncertain') return this.wait(id, sub, 'RELEASE_EFFECT_UNRESOLVED')
       if (ri && ['succeeded', 'reconciled_succeeded'].includes(ri.status) && JSON.parse(ri.params_json).request_id === this.requestOf(rel)) { this.setState(rel, 'requested'); return P('release_requested') }
+      { const m = verifyReleaseMembers(L, this.policy, rel.release_id) // D3.9 R-53: before any admission or dispatch, every listed member must be its own task's linked receipt
+        if (!m.ok) return L.tx(() => { this.setState(rel, 'refused', { code: m.code, task_id: m.task_id }); return this.ownerBlock(this.tasksOf(rel).length ? this.tasksOf(rel) : [id], `RELEASE_MEMBER_RECEIPT_MISMATCH:${m.code}`) }) }
       if (!this.admission(rel.release_id)) {
         const a = await this.acceptKept('release_admission', 'issue_release_admission', { task_id: id, release_id: rel.release_id }, `${rel.release_id}:${this.requestOf(rel)}`)
         if (!a.ok) { if (/RELEASE_TASKS_INCOMPLETE/.test(a.code)) await this.refreshMergeOrder(id); return this.admissionRefused(rel, a.code) }
@@ -380,6 +393,10 @@ export class ReleaseController {
   /** One task of a verified-healthy release -> completed (resuming from an incident wait). Skipped while an owner hold or a suspension stands; the tick sweep retries. @returns {boolean} */
   completeTask(rel, tid, digest) {
     const L = this.L; const t = L.getTask(tid); if (t.state === 'completed' || t.cancelled === 1 || t.lifecycle.owner_hold || t.state === 'blocked' || L.getSuspension(tid)) return false
+    // D3.9 R-53: a task completes through a release only when the release names ITS OWN merge commit and its receipt row links to the reader-signed evidence (never from a row alone)
+    const rt = L.db.prepare('SELECT merge_commit_sha FROM release_tasks WHERE release_id=? AND task_id=?').get(rel.release_id, tid); const rc = L.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND candidate_sha=?').get(tid, t.head_sha)
+    const link = rt && rc && rt.merge_commit_sha === rc.merge_commit_sha ? this.linkage(rc, { currentHead: t.head_sha }) : { ok: false, code: 'RECEIPT.MEMBER_COMMIT_NOT_THIS_TASKS' }
+    if (!link.ok) { if (!L.meta(`release_member_unverified:${rel.release_id}:${tid}`)) { L.setMeta(`release_member_unverified:${rel.release_id}:${tid}`, L.now()); L.recordRecovery(tid, 'release_member_unverified', { release_id: rel.release_id, code: link.code }); this.ownerBlock([tid], `RELEASE_MEMBER_RECEIPT_MISMATCH:${link.code}`) } return false }
     return L.tx(() => {
       if (t.state === 'production_incident') { const back = L.transition(tid, L.resumeTarget(tid)); if (!back.ok) return false }
       if (L.getTask(tid).state === 'merged') L.transition(tid, 'production_release')

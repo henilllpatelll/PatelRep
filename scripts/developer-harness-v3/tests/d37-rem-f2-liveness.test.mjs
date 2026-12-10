@@ -67,17 +67,18 @@ test('F-2 adversarial: a carried task that is cancelled (state corrupted outside
   assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM outbox WHERE kind='completion' AND task_id=?").get(a).c, 0); h.close()
 })
 
-/** A planned release for task `b` plus an EARLIER, fully recorded release_required merge `c` the plan missed (the stale-plan case); rows are inserted exactly as the controller records them. */
+/**
+ * A planned release for task `b` plus an EARLIER, fully recorded release_required merge `c` the plan missed (the stale-plan case). D3.9 R-53/R-54: `c` is now a REAL merged task (a fabricated receipt row has no
+ * evidence link and no reader issuance, and is rightly refused by the planner); the stale listing is produced by the real `plan()` with `c` temporarily hidden from the planner's inputs, so the rows are exactly
+ * what the controller records. The reader's independent merge order is observed for real.
+ */
 async function staleHarness() {
-  const h = await rh(); const b = api(h, 'b'); await h.drive({ until: () => h.ledger.db.prepare("SELECT 1 FROM releases WHERE state='planned'").get(), maxRounds: 900 })
-  const rel = h.ledger.db.prepare("SELECT * FROM releases WHERE state='planned'").get(); assert.ok(rel, 'a release is planned')
-  const c = api(h, 'c'); h.ledger.db.prepare("UPDATE tasks SET state='merged' WHERE task_id=?").run(c)
-  const cm = 'c'.repeat(40)
-  // D3.9 R-54: the amendment lists members by the reader's INDEPENDENT merge order. A real reader observation is taken, and the synthetic earlier merge `c` (which exists nowhere on the simulated remote) is ranked
-  // before the real merge — the test targets the amendment logic, not the ordering (which has its own suite, d39-r54-merge-order).
-  await h.release.refreshMergeOrder(b); h.release.mergeOrder.rank.set(cm, -1)
-  h.ledger.db.prepare("INSERT INTO merge_receipts(task_id,pr_number,candidate_sha,candidate_tree,base_sha,merge_commit_sha,method,parents_json,merged_by,independent_actor,evidence_id,receipt_digest,observed_at,recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(c, 99, 'd'.repeat(40), 't', 'e'.repeat(40), cm, 'merge', '[]', 'patelrep-v3-merger[bot]', 0, 'ev-test-c', 'x', 1, 1)
-  h.ledger.db.prepare("INSERT INTO release_decisions(task_id,merge_commit_sha,decision,classification_json,evidence_id,decided_at) VALUES (?,?,?,?,?,?)").run(c, cm, 'release_required', '{}', 'ev-test-cd', 1)
+  const h = await rh(); const c = api(h, 'c'); const b = api(h, 'b'); const realPlan = h.release.plan.bind(h.release); h.release.plan = async () => null // hold planning until both are merged and decided
+  assert.ok((await h.drive({ until: () => st(h, c) === 'merged' && st(h, b) === 'merged' && h.ledger.db.prepare('SELECT COUNT(*) n FROM release_decisions').get().n === 2, maxRounds: 1500 })).done, `c=${st(h, c)} b=${st(h, b)}`)
+  const realInputs = h.release.planInputs.bind(h.release); h.release.planInputs = () => { const i = realInputs(); return { ...i, receipts: i.receipts.filter((r) => r.task_id !== c) } } // the stale view: c is not seen
+  h.release.plan = realPlan; await h.release.plan(); h.release.planInputs = realInputs; h.release.plan = async () => null
+  const rel = h.ledger.db.prepare("SELECT * FROM releases WHERE state='planned'").get(); assert.ok(rel, 'a release is planned'); assert.equal(h.ledger.db.prepare('SELECT COUNT(*) n FROM release_tasks WHERE release_id=?').get(rel.release_id).n, 1, 'the stale plan lists only b')
+  await h.release.refreshMergeOrder(b)
   return { h, b, c, rel, row: () => h.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(rel.release_id) }
 }
 
