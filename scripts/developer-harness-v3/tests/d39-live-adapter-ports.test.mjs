@@ -48,7 +48,7 @@ test('trusted assembly: against the REAL environment it always refuses; the pure
   const bad = (p) => evaluateAssembly({ ...good, ...p }, env).problems
   assert.deepEqual(bad({ exclusion: 'LITERAL' }), ['EXCLUSION.NOT_TRUSTED']); assert.deepEqual(bad({ runtime: { ok: false } }), ['RUNTIME.NOT_VALIDATED']); assert.deepEqual(bad({ ports: { ...ports, merger: { simulated: true } } }), ['ASSEMBLY.SIMULATED_PORT:merger']); assert.deepEqual(bad({ ports: { ...ports, releaser: { kind: 'simulated' } } }), ['ASSEMBLY.SIMULATED_PORT:releaser'])
   assert.deepEqual(bad({ ports: { ...ports, merger: { label: 'SIMULATED merger' } } }), ['ASSEMBLY.SIMULATED_PORT:merger']); const { merger, ...rest } = ports; void merger; assert.deepEqual(bad({ ports: rest }), ['ASSEMBLY.PORT_MISSING:merger']); assert.deepEqual(bad({ ports: { ...ports, extra: { kind: 'live' } } }), ['ASSEMBLY.UNKNOWN_PORT:extra'])
-  for (const k of ['fixture', 'historicalFixture', 'testActivation', 'evaluateFn', 'View', 'validateEvidence', 'proposalReducer', 'ownerActionVerifier']) assert.deepEqual(bad({ [k]: undefined }), [`ASSEMBLY.FIXTURE_OR_INJECTION:${k}`], k)
+  for (const k of ['fixture', 'historicalFixture', 'testActivation', 'evaluateFn', 'View', 'validateEvidence', 'proposalReducer', 'ownerActionVerifier', 'anything']) assert.deepEqual(bad({ [k]: undefined }), [`ASSEMBLY.UNKNOWN_OPTION:${k}`], `${k}: refused by default, never named by the assembly`)
   assert.equal(evaluateAssembly(null, env).ok, false)
 })
 

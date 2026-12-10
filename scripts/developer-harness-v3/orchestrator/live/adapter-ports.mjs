@@ -24,6 +24,7 @@ export const LIVE_PORTS = Object.freeze({
   evidence_capture: Object.freeze({ role: 'delivery_verifier', ops: Object.freeze({ capture_evidence: R }), gates: Object.freeze(['G-ISSUER-ACCOUNTS', 'G-ISSUER-KEYS']) }),
   maintenance_shutdown: Object.freeze({ role: 'controller', ops: Object.freeze({ maintenance_tick: W, shutdown: W }), gates: Object.freeze(['G-CONTROLLER-EXCLUSION', 'G-LIVE-ADAPTER']) }),
 })
+const ASSEMBLY_KEYS = Object.freeze(['exclusion', 'runtime', 'ports'])
 const MAX_ARGS_BYTES = 64 * 1024
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const refuse = (code) => Object.assign(new Error(code), { code })
@@ -64,7 +65,7 @@ export function evaluateAssembly(parts, env) {
   const r = env.runtime(p.runtime); if (!r.ok) problems.push(...r.problems)
   for (const [name, a] of Object.entries(p.ports ?? {})) { if (!Object.hasOwn(LIVE_PORTS, name)) problems.push(`ASSEMBLY.UNKNOWN_PORT:${String(name).slice(0, 30)}`); else if (!a || a.simulated === true || a.kind === 'simulated' || /SIMULATED/i.test(String(a.label ?? ''))) problems.push(`ASSEMBLY.SIMULATED_PORT:${name}`) }
   for (const name of Object.keys(LIVE_PORTS)) if (!Object.hasOwn(p.ports ?? {}, name)) problems.push(`ASSEMBLY.PORT_MISSING:${name}`)
-  for (const k of ['fixture', 'historicalFixture', 'testActivation', 'evaluateFn', 'View', 'validateEvidence', 'proposalReducer', 'ownerActionVerifier']) if (Object.hasOwn(p, k)) problems.push(`ASSEMBLY.FIXTURE_OR_INJECTION:${k}`)
+  for (const k of Object.keys(p)) if (!ASSEMBLY_KEYS.includes(k)) problems.push(`ASSEMBLY.UNKNOWN_OPTION:${String(k).slice(0, 40)}`) // deny by default: no fixture opt-out, test activation or injected evaluator can be named here, let alone accepted
   return problems.length ? { ok: false, problems } : { ok: true, problems: [], plan: Object.keys(LIVE_PORTS) }
 }
 const realEnv = { gates: () => liveExecutionAllowed(GATES), exclusion: () => ({ ok: false, code: 'EXCLUSION.OS_LOCK_NOT_IMPLEMENTED' }), runtime: (r) => (r?.ok === true ? { ok: true, problems: [] } : { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }) }
