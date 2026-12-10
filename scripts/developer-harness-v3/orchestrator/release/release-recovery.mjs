@@ -10,6 +10,7 @@ import { enqueueOutbox } from '../ledger/intents.mjs'
 import { suspendTechnically } from '../suspension.mjs'
 import { schedulePoll } from '../delivery/state.mjs'
 import { verifyDocument } from './documents.mjs'
+import { dropKept } from './kept-documents.mjs'
 import { WORKFLOWS } from './release-contract.mjs'
 import { chooseStrategy, classifyFailure } from './recovery-policy.mjs'
 
@@ -79,7 +80,7 @@ export function installRecovery(C) {
       if (!['observe_existing_rollback', 'dispatch_rollback'].includes(rec.strategy)) { this.endRecovery(rec, 'failed', { code: 'UNEXPECTED_OPEN_STRATEGY' }); return P('recovery_reset') }
       if (rec.strategy === 'dispatch_rollback') {
         if (!this.recoveryAdmission(rec.recovery_id)) {
-          const a = await this.d.accept(this.d.verifier, 'issue_recovery_admission', { task_id: id, release_id: rel.release_id, recovery_id: rec.recovery_id })
+          const a = await this.acceptKept('recovery_admission', 'issue_recovery_admission', { task_id: id, release_id: rel.release_id, recovery_id: rec.recovery_id }, rec.recovery_id)
           if (!a.ok) {
             if (/PRODUCTION_BUSY|UNREACHABLE|RATE_LIMITED/.test(a.code)) return this.wait(id, sub, a.code)
             return L.tx(() => { this.endRecovery(rec, 'refused', { code: a.code }) // unsafe (database changed), circuit open, the existing automation already acts, or no authority: the next decision picks the next-safest strategy
@@ -88,8 +89,8 @@ export function installRecovery(C) {
           }
           const v = verifyDocument(this.policy, 'recovery_admission', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id))
           if (!v.ok || v.document.recovery_id !== rec.recovery_id || v.document.request_id !== detail.request_id) return this.wait(id, sub, v.code ?? 'RECOVERY.ADMISSION_NOT_THIS_RECOVERY')
-          L.setMeta(`recovery_admission:${rec.recovery_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id }))
-          L.db.prepare('UPDATE production_recoveries SET target_sha=? WHERE recovery_id=?').run(v.document.target_sha, rec.recovery_id)
+          L.tx(() => { L.setMeta(`recovery_admission:${rec.recovery_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id }))
+            L.db.prepare('UPDATE production_recoveries SET target_sha=? WHERE recovery_id=?').run(v.document.target_sha, rec.recovery_id); dropKept(L, 'recovery_admission', rec.recovery_id) })
         }
         const ri = L.db.prepare("SELECT * FROM action_intents WHERE task_id=? AND action='production_recovery' AND idempotency_key=?").get(id, `recovery:${rec.recovery_id}`)
         if (!ri || !['succeeded', 'reconciled_succeeded'].includes(ri.status)) {
@@ -109,7 +110,7 @@ export function installRecovery(C) {
         }
       }
       // observe the rollback (ours or the existing automation's) until a reader-signed receipt proves the known-good runtime is back
-      const a = await this.d.accept(this.d.verifier, 'issue_recovery_receipt', { task_id: id, release_id: rel.release_id, recovery_id: rec.recovery_id })
+      const a = await this.acceptKept('recovery_receipt', 'issue_recovery_receipt', { task_id: id, release_id: rel.release_id, recovery_id: rec.recovery_id }, rec.recovery_id)
       if (!a.ok) {
         if (/ROLLBACK_NOT_COMPLETED|UNREACHABLE|RATE_LIMITED/.test(a.code)) return L.now() - rec.created_at > this.cfg.releaseRunMaxMs ? this.failRecovery(rel, rec, a.code) : this.wait(id, sub, a.code)
         return this.failRecovery(rel, rec, a.code)
@@ -117,7 +118,7 @@ export function installRecovery(C) {
       const v = verifyDocument(this.policy, 'recovery_receipt', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id)); if (!v.ok || v.document.recovery_id !== rec.recovery_id) return this.wait(id, sub, v.code ?? 'RECOVERY.RECEIPT_NOT_THIS_RECOVERY')
       if (v.document.release_id !== rel.release_id || v.document.task_id !== id) return this.wait(id, sub, 'RECOVERY.RECEIPT_NOT_THIS_RELEASE')
       // production is SAFE again; the tasks' change is NOT in production — they stay in production_incident (never "completed") until a forward fix release containing them is verified healthy
-      const commit = () => { this.endRecovery(rec, 'succeeded', { receipt_digest: v.digest, restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by }); this.setState(rel, 'recovered', { restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by }) }
+      const commit = () => { dropKept(L, 'recovery_receipt', rec.recovery_id); this.endRecovery(rec, 'succeeded', { receipt_digest: v.digest, restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by }); this.setState(rel, 'recovered', { restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by }) }
       const r = await this.startForwardFix(rel, { class: JSON.parse(rel.outcome_json ?? '{}').failure_class ?? 'post_release_regression' }, o, { afterRollback: true, commit })
       if (this.L.db.prepare('SELECT state FROM releases WHERE release_id=?').get(rel.release_id).state === 'recovered') this.status(id, 'recovered', { release_id: rel.release_id, restored_version: v.document.restored_version, by: v.document.by, receipt_digest: v.digest })
       return r

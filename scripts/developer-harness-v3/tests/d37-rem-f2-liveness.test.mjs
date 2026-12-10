@@ -73,6 +73,9 @@ async function staleHarness() {
   const rel = h.ledger.db.prepare("SELECT * FROM releases WHERE state='planned'").get(); assert.ok(rel, 'a release is planned')
   const c = api(h, 'c'); h.ledger.db.prepare("UPDATE tasks SET state='merged' WHERE task_id=?").run(c)
   const cm = 'c'.repeat(40)
+  // D3.9 R-54: the amendment lists members by the reader's INDEPENDENT merge order. A real reader observation is taken, and the synthetic earlier merge `c` (which exists nowhere on the simulated remote) is ranked
+  // before the real merge — the test targets the amendment logic, not the ordering (which has its own suite, d39-r54-merge-order).
+  await h.release.refreshMergeOrder(b); h.release.mergeOrder.rank.set(cm, -1)
   h.ledger.db.prepare("INSERT INTO merge_receipts(task_id,pr_number,candidate_sha,candidate_tree,base_sha,merge_commit_sha,method,parents_json,merged_by,independent_actor,evidence_id,receipt_digest,observed_at,recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(c, 99, 'd'.repeat(40), 't', 'e'.repeat(40), cm, 'merge', '[]', 'patelrep-v3-merger[bot]', 0, 'ev-test-c', 'x', 1, 1)
   h.ledger.db.prepare("INSERT INTO release_decisions(task_id,merge_commit_sha,decision,classification_json,evidence_id,decided_at) VALUES (?,?,?,?,?,?)").run(c, cm, 'release_required', '{}', 'ev-test-cd', 1)
   return { h, b, c, rel, row: () => h.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(rel.release_id) }

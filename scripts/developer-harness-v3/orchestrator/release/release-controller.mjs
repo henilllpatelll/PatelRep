@@ -15,6 +15,7 @@ import { enqueueOutbox } from '../ledger/intents.mjs'
 import { suspendTechnically, suspensionAllowsRun } from '../suspension.mjs'
 import { pollDue, schedulePoll } from '../delivery/state.mjs'
 import { verifyDocument } from './documents.mjs'
+import { acceptKept, dropKept } from './kept-documents.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
 import { RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, WORKFLOWS } from './release-contract.mjs'
 import { planRelease, releaseMembers } from './release-planner.mjs'
@@ -67,6 +68,8 @@ export class ReleaseController {
     return { ok: true, facts: { repository: t.repository, release_id: rec.release_id, recovery_id: rec.recovery_id, request_id: a.document.request_id, target_sha: a.document.target_sha, target_version: a.document.target_version, workflow: WORKFLOWS.rollback, admission_digest: a.digest } }
   }
   requestOf(rel) { return currentRequestId(this.L, rel) } // review M1: the SAME function the reader uses
+  /** D3.9 R-50: accept a reader document with crash-safe keeping (kept-documents.mjs): same result shape as `delivery.accept`. */
+  acceptKept(kind, op, params, scope) { return acceptKept(this.d, kind, op, params, scope, { maxAgeMs: this.cfg.keptDocumentMaxAgeMs }) }
   evaluatorParams(action, p) {
     const c = this.policy.contract; const a = c.actions[action]; const x = {}
     if (a?.checks?.includes('credential_scope')) x.credential_scope = Object.hasOwn(c.credential_scopes, action) ? action : 'production' // P8 splits the production scope per role
@@ -231,12 +234,15 @@ export class ReleaseController {
   // ------------------------------------------------------------------ D3.7-C/G: planning and production ownership
   async plan() {
     const L = this.L
-    const { receipts, tasks } = this.planInputs(); if (!receipts.length) return null
-    const pending = receipts.filter((r) => ['merged', 'production_incident'].includes(tasks.find((t) => t.task_id === r.task_id)?.state)); if (!pending.length) { this.clearStall(); return null }
-    const anchor = pending.at(-1).task_id; if (!pollDue(L, anchor, 'release_plan')) return null
+    const first = L.db.prepare('SELECT task_id FROM merge_receipts ORDER BY recorded_at, rowid LIMIT 1').get(); if (!first) return null
+    await this.refreshMergeOrder(first.task_id) // R-54: before ANY receipt-order-dependent decision
+    const inp = this.planInputs(); const { receipts, tasks } = inp; const isPending = (id) => ['merged', 'production_incident'].includes(tasks.find((t) => t.task_id === id)?.state)
+    const pending = receipts.filter((r) => isPending(r.task_id)); const stuck = inp.mergeOrder.unordered.filter(isPending); if (!pending.length && !stuck.length) { this.clearStall(); return null }
+    const anchor = pending.at(-1)?.task_id ?? stuck[0]; if (!pollDue(L, anchor, 'release_plan')) return null
     const o = await this.observeProduction(anchor)
     const plan = planRelease({ ...this.planInputs(), production: o.ok ? o.details : null, mergesInFlight: L.db.prepare("SELECT COUNT(*) c FROM action_intents WHERE action='merge_pull_request' AND status IN ('intended','dispatched','uncertain')").get().c })
     if (plan.action === 'none') { this.clearStall(); return null }
+    if (plan.action === 'wait' && plan.code === 'RELEASE.MERGE_ORDER_UNKNOWN') { const r = this.orderUnknown(anchor, inp); if (r) return { task_id: anchor, ...r } }
     if (plan.action === 'wait') return { task_id: anchor, ...this.stallCheck(anchor, plan, tasks), ...this.wait(anchor, 'release_plan', plan.code) }
     this.clearStall()
     if (plan.action === 'blocked') return { task_id: anchor, ...this.suspend(plan.include?.map((x) => x.task_id) ?? [anchor], 'RELEASE_PLAN_BLOCKED', [plan.code], true, 'The release planner found no coherent target that has not already been attempted. A fix must merge a newer change.') }
@@ -252,11 +258,34 @@ export class ReleaseController {
     this.status(anchor, 'release_planned', { release_id: id, target_sha: plan.target.sha, tasks: plan.include.map((x) => x.task_id), reentry: plan.reentry })
     return { task_id: anchor, ...P('release_planned') }
   }
-  /** The ledger facts the planner (and the F-2 amendment) read. */
+  /**
+   * D3.9 R-54: ask the reader for the order in which the V3 merges LANDED ON MAIN (its own read of the first-parent chain, receipts it issued itself). The result is a signed observation; the controller's
+   * `recorded_at` order is never used to pick a release target or to list its members. An unavailable observation means "no independent order" and the planner waits (and its stall is escalated).
+   */
+  async refreshMergeOrder(taskId) {
+    const o = await this.d.observe('observe_merge_order', { task_id: taskId }, { task_id: taskId, subject: 'merge_order:main' })
+    this.mergeOrder = o.ok ? { ok: true, rank: new Map(o.observation.details.order.map((x) => [x.merge_commit_sha, x.index])), unordered: new Map(o.observation.details.unordered.map((x) => [x.merge_commit_sha, x.reason])), main: o.observation.details.main } : { ok: false, code: o.code, reset_at: o.reset_at }
+    return this.mergeOrder
+  }
+  /** The ledger facts the planner (and the F-2 amendment) read. Receipts are sorted by the READER's merge order; without one they stay in recording order and `mergeOrder.ok` is false (the planner then waits). */
   planInputs() {
-    const L = this.L
-    return { receipts: L.db.prepare('SELECT * FROM merge_receipts ORDER BY recorded_at, rowid').all(), decisions: L.db.prepare('SELECT * FROM release_decisions').all(), releases: L.db.prepare('SELECT * FROM releases').all(), releaseTasks: L.db.prepare('SELECT * FROM release_tasks').all(),
+    const L = this.L; const all = L.db.prepare('SELECT * FROM merge_receipts ORDER BY recorded_at, rowid').all(); const mo = this.mergeOrder
+    const ranked = mo?.ok ? all.filter((r) => mo.rank.has(r.merge_commit_sha)).sort((a, b) => mo.rank.get(a.merge_commit_sha) - mo.rank.get(b.merge_commit_sha)) : all
+    const mergeOrder = mo?.ok ? { ok: true, unordered: all.filter((r) => !mo.rank.has(r.merge_commit_sha)).map((r) => r.task_id), reasons: Object.fromEntries(all.filter((r) => !mo.rank.has(r.merge_commit_sha)).map((r) => [r.task_id, mo.unordered.get(r.merge_commit_sha) ?? 'RANGE_MERGE_NOT_ON_MAIN'])) } : { ok: false, code: mo?.code ?? 'RELEASE.MERGE_ORDER_NOT_READ', unordered: [] }
+    return { mergeOrder, receipts: ranked, decisions: L.db.prepare('SELECT * FROM release_decisions').all(), releases: L.db.prepare('SELECT * FROM releases').all(), releaseTasks: L.db.prepare('SELECT * FROM release_tasks').all(),
       tasks: L.db.prepare('SELECT task_id, state, cancelled, lifecycle_json FROM tasks').all().map((t) => ({ task_id: t.task_id, state: t.state, cancelled: t.cancelled === 1, production_required: JSON.parse(t.lifecycle_json).production_required })) }
+  }
+  /**
+   * D3.9 R-54: a merged task whose receipt has no INDEPENDENT position (the reader did not issue it itself, or its commit is not on main's first-parent chain) is an integrity question for the owner, exactly like
+   * an unverified range commit (R-58). A few consecutive observations absorb a transient read; then the task is owner-blocked once, atomically, naming the reader's reason. Never planned around.
+   */
+  orderUnknown(anchor, inp) {
+    const L = this.L; const key = `release_order_unknown:${anchor}`; const n = Number(L.meta(key) ?? 0) + 1; L.setMeta(key, n)
+    if (n < (this.cfg.maxOrderUnknownPolls ?? 3)) return null
+    const ids = inp.mergeOrder.unordered.filter((id) => ['merged', 'production_incident'].includes(inp.tasks.find((t) => t.task_id === id)?.state)); if (!ids.length) return null
+    const reason = inp.mergeOrder.reasons[ids[0]] ?? 'RANGE_MERGE_NOT_ON_MAIN'
+    return L.tx(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(key); L.recordRecovery(anchor, 'release_merge_order_unknown', { tasks: ids.slice(0, 20), reasons: ids.slice(0, 20).map((i) => inp.mergeOrder.reasons[i]) })
+      this.status(anchor, 'release_merge_order_unknown', { code: reason }); return this.ownerBlock(ids, `RELEASE_RANGE_NOT_VERIFIABLE:ISSUER.${reason}`) })
   }
   clearStall() { this.L.db.prepare("DELETE FROM meta WHERE key LIKE 'release_stall:%' OR key LIKE 'release_stall_escalated:%'").run() }
   /** F-2: a planner WAIT that outlives `releaseStallEscalationMs` is never silent: the pending tasks get an owner block naming the code (once per stall), and the stall is recorded. A forward fix in
@@ -296,11 +325,11 @@ export class ReleaseController {
       const ri = intent('production_release'); if (ri && ri.status === 'uncertain') return this.wait(id, sub, 'RELEASE_EFFECT_UNRESOLVED')
       if (ri && ['succeeded', 'reconciled_succeeded'].includes(ri.status) && JSON.parse(ri.params_json).request_id === this.requestOf(rel)) { this.setState(rel, 'requested'); return P('release_requested') }
       if (!this.admission(rel.release_id)) {
-        const a = await this.d.accept(this.d.verifier, 'issue_release_admission', { task_id: id, release_id: rel.release_id })
-        if (!a.ok) return this.admissionRefused(rel, a.code)
+        const a = await this.acceptKept('release_admission', 'issue_release_admission', { task_id: id, release_id: rel.release_id }, `${rel.release_id}:${this.requestOf(rel)}`)
+        if (!a.ok) { if (/RELEASE_TASKS_INCOMPLETE/.test(a.code)) await this.refreshMergeOrder(id); return this.admissionRefused(rel, a.code) }
         const v = verifyDocument(this.policy, 'release_admission', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id))
         if (!v.ok || v.document.target_sha !== rel.target_sha || v.document.release_id !== rel.release_id || v.document.request_id !== this.requestOf(rel) || v.document.task_id !== id) return this.wait(id, sub, v.code ?? 'RELEASE.ADMISSION_NOT_THIS_RELEASE')
-        L.setMeta(`release_admission:${rel.release_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id }))
+        L.tx(() => { L.setMeta(`release_admission:${rel.release_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id })); dropKept(L, 'release_admission', `${rel.release_id}:${this.requestOf(rel)}`) })
       }
       const a = this.admission(rel.release_id).document
       const params = { repository: L.getTask(id).repository, workflow: WORKFLOWS.release, release_sha: rel.target_sha, version_bump: a.version_bump, request_id: this.requestOf(rel), reentry_source_run_id: a.reentry_source_run_id, admission_digest: this.admission(rel.release_id).digest }
@@ -318,15 +347,15 @@ export class ReleaseController {
       if (run.disposition == null && run.conclusion === 'success') return this.evidencePending(rel)
       L.db.prepare("DELETE FROM meta WHERE key IN (?,?)").run(`release_evidence_pending:${rel.release_id}`, `release_evidence_escalated:${rel.release_id}`)
       if (run.disposition !== 'released') return this.toRecovery(rel, `RELEASE_${String(run.disposition).toUpperCase()}`, o.details)
-      const a = await this.d.accept(this.d.verifier, 'issue_release_receipt', { task_id: id, release_id: rel.release_id })
+      const a = await this.acceptKept('release_receipt', 'issue_release_receipt', { task_id: id, release_id: rel.release_id }, `${rel.release_id}:${run.run_id}`)
       if (!a.ok) return /RUNTIME_NOT_THE_RELEASE|RELEASE_NOT_RELEASED|RECORD_MISSING/.test(a.code) ? this.toRecovery(rel, a.code, o.details) : this.wait(id, sub, a.code)
       const v = verifyDocument(this.policy, 'release_receipt', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id)); if (!v.ok || v.document.target_sha !== rel.target_sha || v.document.release_id !== rel.release_id || v.document.task_id !== id) return this.wait(id, sub, v.code ?? 'RELEASE.RECEIPT_NOT_THIS_RELEASE')
-      L.tx(() => { L.db.prepare("UPDATE releases SET state='released', version=?, run_id=?, updated_at=? WHERE release_id=?").run(v.document.version, v.document.run_id, L.now(), rel.release_id); this.moveTasks(rel, 'production_verification') })
+      L.tx(() => { L.db.prepare("UPDATE releases SET state='released', version=?, run_id=?, updated_at=? WHERE release_id=?").run(v.document.version, v.document.run_id, L.now(), rel.release_id); this.moveTasks(rel, 'production_verification'); dropKept(L, 'release_receipt', `${rel.release_id}:${run.run_id}`) })
       this.status(id, 'released', { release_id: rel.release_id, version: v.document.version, target_sha: rel.target_sha, receipt_digest: v.digest })
       return P('released')
     }
     if (['released', 'stabilizing'].includes(rel.state)) {
-      const a = await this.d.accept(this.d.verifier, 'issue_production_verification', { task_id: id, release_id: rel.release_id })
+      const a = await this.acceptKept('production_verification', 'issue_production_verification', { task_id: id, release_id: rel.release_id }, rel.release_id)
       if (!a.ok) {
         if (/STABILIZATION_PENDING|STABILIZATION_WINDOW_OPEN/.test(a.code)) { if (rel.state !== 'stabilizing') this.setState(rel, 'stabilizing'); return L.now() - rel.updated_at > this.cfg.releaseRunMaxMs ? this.toRecovery(rel, 'STABILIZATION_NEVER_CONCLUDED', null) : this.wait(id, sub, a.code) }
         if (/UNREACHABLE|RATE_LIMITED|UNAVAILABLE/.test(a.code)) return this.observeFailed(rel, a)
@@ -342,7 +371,7 @@ export class ReleaseController {
   verifiedHealthy(rel, v) {
     const L = this.L; const ids = this.tasksOf(rel)
     L.tx(() => {
-      this.setState(rel, 'verified_healthy', { verification_digest: v.digest, verified_at: L.now() })
+      this.setState(rel, 'verified_healthy', { verification_digest: v.digest, verified_at: L.now() }); dropKept(L, 'production_verification', rel.release_id)
       for (const tid of ids) this.completeTask({ ...rel, version: rel.version ?? v.document.version }, tid, v.digest)
     })
     this.status(rel.anchor_task_id, 'production_verified_healthy', { release_id: rel.release_id, target_sha: rel.target_sha, tasks: ids })
@@ -397,6 +426,7 @@ export class ReleaseController {
    *  owner sees a precise block — the planner never re-uses a target, so a silent re-plan would be a permanent stall. */
   amendPlan(rel, code) {
     const L = this.L; const key = `release_amend:${rel.release_id}`; const n = Number(L.meta(key) ?? 0)
+    if (!this.mergeOrder?.ok) return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, this.mergeOrder?.code ?? 'RELEASE.MERGE_ORDER_UNAVAILABLE') // R-54: members are listed by the reader's order only
     const listed = new Set(L.db.prepare('SELECT task_id FROM release_tasks WHERE release_id=?').all(rel.release_id).map((r) => r.task_id))
     const missing = releaseMembers(this.planInputs(), rel.target_sha).include.filter((x) => !listed.has(x.task_id))
     if (!missing.length || n >= this.cfg.maxPlanAmendments) return this.planUnresolvable(rel, code, { amendments: n, missing: missing.map((x) => x.task_id) })

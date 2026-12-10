@@ -5,6 +5,7 @@
 // undetected, invalid, interrupted and unexecuted mutations to be distinguished. FIX: classifyOutcome().
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,7 +24,9 @@ test('classifyOutcome: only green-baseline + completed-red mutated is DETECTED; 
 })
 
 test('the D3.9 mutation set is pinned: M81 onward, contiguous after the D3.8 registry, every entry names an existing D3.9 suite, applies exactly once and changes its file', () => {
-  assert.equal(D39_MUTATIONS.length, 18); const ids = D39_MUTATIONS.map(([l]) => idOf(l)); assert.deepEqual(ids, Array.from({ length: D39_MUTATIONS.length }, (_, i) => `M${81 + i}`))
+  // the 98 definitions of the first D3.9 checkpoint (88cceafd: D3.8 M01-M80 + D3.9 M81-M98) are PINNED byte-for-byte; later definitions may only be APPENDED, contiguously
+  const pinned = createHash('sha256').update(JSON.stringify(MUTATIONS.slice(0, 98))).digest('hex'); assert.equal(pinned, '36d6757758697ecb65e7b1f99fda2bf238d935edc732e5a6aaf94a4d151b20cf', 'M01-M98 are unchanged since the first D3.9 checkpoint')
+  assert.ok(D39_MUTATIONS.length >= 18); const ids = D39_MUTATIONS.map(([l]) => idOf(l)); assert.deepEqual(ids, Array.from({ length: D39_MUTATIONS.length }, (_, i) => `M${81 + i}`))
   assert.deepEqual(MUTATIONS.slice(80).map(([l]) => l), D39_MUTATIONS.map(([l]) => l), 'appended after the D3.8 registry, in order')
   for (const [label, rel, find, repl, suite] of D39_MUTATIONS) {
     assert.match(suite, /^d39-/, `${label}: protected by a D3.9 suite`); assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), `${label}: suite exists`)

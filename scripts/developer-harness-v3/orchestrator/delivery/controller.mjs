@@ -62,10 +62,15 @@ export class DeliveryController {
     if (o.ok) (this.obsCache ??= new Map()).set(taskId, o.observation)
     return o
   }
-  async accept(issuer, op, params) {
+  /** `keep` (D3.9 R-50): a `meta` key under which the reader-signed document bundle is written IN THE SAME TRANSACTION as the evidence acceptance, so a crash never leaves accepted evidence without its document. */
+  async accept(issuer, op, params, { keep = null } = {}) {
     let r; try { r = await issuer.handle(op, params) } catch { r = { ok: false, code: 'ISSUER.UNAVAILABLE' } }
     if (!r?.ok) return { ok: false, code: r?.code ?? 'ISSUER.UNAVAILABLE', more: r?.more, reset_at: r?.more?.[1] ?? null }
-    const a = acceptEvidence(this.L, r.envelope, { policy: this.policy, ...(this.validateEvidence ? { validate: this.validateEvidence } : {}) }) // D3.7: a labelled proposal configuration verifies with ITS verifier
+    const a = this.L.tx(() => {
+      const x = acceptEvidence(this.L, r.envelope, { policy: this.policy, ...(this.validateEvidence ? { validate: this.validateEvidence } : {}) }) // D3.7: a labelled proposal configuration verifies with ITS verifier
+      if (x.ok && keep && r.document && r.document_signature && r.document_digest) this.L.setMeta(keep, JSON.stringify({ evidence_id: x.evidence_id, issued: { document: r.document, document_signature: r.document_signature, document_digest: r.document_digest } }))
+      return x
+    })
     if (!a.ok) return { ok: false, code: a.problems[0] }
     // an issuer may return the SAME unexpired envelope; if the ledger already invalidated it, it is not usable and is never revived — say so instead of looping on "ok"
     const row = this.L.db.prepare('SELECT invalidated_at, consumed_at FROM evidence WHERE evidence_id=?').get(a.evidence_id)

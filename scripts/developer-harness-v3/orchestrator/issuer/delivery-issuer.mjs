@@ -41,6 +41,7 @@ export const EXTENSION_DOMAINS = Object.freeze(['merge-receipt', 'release-decisi
 const DOC = (k) => `patelrep-developer-harness-v3-${k}\n`
 export const EXTENSION_GRANTS = Object.freeze({
   issue_merge_receipt: Object.freeze({ evidence: Object.freeze(['merge_receipt']), domains: Object.freeze([DOC('merge-receipt')]), observation: false }),
+  observe_merge_order: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
   issue_release_decision: Object.freeze({ evidence: Object.freeze(['release_decision']), domains: Object.freeze([DOC('release-decision')]), observation: false }),
   observe_production: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
   issue_release_admission: Object.freeze({ evidence: Object.freeze(['release_admission']), domains: Object.freeze([DOC('release-admission')]), observation: false }),
@@ -61,6 +62,8 @@ export class DeliveryIssuer {
     Object.assign(this, { identity, keyId, keyDir, ledger, policy, reader, facts, clock, extensions: Object.freeze([...extensions]) })
     this.store = new DatabaseSync(storeFile)
     this.store.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS issued (subject_key TEXT PRIMARY KEY, evidence_id TEXT NOT NULL, envelope_json TEXT NOT NULL, issued_at INTEGER NOT NULL) STRICT')
+    // D3.9 R-50: the signed DOCUMENT an envelope was issued for is stored with it (same transaction), so a duplicate emission re-serves the envelope TOGETHER WITH ITS OWN document (never a newer document that cannot be linked to it)
+    this.store.exec('CREATE TABLE IF NOT EXISTS issued_documents (evidence_id TEXT PRIMARY KEY, document_json TEXT NOT NULL) STRICT')
   }
   close() { this.store.close() }
 
@@ -80,6 +83,7 @@ export class DeliveryIssuer {
       task: (id, o) => this.#task(id, o), remote: (x) => this.#remote(x), ownedPr: (x, r) => this.#ownedPr(x, r), binds: (x) => this.#binds(x), candidateAgrees: (t, c, b) => this.#candidateAgrees(t, c, b),
       observation: grant.observation === true ? (f) => this.#observation(f) : no('ISSUER.OBSERVATION_NOT_GRANTED_FOR_OP'),
       emit: (type, key, t, fields) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
+      emitDocument: (type, key, t, fields, bundle) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields, bundle) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
       ownIssued: (type, key) => this.#ownIssued(type, key),
       signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
   }
@@ -132,7 +136,7 @@ export class DeliveryIssuer {
     return { ok: true, envelope: { schema: OBSERVATION_SCHEMA, version: 1, payload, signature: { alg: 'ed25519', key_id: this.keyId, value: s.value } } }
   }
   /** Evidence, at most once per subject while live (an expired one is re-issued under a successor subject; the controller accepts each nonce once). */
-  #emit(type, subjectKey, t, fields) {
+  #emit(type, subjectKey, t, fields, bundle = null) {
     if (!Object.hasOwn(this.policy.contract.evidence_types, type)) return refuse('ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY')
     if (!this.policy.contract.evidence_types[type].issuers.includes(this.identity)) return refuse('ISSUER.NOT_AN_ISSUER_OF_TYPE')
     let key = subjectKey
@@ -143,16 +147,24 @@ export class DeliveryIssuer {
       const env = JSON.parse(prior.envelope_json)
       // F1 remediation (review M1): an unexpired envelope the controller's ledger has INVALIDATED (a withdrawn result) is never served again — recovery issues a SUCCESSOR subject from THIS read; an envelope the ledger has not seen, or still holds, is the same duplicate as before
       const inv = this.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(env.payload.evidence_id)
-      if (Date.parse(env.payload.expires_at) > this.clock() && (!inv || inv.invalidated_at === null)) return { ok: true, duplicate: true, envelope: env }
+      if (Date.parse(env.payload.expires_at) > this.clock() && (!inv || inv.invalidated_at === null)) return { ok: true, duplicate: true, envelope: env, bundle: this.#keptBundle(env.payload.evidence_id) }
     }
     const now = this.clock(); const ttl = Math.min(TTL_MS[type] ?? 3600_000, this.policy.contract.evidence_types[type].max_ttl_seconds * 1000); const stamp = h(key)
     const payload = { evidence_id: `ev-${type}-${stamp.slice(0, 24)}`, evidence_type: type, issuer_identity: this.identity, task_id: t.task_id, repository: t.repository, policy_revision: this.policy.revision,
       issued_at: iso(now), expires_at: iso(now + ttl), nonce: `n-${randomBytes(16).toString('hex')}`, idempotency_id: fields.idempotency_id ?? `i-${stamp.slice(0, 32)}`, fencing_token: t.fencing_token, verdict: 'pass', ...fields }
     const s = this.#sign(signingMessage(payload)); if (!s.ok) return s
     const envelope = { schema: 'patelrep.developer-harness-v3.evidence', version: 1, payload, signature: { alg: 'ed25519', key_id: this.keyId, value: s.value } }
-    this.store.prepare('INSERT INTO issued(subject_key,evidence_id,envelope_json,issued_at) VALUES (?,?,?,?)').run(key, payload.evidence_id, JSON.stringify(envelope), now)
-    return { ok: true, duplicate: false, envelope }
+    // the envelope and the document it was issued for commit TOGETHER (a crash leaves both or neither)
+    this.store.exec('BEGIN IMMEDIATE')
+    try {
+      this.store.prepare('INSERT INTO issued(subject_key,evidence_id,envelope_json,issued_at) VALUES (?,?,?,?)').run(key, payload.evidence_id, JSON.stringify(envelope), now)
+      if (bundle) this.store.prepare('INSERT INTO issued_documents(evidence_id,document_json) VALUES (?,?)').run(payload.evidence_id, JSON.stringify(bundle))
+      this.store.exec('COMMIT')
+    } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* already rolled back */ } throw e }
+    return { ok: true, duplicate: false, envelope, bundle }
   }
+  /** The document bundle stored with an issued envelope (null for a pre-R-50 entry or an envelope issued without one). */
+  #keptBundle(evidenceId) { try { const r = this.store.prepare('SELECT document_json FROM issued_documents WHERE evidence_id=?').get(evidenceId); return r ? JSON.parse(r.document_json) : null } catch { return null } }
   #binds(x) { return { base_sha: x.base, candidate_sha: x.c.candidate_sha, tree_digest: x.c.tree_digest, patch_digest: x.c.patch_digest } }
   /** The remote facts of the task's delivery, from ONE read. */
   #remote(x) {

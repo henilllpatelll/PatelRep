@@ -4,14 +4,14 @@
 // release_decision, release_admission, release_receipt, recovery_admission, recovery_receipt and the subject_sha binding are proposal P8: under the AUTHORITATIVE contract every
 // emission below is refused (ISSUER.NOT_AN_ISSUER_OF_TYPE / ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY) — nothing here can produce merge or release authority today.
 import { digestOf } from '../../lib/canonical.mjs'
-import { isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
+import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
 import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
 const ADMISSION_KINDS = Object.freeze(['release_admission', 'recovery_admission'])
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
-export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
+export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'observe_merge_order', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
 
 const prodOf = (view) => (view.production_unreachable === false && view.production ? view.production : null)
 const runtimeOf = (p) => { const a = p.runtime.api; const w = p.runtime.web; const r = p.runtime.ready
@@ -33,8 +33,13 @@ async function document(cap, kind, fields, x, subjectKey, extra = {}) {
   // D3.9 R-51: under a contract that declares admission_binding (proposal P8v2) an admission's signed evidence ALSO names the request id it admits and the admitted document's digest, which the P8v2 evaluator binds to
   // the dispatched request. Under P8 / the authoritative contract the payload is unchanged (their evidence schema has no such fields).
   const bind = ADMISSION_KINDS.includes(kind) && cap.policy.contract.admission_binding === 1 ? { request_id: fields.request_id, admission_digest: digest } : {}
-  const e = cap.emit(kind, subjectKey, x.t, { ...extra, ...bind, idempotency_id: `${DOCUMENT_PREFIX[kind]}-${digest.slice(0, 48)}` })
-  return e.ok ? { ...e, document: doc, document_signature: { alg: 'ed25519', key_id: cap.keyId, value: s.value }, document_digest: digest } : e
+  // D3.9 R-50: the signed document is stored WITH its envelope (one transaction in the issuer's store). A duplicate emission (a retry after a crash between acceptance and recording) re-serves the envelope
+  // TOGETHER WITH THE DOCUMENT IT WAS ISSUED FOR — never a newer document (new observed_at, new digest) that cannot be linked to the old envelope until it expires. An entry without a stored document fails closed.
+  const bundle = { document: doc, document_signature: { alg: 'ed25519', key_id: cap.keyId, value: s.value }, document_digest: digest }
+  const e = cap.emitDocument(kind, subjectKey, x.t, { ...extra, ...bind, idempotency_id: `${DOCUMENT_PREFIX[kind]}-${digest.slice(0, 48)}` }, bundle)
+  if (!e.ok) return e
+  if (e.duplicate) return e.bundle ? { ...e, ...e.bundle } : refuse('ISSUER.DUPLICATE_WITHOUT_DOCUMENT')
+  return { ...e, ...bundle }
 }
 const releaseRow = (cap, id) => (idOf(id) ? cap.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(id) ?? null : null)
 
@@ -67,7 +72,7 @@ function authenticateRangeMerge(cap, view, rc, m, contract) {
 export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CONTRACT } = {}) => Object.freeze({
   ops: Object.freeze({ delivery_verifier: RELEASE_READER_OPS }),
   async handle(op, params, cap) {
-    const x = cap.task(params.task_id, { observeOnly: op === 'observe_production' }); if (!x.ok) return x
+    const x = cap.task(params.task_id, { observeOnly: op === 'observe_production' || op === 'observe_merge_order' }); if (!x.ok) return x
     switch (op) {
       // ---------------------------------------------------------------- merge receipt: PR merged, exact candidate, expected base, permitted form, permitted content, fresh read
       case 'issue_merge_receipt': {
@@ -104,6 +109,20 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
             stabilization: st?.art ? { run_id: st.run.id, classification: st.art.classification, outcome: st.art.stabilization.outcome, probes_failed: st.art.stabilization.probes.filter((q) => !q.ok).length } : null,
             incident: inc ? { id: inc.id, class: inc.class, state: inc.state, rollback_run_id: inc.rollback_run_id, quarantined: inc.quarantined === true, failed_sha: inc.failed_sha } : null,
             rollback: rbe(rb), v3_rollbacks: v3rb.map(rbe).slice(0, 5), runtime: runtimeOf(p), busy: busyOf(p), managed_release: p.releases.at(-1), deploy_health: p.deploy_health.slice(-6) } })
+      }
+      // ---------------------------------------------------------------- D3.9 R-54: the order in which V3 merges LANDED ON MAIN, from the reader's own read of the remote first-parent chain — never the controller's recording order
+      case 'observe_merge_order': {
+        const r = cap.remote(x); const chain = firstParentChain(r.view.commits, r.view.main); const index = new Map(chain.map((s, i) => [s, i]))
+        const order = []; const unordered = []
+        for (const rc of cap.ledger.db.prepare('SELECT task_id, candidate_sha, merge_commit_sha FROM merge_receipts ORDER BY rowid LIMIT 2000').all()) {
+          // a receipt the reader did not issue itself, or a merge commit that is not on main's first-parent chain, has NO independent position (it is reported, never ranked)
+          const i = index.get(rc.merge_commit_sha)
+          if (!cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${rc.merge_commit_sha}`)) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_RECEIPT_NOT_ISSUED_BY_READER' })
+          else if (i === undefined) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_MERGE_NOT_ON_MAIN' })
+          else order.push({ merge_commit_sha: rc.merge_commit_sha, index: i })
+        }
+        order.sort((a, b) => a.index - b.index)
+        return cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'merge_order:main', state: 'present', remote_version: r.view.main, details: { main: r.view.main, chain_length: chain.length, order: order.slice(0, 500), unordered: unordered.slice(0, 100) } })
       }
       // ---------------------------------------------------------------- release admission: exact target, complete verified range, production compatible, nothing else running
       case 'issue_release_admission': {

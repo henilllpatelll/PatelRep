@@ -10,6 +10,7 @@ import { packageOf } from '../delivery/eligibility.mjs'
 import { suspendTechnically, suspensionAllowsRun } from '../suspension.mjs'
 import { advanceBase, ensureDelivery, pollDue, schedulePoll } from '../delivery/state.mjs'
 import { verifyDocument } from './documents.mjs'
+import { acceptKept, dropKept } from './kept-documents.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from './release-contract.mjs'
 import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
@@ -135,7 +136,7 @@ export class MergeController {
   async toMerged(taskId) {
     const L = this.L; const t = L.getTask(taskId)
     if (t.state === 'merged') return NONE
-    const a = await this.d.accept(this.d.verifier, 'issue_merge_receipt', { task_id: taskId })
+    const a = await acceptKept(this.d, 'merge_receipt', 'issue_merge_receipt', { task_id: taskId }, `${taskId}:${t.head_sha}`) // D3.9 R-50: kept atomically with the evidence acceptance, re-verified on every use
     if (!a.ok) {
       if (['ISSUER.MERGE_LINEAGE_REFUSED', 'ISSUER.MERGED_PR_NOT_THE_CANDIDATE', 'ISSUER.MERGE_COMMIT_NOT_ON_MAIN'].includes(a.code)) return this.ownerBlock(taskId, `MERGE_NOT_VERIFIABLE:${a.code}`) // something merged that V3 cannot prove is its verified candidate
       if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(a.code)) return this.suspend(taskId, 'MERGE_RECEIPT_AUTHORITY_MISSING', [a.code], { terminal: true, howToResume: 'The active policy has no reader-issued merge_receipt (proposal P8). A merge that happened cannot be recorded as a verified milestone without it.' })
@@ -150,6 +151,7 @@ export class MergeController {
         .run(taskId, doc.pr_number, doc.candidate_sha, doc.candidate_tree, doc.base_sha, doc.merge_commit_sha, doc.method, JSON.stringify(doc.parents), doc.merged_by, doc.independent_actor ? 1 : 0, a.evidence_id, v.digest, doc.observed_at, L.now())
       L.db.prepare("INSERT INTO delivery_milestones(task_id,milestone,candidate_sha,tree_digest,base_sha,evidence_ref,reached_at) VALUES (?, 'merged', ?, ?, ?, ?, ?)").run(taskId, doc.candidate_sha, doc.candidate_tree, doc.base_sha, a.evidence_id, L.now())
       const r = L.transition(taskId, 'merged'); if (!r.ok) throw new Error(`MERGE.TRANSITION_REFUSED:${r.problems[0]}`)
+      dropKept(L, 'merge_receipt', `${taskId}:${t.head_sha}`)
       L.recordRecovery(taskId, 'merged', { merge_commit: doc.merge_commit_sha, method: doc.method, independent_actor: doc.independent_actor })
       this.alignMergedDependents(taskId, doc)
       return r
