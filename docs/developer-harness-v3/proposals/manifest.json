@@ -242,6 +242,35 @@
       "supersedes": null,
       "status": "proposed",
       "mandatory_for_d34_completion": false
+    },
+    {
+      "id": "R31",
+      "file": "R31-d39-publish-ready-delivery-target-after-chain.patch",
+      "sha256": "3d9c6723cfa33f8f98087924906a095d958a2add1892ae042d6a5584de84d533",
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/evaluator.mjs",
+        "scripts/developer-harness-v3/orchestrator/delivery/controller.mjs",
+        "scripts/developer-harness-v3/ci/run-v3-suites.mjs",
+        "scripts/developer-harness-v3/tests/helpers.mjs",
+        "scripts/developer-harness-v3/tests/evaluator.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-evidence.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs",
+        "scripts/developer-harness-v3/tests/d39-r31-delivery-target.test.mjs (new)"
+      ],
+      "protected_class": "V3 authority contract and evaluator (owner-only; root of trust) + three unprotected delivery / test hunks that keep the delivery layer consistent (separable with git apply --include / --exclude)",
+      "purpose": "R-31 (doc 40 §135): publish_candidate_branch and mark_pull_request_ready gain the delivery_target check (required fields: publish head_sha; mark-ready pr_number + head_sha; repository and branch from the delivery params shape) and publish_candidate_branch gains independent_review (the delivery layer and the lifecycle already require it). Append-only: no check, evidence or requirement is removed; every existing code is kept. The delivery controller now passes head_sha for mark-ready.",
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11"
+      ],
+      "mandatory_for_d34_completion": false,
+      "activation_prerequisite": "G-DELIVERY-AUTHORITY",
+      "verified": "D3.9 pass 2 (disposable copies of the HEAD archive, Node 24.19.0, Windows): applies clean after P8v2 -> P9 -> P11; control vs patched on 22 suites (9 D3.2 + d34 intent suites + d36/d37 subset): identical 25 environmental failures, ZERO patched-only; the 10 new tests (d39-r31-delivery-target) pass and 7 of 10 fail on an unpatched control; an evaluate() differential over 652 decisions found 618 identical and 34 differing only by the added EVIDENCE.MISSING:independent_review on publish, zero flipped. NOT verified: live behaviour, Linux Node 22, the full registry on a patched tree.",
+      "effects": "changes the policy revision and the dh3 closure digests; existing signed evidence is bound to the old revision; re-pin after integration. Applying it to the CURRENT tree (without the chain) is NOT offered: it would invalidate the digest-pinned proposal-replay tests (58 patched-only failures measured) — apply only after the chain.",
+      "status": "proposed"
     }
   ],
   "not_patches": [

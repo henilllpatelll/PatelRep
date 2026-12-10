@@ -45,7 +45,7 @@ test('D3.6 integration status is exact: four proposals integrated in order, the 
   for (const [old, next] of Object.entries(SUPERSEDED)) { assert.equal(by[old].status, 'superseded', old); assert.equal(by[old].superseded_by, next, old); assert.equal(by[old].integration_order, undefined, `${old} was never integrated`) }
   assert.deepEqual(manifest.proposals.map((p) => p.id).sort(), [...Object.keys(SUPERSEDED), 'P8', ...manifest.integration.integrated_chain, ...manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id)].sort(), 'every proposal is integrated, superseded or (D3.7) proposed and NOT applied')
   // D3.7: P8, P9 (doc 47 §3); D3.8: P11 (doc 52 §5); D3.9: P8 superseded by P8v2 (R-51, doc 64) — intentional expectation changes. The D3.9 supersession is a PROPOSAL-level one (P8 was never integrated).
-  assert.deepEqual(manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id), ['P8v2', 'P9', 'P11'])
+  assert.deepEqual(manifest.proposals.filter((p) => p.status === 'proposed').map((p) => p.id), ['P8v2', 'P9', 'P11', 'R31']) // D3.9 pass 2: R-31 is a proposed (inert) patch that applies AFTER the chain
   assert.equal(by.P8.status, 'superseded'); assert.equal(by.P8.superseded_by, 'P8v2'); assert.equal(by.P8.integration_order, undefined); assert.equal(by.P8v2.supersedes, 'P8')
   assert.deepEqual(manifest.integration.corrections.map((c) => c.id), ['C1', 'C2', 'C3']); for (const c of manifest.integration.corrections) assert.equal(c.status, 'integrated_correction')
   assert.deepEqual(Object.fromEntries(manifest.integration.corrections.map((c) => [c.id, c.applies_after])), { C1: 'P2', C2: 'P2', C3: 'C2' }, 'C1 and C2 apply after P2 (D3.6); C3 after C2 (Phase E)')
