@@ -246,7 +246,7 @@
     {
       "id": "R31",
       "file": "R31-d39-publish-ready-delivery-target-after-chain.patch",
-      "sha256": "3d9c6723cfa33f8f98087924906a095d958a2add1892ae042d6a5584de84d533",
+      "sha256": "7567e2c7a09ecd3784fe9a6e08eb7c6ec8cb255f84048deff3dc85df6606be63",
       "touches": [
         "docs/developer-harness-v3/authority-contract.json",
         "scripts/developer-harness-v3/authority/evaluator.mjs",
