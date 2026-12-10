@@ -7,12 +7,29 @@
 //   os_lock    would be minted by acquireOsExclusion() from a kernel-lifetime exclusive handle with proof that the previous holder is gone (G-CONTROLLER-EXCLUSION, doc 30 R-23). No such reviewed mechanism exists
 //              in this repository yet (Node has no portable kernel-lifetime exclusive handle; the D3.9-C host procedure in docs/developer-harness-v3/63 describes the required one), so acquireOsExclusion()
 //              FAILS CLOSED and live start is impossible. Nothing in this file fabricates an os_lock.
+//   os_fixture minted by acquireFixtureExclusion() from a REAL kernel-lifetime lock (exclusion/kernel-lock.mjs) in a fixture name space, with a generation. It has the OS semantics (one holder, released by the kernel when
+//              the holder dies) but is NOT account-bound and its name space is not the live one, so it is accepted ONLY by a simulated / fixture configuration and refused by every live path.
+import { acquireKernelLock } from './kernel-lock.mjs'
+import { assertCurrentGeneration, nextGeneration } from './generation.mjs'
 const MINTED = new WeakMap() // exclusion object -> { kind }
 
 /** A SIMULATED exclusion for the labelled simulation harness (never OS-enforced). `verify` reports whether the simulated holder still holds it. */
 export function mintSimulatedExclusion({ label = 'SIMULATED single-controller exclusion (NOT OS-enforced, R-32 / R-44 / R-56 remain)', held = () => true } = {}) {
   const x = Object.freeze({ kind: 'simulated', label, verify: () => held() === true })
   MINTED.set(x, Object.freeze({ kind: 'simulated' })); return x
+}
+
+/**
+ * A kernel-backed FIXTURE exclusion: the kernel lock (one process at a time, freed on death) + a new generation in the ledger. `verify()` is true only while the kernel handle is held AND this holder's generation is still
+ * the newest in the ledger (a takeover makes the old holder fail at once). It also arms the ledger's WRITE FENCE: once this holder is stale, no authoritative write goes through this ledger handle.
+ * @returns {Promise<{ok:true, exclusion:object, generation:number, release:()=>Promise<void>}|{ok:false, code:string}>}
+ */
+export async function acquireFixtureExclusion(L, name, { holder = `pid:${process.pid}`, platform } = {}) {
+  const lock = await acquireKernelLock(name, platform ? { platform } : {}); if (!lock.ok) return lock
+  let generation; try { generation = nextGeneration(L, holder) } catch (e) { await lock.release(); return { ok: false, code: `EXCLUSION.GENERATION_FAILED:${String(e?.code ?? e?.message ?? 'ERROR').slice(0, 40)}` } }
+  const x = Object.freeze({ kind: 'os_fixture', label: 'kernel-lifetime FIXTURE exclusion (one holder, released by the kernel on death; NOT account-bound; never live)', generation, verify: () => lock.held() && assertCurrentGeneration(L, generation).ok })
+  MINTED.set(x, Object.freeze({ kind: 'os_fixture' })); L.writeFence = () => x.verify()
+  return { ok: true, exclusion: x, generation, release: async () => { if (L.writeFence) L.writeFence = null; await lock.release() } }
 }
 
 /** The live OS-enforced exclusion. FAIL CLOSED until a reviewed kernel-lifetime mechanism exists (G-CONTROLLER-EXCLUSION). @returns {{ok:false, code:string}} */

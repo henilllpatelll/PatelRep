@@ -43,6 +43,7 @@ export const EXTENSION_GRANTS = Object.freeze({
   issue_merge_receipt: Object.freeze({ evidence: Object.freeze(['merge_receipt']), domains: Object.freeze([DOC('merge-receipt')]), observation: false }),
   observe_merge_order: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
   observe_restore_seal: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, restoreSeals: true }),
+  observe_ledger_checkpoint: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, checkpoints: true }),
   issue_release_decision: Object.freeze({ evidence: Object.freeze(['release_decision']), domains: Object.freeze([DOC('release-decision')]), observation: false }),
   observe_production: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
   issue_release_admission: Object.freeze({ evidence: Object.freeze(['release_admission']), domains: Object.freeze([DOC('release-admission')]), observation: false }),
@@ -67,6 +68,8 @@ export class DeliveryIssuer {
     this.store.exec('CREATE TABLE IF NOT EXISTS issued_documents (evidence_id TEXT PRIMARY KEY, document_json TEXT NOT NULL) STRICT')
     // D3.9 F-1: the signed restore seals (ONE per restore epoch; the first request for an epoch IS the seal — the controller can never obtain a "fresher" one)
     this.store.exec('CREATE TABLE IF NOT EXISTS restore_seals (epoch TEXT PRIMARY KEY, envelope_json TEXT NOT NULL, sealed_at INTEGER NOT NULL) STRICT')
+    // D3.9: the reader's freshness-witness checkpoints (strictly increasing checkpoint_seq; the reader never signs a ledger whose authority position went backwards)
+    this.store.exec('CREATE TABLE IF NOT EXISTS ledger_checkpoints (checkpoint_seq INTEGER PRIMARY KEY, authority_seq INTEGER NOT NULL, ledger_identity TEXT NOT NULL, envelope_json TEXT NOT NULL) STRICT')
   }
   close() { this.store.close() }
 
@@ -88,6 +91,7 @@ export class DeliveryIssuer {
       emit: (type, key, t, fields) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
       emitDocument: (type, key, t, fields, bundle) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields, bundle) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
       ownIssued: (type, key) => this.#ownIssued(type, key),
+      checkpoints: grant.checkpoints === true ? Object.freeze({ latest: () => this.#cpLatest(), put: (details, env) => this.#cpPut(details, env) }) : null,
       restoreSeals: grant.restoreSeals === true ? Object.freeze({ get: (epoch) => this.#sealGet(epoch), latest: () => this.#sealLatest(), put: (epoch, env, at) => this.#sealPut(epoch, env, at) }) : null,
       signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
   }
@@ -167,6 +171,8 @@ export class DeliveryIssuer {
     } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* already rolled back */ } throw e }
     return { ok: true, duplicate: false, envelope, bundle }
   }
+  #cpLatest() { try { const r = this.store.prepare('SELECT checkpoint_seq, authority_seq, ledger_identity FROM ledger_checkpoints ORDER BY checkpoint_seq DESC LIMIT 1').get(); return r ? { checkpoint_seq: r.checkpoint_seq, authority_seq: r.authority_seq, ledger_identity: r.ledger_identity } : null } catch { return null } }
+  #cpPut(d, env) { this.store.prepare('INSERT INTO ledger_checkpoints(checkpoint_seq,authority_seq,ledger_identity,envelope_json) VALUES (?,?,?,?)').run(d.checkpoint_seq, d.authority_seq, d.ledger_identity, JSON.stringify(env)) }
   #sealGet(epoch) { try { const r = this.store.prepare('SELECT envelope_json FROM restore_seals WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.envelope_json) : null } catch { return null } }
   /** The newest sealed epoch (by the restore COUNT encoded in it, `r<count>:<manifest>`): the reader's monotone memory of what it has sealed. */
   #sealLatest() { try { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => ({ epoch: r.epoch, count: Number(/^r(\d+):/.exec(r.epoch)?.[1] ?? -1), envelope: JSON.parse(r.envelope_json) })); return rows.sort((a, b) => b.count - a.count)[0] ?? null } catch { return null } }

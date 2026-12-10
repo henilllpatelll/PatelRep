@@ -8,11 +8,12 @@ import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '
 import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
 import { SEAL_REPOSITORY_TASK, SEAL_SUBJECT, buildSealDetails, restoreHistory } from '../restore/restore-seal.mjs'
+import { CHECKPOINT_SUBJECT, buildCheckpoint } from '../restore/witness.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
 const ADMISSION_KINDS = Object.freeze(['release_admission', 'recovery_admission'])
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
-export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'observe_merge_order', 'observe_restore_seal', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
+export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'observe_merge_order', 'observe_restore_seal', 'observe_ledger_checkpoint', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
 
 const prodOf = (view) => (view.production_unreachable === false && view.production ? view.production : null)
 const runtimeOf = (p) => { const a = p.runtime.api; const w = p.runtime.web; const r = p.runtime.ready
@@ -74,6 +75,12 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
   ops: Object.freeze({ delivery_verifier: RELEASE_READER_OPS }),
   async handle(op, params, cap) {
     // D3.9 F-1: repository-level, no task: the READER's own read-only view of the restored ledger, signed ONCE per restore epoch and kept in the reader's store
+    // D3.9 witness: a signed checkpoint of the ledger the reader reads; strictly increasing; a rolled-back ledger is never signed
+    if (op === 'observe_ledger_checkpoint') {
+      const b = buildCheckpoint(cap.ledger, cap.checkpoints.latest(), cap.clock()); if (!b.ok) return refuse(b.code)
+      const o = cap.observation({ repository: contract.repository, task_id: SEAL_REPOSITORY_TASK, subject: CHECKPOINT_SUBJECT, state: 'present', remote_version: String(b.details.checkpoint_seq), details: b.details }); if (!o.ok) return o
+      cap.checkpoints.put(b.details, o.envelope); return { ok: true, envelope: o.envelope }
+    }
     if (op === 'observe_restore_seal') {
       // (1) the seal of THIS epoch, if the reader already issued one, is returned UNCHANGED whatever the ledger looks like now (a tampered ledger cannot obtain a different one);
       // (2) otherwise a seal is issued ONLY for a strict SUCCESSOR epoch (more restores than any epoch ever sealed): a rewound or rewritten history (fewer / equal restores, another manifest) is never sealed — the

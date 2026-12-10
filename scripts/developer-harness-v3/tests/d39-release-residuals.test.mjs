@@ -86,3 +86,16 @@ test('R-46: the recovery CONFLICT path (end row, release state, owner block) is 
   await h.drive({ until: () => st(h, a) === 'blocked', maxRounds: 900 }); assert.equal(st(h, a), 'blocked'); assert.equal(one(h, "SELECT state FROM production_recoveries WHERE strategy='dispatch_rollback'").state, 'failed'); assert.equal(one(h, 'SELECT state FROM releases').state, 'suspended')
   assert.match(blockCodes(h, a), /PRODUCTION_RECOVERY_FAILED/); h.close()
 })
+
+test('D3.9 liveness (found by the containment test): a never-dispatched, superseded merge intent of an ALREADY-MERGED task is inert — it does not count as "merge in flight" and does not hold the release plan; a live intended merge of a waiting task still does', async () => {
+  const h = await rh(); const a = api(h); await h.drive({ until: () => st(h, a) === 'merged', maxRounds: 1500 }); const L = h.ledger
+  const live = one(h, "SELECT * FROM action_intents WHERE action='merge_pull_request' ORDER BY created_at DESC LIMIT 1"); assert.ok(live)
+  // an OLDER, never-dispatched intent for the same task (what a superseded / expired authorization leaves behind)
+  L.db.exec("DROP TRIGGER IF EXISTS action_intents_identity_immutable"); for (const t of L.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='action_intents'").all()) if (/immutable|identity|no_insert/i.test(t.name)) L.db.exec(`DROP TRIGGER IF EXISTS ${t.name}`)
+  const cols = L.db.prepare('PRAGMA table_info(action_intents)').all().map((c) => c.name); const sel = cols.map((c) => ({ intent_id: "'in-stale-test'", idempotency_key: "'merge:stale-test'", status: "'intended'", dispatched_at: 'NULL', superseded_by: 'NULL', created_at: 'created_at - 1000' }[c] ?? c)).join(',')
+  L.db.prepare(`INSERT INTO action_intents(${cols.join(',')}) SELECT ${sel} FROM action_intents WHERE intent_id=?`).run(live.intent_id)
+  assert.equal(h.release.mergesInFlight(), 0, 'the task has merged: the stale intended intent is inert')
+  L.db.prepare("UPDATE tasks SET state='merge_eligible' WHERE task_id=?").run(a); L.db.prepare("UPDATE action_intents SET status='intended', dispatched_at=NULL WHERE intent_id=?").run(live.intent_id); assert.equal(h.release.mergesInFlight(), 1, 'a LIVE intended merge of a waiting task still holds the plan (the OLDER one does not)')
+  L.db.prepare("UPDATE action_intents SET status='dispatched' WHERE intent_id='in-stale-test'").run(); L.db.prepare("UPDATE action_intents SET status='reconciled_succeeded' WHERE intent_id=?").run(live.intent_id); assert.equal(h.release.mergesInFlight(), 1, 'a DISPATCHED merge may exist at the remote: it counts whatever the task state')
+  L.db.prepare("UPDATE tasks SET state='merged' WHERE task_id=?").run(a); L.db.prepare("UPDATE action_intents SET status='uncertain' WHERE intent_id='in-stale-test'").run(); assert.equal(h.release.mergesInFlight(), 1, 'an UNCERTAIN merge counts'); h.close()
+})

@@ -40,7 +40,7 @@ export class ReleaseController {
       api: Object.freeze({
         production_release: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { release_sha: p.release_sha, version_bump: p.version_bump, automation_source_run_id: p.request_id, ...(p.reentry_source_run_id ? { reentry_source_run_id: p.reentry_source_run_id } : {}), ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }),
         production_recovery: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { target_version: p.target_version, automation_source_run_id: p.request_id, ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }) }),
-      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg })
+      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generation, guard: () => this.d.sealGate?.guard?.() ?? { ok: true } })
   }
   get L() { return this.d.L }
   get policy() { return this.d.policy }
@@ -245,7 +245,7 @@ export class ReleaseController {
     const pending = receipts.filter((r) => isPending(r.task_id)); const stuck = inp.mergeOrder.unordered.filter(isPending); if (!pending.length && !stuck.length) { this.clearStall(); return null }
     const anchor = pending.at(-1)?.task_id ?? stuck[0]; if (!pollDue(L, anchor, 'release_plan')) return null
     const o = await this.observeProduction(anchor)
-    const plan = planRelease({ ...this.planInputs(), production: o.ok ? o.details : null, mergesInFlight: L.db.prepare("SELECT COUNT(*) c FROM action_intents WHERE action='merge_pull_request' AND status IN ('intended','dispatched','uncertain')").get().c })
+    const plan = planRelease({ ...this.planInputs(), production: o.ok ? o.details : null, mergesInFlight: this.mergesInFlight() })
     if (plan.action === 'none') { this.clearStall(); return null }
     if (plan.action === 'wait' && plan.code === 'RELEASE.MERGE_ORDER_UNKNOWN') { const r = this.orderUnknown(anchor, inp); if (r) return { task_id: anchor, ...r } }
     if (plan.action === 'wait') return { task_id: anchor, ...this.stallCheck(anchor, plan, tasks), ...this.wait(anchor, 'release_plan', plan.code) }
@@ -271,6 +271,15 @@ export class ReleaseController {
     const o = await this.d.observe('observe_merge_order', { task_id: taskId }, { task_id: taskId, subject: 'merge_order:main' })
     this.mergeOrder = o.ok ? { ok: true, rank: new Map(o.observation.details.order.map((x) => [x.merge_commit_sha, x.index])), unordered: new Map(o.observation.details.unordered.map((x) => [x.merge_commit_sha, x.reason])), main: o.observation.details.main } : { ok: false, code: o.code, reset_at: o.reset_at }
     return this.mergeOrder
+  }
+  /**
+   * Merges that may still be about to land. A merge that was DISPATCHED or is UNCERTAIN may exist at the remote; an `intended` one counts only while it is still the live intent of a task that is waiting to merge — a
+   * never-dispatched intent that was superseded (its authorization expired, a fresh package made a new intent) or whose task has since merged is INERT and must not hold the release plan forever (found by the D3.9
+   * containment test: it stalled planning until the 24 h escalation).
+   */
+  mergesInFlight() {
+    return this.L.db.prepare(`SELECT COUNT(*) c FROM action_intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.action='merge_pull_request' AND (i.status IN ('dispatched','uncertain')
+      OR (i.status='intended' AND i.superseded_by IS NULL AND t.cancelled=0 AND t.state='merge_eligible' AND i.created_at=(SELECT MAX(j.created_at) FROM action_intents j WHERE j.task_id=i.task_id AND j.action='merge_pull_request')))`).get().c
   }
   /** The ledger facts the planner (and the F-2 amendment) read. Receipts are sorted by the READER's merge order; without one they stay in recording order and `mergeOrder.ok` is false (the planner then waits). */
   planInputs() {

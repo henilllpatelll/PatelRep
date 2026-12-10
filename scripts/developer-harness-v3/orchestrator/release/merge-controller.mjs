@@ -25,7 +25,7 @@ export class MergeController {
     this.d = delivery; this.cfg = { ...MERGE_DEFAULTS, ...cfg }; this.contract = contract; this.busy = false; this.exclusion = exclusion // D3.9 R-61: the merge path requires the same verified single-controller exclusion
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => this.ctx(), observe: (op, p, e) => delivery.observe(op, p, e), adapter: merger, credentials: Object.freeze({ merge_pull_request: credential }),
       api: Object.freeze({ merge_pull_request: Object.freeze({ op: 'merge_pull', args: (p) => ({ number: p.pr_number, sha: p.head_sha, merge_method: p.merge_method }) }) }),
-      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg })
+      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generation, guard: () => this.d.sealGate?.guard?.() ?? { ok: true } })
   }
   get L() { return this.d.L }
   get policy() { return this.d.policy }

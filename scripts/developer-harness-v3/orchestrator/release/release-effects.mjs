@@ -17,7 +17,7 @@ export class ReleaseEffects {
    * @param {{L:object, ctx:Function, observe:Function, adapter:{call:Function}, credentials:object, api:object, validator:Function, evaluatorParams:Function, cfg:object}} o
    *   `credentials[action]` — the role credential (merge / production_release / production_recovery); held here ONLY, never given to a worker, a session or the environment.
    */
-  constructor({ L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg }) { Object.assign(this, { L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg }) }
+  constructor({ L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg, generation = null, guard = null }) { Object.assign(this, { L, ctx, observe, adapter, credentials, api, validator, evaluatorParams, cfg, generation, guard }) } // `guard`: () => {ok} — the synchronous emergency-containment check at the dispatch boundary (D3.9) // `generation`: () => the holder's generation (D3.9 fencing at the broker boundary)
   context() { return { ...this.ctx(), actionIdentity: RELEASE_ACTION_IDENTITY } }
 
   async effect(taskId, action, key, params) {
@@ -45,12 +45,13 @@ export class ReleaseEffects {
   async dispatch(i, mode) {
     const L = this.L; const params = JSON.parse(i.params_json); const api = this.api[i.action]
     if (!api) return { status: 'refused', code: 'RELEASE.ACTION_HAS_NO_ADAPTER', intent_id: i.intent_id }
+    { const g = this.guard?.() ?? { ok: true }; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // D3.9 emergency containment: checked BEFORE reauthorization marks anything dispatched — the intent stays `intended`, nothing is sent, nothing is recorded as sent
     // the dispatch boundary: the evaluator AND the exact-target validator run again NOW (for a merge the validator re-reads currentEligibility(task))
     const r = await reauthorize(this.context(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
     let out
     try {
-      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => this.adapter.call(api.op, api.args(params), { signal, credential: this.credentials[i.action] }))
+      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => this.adapter.call(api.op, api.args(params), { signal, credential: this.credentials[i.action], generation: this.generation?.() ?? undefined }))
       out = w.timedOut ? { ok: false, code: 'WATCHDOG.NETWORK_TIMEOUT' } : confirmResponse(i.action, params, w.value)
     } catch (e) { if (e?.code === 'SIM_CRASH') throw e; out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null } }
     // every failure — including an explicit remote error — is UNCERTAIN here (a `failed` outcome needs a signed rejection-before-effect observation, ledger rule)

@@ -108,12 +108,14 @@ export class Ledger {
       this.db.exec(`SAVEPOINT ${sp}`); this.#depth += 1
       try { const r = fn(); this.db.exec(`RELEASE ${sp}`); return r } catch (e) { this.db.exec(`ROLLBACK TO ${sp}; RELEASE ${sp}`); throw e } finally { this.#depth -= 1 }
     }
+    // D3.9 generation fencing: when a fenced exclusion is armed (exclusion/trusted-exclusion.mjs acquireFixtureExclusion) a STALE holder can write nothing authoritative through this handle
+    if (typeof this.writeFence === 'function' && this.writeFence() !== true) throw Object.assign(new Error('LEDGER.STALE_GENERATION'), { code: 'LEDGER.STALE_GENERATION' })
     this.db.exec('BEGIN IMMEDIATE'); this.#depth = 1
     try { const r = fn(); this.db.exec('COMMIT'); return r } catch (e) { try { this.db.exec('ROLLBACK') } catch { /* already rolled back */ } throw e } finally { this.#depth = 0 }
   }
   now() { return this.clock() }
   meta(key) { return this.db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? null }
-  setMeta(key, value) { this.db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)').run(key, String(value)) }
+  setMeta(key, value) { if (typeof this.writeFence === 'function' && this.writeFence() !== true) throw Object.assign(new Error('LEDGER.STALE_GENERATION'), { code: 'LEDGER.STALE_GENERATION' }); this.db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)').run(key, String(value)) } // D3.9: fenced like tx(); raw SQL on `ledger.db` by code holding the handle is NOT fenced (R-D38-11)
 
   // ---------------------------------------------------------------- tasks
   /** Idempotent: the same requirements/scope/acceptance on the same base is the same task (submit_key = their digest). */
