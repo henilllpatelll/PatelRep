@@ -12,6 +12,7 @@
 import { acquireKernelLock } from './kernel-lock.mjs'
 import { assertCurrentGeneration } from './generation.mjs'
 import { claimRegistrar } from './fencing-registry.mjs'
+import { enqueueOutbox } from '../ledger/intents.mjs'
 const MINTED = new WeakMap() // exclusion object -> { kind }
 const register = claimRegistrar() // D3.9-R A2: this module alone registers fencing credentials for the ledger write boundary
 
@@ -39,6 +40,8 @@ export async function acquireFixtureExclusion(L, name, { holder = `pid:${process
   const x = Object.freeze({ kind: 'os_fixture', label: 'kernel-lifetime FIXTURE exclusion (one holder, released by the kernel on death; NOT account-bound; never live)', generation, generationToken: token, verify: () => lock.held() && assertCurrentGeneration(L, generation).ok })
   MINTED.set(x, Object.freeze({ kind: 'os_fixture' })); register(x, { ledgerIdentity: L.meta('ledger_id'), rowId: rec.row_id, digest: rec.digest, held: () => lock.held() })
   const armed = L.armFence(x); if (!armed.ok) { await lock.release(); return { ok: false, code: `EXCLUSION.ARM_FAILED:${armed.code}` } }
+  // D3.9-R A7: a takeover is announced by the NEW holder (the stale one can no longer write anything): the previous holder lost the exclusion
+  if (generation > 1) { try { L.tx(() => enqueueOutbox(L, { taskId: null, kind: 'delivery_status', dedupeKey: `exclusion_lost:${generation - 1}`, payload: { milestone: 'exclusion_lost', previous_generation: generation - 1, generation, simulated: true } })) } catch { /* the generation is recorded; the projection derives the loss from the log even without this row */ } }
   return { ok: true, exclusion: x, generation, release: async () => { L.disarmFence(x); await lock.release() } }
 }
 

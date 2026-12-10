@@ -33,6 +33,7 @@ test('A1 SEC-01 reproduction (fixed): the switch engaged DURING the merge reauth
   assert.equal(engagedAt, 0, 'engaged before any merge'); assert.equal(ghOps(h, 'merge_pull').length, 0, 'NOTHING was sent after the engagement (it used to be 1)')
   const mi = h.ledger.db.prepare("SELECT status, dispatched_at FROM action_intents WHERE action='merge_pull_request'").all(); assert.ok(mi.length >= 1 && mi.every((x) => x.status === 'intended' && x.dispatched_at === null), JSON.stringify(mi))
   assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='effect_refused_before_transport'").n >= 1, true, 'the proven non-dispatch is recorded')
+  assert.equal(one(h, "SELECT COUNT(*) n FROM operation_deadlines WHERE kind='effect:merge_pull_request'").n, 0, 'refused right after the reauthorization: no request was even started')
   for (const t of [h.delivery, h.merge, h.release]) assert.equal((await t.tick()).blocked, 'CONTAINMENT.ENGAGED')
   rmSync(h.trust.containmentFile); const r = await h.drive({ until: () => st(h, a) === 'completed', maxRounds: 2500 }); assert.ok(r.done, st(h, a)); assert.equal(ghOps(h, 'merge_pull').length, 1, 'exactly one merge'); h.close()
 })
@@ -42,6 +43,16 @@ test('A1: the DELIVERY dispatch path is gated too (it had no guard) — a switch
   h.delivery.validator = (action) => { const v = orig(action); return async (p, t) => { if (action === 'publish_candidate_branch' && !engaged && one(h, "SELECT 1 x FROM action_intents WHERE action='publish_candidate_branch' AND status='intended'")) { ENGAGE(h); engaged = true } return v(p, t) } }
   const a = api(h); for (let i = 0; i < 300 && !engaged; i += 1) { await h.engine.tick(); await h.delivery.tick(); h.clock.advance(60_000) }
   assert.equal(engaged, true); assert.equal(ghOps(h, 'push_ref').length, 0, 'no push left'); assert.ok(h.ledger.db.prepare("SELECT status FROM action_intents WHERE action='publish_candidate_branch'").all().every((x) => x.status === 'intended'))
+  rmSync(h.trust.containmentFile); const r = await h.drive({ until: () => st(h, a) === 'completed', maxRounds: 2500 }); assert.ok(r.done, st(h, a)); h.close()
+})
+
+test('A1: the switch engaged at the LAST moment — after the post-reauthorization check, while the watchdog row for the request is being written — is caught by the TRANSPORT check alone; the merge never leaves and the intent is proven unsent', async () => {
+  const h = await rh(); const a = api(h); let engagedAtStart = false
+  const db = h.ledger.db; const prep = db.prepare
+  db.prepare = (sql) => { const st0 = prep(sql); if (!/INSERT OR REPLACE INTO operation_deadlines/.test(sql)) return st0; return { ...st0, run: (...args) => { if (!engagedAtStart && args[2] === 'effect:merge_pull_request') { ENGAGE(h); engagedAtStart = true } return st0.run(...args) } } }
+  for (let i = 0; i < 800 && !engagedAtStart; i += 1) { await h.engine.tick(); await h.delivery.tick(); await h.merge.tick(); h.clock.advance(60_000) }
+  assert.equal(engagedAtStart, true, 'the switch was engaged while the request was being started'); assert.equal(ghOps(h, 'merge_pull').length, 0, 'the transport check stopped it')
+  assert.ok(h.ledger.db.prepare("SELECT status FROM action_intents WHERE action='merge_pull_request'").all().every((x) => x.status === 'intended')); db.prepare = prep
   rmSync(h.trust.containmentFile); const r = await h.drive({ until: () => st(h, a) === 'completed', maxRounds: 2500 }); assert.ok(r.done, st(h, a)); h.close()
 })
 

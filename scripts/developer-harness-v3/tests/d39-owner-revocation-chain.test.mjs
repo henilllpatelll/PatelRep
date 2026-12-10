@@ -166,3 +166,11 @@ test('the chain is consulted on EVERY submission (not once): a revocation publis
   const x = await scenario(); assert.equal(x.od.reconcileRevocations().ok, true); x.set([x.h.ownerKeyId]); refuse(x.od, x.env, 'OWNER.KEY_REVOKED')
   const h2 = await ownerHarness(); const a2 = api(h2, 'legacy'); h2.block(a2); const c2 = h2.ask(a2, 'cancel'); const e2 = h2.sign(c2).envelope; assert.equal(h2.od.submit(e2).ok, true, 'no chain, no source, unrestored ledger: unchanged'); h2.close(); x.close()
 })
+
+test('D3.9-R A3 defense in depth: when the external witness is REPLACED by a fresh one, the ledger-side head memory still refuses a rollback, a re-signed fork and a chain that drops a known revocation', async () => {
+  const x = await scenario(); x.set(['k-1', 'k-2']); assert.equal(x.od.reconcileRevocations().ok, true)
+  const withFreshWitness = () => x.make({ revocationChain: { read: () => x.state.list, revocationKeys: KEYS, witness: RevocationWitness.initialize(path.join(tmpd(), 'replaced-witness.json'), { ledgerIdentity: x.id(), revocationKeys: KEYS }) } })
+  x.set(['k-1']); let r = withFreshWitness().reconcileRevocations(); assert.deepEqual([r.ok, r.code], [false, 'OWNER.REVOCATION_CHAIN_ROLLED_BACK'])
+  x.h.clock.advance(1000); x.set(['k-1', 'k-2']); r = withFreshWitness().reconcileRevocations(); assert.deepEqual([r.ok, r.code, r.more], [false, 'OWNER.REVOCATION_CHAIN_CONFLICT', ['SAME_COUNT_DIFFERENT_HEAD']])
+  x.set(['k-1', 'k-9', 'k-10']); r = withFreshWitness().reconcileRevocations(); assert.deepEqual([r.ok, r.code, r.more], [false, 'OWNER.REVOCATION_CHAIN_CONFLICT', ['DROPS_A_KNOWN_REVOCATION']]); x.close()
+})

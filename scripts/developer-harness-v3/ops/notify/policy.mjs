@@ -21,6 +21,8 @@ export const MILESTONES = Object.freeze({
   released: [OWNER, S.MILESTONE, 'released'], production_verified_healthy: [OWNER, S.MILESTONE, 'production verified healthy'], recovery_decision: [DASH, S.INFO, 'recovery decision'],
   rollback_requested: [OWNER, S.INCIDENT, 'rollback requested'], recovered: [OWNER, S.MILESTONE, 'production recovered'], forward_fix_created: [OWNER, S.ATTENTION, 'forward-fix task created'],
   effect_unresolved: [OWNER, S.ATTENTION, 'external effect unresolved'],
+  // D3.9-R A7: the trust controls' adverse states are CRITICAL owner events (attention: never suppressed, never discarded): emergency containment engaged, a restored ledger refused by the seal gate, a controller that lost its exclusion
+  containment_engaged: [OWNER, S.ATTENTION, 'EMERGENCY containment engaged'], restore_seal_refused: [OWNER, S.ATTENTION, 'restored ledger refused by the seal gate'], exclusion_lost: [OWNER, S.ATTENTION, 'controller exclusion lost (takeover)'],
 })
 
 // owner preference (meta `ops:notify_level`): milestones = default; all = every KNOWN event is pushed; minimal = only attention + incident. An unknown event is never pushed at any level.

@@ -41,7 +41,9 @@ const allRefused = (L, label) => { for (const [k, w] of Object.entries(WRITES)) 
 test('A2 TRU-1 / TRU-2 / TRU-3: a RELEASED handle, a STALE handle and a FRESH handle on a fenced ledger write NOTHING — every mutation class, ordinary API and raw SQL alike; reads still work', { skip: !supported }, async () => {
   const dir = tmp(); const file = path.join(dir, 'l.db'); const iss = new GenerationIssuer()
   const L1 = Ledger.openFixture(file); for (const [k, w] of Object.entries(WRITES)) { if (k === 'fake_generation' || k === 'pragma' || k === 'ddl') continue; assert.doesNotThrow(() => w(L1), `an UNFENCED ledger writes normally (${k})`) }
+  const L0 = Ledger.openFixture(file); assert.equal(L0.fenceState().state, 'open', 'a handle opened BEFORE fencing begins')
   const a = await acquireFixtureExclusion(L1, nm(), { issuer: iss }); assert.equal(a.ok, true, a.code); assert.equal(L1.fenceState().state, 'armed')
+  allRefused(L0, 'an unarmed handle opened before fencing began (closed at its next write lock)'); assert.equal(L0.fenceState().state, 'closed'); L0.close()
   assert.doesNotThrow(() => WRITES.setMeta(L1)); assert.doesNotThrow(() => WRITES.raw_insert(L1)); assert.doesNotThrow(() => WRITES.outbox(L1), 'the CURRENT holder writes through every path')
   const L3 = Ledger.openFixture(file); assert.equal(L3.fenceState().state, 'closed', 'TRU-3: a fresh handle on a fenced ledger starts closed'); allRefused(L3, 'fresh handle')
   assert.equal(L3.meta('ledger_id'), L1.meta('ledger_id'), 'reads are unaffected')

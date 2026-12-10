@@ -144,7 +144,7 @@ export function verifyRevocationAuthorityChain(list, { revocationKeys, decisionK
     }
     if (doc.count !== list.entries.length) return { ok: false, code: list.entries.length < doc.count ? 'REVOCATION.TRUNCATED' : 'REVOCATION.EXTRA_ENTRIES' }
     if (doc.head_digest !== prev) return { ok: false, code: 'REVOCATION.HEAD_MISMATCH' }
-    if (typeof ledgerIdentity !== 'string' || !ledgerIdentity || doc.ledger_identity !== ledgerIdentity) return { ok: false, code: 'REVOCATION.WRONG_CHAIN_IDENTITY' }
+    if (doc.ledger_identity !== ledgerIdentity || typeof ledgerIdentity !== 'string' || ledgerIdentity.length === 0) return { ok: false, code: 'REVOCATION.WRONG_CHAIN_IDENTITY' }
     if (!Number.isSafeInteger(now) || doc.as_of > now + 60_000) return { ok: false, code: 'REVOCATION.HEAD_TIME_INVALID' }
     if (!(Number.isSafeInteger(maxAgeMs) && maxAgeMs > 0 && now - doc.as_of <= maxAgeMs)) return { ok: false, code: 'REVOCATION.HEAD_STALE' }
     if (revokedSigners.has(list.head.signature.key_id)) return { ok: false, code: 'REVOCATION.HEAD_SIGNER_REVOKED' }

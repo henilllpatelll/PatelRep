@@ -143,6 +143,8 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const sealGate = new RestoreSealGate({ ledger: h.ledger, policy: h.policy, fetchSeal: async () => issuers.delivery_verifier.handle('observe_restore_seal', {}), now: clock.now })
   const trust = Object.freeze({ containment, sealGate, containmentFile: containment.file, gateFor: (getExclusion) => createEffectGate({ containment, sealGate, exclusion: getExclusion, simulated: true }) })
   delivery.effectGate = trust.gateFor(() => delivery.exclusion)
+  // D3.9-R A7: the SIMULATED operations composition — the maintenance / observer job set receives the SAME containment and seal-gate objects the effect gates use (their own check times) and the controller's exclusion
+  const operationsAdapters = (base = {}) => ({ ...base, trustControls: { containment, restoreSeal: sealGate, exclusion: delivery.exclusion } })
   const close = () => { for (const i of Object.values(issuers)) i.close(); for (const l of ro) l.close(); h.close() }
   /** Drive engine + delivery deterministically, advancing the fixture clock to the next wake-up when nothing is runnable. Stops when `until()` holds or nothing is scheduled. */
   async function drive({ until = () => false, maxRounds = 400, stepMs = 60_000, onRound = null } = {}) {
@@ -160,5 +162,5 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   }
   const label = `${testActivation ? 'INTEGRATED_TEST_ACTIVATION' : 'AUTHORITATIVE'}${red ? '+PRE_INTEGRATION_LIFECYCLE' : ''}`
   writeFileSync(path.join(root, 'SIMULATED.txt'), `Produced by the D3.6 delivery simulation (${label}). No network, GitHub, staging, model or production key was involved.\n`)
-  return { ...h, github, dfacts, issuers, delivery, credential, authority: auth, drive, close: () => close(), label, trust }
+  return { ...h, github, dfacts, issuers, delivery, credential, authority: auth, drive, close: () => close(), label, trust, operationsAdapters }
 }

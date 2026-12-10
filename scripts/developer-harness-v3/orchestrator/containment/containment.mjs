@@ -17,6 +17,7 @@ import path from 'node:path'
 export const CONTAINMENT_MARKER = '.dh3-containment-initialized'
 const MARKER_SCHEMA = 'patelrep.developer-harness-v3.containment-directory'
 import { CONTAINMENT_BRAND as BRAND } from '../effects/brands.mjs'
+import { enqueueOutbox } from '../ledger/intents.mjs'
 
 /** Static configuration check (no filesystem access). @returns {string|null} the problem code */
 export function containmentPathProblem(file) {
@@ -26,7 +27,7 @@ export function containmentPathProblem(file) {
 }
 
 export class EmergencyContainment {
-  #last = null
+  #last = null; #checkedAt = null
   constructor({ file, ledger = null, now = () => Date.now() }) { this.file = file; this.L = ledger; this.now = now; this.configProblem = containmentPathProblem(file); BRAND.add(this) }
   /** Explicit trusted initialization of a containment directory (live: by the owner / administrator at provisioning). Refuses an existing marker. */
   static initialize(dir) {
@@ -58,13 +59,15 @@ export class EmergencyContainment {
       try {
         this.L.tx(() => {
           const was = this.L.meta('containment_state')
-          if (e.engaged && was !== 'engaged') { this.L.setMeta('containment_state', 'engaged'); this.L.recordRecovery(null, 'containment_engaged', { reason: e.reason, since: e.since }) }
+          if (e.engaged && was !== 'engaged') { this.L.setMeta('containment_state', 'engaged'); this.L.recordRecovery(null, 'containment_engaged', { reason: e.reason, since: e.since }); const n = this.L.db.prepare("SELECT COUNT(*) n FROM recovery_history WHERE kind='containment_engaged' AND task_id IS NULL").get().n; enqueueOutbox(this.L, { taskId: null, kind: 'delivery_status', dedupeKey: `containment_engaged:${n}`, payload: { milestone: 'containment_engaged', reason: e.reason, simulated: true } }) } // the engagement, its history and its owner notification in ONE transaction (D3.9-R A7)
           else if (!e.engaged && was === 'engaged') { this.L.setMeta('containment_state', 'released'); this.L.recordRecovery(null, 'containment_released', { provenance: 'switch_absent_in_initialized_directory' }) }
         })
       } catch (x) { this.#last = { engaged: true, reason: 'CONTAINMENT.STATE_UNRECORDED', since: null }; return { ok: false, code: 'CONTAINMENT.STATE_UNRECORDED', detail: String(x?.code ?? 'ERROR').slice(0, 60) } }
     }
-    this.#last = e; return e.engaged ? { ok: false, code: 'CONTAINMENT.ENGAGED' } : { ok: true }
+    this.#last = e; this.#checkedAt = this.now(); return e.engaged ? { ok: false, code: 'CONTAINMENT.ENGAGED' } : { ok: true }
   }
+  /** D3.9-R A7: when the last TICK check (ensure) completed — what the health observer reports as the check time (null until the first check). */
+  lastCheckedAt() { return this.#checkedAt }
   /** Truthful status for the health projection: `unknown` until the first check has run (never a claimed "clear"). */
   status() { const e = this.#last; return e === null ? { state: 'unknown' } : e.engaged ? { state: 'engaged', reason: e.reason, since: e.since } : { state: 'clear' } }
 }

@@ -65,7 +65,10 @@ const parsePayload = (obs, now, states, extra = () => true) => {
   if (Number.isFinite(p.checked_at) && p.checked_at > now + 60_000) return { ok: false, future: true } // a check from the future is not a check
   return { ok: true, p }
 }
-const freshOf = (obs, p, now) => Number.isFinite(p.checked_at) && Number.isFinite(obs.fresh_until) && now < obs.fresh_until
+// D3.9-R A7 (SEC-07): freshness is the VIEWER's bound — the writer can shorten it (fresh_until) but never extend it; a check time in the future is not fresh
+export const TRUST_FRESH_MAX_MS = 10 * 60_000
+const viewerBound = (cfg) => Math.min(Number.isSafeInteger(cfg?.trustFreshMs) && cfg.trustFreshMs > 0 ? cfg.trustFreshMs : TRUST_FRESH_MS, TRUST_FRESH_MAX_MS)
+const freshOf = (obs, p, now, cfg = {}) => Number.isFinite(p.checked_at) && p.checked_at <= now + 60_000 && now - p.checked_at <= viewerBound(cfg) && (!Number.isFinite(obs.fresh_until) || now < obs.fresh_until)
 const simulatedNow = () => liveExecutionAllowed().allowed !== true
 
 export function containmentOf(L, now, cfg = {}) {
@@ -79,7 +82,7 @@ export function containmentOf(L, now, cfg = {}) {
   // the durable record and the report must agree about a RELEASE: a report of "clear" while the controller's own record still says engaged is a contradiction (and the engaged side wins)
   const conflict = pr.ok && pr.p.state === 'clear' && recordedEngaged
   const valid = pr.ok && !conflict
-  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid, fresh: pr.ok && freshOf(obs, pr.p, now), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(), component: 'containment' })
+  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(), component: 'containment' })
   const engaged = reportedEngaged || recordedEngaged
   const value = engaged ? 'engaged' : pr.ok && pr.p.state === 'clear' ? 'clear' : 'unknown'
   const r = shape('containment', { obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: value === 'clear' ? 'clear' : null, restrictive: engaged, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
@@ -96,7 +99,7 @@ export function restoreSealOf(L, now, cfg = {}) {
   // the ledger's own history is authoritative about WHETHER it was restored and in WHICH epoch: a report that disagrees about that is invalid, a report about an older epoch is stale
   const contradicts = pr.ok && ((pr.p.state === 'verified' && !rs.restored) || (pr.p.state === 'unrestored' && rs.restored))
   const superseded = pr.ok && !contradicts && (pr.p.state === 'verified' || pr.p.state === 'refused') && pr.p.epoch !== rs.epoch
-  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid: pr.ok && !contradicts, fresh: pr.ok && !superseded && freshOf(obs, pr.p, now), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(), component: 'restore_seal' })
+  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid: pr.ok && !contradicts, fresh: pr.ok && !superseded && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(), component: 'restore_seal' })
   // a durable refusal (the gate recorded `restore_seal_refused` and has not cleared it by a later verified pass) is restrictive and always surfaced
   const refusedNow = rs.restored && !!refused || (pr.ok && !contradicts && !superseded && pr.p.state === 'refused')
   const reportedPositive = pr.ok && pr.p.state === 'verified' && !contradicts && !superseded && rs.restored
@@ -112,8 +115,10 @@ export function exclusionOf(L, now, cfg = {}) {
   // a report that says "held at generation g" while the ledger already records a NEWER generation is contradicted: another holder took over (or the report is old). A corrupt log contradicts every "held".
   const takenOver = pr.ok && pr.p.state === 'held' && (gen === null || (Number.isSafeInteger(pr.p.generation) && gen > pr.p.generation))
   const untrusted = pr.ok && pr.p.state === 'untrusted'
-  const t = trustState({ present: !!obs, valid: pr.ok && !takenOver && !untrusted, fresh: pr.ok && freshOf(obs, pr.p, now), unavailable: pr.ok && (pr.p.state === 'none' || pr.p.state === 'unavailable'), simulated: simulatedNow() || (pr.ok && pr.p.kind !== 'os_lock'), component: 'exclusion' })
-  const lost = takenOver || (pr.ok && pr.p.state === 'lost'); const held = pr.ok && pr.p.state === 'held' && !takenOver
+  const t = trustState({ present: !!obs, valid: pr.ok && !takenOver && !untrusted, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && (pr.p.state === 'none' || pr.p.state === 'unavailable'), simulated: simulatedNow() || (pr.ok && pr.p.kind !== 'os_lock'), component: 'exclusion' })
+  // D3.9-R A7 (OPS): a LOST report stays restrictive until an AUTHORITATIVE clear — a newer generation recorded after it (a new acquisition); a later unavailable / unknown report does not clear it
+  const stickyLost = (() => { try { const l = L.db.prepare("SELECT obs_id, observed_at FROM controller_observations WHERE kind=? AND subject=? AND json_extract(payload_json,'$.state')='lost' ORDER BY obs_id DESC LIMIT 1").get(TRUST_KIND, TRUST_SUBJECTS.exclusion); if (!l) return false; const g = L.db.prepare("SELECT MAX(at) a FROM recovery_history WHERE kind='controller_generation' AND task_id IS NULL").get().a; return !(Number.isFinite(g) && g > l.observed_at) && !(pr.ok && pr.p.state === 'held') } catch { return true } })() && (!pr.ok || ['unavailable', 'unknown'].includes(pr.p.state)) // sticky only while the LATER report says nothing definite
+  const lost = takenOver || (pr.ok && pr.p.state === 'lost') || stickyLost; const held = pr.ok && pr.p.state === 'held' && !takenOver
   const value = lost ? 'lost' : untrusted ? 'untrusted' : held ? 'held' : pr.ok && pr.p.state === 'none' ? 'none_configured' : 'unknown'
   // acceptable by a LIVE path only for an os_lock that is held AND independently verified (trustState: viewer-verified source + closed gate). Nothing here can reach that today, and a controller-reported kind alone never does.
   const liveTrusted = held && t === 'independently_verified' && pr.p.kind === 'os_lock'
@@ -127,8 +132,11 @@ export function trustControlsOf(L, now, cfg = {}) {
   const c = containmentOf(L, now, cfg); const s = restoreSealOf(L, now, cfg); const x = exclusionOf(L, now, cfg)
   const states = { containment: c.trust, restore_seal: s.trust, exclusion: x.trust }
   const verified = Object.values(states).every((v) => v === 'independently_verified')
+  const restrictive = [c.emergency ? 'containment_engaged' : null, s.value === 'refused' || s.value === 'restored_not_shown_verified' ? `restore_seal_${s.value}` : null, x.value === 'lost' || x.value === 'untrusted' ? `exclusion_${x.value}` : null].filter(Boolean)
+  // D3.9-R A7: an adverse state is NEVER healthy — any restriction makes the section BLOCKED; anything not current is DEGRADED; only all-current, unrestricted reports are `reported_ok` (still simulated / unverified)
+  const status = restrictive.length ? 'blocked' : Object.values(states).some((v) => ['stale', 'invalid', 'unavailable', 'unknown'].includes(v)) ? 'degraded' : 'reported_ok'
   return { containment: c, restore_seal: s, exclusion: x,
-    overall: { operationally_verified: verified, independently_verified_controls: Object.values(states).filter((v) => v === 'independently_verified').length, states,
+    overall: { status, operationally_verified: verified, independently_verified_controls: Object.values(states).filter((v) => v === 'independently_verified').length, states,
       restrictive: [c.emergency ? 'containment_engaged' : null, s.value === 'refused' || s.value === 'restored_not_shown_verified' ? `restore_seal_${s.value}` : null, x.value === 'lost' || x.value === 'untrusted' ? `exclusion_${x.value}` : null].filter(Boolean),
       note: verified ? 'every control is independently verified' : 'SIMULATED: these are controller self-reports of fixture-tested controls. None is independently verified; the real kill switch, reader / witness accounts and OS-backed exclusion are not provisioned. Nothing here shows the controller is operationally healthy.' } }
 }

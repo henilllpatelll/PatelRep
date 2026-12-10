@@ -17,6 +17,8 @@ import { resolveGit, trustedGit } from '../../authority/trusted-git.mjs'
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 export const PROVENANCE_SCHEMA = 'patelrep.developer-harness-v3.execution-provenance'
 export const DIGEST_NOTE = 'result_sha256 detects accidental corruption of the result only; it is not tamper-evident against anyone able to replace both the artifact and the digest, and the artifact is not signed. Re-run to verify.'
+/** D3.9-R A8 (EVD-4): what any artifact hash in these records establishes — integrity RELATIVE TO THE RECORDED DIGEST, nothing about who produced the artifact. */
+export const INTEGRITY_SCOPE = 'integrity relative to the recorded digest only; not independent authenticity (no signature, no independent custodian)'
 
 /** @returns {{ok:true, head:string, tree:string, branch:string|null, clean:boolean, dirty_paths:string[]}|{ok:false, code:string}} */
 export function candidateIdentity(root = ROOT) {
@@ -44,5 +46,5 @@ export function captureProvenance({ command, kind, mutations_run = undefined, en
 /** Wrap a result so the artifact is self-describing; `finished_at` and a digest of the result make later tampering with a retained artifact detectable. */
 export function sealArtifact(provenance, result) {
   const body = { provenance: { ...provenance, finished_at: new Date().toISOString() }, result }
-  return { ...body, result_sha256: createHash('sha256').update(JSON.stringify(result)).digest('hex'), result_sha256_note: DIGEST_NOTE }
+  return { ...body, result_sha256: createHash('sha256').update(JSON.stringify(result)).digest('hex'), result_sha256_note: DIGEST_NOTE, integrity_scope: INTEGRITY_SCOPE }
 }

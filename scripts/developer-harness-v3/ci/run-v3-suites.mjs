@@ -39,7 +39,7 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
   // D3.9 bounded engineering (deliberate registry additions)
   'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-health-trust-projection', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-owner-revocation-chain', 'd39-p8v2-admission-binding', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
   // D3.9-R consolidated independent-review remediation (deliberate registry additions; doc 69)
-  'd39r-effect-gate', 'd39r-generation-fencing', 'd39r-process-supervision', 'd39r-revocation-authority', 'd39r-trusted-runtime',
+  'd39r-effect-gate', 'd39r-generation-fencing', 'd39r-health-operations', 'd39r-mutation-classification', 'd39r-process-supervision', 'd39r-revocation-authority', 'd39r-trusted-runtime',
   'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
 
 export const discover = (root = ROOT) => readdirSync(path.join(root, TEST_DIR)).filter((f) => f.endsWith('.test.mjs')).sort()

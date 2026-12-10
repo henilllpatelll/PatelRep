@@ -115,7 +115,7 @@ test('FRESHNESS is the time of the last CHECK: an observer pass without a contro
 test('a control that cannot be read, was never checked, is not configured, or reports without a check time is UNAVAILABLE / UNKNOWN — never healthy', async () => {
   const h = await rh()
   const throwing = { status() { throw new Error('boom') } }
-  const noTime = new EmergencyContainment({ file: path.join(ctmp(), 'k'), ledger: h.ledger, now: h.clock.now }); await noTime.ensure() // an UNWRAPPED gate: status() has no check time
+  const noTime = { status: () => ({ state: 'clear' }) } // a control that reports WITHOUT a check time (D3.9-R A7: the real EmergencyContainment now reports its own via lastCheckedAt(), so a look-alike stands in for the old unwrapped case)
   observeTrustControls(h.ledger, { containment: throwing, restoreSeal: throwing, exclusion: undefined }, { now: h.clock.now() })
   let t = trust(h); assert.deepEqual([t.containment.trust, t.containment.value], ['unavailable', 'unknown']); assert.equal(t.restore_seal.trust, 'unavailable'); assert.deepEqual([t.exclusion.trust, t.exclusion.value], ['unavailable', 'none_configured'])
   h.clock.advance(MIN); observeTrustControls(h.ledger, { containment: noTime, restoreSeal: undefined, exclusion: mintSimulatedExclusion() }, { now: h.clock.now() })

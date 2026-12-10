@@ -11,6 +11,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MUTATIONS, allDetected, classifyOutcome, idOf } from '../ops/sim/mutation-check.mjs'
 import { D39_MUTATIONS } from '../ops/sim/mutations-d39.mjs'
+const HISTORICAL_D39_SHA256 = 'c788e9886e1703a2b750e49e8902d47bb3d2e668f0d9afc7046211662477cd92' // D3.9-R A8: computed from mutations-d39.mjs, which is byte-identical to candidate 4ea066a7 (git diff 4ea066a7 -- ops/sim/mutations-d39.mjs is empty)
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -27,8 +28,10 @@ test('the D3.9 mutation set is pinned: M81 onward, contiguous after the D3.8 reg
   // the 98 definitions of the first D3.9 checkpoint (88cceafd: D3.8 M01-M80 + D3.9 M81-M98) are PINNED byte-for-byte; later definitions may only be APPENDED, contiguously
   const pinned = createHash('sha256').update(JSON.stringify(MUTATIONS.slice(0, 98))).digest('hex'); assert.equal(pinned, '36d6757758697ecb65e7b1f99fda2bf238d935edc732e5a6aaf94a4d151b20cf', 'M01-M98 are unchanged since the first D3.9 checkpoint')
   assert.ok(D39_MUTATIONS.length >= 18); const ids = D39_MUTATIONS.map(([l]) => idOf(l)); assert.deepEqual(ids, Array.from({ length: D39_MUTATIONS.length }, (_, i) => `M${81 + i}`))
-  assert.deepEqual(MUTATIONS.slice(80).map(([l]) => l), D39_MUTATIONS.map(([l]) => l), 'appended after the D3.8 registry, in order')
-  for (const [label, rel, find, repl, suite] of D39_MUTATIONS) {
+  assert.deepEqual(MUTATIONS.slice(80, 80 + D39_MUTATIONS.length).map(([l]) => l), D39_MUTATIONS.map(([l]) => l), 'appended after the D3.8 registry, in order (labels never change, also when a definition is amended)')
+  // D3.9-R A8 (intentional): the HISTORICAL definitions stay byte-identical (pinned below); what must apply to the CURRENT tree is the EFFECTIVE definition (historical, or its recorded amendment — mutation-amendments.mjs)
+  assert.equal(createHash('sha256').update(JSON.stringify(D39_MUTATIONS)).digest('hex'), HISTORICAL_D39_SHA256, 'the historical D3.9 registry M81-M201 is unchanged since candidate 4ea066a7')
+  for (const [label, rel, find, repl, suite] of MUTATIONS.slice(80, 80 + D39_MUTATIONS.length)) {
     assert.match(suite, /^d39-/, `${label}: protected by a D3.9 suite`); assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), `${label}: suite exists`)
     const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: find text occurs once in ${rel}`); assert.notEqual(find, repl)
   }

@@ -48,7 +48,7 @@ const text = (x) => String(x ?? '').replace(/[^ -~]/g, '?').slice(0, 120) // the
 
 function containmentPayload(c) {
   if (!c) return { payload: NOT_CONFIGURED, at: null }
-  let s; try { s = c.status() } catch { return { payload: { state: 'unavailable', code: 'TRUST.STATUS_UNREADABLE' }, at: null } }
+  let s; try { s = c.status(); if (s && !Number.isFinite(s.checked_at) && typeof c.lastCheckedAt === 'function') s = { ...s, checked_at: c.lastCheckedAt() } } catch { return { payload: { state: 'unavailable', code: 'TRUST.STATUS_UNREADABLE' }, at: null } } // D3.9-R A7: the gate's own containment reports its check time
   if (s?.state === 'unknown') return { payload: { state: 'unknown' }, at: null }
   if ((s?.state !== 'engaged' && s?.state !== 'clear') || !Number.isFinite(s.checked_at)) return { payload: { state: 'unavailable', code: Number.isFinite(s?.checked_at) ? 'TRUST.STATUS_UNREADABLE' : 'TRUST.CHECK_TIME_UNKNOWN' }, at: null }
   return { payload: { state: s.state, reason: s.state === 'engaged' ? text(s.reason) : null, since: Number.isFinite(s.since) ? s.since : null, checked_at: s.checked_at }, at: s.checked_at }

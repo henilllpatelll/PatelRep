@@ -15,6 +15,7 @@
 // reader's key or store; a file replacement with a consistent older ledger plus an older seal (needs the freshness witness); the reader sharing the controller's account. F-1 stays activation-blocking.
 import { digestOf } from '../../lib/canonical.mjs'
 import { verifyRemoteObservation } from '../delivery/observation.mjs'
+import { enqueueOutbox } from '../ledger/intents.mjs'
 
 export const SEAL_REPOSITORY_TASK = 'repository'
 export const SEAL_SUBJECT = (epoch) => `restore_seal:${epoch}`
@@ -69,7 +70,7 @@ export function verifyRestoreSeal(L, policy, envelope, { now = L.now() } = {}) {
  * verifies makes NOTHING progress (`RESTORE.SEAL_*`), and the refusal is recorded once per code. An unrestored ledger passes untouched. Re-verification is time-bounded (cheap re-check of the recomputed facts).
  */
 export class RestoreSealGate {
-  #cache = null
+  #cache = null; #status = null
   constructor({ ledger, policy, fetchSeal, now = () => ledger.now(), reverifyMs = SEAL_REVERIFY_MS }) { Object.assign(this, { L: ledger, policy, fetchSeal, now, reverifyMs }) }
   /**
    * The gate ALWAYS consults the reader — also for a ledger that looks unrestored: the reader remembers every epoch it sealed, so a ledger whose restore history AND mirrors were erased is answered with the reader's
@@ -82,7 +83,8 @@ export class RestoreSealGate {
     let r
     if (!rs.restored) r = a?.ok === true && a.envelope ? { ok: false, code: 'RESTORE.SEAL_HISTORY_ERASED' } : a?.ok === false && a.code === 'RESTORE.NOT_RESTORED' ? { ok: true } : { ok: false, code: 'RESTORE.SEAL_READER_UNAVAILABLE' }
     else r = verifyRestoreSeal(L, this.policy, a?.ok === true ? a.envelope : null, { now: t })
-    if (!r.ok) { this.#cache = null; if (L.meta('restore_seal_refused') !== r.code) { L.setMeta('restore_seal_refused', r.code); L.recordRecovery(null, 'restore_seal_refused', { code: r.code, epoch: rs.epoch }) } return { ok: false, code: r.code } }
+    this.#status = { ok: r.ok === true, code: r.ok ? null : String(r.code).slice(0, 60), restored: rs.restored, epoch: rs.epoch, checked_at: t } // D3.9-R A7: the gate's OWN last result, for the health observer
+    if (!r.ok) { this.#cache = null; if (L.meta('restore_seal_refused') !== r.code) L.tx(() => { L.setMeta('restore_seal_refused', r.code); L.recordRecovery(null, 'restore_seal_refused', { code: r.code, epoch: rs.epoch }); enqueueOutbox(L, { taskId: null, kind: 'delivery_status', dedupeKey: `restore_seal_refused:${rs.epoch}:${r.code}`, payload: { milestone: 'restore_seal_refused', code: r.code, epoch: rs.epoch, simulated: true } }) }); return { ok: false, code: r.code } } // the refusal, its history and its notification in ONE transaction (A7)
     this.#cache = { epoch: rs.epoch, at: t }; if (L.meta('restore_seal_refused')) L.db.prepare('DELETE FROM meta WHERE key=?').run('restore_seal_refused')
     return { ok: true }
   }
@@ -90,6 +92,8 @@ export class RestoreSealGate {
    * D3.9-R A1 — the SYNCHRONOUS transport-boundary check used by the mandatory effect gate: passes only when THIS gate verified the seal (with the reader) for the epoch the append-only history shows NOW, within
    * `boundaryMs`. A restore that happened after the last verification, an expired verification or a gate that never verified refuses (RESTORE.SEAL_NOT_VERIFIED) — the next tick re-verifies with the reader.
    */
+  /** D3.9-R A7: the last result of ensure() — { ok, code, restored, epoch, checked_at } — or `unknown` before the first check. */
+  status() { return this.#status ?? { state: 'unknown' } }
   guard() {
     const c = this.#cache; if (!c) return { ok: false, code: 'RESTORE.SEAL_NOT_VERIFIED' }
     let rs; try { rs = restoreHistory(this.L) } catch { return { ok: false, code: 'RESTORE.SEAL_NOT_VERIFIED' } }

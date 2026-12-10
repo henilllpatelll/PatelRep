@@ -2,6 +2,7 @@
 // temp tree, applies ONE small defect at a time, runs the named test file and requires it to FAIL; the unmutated copy must PASS. The repository is never modified.
 //   node scripts/developer-harness-v3/ops/sim/mutation-check.mjs [out.json]
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,9 +10,13 @@ import { fileURLToPath } from 'node:url'
 import { captureProvenance, sealArtifact } from './provenance.mjs'
 import { FINAL_MUTATIONS } from './mutations-final.mjs'
 import { D39_MUTATIONS } from './mutations-d39.mjs'
+import { D39R_MUTATIONS, D39R_SIGNATURES } from './mutations-d39r.mjs'
+import { AMENDMENTS } from './mutation-amendments.mjs'
+import { EXPECTED_FAILURES } from './mutation-signatures.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
-export const MUTATIONS = [
+/** The HISTORICAL registry M01-M201 exactly as recorded (never edited; see mutation-amendments.mjs for recorded amendments). */
+export const HISTORICAL_MUTATIONS = [
   ['M01 owner key pin removed', 'ops/owner/decision.mjs', "if (!this.ownerKeyIds.has(env.signature?.key_id))", "if (false && !this.ownerKeyIds.has(env.signature?.key_id))", 'd38-owner-decision'],
   ['M02 stale-state re-verification removed', 'ops/owner/decision.mjs', "if (t.state_revision !== ch.state_revision || t.fencing_token !== ch.fencing_token || d.blocker_ref !== ch.blocker_ref) throw new Refuse('OWNER.STALE_STATE')", "", 'd38-owner-decision'],
   ['M03 restore-epoch binding removed', 'ops/owner/decision.mjs', "if (ch.restore_epoch !== restoreEpoch(L)) problems.push('OWNER.CHALLENGE_PREDATES_RESTORE')", "", 'd38-owner-decision'],
@@ -50,6 +55,56 @@ export const MUTATIONS = [
   ...FINAL_MUTATIONS, // D3.8 final targeted remediation (M35-M80)
   ...D39_MUTATIONS, // D3.9 bounded engineering (M81-)
 ]
+const sha = (s) => createHash('sha256').update(s).digest('hex')
+/** D3.9-R A8: apply RECORDED amendments. Each must quote its historical tuple EXACTLY and keep its label and suite; anything else throws (no silent redefinition). */
+export function applyAmendments(hist, amendments) {
+  const byId = new Map(hist.map((m, i) => [/^(M\d+)/.exec(m[0])[1], i])); const out = hist.map((m) => [...m])
+  for (const a of amendments) {
+    const i = byId.get(a.id); if (i === undefined) throw new Error(`MUTATION.AMENDMENT_UNKNOWN_ID:${a.id}`)
+    if (JSON.stringify(hist[i]) !== JSON.stringify(a.original)) throw new Error(`MUTATION.AMENDMENT_ORIGINAL_MISMATCH:${a.id}`)
+    if (a.amended[0] !== a.original[0] || a.amended[4] !== a.original[4] || typeof a.reason !== 'string' || a.reason.length < 20) throw new Error(`MUTATION.AMENDMENT_INVALID:${a.id}`)
+    out[i] = [...a.amended]
+  }
+  return out
+}
+/** Signature amendments (a test title changed by D3.9-R; the defect and the test are the same). Recorded, never silent. */
+export const SIGNATURE_AMENDMENTS = Object.freeze({
+  M152: Object.freeze({ expected: ['trusted runtime: the pinned Node version AND executable (path + raw-byte sha256)'], reason: 'the d39-trusted-controls runtime test was renamed by D3.9-R A5 (positive allowlists, executable digest); same test, same assertion on the closure digest' }),
+  M153: Object.freeze({ expected: ['trusted runtime: the pinned Node version AND executable (path + raw-byte sha256)'], reason: 'same test renamed by D3.9-R A5; the forbidden-name assertions are unchanged' }),
+  M154: Object.freeze({ expected: ['trusted runtime: the pinned Node version AND executable (path + raw-byte sha256)'], reason: 'same test renamed by D3.9-R A5; the Node-version assertion is unchanged' }),
+  M194: Object.freeze({ expected: ['D3.9-R A3 defense in depth: when the external witness is REPLACED by a fresh one'], reason: 'M194: the ledger-side head memory is no longer the FIRST check in the historical test (the external witness answers first since D3.9-R A3); the invariant is exercised by the defense-in-depth test with a replaced witness. Declared AFTER the D3.9-R checkpoint-2 incremental run showed UNRELATED_FAILURE (the test existed before that run); must be re-verified by the next run' }),
+  M195: Object.freeze({ expected: ['D3.9-R A3 defense in depth: when the external witness is REPLACED by a fresh one'], reason: 'M195: the ledger-side head memory is no longer the FIRST check in the historical test (the external witness answers first since D3.9-R A3); the invariant is exercised by the defense-in-depth test with a replaced witness. Declared AFTER the D3.9-R checkpoint-2 incremental run showed UNRELATED_FAILURE (the test existed before that run); must be re-verified by the next run' }),
+  M196: Object.freeze({ expected: ['D3.9-R A3 defense in depth: when the external witness is REPLACED by a fresh one'], reason: 'M196: the ledger-side head memory is no longer the FIRST check in the historical test (the external witness answers first since D3.9-R A3); the invariant is exercised by the defense-in-depth test with a replaced witness. Declared AFTER the D3.9-R checkpoint-2 incremental run showed UNRELATED_FAILURE (the test existed before that run); must be re-verified by the next run' }),
+  M197: Object.freeze({ expected: ['D3.9-R A3 defense in depth: when the external witness is REPLACED by a fresh one'], reason: 'M197: the ledger-side head memory is no longer the FIRST check in the historical test (the external witness answers first since D3.9-R A3); the invariant is exercised by the defense-in-depth test with a replaced witness. Declared AFTER the D3.9-R checkpoint-2 incremental run showed UNRELATED_FAILURE (the test existed before that run); must be re-verified by the next run' }),
+})
+/** The EFFECTIVE registry: the historical definitions with the recorded amendments applied, then the D3.9-R set (M202-). */
+export const MUTATIONS = [...applyAmendments(HISTORICAL_MUTATIONS, AMENDMENTS), ...D39R_MUTATIONS]
+export const AMENDED_IDS = Object.freeze(new Set(AMENDMENTS.map((a) => a.id)))
+/** The expected failure signature of a mutation id (declared before any run). */
+export const expectedFor = (id) => SIGNATURE_AMENDMENTS[id]?.expected ?? EXPECTED_FAILURES[id] ?? D39R_SIGNATURES[id] ?? null
+const LOAD_FAILURE = /ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|ERR_INVALID_ARG|(SyntaxError[\s\S]{0,400}(compileSourceTextModule|ModuleLoader|ModuleJob))/
+/**
+ * D3.9-R A8 (SEC-10 / EVD-3) — the STRENGTHENED classification. A nonzero exit alone is never a detection:
+ *   BASELINE_INTERRUPTED / BASELINE_RED   the unmodified control did not pass (nothing about the mutation is known)
+ *   INTERRUPTED                           the mutated run was killed (timeout / signal)
+ *   INFRASTRUCTURE_FAILURE                the mutated run could not be spawned (or errored for a reason other than a timeout)
+ *   SURVIVED                              the mutated suite passed
+ *   INVALID_MUTATION                      the mutated code did not load (syntax / module error) or the suite failed only at file level
+ *   DETECTED                              at least one EXPECTED test (the intended invariant) failed
+ *   UNRELATED_FAILURE                     the suite failed, but none of the expected tests
+ *   UNSIGNED_FAILURE                      the suite failed and the mutation has no declared signature (never counted as detected)
+ */
+export function classifyMutation({ baseline, mutated, expected, failing = [], stdout = '' }) {
+  const legacy = classifyOutcome(baseline, mutated)
+  if (legacy === 'BASELINE_INTERRUPTED' || legacy === 'BASELINE_RED') return legacy
+  if (legacy === 'INTERRUPTED') return mutated?.signal || /ETIMEDOUT/.test(String(mutated?.error?.code ?? mutated?.error ?? '')) || (!mutated?.error && mutated?.status == null) ? 'INTERRUPTED' : 'INFRASTRUCTURE_FAILURE'
+  if (legacy === 'SURVIVED') return 'SURVIVED'
+  const fileLevelOnly = failing.length === 0 || failing.every((n) => /\.test\.mjs$/.test(n))
+  if (LOAD_FAILURE.test(stdout) || fileLevelOnly) return 'INVALID_MUTATION'
+  if (!Array.isArray(expected) || expected.length === 0) return 'UNSIGNED_FAILURE'
+  return failing.some((n) => expected.some((e) => n.startsWith(e) || e.startsWith(n))) ? 'DETECTED' : 'UNRELATED_FAILURE'
+}
+export const OUTCOMES = Object.freeze(['DETECTED', 'SURVIVED', 'INVALID_MUTATION', 'UNRELATED_FAILURE', 'UNSIGNED_FAILURE', 'INFRASTRUCTURE_FAILURE', 'INTERRUPTED', 'BASELINE_RED', 'BASELINE_INTERRUPTED', 'NOT_APPLIED', 'AMBIGUOUS_MATCH', 'NOT_EXECUTED'])
 
 /**
  * D3.9 evidence integrity: classify ONE mutation run. Only a suite that ran to completion GREEN unmutated and ran to completion RED mutated is DETECTED. A run killed by the timeout or failing to spawn (status null /
@@ -97,14 +152,19 @@ export function run(only = null) {
     cpSync(path.join(ROOT, 'scripts/developer-harness-v3'), base, { recursive: true }); cpSync(path.join(ROOT, 'docs/developer-harness-v3'), path.join(tmp, 'docs/developer-harness-v3'), { recursive: true })
     const test = (name) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', '--test-timeout=90000', '--test-concurrency=1', path.join(base, `tests/${name}.test.mjs`)], { cwd: tmp, encoding: 'utf8', timeout: 300_000, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' } })
     // each suite is run UNMUTATED once: a mutation only counts as DETECTED when the suite passed before it and fails with it (a suite that was already red proves nothing)
-    const baseline = {}; const names = (out) => [...new Set([...(out ?? '').matchAll(/^✖ (.+?) \(\d+(?:\.\d+)?ms\)$/gm)].map((m) => m[1].slice(0, 140)))].slice(0, 6)
+    const baseline = {}; const names = (out) => [...new Set([...(out ?? '').matchAll(/^✖ (.+?) \(\d+(?:\.\d+)?ms\)$/gm)].map((m) => m[1].slice(0, 140)))]; let aborted = null
     for (const [label, rel, find, repl, suite] of MUTATIONS) {
-      if (only && !only.includes(idOf(label))) continue
+      const id = idOf(label); if (only && !only.includes(id)) continue
+      const common = { id, label, suite, amended: AMENDED_IDS.has(id), expected: expectedFor(id), anchor_sha256: sha(find) }
+      if (aborted) { results.push({ ...common, outcome: 'NOT_EXECUTED', reason: aborted }); continue }
       const file = path.join(base, rel); const orig = readFileSync(file, 'utf8'); const hits = orig.split(find).length - 1
-      if (hits !== 1) { results.push({ label, suite, outcome: hits === 0 ? 'NOT_APPLIED' : 'AMBIGUOUS_MATCH', matches: hits }); continue }
+      if (hits !== 1) { results.push({ ...common, outcome: hits === 0 ? 'NOT_APPLIED' : 'AMBIGUOUS_MATCH', matches: hits }); continue }
       if (!(suite in baseline)) { const b = test(suite); baseline[suite] = { status: b.status, error: b.error ? String(b.error.code ?? 'SPAWN_ERROR') : null } }
-      writeFileSync(file, orig.replace(find, () => repl)); const r = test(suite); writeFileSync(file, orig)
-      const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; results.push({ label, suite, outcome: classifyOutcome(baseline[suite], r), baseline_exit_status: baseline[suite].status, exit_status: r.status, signal: r.signal ?? null, failing_tests: Number(fails ?? NaN), failing_test_names: names(r.stdout) })
+      const mutatedSrc = orig.replace(find, () => repl); writeFileSync(file, mutatedSrc); const r = test(suite); writeFileSync(file, orig)
+      const restored = sha(readFileSync(file, 'utf8')) === sha(orig); if (!restored) aborted = `RESTORATION_FAILED:${id}` // every later result would run on an unknown tree: stop
+      const failing = names(r.stdout); const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]
+      const outcome = restored ? classifyMutation({ baseline: baseline[suite], mutated: { status: r.status, signal: r.signal, error: r.error }, expected: common.expected, failing, stdout: r.stdout ?? '' }) : 'INFRASTRUCTURE_FAILURE'
+      results.push({ ...common, outcome, legacy_exit_code_outcome: classifyOutcome(baseline[suite], r), applications: 1, changed: mutatedSrc !== orig, restored, baseline_exit_status: baseline[suite].status, exit_status: r.status, signal: r.signal ?? null, failing_tests: Number(fails ?? NaN), failing_test_names: failing.slice(0, 20) })
     }
   } finally { rmSync(tmp, { recursive: true, force: true }) }
   return results
@@ -114,6 +174,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (!sel.ok) { process.stderr.write(`${JSON.stringify({ ok: false, problems: sel.problems })}\n`); process.exit(2) }
   const only = sel.only; const startedAt = new Date().toISOString(); const planned = only ? only.length : MUTATIONS.length
   const prov = captureProvenance({ command: ['node', 'scripts/developer-harness-v3/ops/sim/mutation-check.mjs', ...process.argv.slice(2)], kind: only ? 'incremental_mutation_run' : 'full_mutation_run', mutations_run: only ? MUTATIONS.filter(([l]) => only.includes(idOf(l))).map(([l]) => l) : MUTATIONS.map(([l]) => l), startedAt })
-  const res = run(only); const out = sealArtifact(prov, { generated_by: 'D3.8 mutation check (SIMULATED evidence)', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS', results: res, detected: res.filter((r) => r.outcome === 'DETECTED').length, total: res.length })
+  const res = run(only); const counts = Object.fromEntries(OUTCOMES.map((o) => [o, res.filter((r) => r.outcome === o).length]))
+  const out = sealArtifact(prov, { generated_by: 'D3.8 mutation check, D3.9-R intended-invariant classification (SIMULATED evidence)', classification: 'D3.9-R A8: DETECTED only when a declared expected test failed; not comparable with the historical exit-code totals', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS (historical with recorded amendments + D3.9-R)', results: res, counts, detected: counts.DETECTED, amended_detected: res.filter((r) => r.amended && r.outcome === 'DETECTED').length, total: res.length })
   if (process.argv[2]) writeFileSync(process.argv[2], JSON.stringify(out, null, 1)); process.stdout.write(`${JSON.stringify(out, null, 1)}\n`); process.exit(allDetected(res, planned) ? 0 : 1)
 }
