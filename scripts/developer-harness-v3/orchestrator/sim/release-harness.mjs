@@ -53,6 +53,9 @@ async function copyAuthority(patches, label, prefix) {
 }
 /** The repository's authority + P11 (owner identity) on a disposable copy. */
 export const p11Authority = () => copyAuthority([P11], 'P11_PROPOSAL_TEST_ACTIVATION', 'dh38-p11-authority-')
+/** D3.9 R-51: the revised merge / release / recovery authority P8v2 (applied INSTEAD of P8) on a disposable copy. */
+export const P8V2 = 'P8v2-d39-merge-release-recovery-authority-admission-binding.patch'
+export const p8v2Authority = () => copyAuthority([P8V2], 'P8v2_PROPOSAL_TEST_ACTIVATION', 'dh39-p8v2-authority-')
 /** The chain P8 -> P11 (merge / release / recovery authority, then the dedicated owner identity) on a disposable copy. */
 export const p8p11Authority = () => copyAuthority([P8, P11], 'P8+P11_PROPOSAL_TEST_ACTIVATION', 'dh38-p8p11-authority-')
 
@@ -68,7 +71,7 @@ export const simulatedExclusion = () => mintSimulatedExclusion() // D3.9 R-56: m
  */
 export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract = undefined, extraKeys = [], ledgerOptions = {} }) {
   if (config !== 'authoritative' && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('RELEASE_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
-  const authority = config === 'p8' ? await p8Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
+  const authority = config === 'p8' ? await p8Authority() : config === 'p8v2' ? await p8v2Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
   const activate = config === 'authoritative' ? [] : [...DELIVERY_ACTIONS, ...RELEASE_ACTIONS]
   let L = null
   const ancestry = (sha) => { const r = L?.db.prepare('SELECT base_sha, tree_digest FROM candidates WHERE candidate_sha=? ORDER BY candidate_id DESC LIMIT 1').get(sha); return r ? { base: r.base_sha, tree: r.tree_digest } : null }

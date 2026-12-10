@@ -27,7 +27,8 @@ const FILES = ['docs/developer-harness-v3/authority-contract.json', 'docs/develo
 
 test('every proposal file still matches its manifest digest (LF-only), P8 / P9 / P11 are proposed and unapplied, and P11 declares its place in the chain and its prerequisite gate', () => {
   for (const p of manifest.proposals) { const buf = readFileSync(path.join(DIR, p.file)); assert.equal(sha(buf), p.sha256, `${p.id} digest`); assert.ok(!buf.includes(13), `${p.id} is LF-only`) }
-  for (const id of ['P8', 'P9', 'P11']) assert.equal(P(id).status, 'proposed', `${id} is NOT integrated`)
+  for (const id of ['P8v2', 'P9', 'P11']) assert.equal(P(id).status, 'proposed', `${id} is NOT integrated`)
+  assert.equal(P('P8').status, 'superseded', 'D3.9 (intentional): P8 is superseded by P8v2 (R-51) and was never integrated'); assert.equal(P('P8').integration_order, undefined)
   assert.equal(P('P11').activation_prerequisite, 'G-OWNER-SIGNER-IDENTITY'); assert.ok(GATES.some((g) => g.id === 'G-OWNER-SIGNER-IDENTITY' && g.status === 'open')); assert.ok(GATES.some((g) => g.id === 'G-OWNER-ACTION-EVIDENCE' && g.status === 'open'))
   assert.deepEqual(P('P11').applies_after, ['P8', 'P9'], 'P11 is cut to follow P8 and P9 in the chain (it also applies alone and in any order: tested below)'); assert.ok(Array.isArray(P('P11').integration_changes) && P('P11').integration_changes.length >= 6, 'the coordinated integration changes are listed in the manifest, not hidden')
 })

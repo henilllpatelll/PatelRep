@@ -9,6 +9,7 @@ import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, RELEASE_DEFAULTS, R
 import { classifyChange } from '../release/release-planner.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
+const ADMISSION_KINDS = Object.freeze(['release_admission', 'recovery_admission'])
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
 export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
 
@@ -29,7 +30,10 @@ async function document(cap, kind, fields, x, subjectKey, extra = {}) {
   const doc = { schema: `patelrep.developer-harness-v3.${kind.replace(/_/g, '-')}`, version: 1, simulated: true, kind, task_id: x.t.task_id, repository: x.t.repository, policy_revision: cap.policy.revision, observed_at: cap.clock(), ...fields }
   const s = cap.signDocument(DOCUMENT_DOMAIN[kind], doc); if (!s.ok) return s
   const digest = digestOf(doc)
-  const e = cap.emit(kind, subjectKey, x.t, { ...extra, idempotency_id: `${DOCUMENT_PREFIX[kind]}-${digest.slice(0, 48)}` })
+  // D3.9 R-51: under a contract that declares admission_binding (proposal P8v2) an admission's signed evidence ALSO names the request id it admits and the admitted document's digest, which the P8v2 evaluator binds to
+  // the dispatched request. Under P8 / the authoritative contract the payload is unchanged (their evidence schema has no such fields).
+  const bind = ADMISSION_KINDS.includes(kind) && cap.policy.contract.admission_binding === 1 ? { request_id: fields.request_id, admission_digest: digest } : {}
+  const e = cap.emit(kind, subjectKey, x.t, { ...extra, ...bind, idempotency_id: `${DOCUMENT_PREFIX[kind]}-${digest.slice(0, 48)}` })
   return e.ok ? { ...e, document: doc, document_signature: { alg: 'ed25519', key_id: cap.keyId, value: s.value }, document_digest: digest } : e
 }
 const releaseRow = (cap, id) => (idOf(id) ? cap.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(id) ?? null : null)

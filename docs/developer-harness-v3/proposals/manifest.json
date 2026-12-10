@@ -168,6 +168,31 @@
       "applies_to": "integrated main 62298d1677de48c034f66bc39b71c97bddd65921 (git apply -p1, after P1v2/P6v3/P7/P2/C1/C2)",
       "verified": "disposable copy (P8, and P8+P9): evaluator 28/28, foundation 11/11, promotion 8/8, hardening 20/20, final-review 7/7, d36-authority 11/11, lifecycle 13/13, git-facts 8/8, subscription 12/12, security 16/17 (sec #2 lists the real tracked agent files with git and runs only in place; owner step). D3.7 suites exercise P8 end to end in the labelled P8_PROPOSAL_TEST_ACTIVATION configuration.",
       "supersedes": null,
+      "superseded_by": "P8v2",
+      "superseded_note": "D3.9 (R-51 / F-7): kept byte-for-byte as reviewed in D3.7 (digest unchanged). P8v2 = P8 PLUS the admission binding: the evaluator matches the PRESENTED reader-signed admission evidence against the request's target sha, request id and admitted-document digest (and the document link), instead of comparing two controller-supplied values. Apply P8v2 INSTEAD of P8, never both (same hunks).",
+      "status": "superseded",
+      "mandatory_for_d34_completion": false
+    },
+    {
+      "id": "P8v2",
+      "file": "P8v2-d39-merge-release-recovery-authority-admission-binding.patch",
+      "sha256": "33ef7d99a1e952b5042de1d539466c499da184a5392c83e2230f98010c0c1477",
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/contract.mjs",
+        "scripts/developer-harness-v3/authority/evaluator.mjs",
+        "scripts/developer-harness-v3/authority/evidence.mjs",
+        "scripts/developer-harness-v3/tests/helpers.mjs",
+        "scripts/developer-harness-v3/tests/evaluator.test.mjs",
+        "scripts/developer-harness-v3/tests/security.test.mjs"
+      ],
+      "protected_class": "V3 authority code and contract (owner-only; root of trust)",
+      "purpose": "P8 unchanged in substance PLUS the R-51 admission binding: (1) contract marker admission_binding = 1 (validated by contract.mjs); (2) evidence payload fields request_id and admission_digest (the reader names them in release / recovery admission evidence only under this marker); (3) the evaluator's release_target subject now carries the REQUEST's request_id and admission_digest, and an admission evidence satisfies production_release / production_recovery only when its signed subject_sha, request_id, admission_digest and document link (idempotency_id rad-/cad-<48 hex>) all match. A retry or crash re-issue that leaves two unconsumed admissions for one sha can no longer authorize the wrong request; equality between controller-supplied values is no longer sufficient. Activates NOTHING.",
+      "activation_prerequisite": "G-MERGE-RELEASE-AUTHORITY",
+      "applies_to": "the same base as P8 (integrated main after P1v2/P6v3/P7/P2/C1/C2/C3); generated as P8 + the R-51 delta in a scratch repository and re-checked to apply to the current tree by tests/d39-p8v2-admission-binding.test.mjs (disposable copy)",
+      "chain": "P8v2 -> P9 -> P11 (P10 separate); never together with P8",
+      "verified": "D3.9, disposable copies only: tests/d39-p8v2-admission-binding.test.mjs (artifact pins; the modelled compromised-controller substitution is authorized under P8 and refused under P8v2; golden release and retry under P8v2 complete with one admission per request id). The P8 test-expectation updates are carried unchanged. The full D3.2 authority suites against P8v2 and the P8v2 -> P9 -> P11 chain are listed in doc 64 with their results.",
+      "supersedes": "P8",
       "status": "proposed",
       "mandatory_for_d34_completion": false
     },
@@ -310,5 +335,6 @@
     }
   },
   "d37_note": "D3.7 (2026-11-27, offline, credential containment NO-GO): P8 and P9 proposed (digest-pinned, tested on disposable copies only, NOT applied); P10 design only. Predecessor entries and digests unchanged.",
-  "d38_note": "D3.8 (2026-12-08): P11 proposed (owner identity), digest-pinned, tested on a disposable copy only, NOT applied. Predecessor entries and digests unchanged."
+  "d38_note": "D3.8 (2026-12-08): P11 proposed (owner identity), digest-pinned, tested on a disposable copy only, NOT applied. Predecessor entries and digests unchanged.",
+  "d39_note": "D3.9 (2026-12-09): P8v2 proposed (R-51 admission binding), supersedes P8, which is kept byte-for-byte with its digest a87f9802...; digest-pinned, tested on disposable copies only, NOT applied. P10 remains design only (doc 64). No other entry or digest changed."
 }

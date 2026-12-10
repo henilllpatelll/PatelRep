@@ -24,4 +24,6 @@ export const D39_MUTATIONS = [
   ["M95 R-56: the live launcher accepts injected evaluators / views / exclusions", "orchestrator/live/live-launcher.mjs", "  for (const k of FORBIDDEN_INJECTION) if (Object.hasOwn(o, k)) problems.push(`LIVE.INJECTION_REFUSED:${k}`)\n", "", 'd39-exclusion-and-derivation'],
   ["M96 R-55: forward-fix chains are unbounded across releases (a fix of a fix is created automatically)", "orchestrator/release/release-recovery.mjs", "if (root.depth >= this.cfg.maxDerivedTaskDepth || root.broken)", "if (root.broken)", 'd39-exclusion-and-derivation'],
   ["M97 R-52: an extension op may emit any evidence type the identity issues (no per-operation allowlist)", "orchestrator/issuer/delivery-issuer.mjs", "emit: (type, key, t, fields) => (grant.evidence.includes(type) ?", "emit: (type, key, t, fields) => (true ?", 'd39-r58-range-authentication'],
+  // ---- D3.7 residual R-51: the reader side of the P8v2 admission binding
+  ["M98 R-51: the reader does not name the request id and document digest in admission evidence (P8v2 can never bind the request)", "orchestrator/issuer/release-reader.mjs", "const bind = ADMISSION_KINDS.includes(kind) && cap.policy.contract.admission_binding === 1 ? { request_id: fields.request_id, admission_digest: digest } : {}", "const bind = {}", 'd39-p8v2-admission-binding'],
 ]
