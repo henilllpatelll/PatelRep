@@ -7,11 +7,12 @@ import { digestOf } from '../../lib/canonical.mjs'
 import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
 import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
+import { SEAL_REPOSITORY_TASK, SEAL_SUBJECT, buildSealDetails, restoreHistory } from '../restore/restore-seal.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
 const ADMISSION_KINDS = Object.freeze(['release_admission', 'recovery_admission'])
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
-export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'observe_merge_order', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
+export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'observe_merge_order', 'observe_restore_seal', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
 
 const prodOf = (view) => (view.production_unreachable === false && view.production ? view.production : null)
 const runtimeOf = (p) => { const a = p.runtime.api; const w = p.runtime.web; const r = p.runtime.ready
@@ -72,6 +73,19 @@ function authenticateRangeMerge(cap, view, rc, m, contract) {
 export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CONTRACT } = {}) => Object.freeze({
   ops: Object.freeze({ delivery_verifier: RELEASE_READER_OPS }),
   async handle(op, params, cap) {
+    // D3.9 F-1: repository-level, no task: the READER's own read-only view of the restored ledger, signed ONCE per restore epoch and kept in the reader's store
+    if (op === 'observe_restore_seal') {
+      // (1) the seal of THIS epoch, if the reader already issued one, is returned UNCHANGED whatever the ledger looks like now (a tampered ledger cannot obtain a different one);
+      // (2) otherwise a seal is issued ONLY for a strict SUCCESSOR epoch (more restores than any epoch ever sealed): a rewound or rewritten history (fewer / equal restores, another manifest) is never sealed — the
+      //     reader returns the newest seal it holds and the controller's verification fails on the epoch; (3) a new seal is built from the reader's own read-only view and must describe a SEALED ledger.
+      const rs = restoreHistory(cap.ledger); const prior = rs.restored ? cap.restoreSeals.get(rs.epoch) : null
+      if (prior) return { ok: true, envelope: prior, duplicate: true }
+      // a ledger that LOOKS unrestored (history and mirrors erased) while the reader holds a seal is answered with that seal: the controller's verification then refuses it (the reader remembers; the ledger cannot make it forget)
+      const latest = cap.restoreSeals.latest(); if (latest && (!rs.restored || rs.count <= latest.count)) return { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true }
+      const built = buildSealDetails(cap.ledger, cap.clock()); if (!built.ok) return refuse(built.code)
+      const o = cap.observation({ repository: contract.repository, task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(built.epoch), state: 'present', remote_version: built.epoch.slice(0, 80), details: built.details }); if (!o.ok) return o
+      cap.restoreSeals.put(built.epoch, o.envelope, built.details.seal_at); return { ok: true, envelope: o.envelope, duplicate: false }
+    }
     const x = cap.task(params.task_id, { observeOnly: op === 'observe_production' || op === 'observe_merge_order' }); if (!x.ok) return x
     switch (op) {
       // ---------------------------------------------------------------- merge receipt: PR merged, exact candidate, expected base, permitted form, permitted content, fresh read

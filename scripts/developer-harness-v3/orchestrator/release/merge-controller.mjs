@@ -82,7 +82,7 @@ export class MergeController {
   async tick() {
     if (this.busy) return { progressed: false, busy: true }
     this.busy = true
-    try { this.requireExclusion(); this.d.start(); return await this.#tick() } finally { this.busy = false }
+    try { this.requireExclusion(); this.d.start(); const g = this.d.sealGate ? await this.d.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; return await this.#tick() } finally { this.busy = false } // D3.9 F-1: the SAME gate as the delivery controller
   }
   async #tick() {
     const L = this.L; const out = []

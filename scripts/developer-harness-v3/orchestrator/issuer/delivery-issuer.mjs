@@ -42,6 +42,7 @@ const DOC = (k) => `patelrep-developer-harness-v3-${k}\n`
 export const EXTENSION_GRANTS = Object.freeze({
   issue_merge_receipt: Object.freeze({ evidence: Object.freeze(['merge_receipt']), domains: Object.freeze([DOC('merge-receipt')]), observation: false }),
   observe_merge_order: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
+  observe_restore_seal: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, restoreSeals: true }),
   issue_release_decision: Object.freeze({ evidence: Object.freeze(['release_decision']), domains: Object.freeze([DOC('release-decision')]), observation: false }),
   observe_production: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
   issue_release_admission: Object.freeze({ evidence: Object.freeze(['release_admission']), domains: Object.freeze([DOC('release-admission')]), observation: false }),
@@ -64,6 +65,8 @@ export class DeliveryIssuer {
     this.store.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS issued (subject_key TEXT PRIMARY KEY, evidence_id TEXT NOT NULL, envelope_json TEXT NOT NULL, issued_at INTEGER NOT NULL) STRICT')
     // D3.9 R-50: the signed DOCUMENT an envelope was issued for is stored with it (same transaction), so a duplicate emission re-serves the envelope TOGETHER WITH ITS OWN document (never a newer document that cannot be linked to it)
     this.store.exec('CREATE TABLE IF NOT EXISTS issued_documents (evidence_id TEXT PRIMARY KEY, document_json TEXT NOT NULL) STRICT')
+    // D3.9 F-1: the signed restore seals (ONE per restore epoch; the first request for an epoch IS the seal — the controller can never obtain a "fresher" one)
+    this.store.exec('CREATE TABLE IF NOT EXISTS restore_seals (epoch TEXT PRIMARY KEY, envelope_json TEXT NOT NULL, sealed_at INTEGER NOT NULL) STRICT')
   }
   close() { this.store.close() }
 
@@ -85,6 +88,7 @@ export class DeliveryIssuer {
       emit: (type, key, t, fields) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
       emitDocument: (type, key, t, fields, bundle) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields, bundle) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
       ownIssued: (type, key) => this.#ownIssued(type, key),
+      restoreSeals: grant.restoreSeals === true ? Object.freeze({ get: (epoch) => this.#sealGet(epoch), latest: () => this.#sealLatest(), put: (epoch, env, at) => this.#sealPut(epoch, env, at) }) : null,
       signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
   }
   /**
@@ -163,6 +167,10 @@ export class DeliveryIssuer {
     } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* already rolled back */ } throw e }
     return { ok: true, duplicate: false, envelope, bundle }
   }
+  #sealGet(epoch) { try { const r = this.store.prepare('SELECT envelope_json FROM restore_seals WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.envelope_json) : null } catch { return null } }
+  /** The newest sealed epoch (by the restore COUNT encoded in it, `r<count>:<manifest>`): the reader's monotone memory of what it has sealed. */
+  #sealLatest() { try { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => ({ epoch: r.epoch, count: Number(/^r(\d+):/.exec(r.epoch)?.[1] ?? -1), envelope: JSON.parse(r.envelope_json) })); return rows.sort((a, b) => b.count - a.count)[0] ?? null } catch { return null } }
+  #sealPut(epoch, envelope, at) { this.store.prepare('INSERT OR IGNORE INTO restore_seals(epoch,envelope_json,sealed_at) VALUES (?,?,?)').run(String(epoch), JSON.stringify(envelope), at) }
   /** The document bundle stored with an issued envelope (null for a pre-R-50 entry or an envelope issued without one). */
   #keptBundle(evidenceId) { try { const r = this.store.prepare('SELECT document_json FROM issued_documents WHERE evidence_id=?').get(evidenceId); return r ? JSON.parse(r.document_json) : null } catch { return null } }
   #binds(x) { return { base_sha: x.base, candidate_sha: x.c.candidate_sha, tree_digest: x.c.tree_digest, patch_digest: x.c.patch_digest } }

@@ -33,8 +33,9 @@ export class DeliveryController {
    * @param {{engine:object, verifier:object, publisherIssuer:object, ingress:object, publisher:{call:Function}, credential:object, facts:object, evaluateFn?:Function, cfg?:object}} o
    *   `publisher` + `credential`: the trusted publisher's write adapter and its credential. Neither is ever given to the implementer or to a worker.
    */
-  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {}, validateEvidence = undefined }) {
+  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {}, validateEvidence = undefined, sealGate = null }) {
     Object.assign(this, { e: engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View, validateEvidence, cfg: { ...DELIVERY_DEFAULTS, ...cfg } })
+    this.sealGate = sealGate // D3.9 F-1: when set, a RESTORED ledger without a verifying reader-signed seal makes NOTHING progress (restore/restore-seal.mjs)
     this.busy = false; this.started = false
   }
   get L() { return this.e.ledger }
@@ -179,7 +180,7 @@ export class DeliveryController {
   async tick() {
     if (this.busy) return { progressed: false, busy: true }
     this.busy = true
-    try { this.start(); this.obsCache = new Map(); return await this.#tick() } finally { this.busy = false }
+    try { this.start(); const g = this.sealGate ? await this.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; this.obsCache = new Map(); return await this.#tick() } finally { this.busy = false }
   }
   async #tick() {
     const L = this.L; const out = []
