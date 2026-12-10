@@ -30,15 +30,15 @@ index cad39f8..2f5fa0a 100644
    // P8 (D3.7, R-31 precedent): a merge names its PR, the EXACT head, the expected base and the merge form AT THE AUTHORITY BOUNDARY, never only in the controller
    merge_pull_request: Object.freeze(['pr_number', 'head_sha', 'expected_base_sha', 'merge_method']) })
 diff --git a/scripts/developer-harness-v3/ci/run-v3-suites.mjs b/scripts/developer-harness-v3/ci/run-v3-suites.mjs
-index 4ac36f8..4004618 100644
+index 03d10e5..5e841a3 100644
 --- a/scripts/developer-harness-v3/ci/run-v3-suites.mjs
 +++ b/scripts/developer-harness-v3/ci/run-v3-suites.mjs
 @@ -37,7 +37,7 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
    // D3.8 protected-CI repair (deliberate registry additions: CI-1 awaited-deadline liveness, CI-2 nested runner strictness, CI-3 F-2 reminders, CI-4 mutation-checker selection)
    'd38-ci-liveness', 'd38-ci-mutation-check', 'd38-ci-nested', 'd38-ci-reminders',
    // D3.9 bounded engineering (deliberate registry additions)
--  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-p8v2-admission-binding', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
-+  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-p8v2-admission-binding', 'd39-r31-delivery-target', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
+-  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-health-trust-projection', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-owner-revocation-chain', 'd39-p8v2-admission-binding', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
++  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-health-trust-projection', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-owner-revocation-chain', 'd39-p8v2-admission-binding', 'd39-r31-delivery-target', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
    'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
  
  export const discover = (root = ROOT) => readdirSync(path.join(root, TEST_DIR)).filter((f) => f.endsWith('.test.mjs')).sort()

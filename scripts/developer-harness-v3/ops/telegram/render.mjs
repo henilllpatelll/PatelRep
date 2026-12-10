@@ -6,6 +6,8 @@ export const MAX_REPLY = 3400
 const age = (ms) => (ms < 90_000 ? `${Math.round(ms / 1000)}s` : ms < 5_400_000 ? `${Math.round(ms / 60_000)}m` : ms < 172_800_000 ? `${Math.round(ms / 3_600_000)}h` : `${Math.round(ms / 86_400_000)}d`)
 export const fmtFact = (f, show = (v) => String(v)) => (!f || f.status === 'unknown' ? (f?.value != null ? `${show(f.value)} (UNKNOWN freshness)` : 'unknown') : f.status === 'stale' ? `${show(f.value)} (STALE ${age(f.age_ms)})` : `${show(f.value)} (current, ${age(f.age_ms)} old)`)
 const t = (x, n = 80) => safeText(x, n)
+// D3.9-E: ONE line from the shared projection about the trust controls. It repeats the projection's own words (value / trust state); it never upgrades them, and an engaged containment is always stated.
+const trustLines = (tc) => (tc ? [`trust controls (simulated self-reports, none independently verified): containment ${t(tc.containment.value, 20)}/${t(tc.containment.trust, 20)}${tc.containment.emergency ? ' EMERGENCY' : ''}; restore seal ${t(tc.restore_seal.value, 30)}/${t(tc.restore_seal.trust, 20)}; exclusion ${t(tc.exclusion.value, 20)}/${t(tc.exclusion.trust, 20)}`] : [])
 const head = (title, v) => [`${title}${v?.activation ? '' : ''}`, `[SIMULATED · V3 inactive · snapshot seq ${v?.snapshot?.authority_seq ?? '?'}]`]
 const cut = (lines) => { const s = lines.filter((l) => l !== null && l !== undefined).join('\n'); return s.length > MAX_REPLY ? `${s.slice(0, MAX_REPLY - 40)}\n… (truncated; see the dashboard)` : s }
 const days = (n) => `${n}`
@@ -49,6 +51,7 @@ export const render = {
     ...v.items.map((i) => `${i.event} ${t(i.label, 50)}${i.task_id ? ` · ${t(i.task_id, 30)}` : ''} · ${i.severity} · ${age(i.age_ms)} old · ${t(i.disposition, 70)}${i.last_code ? ` (${t(i.last_code, 24)})` : ''}`),
     v.next_cursor ? `more: /notices ${v.scope === 'all' ? 'all ' : ''}${t(v.next_cursor, 20)}` : null, v.transport && v.transport.state !== 'healthy' ? `telegram send path: ${t(v.transport.state, 20)}` : null, 'Delivery status only — it does not mean a task failed or production is unhealthy. Nothing here merges, releases or approves.']),
   health: (v) => cut([...head('Health', v), `controller: ${fmtFact(v.controller, controllerShow)}`, v.controller?.value?.note ? `  (${t(v.controller.value.note, 120)})` : null, `ledger: schema ${v.ledger.schema_version}/${v.ledger.expected_schema_version}, ${v.ledger.tasks} task(s)`, `backup: ${fmtFact(v.backup, (x) => (x.ok ? `ok seq ${x.authority_seq}` : `FAILED ${t(x.code, 30)}`))}`,
+    ...trustLines(v.trust_controls),
     `transport (last poll / send): ${fmtFact(v.transport, (x) => (x.ok ? 'ok' : `problem ${t(x.code, 30)}`))}`, ...inboundLines(v.inbound), noticeLine(v.notification_delivery), `outbox: ${v.outbox.pending} pending, oldest unsent ${v.outbox.oldest_unsent_age_ms == null ? '-' : age(v.outbox.oldest_unsent_age_ms)}`, `leases: ${v.leases.live} live, ${v.leases.termination_unverified} termination-unverified`,
     ...v.maintenance.slice(0, 8).map((j) => `maint ${t(j.job, 30)}: ${j.last_outcome ?? 'never'}${j.circuit === 'open' ? ' · CIRCUIT OPEN' : ''}`)]),
 }

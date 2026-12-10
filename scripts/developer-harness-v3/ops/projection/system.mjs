@@ -12,6 +12,7 @@ import { procedureFor } from '../maintenance-procedures.mjs'
 import { transportOf, undeliveredOf } from './delivery.mjs'
 import { readInbound } from '../telegram/inbound-health.mjs'
 import { DISPOSITION } from '../notify/summary.mjs'
+import { trustControlsOf } from './trust.mjs'
 
 const parse = (s, d = null) => { try { return JSON.parse(s) } catch { return d } }
 const count = (L, sql, ...a) => L.db.prepare(sql).get(...a).c
@@ -127,6 +128,8 @@ export function healthOf(L, now, cfg = {}) {
     inbound: readInbound(L, now),
     transport: tr ? fact({ transport: 'telegram', ok: tr.payload?.ok === true, code: safeText(tr.payload?.code, 60), configured: tr.payload?.configured === true }, { asOf: tr.observed_at, freshUntil: tr.observed_at + 10 * 60_000, now, basis: 'last transport poll / send outcome' }) : fact(null, { now, basis: 'Telegram is not configured or has not been polled' }),
     leases: { live: L.liveLeases().length, termination_unverified: count(L, "SELECT COUNT(*) c FROM leases WHERE state='termination_unverified'") },
+    // D3.9-E: emergency containment, restore seal and controller exclusion, each with its trust state, freshness, provenance and limitations (never "healthy" from a fixture, a self-report or an absent field)
+    trust_controls: trustControlsOf(L, now, cfg),
     maintenance: L.db.prepare('SELECT job, last_outcome, last_code, consecutive_failures, circuit, next_due_at, circuit_opens, circuit_opened_at, recovery_class, probes, incident_started_at, incident_reopens FROM maintenance_jobs ORDER BY job').all().map((j) => ({ incident_started_at: j.incident_started_at, incident_reopens: j.incident_reopens, job: j.job, last_outcome: j.last_outcome, last_code: safeText(j.last_code, 60), consecutive_failures: j.consecutive_failures, circuit: j.circuit, next_due_at: j.next_due_at, circuit_opens: j.circuit_opens, recovery_class: j.recovery_class, probes: j.probes,
       ...(j.circuit === 'open' ? { circuit_opened_at: j.circuit_opened_at, procedure: procedureFor(j.last_code, j.recovery_class === 'owner').procedure, note: 'an open circuit is probed again after its capped cool-down and closes by itself; there is no reset command' } : {}) })),
   }

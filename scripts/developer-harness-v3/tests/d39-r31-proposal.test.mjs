@@ -17,7 +17,7 @@ const FILES = ['docs/developer-harness-v3/authority-contract.json', 'docs/develo
   'scripts/developer-harness-v3/orchestrator/delivery/controller.mjs', 'scripts/developer-harness-v3/ci/run-v3-suites.mjs', 'scripts/developer-harness-v3/tests/d34-evidence.test.mjs', 'scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs', 'scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs']
 
 test('R-31 artifact: digest-pinned, LF-only, recorded in the manifest as a PROPOSED patch that applies after P8v2 -> P9 -> P11, touches no V2 / workflow / hook path', () => {
-  const buf = readFileSync(path.join(PROP, R31)); const sha = createHash('sha256').update(buf).digest('hex'); assert.equal(sha, '7567e2c7a09ecd3784fe9a6e08eb7c6ec8cb255f84048deff3dc85df6606be63'); assert.ok(!buf.includes(13), 'LF only')
+  const buf = readFileSync(path.join(PROP, R31)); const sha = createHash('sha256').update(buf).digest('hex'); assert.equal(sha, 'b5b75796e1ce939e2f2c66cb017d6006309eed48bdc020c5c969b809168ce58f'); assert.ok(!buf.includes(13), 'LF only')
   const e = JSON.parse(readFileSync(path.join(PROP, 'manifest.json'), 'utf8')).proposals.find((p) => p.id === 'R31'); assert.equal(e.sha256, sha); assert.equal(e.file, R31); assert.equal(e.status, 'proposed'); assert.deepEqual(e.applies_after, ['P8v2', 'P9', 'P11']); assert.equal(e.integration_order, undefined, 'never integrated')
   const files = [...buf.toString('utf8').matchAll(/^diff --git a\/(\S+) b\//gm)].map((m) => m[1]); assert.equal(files.length, 10); for (const f of files) assert.doesNotMatch(f, /^(\.github|\.claude|docs\/developer-harness-v2|scripts\/developer-harness-v2)\//, f)
 })

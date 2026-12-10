@@ -60,3 +60,23 @@ export function verifyRevocationChain(list, ownerKeys) {
   if (list.head.doc.head_digest !== prev) return { ok: false, code: 'REVOCATION.HEAD_MISMATCH' }
   return { ok: true, revoked, count: list.entries.length }
 }
+
+/**
+ * D3.9 (OwnerDecisions integration): verify a revocation chain AND bind it to the ledger it is used for. verifyRevocationChain() proves the chain is internally consistent and signed by a pinned owner key; this adds the
+ * properties a consumer needs before it may rely on the chain:
+ *   * IDENTITY  the owner-signed head names THIS ledger (`ledger_identity`): a chain (or head) made for another ledger, or an unbound one, is refused;
+ *   * FRESHNESS the owner-signed head carries `as_of`; a head from the future or older than `maxAgeMs` is refused (a stale chain cannot show the latest revocation);
+ *   * SIGNER    the head signer and every entry signer must not already be revoked: a revoked key cannot extend or re-sign the list that revokes it.
+ * What it cannot establish (kept explicit): an OLDER owner-signed head that omits later revocations is only detected against memory the consumer keeps (OwnerDecisions remembers the highest head it has seen).
+ * @returns {{ok:true, revoked:string[], count:number, as_of:number, head_digest:string, head_signer:string}|{ok:false, code:string}}
+ */
+export function verifyBoundRevocationChain(list, ownerKeys, { ledgerIdentity, now, maxAgeMs }) {
+  const r = verifyRevocationChain(list, ownerKeys); if (!r.ok) return r
+  const doc = list.head.doc
+  if (typeof ledgerIdentity !== 'string' || !ledgerIdentity || doc.ledger_identity !== ledgerIdentity) return { ok: false, code: 'REVOCATION.WRONG_CHAIN_IDENTITY' }
+  if (!Number.isSafeInteger(doc.as_of) || doc.as_of > now + 60_000) return { ok: false, code: 'REVOCATION.HEAD_TIME_INVALID' }
+  if (!(now - doc.as_of <= maxAgeMs)) return { ok: false, code: 'REVOCATION.HEAD_STALE' }
+  if (r.revoked.includes(list.head.signature.key_id)) return { ok: false, code: 'REVOCATION.HEAD_SIGNER_REVOKED' }
+  const seen = new Set(); for (const e of list.entries) { if (seen.has(e.signature.key_id)) return { ok: false, code: 'REVOCATION.ENTRY_SIGNED_AFTER_REVOCATION' }; seen.add(e.key_id) }
+  return { ok: true, revoked: r.revoked, count: r.count, as_of: doc.as_of, head_digest: doc.head_digest, head_signer: list.head.signature.key_id }
+}

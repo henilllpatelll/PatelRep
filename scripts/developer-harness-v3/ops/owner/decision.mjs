@@ -16,6 +16,8 @@ import { checkChallengeDoc, challengeIdOf } from './document.mjs'
 import { describeAction, restoreEpoch, restoreState } from './challenge.mjs'
 import { safeId } from '../redact.mjs'
 import { OWNER_ENFORCEMENT_KEY } from '../../orchestrator/ledger/ledger.mjs'
+import { verifyBoundRevocationChain } from '../../orchestrator/restore/witness.mjs'
+import { recordObservation } from '../observer.mjs'
 
 class Refuse extends Error { constructor(code, more = []) { super(code); this.code = code; this.more = more } }
 const ID = /^oa-[0-9a-f]{40}$/
@@ -25,6 +27,11 @@ const REVOKED = (k) => `ops:owner_key_revoked:${k}`
 // reconciliation lives ONLY in a private field of the initialized OwnerDecisions instance (#recon) and is bound to the exact ledger, restore epoch, source and read time it was obtained for.
 const validKeyId = v.id // the SAME rule the evidence envelope applies to `signature.key_id` (1-128 chars, alphanumeric first): a key id the verifier can accept must never be unlistable
 const MAX_SNAPSHOT_KEYS = 10_000
+// D3.9: the durable, APPEND-ONLY memory of the highest owner-signed revocation head this ledger has accepted (controller_observations has no update / delete). A chain-merged revocation row is tagged ':CHAIN' so a later
+// chain that DROPS one is recognised as a fork. Local (controller-authored) revocations and the legacy self-asserted source keep their own tags and are never confused with chain-authenticated ones.
+const HEAD_KIND = 'controller_heartbeat' // the observation kind set is CHECK-constrained in the ledger schema; the head memory is a heartbeat under its own subject
+const HEAD_SUBJECT = 'owner_revocation_head'
+const CHAIN_TAG = 'CHAIN'
 
 /**
  * DENY-ALL (S-M2): the durable, sticky enforcement state WITHOUT any ability to accept a decision. Installed whenever a controller starts without a usable decision verifier (missing configuration,
@@ -41,6 +48,7 @@ export function installDenyAll(ledger, reason = 'NO_OWNER_DECISIONS_CONFIGURED')
 export class OwnerDecisions {
   #applying = null
   #src = null; #maxAgeMs = 3600_000
+  #chain = null // PRIVATE (D3.9): { read, ownerKeys, maxAgeMs, bad } — the OWNER-SIGNED revocation chain source. Never reassignable after construction.
   #recon = null // PRIVATE (G-1): { ledgerId, epoch, source, at, as_of } — the one authoritative record that a trusted revocation source was read for THIS initialization. Never persisted, never settable by a caller.
   /**
    * @param {{ledger:object, engine?:object, policy:object, ownerKeyIds:string[], validate?:Function, revocationSource?:{trusted:boolean, read:Function, record?:Function}|null, revocationMaxAgeMs?:number}} o
@@ -49,9 +57,15 @@ export class OwnerDecisions {
    * SIMULATED ONLY (R-D38-13): `trusted` is a SELF-ASSERTED boolean of the source object. It is NOT authenticated, live evidence that a custodian vouched for the list; real authenticated source custody
    * and completeness are D3.9 requirements. The source and the freshness bound are private to this instance (never reassignable after construction).
    */
-  constructor({ ledger, engine = null, policy, ownerKeyIds = [], validate = undefined, revocationSource = null, revocationMaxAgeMs = 3600_000 }) {
+  constructor({ ledger, engine = null, policy, ownerKeyIds = [], validate = undefined, revocationSource = null, revocationMaxAgeMs = 3600_000, revocationChain = null }) {
     Object.assign(this, { L: ledger, engine, policy, validate, ownerKeyIds: new Set((ownerKeyIds ?? []).filter((k) => typeof k === 'string' && k)) })
     this.#src = revocationSource; this.#maxAgeMs = revocationMaxAgeMs
+    // D3.9: `revocationChain` = { read(): {entries, head}, ownerKeys: { [key_id]: { public_key } }, maxAgeMs? }. When configured it is the ONLY revocation authority consulted: the chain is verified cryptographically (owner signatures, hash chain,
+    // signed head bound to THIS ledger and fresh) and the controller-asserted `revocationSource.trusted` flag is ignored. A malformed configuration fails closed (every decision refused), never open.
+    if (revocationChain !== null && revocationChain !== undefined) {
+      const k = revocationChain.ownerKeys; const okKeys = k && typeof k === 'object' && !Array.isArray(k) && Object.keys(k).length > 0 && Object.values(k).every((x) => x && typeof x.public_key === 'string' && x.public_key.length > 0)
+      this.#chain = Object.freeze({ read: typeof revocationChain.read === 'function' ? revocationChain.read : null, ownerKeys: okKeys ? Object.freeze({ ...k }) : null, maxAgeMs: Number.isSafeInteger(revocationChain.maxAgeMs) && revocationChain.maxAgeMs > 0 ? revocationChain.maxAgeMs : revocationMaxAgeMs, bad: typeof revocationChain.read !== 'function' || !okKeys })
+    }
   }
 
   /** Turn authentication ON for this ledger: the in-process hook AND the sticky database-level enforcement. Idempotent; called on EVERY controller start (a ledger restored from an older backup would otherwise lack the flag). */
@@ -86,6 +100,7 @@ export class OwnerDecisions {
    * @returns {{ok:true, merged:number, as_of:number, source_assurance:'SIMULATED_SELF_ASSERTED'}|{ok:false, code:string}}
    */
   reconcileRevocations() {
+    if (this.#chain) return this.#reconcileChain()
     const src = this.#src; if (!src || typeof src.read !== 'function') return { ok: false, code: 'OWNER.REVOCATION_SOURCE_NOT_CONFIGURED' }
     const L = this.L; const closed = (code) => { this.#recon = null; return { ok: false, code } } // an INTEGRITY failure also drops any earlier reconciliation: the source can no longer be relied on
     let epoch0; try { epoch0 = restoreState(L).epoch } catch { return closed('OWNER.RESTORE_PROVENANCE_UNREADABLE') }
@@ -110,11 +125,53 @@ export class OwnerDecisions {
     return { ok: true, merged, as_of: s.as_of, source_assurance: 'SIMULATED_SELF_ASSERTED' }
   }
   /**
+   * D3.9: read and VERIFY the owner-signed revocation chain RIGHT NOW (synchronously, so it can run inside the decision transaction and the enforcement hook). Checks, in order: the source is readable; the chain is internally consistent and
+   * signed by a pinned owner key; its signed head names THIS ledger and is fresh; no revoked key signed or extended it; it never goes BACKWARDS or forks against the highest head this ledger accepted before; and every revocation previously merged
+   * from a chain is still in it. Anything else fails closed with a fixed code. A source that merely says "trusted" is not a chain and is never consulted here.
+   * @returns {{ok:true, revoked:string[], count:number, as_of:number, head_digest:string, head_signer:string}|{ok:false, code:string, more?:string[]}}
+   */
+  #readChain() {
+    const c = this.#chain; const L = this.L
+    if (!c || c.bad) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_MISCONFIGURED' }
+    let list; try { list = c.read() } catch { return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' } }
+    if (!list || typeof list !== 'object') return { ok: false, code: 'OWNER.REVOCATION_SOURCE_UNREADABLE' }
+    const now = L.now(); const v = verifyBoundRevocationChain(list, c.ownerKeys, { ledgerIdentity: L.meta('ledger_id'), now, maxAgeMs: c.maxAgeMs })
+    if (!v.ok) return { ok: false, code: v.code === 'REVOCATION.WRONG_CHAIN_IDENTITY' ? 'OWNER.REVOCATION_CHAIN_WRONG_IDENTITY' : v.code === 'REVOCATION.HEAD_STALE' || v.code === 'REVOCATION.HEAD_TIME_INVALID' ? 'OWNER.REVOCATION_STATE_STALE' : 'OWNER.REVOCATION_CHAIN_INVALID', more: [v.code] }
+    let last = null; try { const r = L.db.prepare('SELECT payload_json FROM controller_observations WHERE kind=? AND subject=? ORDER BY obs_id DESC LIMIT 1').get(HEAD_KIND, HEAD_SUBJECT); last = r ? JSON.parse(r.payload_json) : null } catch { return { ok: false, code: 'OWNER.REVOCATION_CHAIN_MEMORY_UNREADABLE' } }
+    if (last && Number.isSafeInteger(last.count)) {
+      if (v.count < last.count) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_ROLLED_BACK', more: [`${v.count}<${last.count}`] }
+      if (v.count === last.count && v.head_digest !== last.head_digest) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_CONFLICT', more: ['SAME_COUNT_DIFFERENT_HEAD'] }
+    }
+    const merged = L.db.prepare("SELECT key, value FROM meta WHERE key LIKE 'ops:owner_key_revoked:%'").all().filter((r) => String(r.value).endsWith(`:${CHAIN_TAG}`)).map((r) => r.key.slice('ops:owner_key_revoked:'.length))
+    if (merged.some((k) => !v.revoked.includes(k))) return { ok: false, code: 'OWNER.REVOCATION_CHAIN_CONFLICT', more: ['DROPS_A_KNOWN_REVOCATION'] } // a fork that omits a revocation this ledger already took from a chain
+    return v
+  }
+  /** D3.9 reconciliation against the OWNER-SIGNED chain (see #readChain). Same shape and same fail-closed integrity rules as the legacy path; the result is remembered only in the private #recon, bound to ledger, restore epoch, source and read time. */
+  #reconcileChain() {
+    const L = this.L; const closed = (code, more) => { this.#recon = null; return { ok: false, code, ...(more ? { more } : {}) } }
+    let epoch0; try { epoch0 = restoreState(L).epoch } catch { return closed('OWNER.RESTORE_PROVENANCE_UNREADABLE') }
+    const ledgerId = L.meta('ledger_id'); const c = this.#readChain()
+    if (!c.ok) return closed(c.code, c.more) // any failure drops an earlier reconciliation: the source can no longer be relied on
+    const now = L.now(); let applied
+    try {
+      applied = L.tx(() => {
+        if (restoreState(L).epoch !== epoch0 || L.meta('ledger_id') !== ledgerId) throw new Refuse('OWNER.RESTORE_EPOCH_CHANGED_DURING_RECONCILIATION')
+        let n = 0
+        for (const k of c.revoked) if (!L.meta(REVOKED(k))) { L.setMeta(REVOKED(k), `${now}:${CHAIN_TAG}`); n += 1 }
+        recordObservation(L, { kind: HEAD_KIND, subject: HEAD_SUBJECT, observedAt: now, freshUntil: null, minIntervalMs: 60_000, payload: { count: c.count, head_digest: c.head_digest, as_of: c.as_of, signer: c.head_signer } })
+        return n
+      })
+    } catch (e) { return closed(e instanceof Refuse ? e.code : 'OWNER.REVOCATION_RECONCILIATION_INTERRUPTED') }
+    this.#recon = { ledgerId, epoch: epoch0, source: this.#chain, at: now, as_of: c.as_of }
+    return { ok: true, merged: applied, as_of: c.as_of, count: c.count, source_assurance: 'OWNER_SIGNED_CHAIN_VERIFIED_SIMULATED_CUSTODY' }
+  }
+  /**
    * What (if anything) keeps the owner-decision path closed on the revocation side. A RESTORED ledger (derived from the append-only restore provenance, not from a mutable marker) is closed until THIS instance has
    * reconciled it for its CURRENT restore epoch and ledger; a configured source must also have been read recently. Pure over the private #recon and the ledger's append-only provenance.
    */
   #revocationNeeded() {
     const L = this.L; let rs; try { rs = restoreState(L) } catch { return 'restored' } // unreadable provenance fails closed
+    if (this.#chain) return this.#chainNeeded(rs) // D3.9: a configured owner-signed chain supersedes the self-asserted source
     if (!rs.restored && !this.#src) return null
     const r = this.#recon; const why = rs.restored ? 'restored' : 'stale'
     if (!r || r.source !== this.#src) return why
@@ -122,8 +179,17 @@ export class OwnerDecisions {
     if (this.#src && L.now() - r.at > this.#maxAgeMs) return why
     return null
   }
+  /** D3.9: the same decision as #revocationNeeded for the owner-signed chain (the chain is always required: restored or not, a read made by THIS instance, for THIS ledger and epoch, within the freshness bound). */
+  #chainNeeded(rs) {
+    const L = this.L; const r = this.#recon; const why = rs.restored ? 'restored' : 'stale'
+    if (!r || r.source !== this.#chain) return why
+    if (r.epoch !== rs.epoch || r.ledgerId !== L.meta('ledger_id')) return 'restored'
+    if (L.now() - r.at > this.#chain.maxAgeMs) return why
+    return null
+  }
   /** Before a decision is considered: when reconciliation is needed try it once; @returns {string|null} the refusal code, or null when the revocation state is trustworthy. */
   #revocationGate() {
+    if (this.#chain) { const r = this.reconcileRevocations(); return r.ok ? null : r.code } // D3.9: with a chain, EVERY submission starts from a fresh verified read (admission boundary)
     if (!this.#revocationNeeded()) return null
     if (!this.#src) return 'OWNER.REVOCATION_RECONCILIATION_REQUIRED'
     const r = this.reconcileRevocations(); return r.ok ? null : r.code
@@ -131,6 +197,7 @@ export class OwnerDecisions {
   #verifyBound(taskId, id) {
     const a = this.#applying; if (!a || a.taskId !== taskId || a.id !== id) return false // only the decision being applied right now, only for its own task
     if (this.#revocationNeeded()) return false // G-1: the ledger hook is an enforcement boundary too — never true while the revocation state is untrusted
+    if (this.#chain) { const c = this.#readChain(); if (!c.ok || c.revoked.includes(a.keyId) || this.L.meta(REVOKED(a.keyId))) return false } // D3.9 consumption boundary: the chain is read AGAIN at the moment the effect is applied
     const r = this.L.db.prepare('SELECT status, task_id FROM owner_challenges WHERE challenge_id=?').get(id)
     return r?.status === 'consumed' && r.task_id === taskId
   }
@@ -151,6 +218,10 @@ export class OwnerDecisions {
     if (this.ownerKeyIds.size === 0) throw new Refuse('OWNER.NO_OWNER_KEYS_CONFIGURED') // no verifier -> fail closed
     if (this.#revocationNeeded()) throw new Refuse('OWNER.REVOCATION_RECONCILIATION_REQUIRED') // re-checked inside the transaction (the state may have changed since the gate)
     if (!this.ownerKeyIds.has(env.signature?.key_id)) throw new Refuse('OWNER.KEY_NOT_AN_OWNER_KEY')
+    if (this.#chain) { // D3.9: the chain is read AGAIN inside the decision transaction (a revocation published between admission and consumption refuses this decision)
+      const c = this.#readChain(); if (!c.ok) throw new Refuse(c.code, c.more ?? [])
+      if (c.revoked.includes(env.signature.key_id)) throw new Refuse('OWNER.KEY_REVOKED')
+    }
     if (this.L.meta(REVOKED(env.signature.key_id))) throw new Refuse('OWNER.KEY_REVOKED')
     const id = p.decision?.owner_action_id; const action = p.decision?.action
     if (typeof id !== 'string' || !ID.test(id)) throw new Refuse('OWNER.BAD_OWNER_ACTION_ID')
@@ -185,7 +256,7 @@ export class OwnerDecisions {
     if (t.state_revision !== ch.state_revision || t.fencing_token !== ch.fencing_token || d.blocker_ref !== ch.blocker_ref) throw new Refuse('OWNER.STALE_STATE')
     const c = consumeAll(L, [p.evidence_id], `owner_decision:${ch.challenge_id}`); if (!c.ok) throw new Refuse('OWNER.EVIDENCE_NOT_CONSUMABLE', [c.code])
     if (L.db.prepare("UPDATE owner_challenges SET status='consumed', evidence_id=?, consumed_at=? WHERE challenge_id=? AND status='open'").run(p.evidence_id, now, ch.challenge_id).changes !== 1) throw new Refuse('OWNER.CONCURRENT_CONSUMPTION')
-    this.#applying = { taskId: ch.task_id, id: ch.challenge_id, action: ch.action }
+    this.#applying = { taskId: ch.task_id, id: ch.challenge_id, action: ch.action, keyId: env.signature.key_id }
     let r; try { r = this.#apply(ch.action, ch.task_id, ch.challenge_id) } finally { this.#applying = null }
     if (!r?.ok) throw new Refuse('OWNER.APPLY_REFUSED', r?.problems ?? ['UNKNOWN'])
     L.db.prepare("UPDATE owner_challenges SET status='applied', applied_at=? WHERE challenge_id=? AND status='consumed'").run(now, ch.challenge_id)

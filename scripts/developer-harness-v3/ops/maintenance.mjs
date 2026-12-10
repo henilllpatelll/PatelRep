@@ -38,7 +38,7 @@ const clean = (c) => String(c ?? 'UNKNOWN').replace(/[^A-Za-z0-9_.:-]/g, '_').sl
 const withTimeout = (p, ms) => new Promise((resolve) => { const t = setTimeout(() => resolve({ ok: false, code: 'JOB.TIMEOUT' }), ms); Promise.resolve(p).then((v) => { clearTimeout(t); resolve(v) }, (e) => { clearTimeout(t); resolve({ ok: false, code: `JOB.THREW:${clean(e?.code ?? 'ERROR')}` /* the message is never kept: it can carry anything */ }) }) })
 const OWNER_LEDGER = /^(LEDGER\.CORRUPT|LEDGER\.ROLLBACK_DETECTED|LEDGER\.WITNESS_LEDGER_MISMATCH|BACKUP\.LATEST_UNVERIFIABLE)/
 
-/** The standard job set. `ctx` = { ledger, adapters, delivery?, backupDir?, witness?, retain? }. Each job returns { ok, code? } and is safe to run twice. */
+/** The standard job set. `ctx` = { ledger, adapters, delivery?, backupDir?, witness?, retain? }. `adapters.trustControls` (D3.9, optional) = { containment, restoreSeal, exclusion } as built by ops/trust-observer.mjs: absent -> every trust control is shown UNKNOWN. Each job returns { ok, code? } and is safe to run twice. */
 export function standardJobs(ctx) {
   const L = ctx.ledger
   return [

@@ -47,3 +47,15 @@ export function checkExclusion(x, { simulated, prefix = 'CONTROLLER' }) {
   if (!m) return { ok: false, code: `${prefix}.EXCLUSION_NOT_TRUSTED` } // a self-declared object (any kind) is never an exclusion
   return { ok: true, kind: m.kind }
 }
+
+/**
+ * D3.9 (health projection): a READ-ONLY description of an exclusion for the operations health report. It reads the module-private MINTED registry, so `kind` is what THIS module minted (never a self-declared label).
+ * Nothing here acquires, releases or verifies anything beyond calling the exclusion's own verify(). A throwing / non-boolean verify() is reported as not held.
+ * @returns {{configured:boolean, kind:'simulated'|'os_fixture'|'os_lock'|'untrusted'|'none', held:boolean|null, generation:number|null}}
+ */
+export function describeExclusion(x) {
+  if (x === null || x === undefined) return { configured: false, kind: 'none', held: null, generation: null }
+  let held = false; try { held = typeof x.verify === 'function' && x.verify() === true } catch { held = false }
+  const m = MINTED.get(x); const generation = m && Number.isSafeInteger(x.generation) ? x.generation : null
+  return { configured: true, kind: m ? m.kind : 'untrusted', held, generation }
+}
