@@ -86,6 +86,13 @@ test('A2 TRU-8: a corrupt, non-increasing or re-issued generation log is never r
     const L3 = Ledger.openFixture(file, { generationAuthority: iss.authority }); assert.equal(L3.appendGeneration(iss.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'n' }), iss.authority).ok, true, `${label}: the configured authority continues`); assert.equal(a.exclusion.verify(), false, 'a GENUINE newer generation still displaces the holder')
     await a.release(); L.close(); L2.close(); L3.close()
   }
+  { // D3.9-R2 (dev mutation run: M206 survived): a log whose AUTHENTICATED rows are NOT increasing (a privileged writer duplicated a genuine signed row) is corrupt under the configured authority and is never "no generation"
+    const dir = tmp(); const file = path.join(dir, 'l.db'); const iss = new GenerationIssuer(); const L = Ledger.openFixture(file, { generationAuthority: iss.authority }); assert.equal(L.appendGeneration(iss.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'g' }), iss.authority).ok, true); L.close()
+    const tamper = new (await import('node:sqlite')).DatabaseSync(file); const row = tamper.prepare('SELECT detail_json FROM recovery_history WHERE kind=? ORDER BY recovery_id DESC LIMIT 1').get(GENERATION_KIND)
+    tamper.prepare('INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (NULL,?,?,2)').run(GENERATION_KIND, row.detail_json); tamper.close()
+    const R = Ledger.openReadOnly(file); assert.equal(readGenerationLog(R.db, { authority: iss.authority, ledgerIdentity: R.meta('ledger_id') }).code, 'GENERATION.LOG_NOT_INCREASING')
+    assert.throws(() => currentGeneration(R, iss.authority), /GENERATION\.LOG_CORRUPT/, 'never read as "no generation"'); R.close()
+  }
 })
 
 test('A2: the generation is validated AT THE WRITE LOCK on every write — a takeover between two writes of the holder refuses the second one; standalone writes (watchdog rows, outbox) are fenced too', { skip: !supported }, async () => {

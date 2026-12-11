@@ -112,7 +112,7 @@ test('REL-6 (fence variant): an UNRESOLVED reservation returns to HELD once the 
   const h = await rh({ p10: true, dcfg: { unresolvedEffectAfterMs: 10 * 60_000 } }); const a = api(h); h.github.inject('dispatch_workflow', 'timeout_before')
   await h.drive({ until: () => reservation(h)?.state === 'unresolved', maxRounds: 1500 }); assert.equal(reservation(h).state, 'unresolved')
   await h.drive({ until: () => history(h, 'production_reservation_resolved').length > 0, maxRounds: 1500 })
-  assert.deepEqual(history(h, 'production_reservation_resolved')[0].basis, [INTENT_CLASS.ABSENT]); assert.equal(reservation(h).state, 'held', 'held again — never released by this path')
+  assert.equal(history(h, 'production_reservation_resolved').length, 1, 'the unresolved reservation was resolved (asserted, not dereferenced: D3.9-R2 N-10)'); assert.deepEqual(history(h, 'production_reservation_resolved')[0].basis, [INTENT_CLASS.ABSENT]); assert.equal(reservation(h).state, 'held', 'held again — never released by this path')
   if (st(h, a) === 'blocked') assert.ok(h.engine.ownerResolve(a, 'owner-test-rel6').ok)
   const r = await h.drive({ until: () => st(h, a) === 'completed' || stopped(h, a), maxRounds: 3000 }); assert.equal(st(h, a), 'completed', `${st(h, a)} ${h.ledger.getSuspension(a)?.cause ?? ''}`); void r
   assert.equal(prodDispatches(h, 'production-release.yml').length, 1); assert.equal(one(h, 'SELECT state FROM releases').state, 'verified_healthy')
@@ -122,7 +122,7 @@ test('REL-6 (fence variant): an UNRESOLVED reservation returns to HELD once the 
 test('REL-6 (present variant): a late run that LANDS resolves the retained effect by authenticated presence; the terminal release then frees ownership on an observed idle production (it used to stay unresolved forever)', async () => {
   const h = await rh({ dcfg: { unresolvedEffectAfterMs: 10 * 60_000 }, gh: { delayedEffectMs: HOUR } }); const a = api(h); h.github.inject('dispatch_workflow', 'delay_effect')
   await h.drive({ until: () => reservation(h)?.state === 'unresolved', maxRounds: 1500 })
-  await h.drive({ until: () => history(h, 'production_reservation_resolved').length > 0, maxRounds: 2500 }); assert.deepEqual(history(h, 'production_reservation_resolved')[0].basis, [INTENT_CLASS.PRESENT])
+  await h.drive({ until: () => history(h, 'production_reservation_resolved').length > 0, maxRounds: 2500 }); assert.equal(history(h, 'production_reservation_resolved').length, 1, 'resolved (asserted, not dereferenced)'); assert.deepEqual(history(h, 'production_reservation_resolved')[0].basis, [INTENT_CLASS.PRESENT])
   if (st(h, a) === 'blocked') assert.ok(h.engine.ownerResolve(a, 'owner-test-rel6p').ok)
   await h.drive({ until: () => reservation(h).state === 'released', maxRounds: 3000 }); assert.equal(reservation(h).state, 'released'); assert.equal(prodDispatches(h, 'production-release.yml').length, 1); h.close()
 })
@@ -174,15 +174,16 @@ test('REL-9: the fence is attested only for the validity the READER admitted —
 test('REL-4: a rollback request PROVEN absent by the fence is never reused — the request id is ROTATED, re-admitted and dispatched once; the recovery completes under the new id', async () => {
   const h = await rh({ p10: true, prod: { deployPlan: ['smoke_fail'], autoRollbackEnabled: false } }); const a = api(h); let armed = false
   const r = await h.drive({ until: () => history(h, 'recovery_request_proven_absent').length > 0 || stopped(h, a), maxRounds: 4000, onRound: () => { if (!armed && one(h, "SELECT 1 x FROM production_recoveries WHERE strategy='dispatch_rollback'")) { h.github.inject('dispatch_workflow', 'timeout_before'); armed = true } } })
-  assert.ok(r.done && armed, `${st(h, a)} ${h.ledger.getSuspension(a)?.cause ?? ''}`); const rot = history(h, 'recovery_request_proven_absent')[0]; assert.notEqual(rot.request_id, rot.previous_request_id)
+  assert.ok(r.done && armed, `${st(h, a)} ${h.ledger.getSuspension(a)?.cause ?? ''}`); const rot = history(h, 'recovery_request_proven_absent')[0]; assert.ok(rot, 'the proven absence ROTATED the request id (asserted, not dereferenced: D3.9-R2 N-10)'); assert.notEqual(rot.request_id, rot.previous_request_id)
   await h.drive({ until: () => one(h, 'SELECT state FROM releases').state === 'recovered' || one(h, 'SELECT state FROM releases').state === 'suspended', maxRounds: 3000 })
   assert.equal(one(h, 'SELECT state FROM releases').state, 'recovered'); const rb = prodDispatches(h, 'production-rollback.yml'); assert.equal(rb.length, 1, 'exactly one rollback reached production'); assert.equal(rb[0].inputs.automation_source_run_id, rot.request_id, 'under the ROTATED id'); h.close()
 })
 
 test('REL-5 + REL-8: a THROWING plan() is contained (recorded, backed off, later suspended observably) and the rest of the tick still runs; the order-unknown counter resets when a read places the receipts', async () => {
   const h = await rh(); const a = api(h); const real = h.release.plan.bind(h.release); h.release.plan = async () => { throw Object.assign(new Error('boom'), { code: 'PLAN_BOOM' }) }
-  await h.drive({ until: () => st(h, a) === 'merged' || stopped(h, a), maxRounds: 1500 }); assert.equal(st(h, a), 'merged')
-  for (let k = 0; k < 8; k += 1) { const t = await h.release.tick(); assert.ok(Array.isArray(t.steps), 'the tick completed'); h.clock.advance(30 * 60_000) }
+  const contained = async (fn) => { try { return await fn() } catch (e) { return assert.fail(`a throwing plan() escaped the tick: ${String(e?.code ?? e?.message).slice(0, 40)}`) } } // D3.9-R2 (N-10): asserted, never an uncaught error
+  await contained(() => h.drive({ until: () => st(h, a) === 'merged' || stopped(h, a), maxRounds: 1500 })); assert.equal(st(h, a), 'merged')
+  for (let k = 0; k < 8; k += 1) { const t = await contained(() => h.release.tick()); assert.ok(Array.isArray(t.steps), 'the tick completed'); h.clock.advance(30 * 60_000) }
   assert.ok(h.ledger.recoveryHistory(a).some((x) => x.kind === 'release_plan_error' && x.detail.code === 'PLAN_BOOM')); assert.equal(h.ledger.getSuspension(a)?.cause, 'RELEASE_PLAN_FAILING', 'observable after the bound')
   assert.equal(one(h, 'SELECT COUNT(*) c FROM releases').c, 0, 'nothing was planned around the failure')
   // REL-8, on a fresh harness: a placed read resets the CONSECUTIVE order-unknown counter

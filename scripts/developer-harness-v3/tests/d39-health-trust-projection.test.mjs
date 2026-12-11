@@ -188,7 +188,7 @@ test('the projection is READ-ONLY: viewing writes no observation, requests no se
 
 test('observeAll() carries the trust pass; a controller without trust controls simply records none (every control UNKNOWN); the observers\' own health is unchanged', async () => {
   const w = await wired(); await w.tick(); const r = await observeAll(w.h.ledger, { trustControls: w.controls }, { now: w.h.clock.now() })
-  assert.equal(r.trust.ok, true); assert.equal(r.trust.containment.skipped, false); assert.equal(trust(w.h).containment.trust, 'simulated')
+  assert.ok(r.trust, 'the observation pass carries the trust pass (D3.9-R2 N-10: asserted, not dereferenced)'); assert.equal(r.trust.ok, true); assert.equal(r.trust.containment.skipped, false); assert.equal(trust(w.h).containment.trust, 'simulated')
   const bare = await rh(); const r2 = await observeAll(bare.ledger, {}, { now: bare.clock.now() }); assert.deepEqual(r2.trust, { ok: true, skipped: true }); assert.equal(trust(bare).exclusion.trust, 'unknown')
   assert.equal(bare.ledger.db.prepare("SELECT payload_json FROM controller_observations WHERE kind='controller_heartbeat' AND subject='observers'").get().payload_json.includes('"ok":true'), true); bare.close(); w.close()
 })
