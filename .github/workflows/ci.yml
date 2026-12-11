@@ -408,6 +408,14 @@ jobs:
       - name: Run Developer Harness V2 contract and security regression suites
         timeout-minutes: 30
         run: node scripts/developer-harness-v2/ci/run-ci-suites.mjs
+      # Developer Harness V3 is certified on EXACTLY Node.js 24.24.0: its ledger write fence is DatabaseSync#setAuthorizer (Node >= 24.10.0), which Node 22 does not have, and no fallback exists. Node 22 above stays for every release contract,
+      # the provenance preparation and the V2 suites. The gate verifies the exact RESOLVED version and every authorizer capability the fence uses before any suite runs. The step, its argument and the gate file's digest are pinned by scripts/developer-harness-v2-ci-workflow.test.mjs.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.24.0"
+      - name: Verify the Developer Harness V3 runtime (exact Node 24.24.0, enforcing SQLite authorizer)
+        timeout-minutes: 2
+        run: node scripts/developer-harness-v3/ci/assert-runtime.mjs --exact 24.24.0
       # Developer Harness V3: every V3 test file, one process each, sequential, bounded heap, no skips allowed. Pinned by scripts/developer-harness-v2-ci-workflow.test.mjs.
       - name: Run Developer Harness V3 regression suites
         timeout-minutes: 45
