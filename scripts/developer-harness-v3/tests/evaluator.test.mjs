@@ -13,6 +13,10 @@ const ACTIVE = buildPolicy({ keys: KEYS, activate: ['publish_candidate_branch', 
 const ev = (type, o = {}, p = ACTIVE) => evidence(type, { policy: p.policy, keys: KEYS, ...o })
 const run = (p, req, trusted, evidenceList = [], extra = {}) => evaluate({ policy: p.policy, request: req, trusted, evidence: evidenceList, now: NOW, ledger: new EvidenceLedger(), ...extra })
 const publishTrusted = (over = {}) => trustedFor('trusted_publisher', over)
+// P8: a merge request names its exact target (PR, head, expected base, merge form) and the trusted delivery facts name what the task owns
+const MERGE_TARGET = { repository: 'henilllpatelll/PatelRep', branch: 'dh3/task-1', pr_number: 7, head_sha: HEAD, expected_base_sha: BASE, merge_method: 'merge' }
+const mergeRequest = (target = MERGE_TARGET) => request('merge_pull_request', { params: { delivery: target } })
+const mergeTrusted = (id = 'merger', over = {}) => trustedFor(id, { delivery: { repository: 'henilllpatelll/PatelRep', task_branch: 'dh3/task-1', owned_pr_number: 7, allowed_merge_methods: ['merge'] }, ...over })
 const publishEvidence = (p = ACTIVE, o = {}) => [ev('task_authority', o.task_authority ?? {}, p), ev('test_results', o.test_results ?? {}, p)]
 const codes = (d) => d.reason_codes
 /** task_authority evidence signed over exactly this task authority, as the trusted ingress would issue it */
@@ -168,16 +172,16 @@ test('malformed envelopes never throw and never get accepted', () => {
 
 test('replay: nonce reuse with different content and re-presented single-use evidence are rejected; identical duplicates are idempotent', () => {
   const a = ev('delivery_verification'); const b = ev('delivery_verification', { over: { nonce: a.payload.nonce, evidence_id: 'ev-other' } })
-  const t = trustedFor('merger'); const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
-  const dup = run(ACTIVE, request('merge_pull_request'), t, [a, a, ...need])
+  const t = mergeTrusted(); const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
+  const dup = run(ACTIVE, mergeRequest(), t, [a, a, ...need])
   assert.equal(dup.decision, 'allow', JSON.stringify(dup))
   assert.deepEqual(dup.consumes, [a.payload.evidence_id])
-  const clash = run(ACTIVE, request('merge_pull_request'), t, [a, b, ...need])
+  const clash = run(ACTIVE, mergeRequest(), t, [a, b, ...need])
   assert.equal(clash.decision, 'deny')
   assert.ok(clash.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.NONCE_REUSE')))
   const ledger = new EvidenceLedger()
   ledger.consume(a.payload.evidence_id)
-  const replay = run(ACTIVE, request('merge_pull_request'), t, [a, ...need], { ledger })
+  const replay = run(ACTIVE, mergeRequest(), t, [a, ...need], { ledger })
   assert.equal(replay.decision, 'deny')
   assert.ok(replay.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.REPLAYED')))
   ledger.recordNonce(a.payload.nonce, 'f'.repeat(64))
@@ -329,16 +333,25 @@ test('resource cleanup only touches task-owned, idle resources and never a migra
 })
 
 test('delivery eligibility and merge need the full gate evidence on the exact candidate', () => {
-  const merge = (evd) => run(ACTIVE, request('merge_pull_request'), trustedFor('merger'), evd)
+  const merge = (evd) => run(ACTIVE, mergeRequest(), mergeTrusted(), evd)
   const full = [ev('delivery_verification'), ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
   assert.equal(merge(full).decision, 'allow', JSON.stringify(merge(full)))
   for (const drop of ['delivery_verification', 'independent_review', 'ci_gate', 'staging_gate']) assert.ok(codes(merge(full.filter((e) => e.payload.evidence_type !== drop))).includes(`EVIDENCE.MISSING:${drop}`), drop)
   const stale = [ev('delivery_verification'), ev('independent_review'), ev('ci_gate', { over: { candidate_sha: 'a'.repeat(40) } }), ev('staging_gate')]
   assert.deepEqual(codes(merge(stale)), ['EVIDENCE.MISSING:ci_gate'], 'CI evidence from an older head must not count')
-  assert.ok(codes(run(SHIPPED, request('merge_pull_request'), trustedFor('merger'), full.map((e) => ev(e.payload.evidence_type, {}, SHIPPED)))).includes('ACTIVATION.NOT_ACTIVE:merge_pull_request'))
-  assert.ok(codes(run(ACTIVE, request('merge_pull_request'), trustedFor('trusted_publisher'), full)).includes('IDENTITY.NOT_PERMITTED:trusted_publisher'))
+  assert.ok(codes(run(SHIPPED, mergeRequest(), mergeTrusted(), full.map((e) => ev(e.payload.evidence_type, {}, SHIPPED)))).includes('ACTIVATION.NOT_ACTIVE:merge_pull_request'))
+  assert.ok(codes(run(ACTIVE, mergeRequest(), mergeTrusted('trusted_publisher'), full)).includes('IDENTITY.NOT_PERMITTED:trusted_publisher'))
+  // P8 (R-31 precedent): the merge's exact target is checked AT THE AUTHORITY BOUNDARY — a bare request, another PR, another head, a stale base or a disallowed form is denied
+  assert.ok(codes(run(ACTIVE, request('merge_pull_request'), mergeTrusted(), full)).includes('DELIVERY.TARGET_FACTS_MISSING'), 'no target named')
+  for (const [k, bad, code] of [['pr_number', 8, 'DELIVERY.PR_NOT_OWNED'], ['head_sha', 'a'.repeat(40), 'DELIVERY.HEAD_NOT_CANDIDATE'], ['expected_base_sha', 'b'.repeat(40), 'DELIVERY.BASE_NOT_EXPECTED'], ['merge_method', 'squash', 'DELIVERY.MERGE_METHOD_NOT_ALLOWED']]) assert.ok(codes(run(ACTIVE, mergeRequest({ ...MERGE_TARGET, [k]: bad }), mergeTrusted(), full)).includes(code), `${k} -> ${code}`)
+  for (const k of ['pr_number', 'head_sha', 'expected_base_sha', 'merge_method']) { const t = { ...MERGE_TARGET }; delete t[k]; assert.ok(codes(run(ACTIVE, mergeRequest(t), mergeTrusted(), full)).includes(`DELIVERY.TARGET_FIELD_MISSING:${k}`), `missing ${k}`) }
+  assert.ok(codes(run(ACTIVE, mergeRequest(), mergeTrusted('merger', { target_tip_sha: 'f'.repeat(40) }), full)).includes('DELIVERY.BASE_NOT_EXPECTED'), 'main advanced: the expected base is no longer the tip')
+  // P8 (R-40): without an explicit `false`, the risk-specific security review is REQUIRED
+  const risky = mergeTrusted(); delete risky.task.security_review_required
+  assert.ok(codes(run(ACTIVE, mergeRequest(), risky, full)).includes('EVIDENCE.MISSING:security_review'), 'absent flag = required')
+  assert.equal(run(ACTIVE, mergeRequest(), risky, [...full, ev('security_review')]).decision, 'allow')
   // the gate evidence must come from the verifier identity, not from whoever holds some key
-  const imposter = ev('ci_gate', { over: { issuer_identity: 'merger' }, keyId: 'k-merger' })
+  const imposter = ev('ci_gate', { over: { issuer_identity: 'trusted_publisher' }, keyId: 'k-trusted_publisher' }) // P8: was the merger's key (the merger no longer issues anything)
   assert.ok(codes(merge([full[0], full[1], imposter, full[3]])).includes('EVIDENCE.MISSING:ci_gate'))
 })
 
@@ -401,8 +414,8 @@ test('task scope is bound to the signed task_authority: widening the scope witho
 
 test('single-use evidence needs a replay ledger: no ledger means no decision', () => {
   const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate'), ev('delivery_verification')]
-  const d = evaluate({ policy: ACTIVE.policy, request: request('merge_pull_request'), trusted: trustedFor('merger'), evidence: need, now: NOW })
+  const d = evaluate({ policy: ACTIVE.policy, request: mergeRequest(), trusted: mergeTrusted(), evidence: need, now: NOW })
   assert.equal(d.decision, 'deny')
   assert.ok(codes(d).includes('LEDGER.REQUIRED'))
-  assert.equal(run(ACTIVE, request('merge_pull_request'), trustedFor('merger'), need).decision, 'allow')
+  assert.equal(run(ACTIVE, mergeRequest(), mergeTrusted(), need).decision, 'allow')
 })

@@ -54,7 +54,8 @@ test('sec #1 and #5: no safeguarded action can be approved by evidence its own r
     'promoter approves its own promotion': (c) => { c.evidence_types.policy_promotion_approval.issuers = ['policy_promoter'] },
     'orchestrator attests its own isolation': (c) => { c.evidence_types.isolation_attestation.issuers = ['orchestrator'] },
     'merger issues delivery verification': (c) => { c.evidence_types.delivery_verification.issuers = ['merger'] },
-    'releaser issues the merge receipt': (c) => { c.evidence_types.merge_receipt.issuers = ['production_releaser'] },
+    'releaser issues its own release admission': (c) => { c.evidence_types.release_admission.issuers = ['production_releaser'] }, // P8: was merge_receipt (no longer the release approval)
+    'recovery issues its own recovery admission': (c) => { c.evidence_types.recovery_admission.issuers = ['recovery'] }, // P8
   }
   for (const [n, m] of Object.entries(bad)) { const c = structuredClone(C); m(c); assert.ok(validateContract(c).some((p) => p.includes('can be issued by the identity that requests')), n) }
   // evaluator level: an orchestrator-signed isolation attestation is not accepted

@@ -20,6 +20,10 @@ const PAYLOAD_SPEC = {
   optional: {
     base_sha: v.sha40, candidate_sha: v.sha40, tree_digest: v.sha40, patch_digest: v.sha64, environment_id: v.id, subject_policy_revision: v.sha64, authority_digest: v.sha64,
     context_id: v.id,
+    // P8 (D3.7): the exact production target a release / recovery admission or receipt is about (the release target sha, or the known-good rollback sha)
+    subject_sha: v.sha40,
+    // P8v2 (R-51): a release / recovery admission also names the request id it admits and the digest of the admitted signed document (the evaluator binds both to the request)
+    request_id: v.id, admission_digest: v.sha64,
     findings: v.arrayOf((f) => isPlainObject(f) && v.id(f.id) && v.oneOf('critical', 'high', 'medium', 'low', 'info')(f.severity) && typeof f.resolved === 'boolean', 200),
     results: (r) => isPlainObject(r) && Object.values(r).every((n) => Number.isSafeInteger(n) && n >= 0),
     // an AUTHENTICATED owner decision (evidence type owner_decision): the exact disposition and the owner_action_id it authorizes; a bare owner_action_id string authorizes nothing

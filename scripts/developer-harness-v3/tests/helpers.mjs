@@ -52,7 +52,8 @@ export const AUTHORITY = Object.freeze({ repository: REPO, base_sha: BASE, allow
 export const authorityDigest = (a = AUTHORITY) => digestOf(a)
 
 export function trustedFor(identity, over = {}) {
-  return { identity, task: { task_id: 'task-1', fencing_token: 7, state_revision: 3, author_context_id: 'ctx-author',
+  // P8 (R-40): an ABSENT security_review_required now means REQUIRED; these fixtures are not about risk, so they say `false` explicitly (a dedicated test covers the default)
+  return { identity, task: { task_id: 'task-1', fencing_token: 7, state_revision: 3, author_context_id: 'ctx-author', security_review_required: false,
     authority: structuredClone(AUTHORITY) },
   environment: structuredClone(ISOLATED_ENV), candidate: candidate(), target_tip_sha: BASE,
   resources: { 'res-own-stale': { owner_task_id: 'task-1', kind: 'container', lifecycle: 'stale' }, 'res-other': { owner_task_id: 'task-2', kind: 'container', lifecycle: 'stale' },
@@ -61,7 +62,8 @@ export function trustedFor(identity, over = {}) {
 }
 
 const ISSUER = { task_authority: 'task_ingress', test_results: 'orchestrator', independent_review: 'independent_reviewer', security_review: 'security_reviewer',
-  publication_receipt: 'trusted_publisher', ci_gate: 'delivery_verifier', staging_gate: 'delivery_verifier', delivery_verification: 'delivery_verifier', merge_receipt: 'merger',
+  publication_receipt: 'trusted_publisher', ci_gate: 'delivery_verifier', staging_gate: 'delivery_verifier', delivery_verification: 'delivery_verifier', merge_receipt: 'delivery_verifier', // P8: the READER issues merge receipts
+  release_decision: 'delivery_verifier', release_admission: 'delivery_verifier', release_receipt: 'delivery_verifier', recovery_admission: 'delivery_verifier', recovery_receipt: 'delivery_verifier', // P8 types
   production_verification: 'delivery_verifier', isolation_attestation: 'delivery_verifier', policy_promotion_approval: 'delivery_verifier',
   ci_failure_diagnosis: 'delivery_verifier', staging_admission: 'delivery_verifier', owner_decision: 'task_ingress' } // D3.6 (proposal P7 types; unused until P7 is applied)
 let counter = 0

@@ -45,9 +45,9 @@
     "rerun_ci_jobs": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["publication_receipt", "ci_failure_diagnosis"], "checks": ["candidate_binding", "delivery_target"], "requires_activation": true },
     "dispatch_staging_candidate": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["publication_receipt", "ci_gate", "staging_admission"], "checks": ["candidate_binding", "migrations", "customer_agent", "delivery_target"], "requires_activation": true },
     "verify_delivery_eligibility": { "class": "safeguarded", "identities": ["delivery_verifier"], "required_evidence": ["task_authority", "test_results", "independent_review", "publication_receipt", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change"], "requires_activation": true },
-    "merge_pull_request": { "class": "safeguarded", "identities": ["merger"], "required_evidence": ["delivery_verification", "independent_review", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "protected_paths", "migrations", "customer_agent", "control_plane_self_change"], "requires_activation": true },
-    "production_release": { "class": "safeguarded", "identities": ["production_releaser"], "required_evidence": ["merge_receipt", "delivery_verification"], "checks": ["candidate_binding", "credential_scope"], "requires_activation": true },
-    "production_recovery": { "class": "safeguarded", "identities": ["recovery"], "required_evidence": ["delivery_verification"], "checks": ["candidate_binding", "credential_scope"], "requires_activation": true },
+    "merge_pull_request": { "class": "safeguarded", "identities": ["merger"], "required_evidence": ["delivery_verification", "independent_review", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "protected_paths", "migrations", "customer_agent", "control_plane_self_change", "delivery_target"], "requires_activation": true },
+    "production_release": { "class": "safeguarded", "identities": ["production_releaser"], "required_evidence": ["release_admission"], "checks": ["candidate_binding", "credential_scope", "release_target"], "requires_activation": true },
+    "production_recovery": { "class": "safeguarded", "identities": ["recovery"], "required_evidence": ["recovery_admission"], "checks": ["candidate_binding", "credential_scope", "release_target"], "requires_activation": true },
     "access_credential": { "class": "safeguarded", "identities": ["trusted_publisher", "merger", "production_releaser", "recovery", "delivery_verifier"], "required_evidence": ["task_authority"], "checks": ["credential_scope"], "requires_activation": true },
     "promote_policy": { "class": "safeguarded", "identities": ["policy_promoter"], "required_evidence": ["independent_review", "security_review", "test_results", "policy_promotion_approval"], "checks": ["promotion"], "requires_activation": true },
 
@@ -83,7 +83,12 @@
     "ci_gate": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 43200, "single_use": false },
     "staging_gate": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 43200, "single_use": false },
     "delivery_verification": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
-    "merge_receipt": { "issuers": ["merger"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
+    "merge_receipt": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
+    "release_decision": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
+    "release_admission": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 900, "single_use": true, "approval": true },
+    "release_receipt": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
+    "recovery_admission": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 900, "single_use": true, "approval": true },
+    "recovery_receipt": { "issuers": ["delivery_verifier"], "binds": ["repository", "base_sha", "candidate_sha", "tree_digest", "policy_revision"], "max_ttl_seconds": 86400, "single_use": false },
     "production_verification": { "issuers": ["delivery_verifier"], "binds": ["repository", "candidate_sha", "policy_revision"], "max_ttl_seconds": 3600, "single_use": true },
     "isolation_attestation": { "issuers": ["delivery_verifier"], "binds": ["repository", "policy_revision", "environment_id"], "max_ttl_seconds": 3600, "single_use": false, "approval": true },
     "policy_promotion_approval": { "issuers": ["delivery_verifier"], "binds": ["repository", "policy_revision", "subject_policy_revision"], "max_ttl_seconds": 3600, "single_use": true, "approval": true },
@@ -139,6 +144,8 @@
     "publisher": { "identities": ["trusted_publisher"], "required_evidence": ["test_results"] },
     "merge": { "identities": ["merger"], "required_evidence": ["delivery_verification"] },
     "production": { "identities": ["production_releaser", "recovery"], "required_evidence": ["delivery_verification"] },
+    "production_release": { "identities": ["production_releaser"], "required_evidence": ["release_admission"] },
+    "production_recovery": { "identities": ["recovery"], "required_evidence": ["recovery_admission"] },
     "staging": { "identities": ["delivery_verifier"], "required_evidence": ["publication_receipt"] }
   },
   "customer_agent": {
@@ -146,6 +153,10 @@
     "path_globs": ["apps/api/**/agent_*/**", "apps/api/**/agent_*", "apps/api/**/agent*/**", "supabase/migrations/**", "supabase/seed*/**", "supabase/seed*", "supabase/staging-reviewed-migrations.json"],
     "tripwire_all": ["agent", "execution|runtime|worker|billing|autonomy|grant|decide"]
   },
+  "delivery_bindings": 2,
+  "admission_binding": 1,
+  "admission_binding_comment": "P8v2 (D3.9, R-51): a release / recovery admission authorizes ONLY the request whose target sha, request id and admitted-document digest equal the ones the reader signed into the presented admission evidence. Data only: it activates nothing.",
+  "delivery_bindings_comment": "P8 (D3.7): version 2 of the exact delivery-target bindings. The trusted controller sends the current attempt of every owned CI run (R-41) and the merge forms the repository allows; the evaluator fails closed without them. Data only: it activates nothing.",
   "activation": {
     "$comment": "No action is active in D3.2. Activation is a root-of-trust change performed by the owner ceremony in a later phase.",
     "active_actions": []

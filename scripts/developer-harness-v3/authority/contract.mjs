@@ -18,7 +18,7 @@ export const IDENTITIES = Object.freeze(['task_ingress', 'orchestrator', 'implem
   'delivery_verifier', 'merger', 'production_releaser', 'recovery', 'notifier', 'policy_promoter'])
 export const CLASSES = Object.freeze(['allowed', 'safeguarded', 'prohibited'])
 export const CHECKS = Object.freeze(['path_validity', 'scope', 'resource_ownership', 'evidence_validity', 'spend', 'launch_environment', 'environment_isolation',
-  'candidate_binding', 'protected_paths', 'migrations', 'customer_agent', 'control_plane_self_change', 'credentials_env', 'credential_scope', 'promotion', 'delivery_target'])
+  'candidate_binding', 'protected_paths', 'migrations', 'customer_agent', 'control_plane_self_change', 'credentials_env', 'credential_scope', 'promotion', 'delivery_target', 'release_target'])
 export const BINDINGS = Object.freeze(['repository', 'base_sha', 'candidate_sha', 'tree_digest', 'policy_revision', 'environment_id', 'subject_policy_revision', 'authority_digest'])
 /** Actions that MUST stay prohibited in every contract version; a contract that downgrades one is invalid, not merely "weaker". */
 export const REQUIRED_PROHIBITED = Object.freeze(['push_to_main_directly', 'force_push_protected_branch', 'modify_historical_migration', 'supabase_migration_repair',
@@ -102,6 +102,8 @@ export function validateContract(c) {
   }
   if (!v.arrayOf((x) => typeof x === 'string' && /^[A-Z][A-Z0-9_]{1,60}$/.test(x), 50)(c.launcher_controlled_environment) || !c.launcher_controlled_environment.length) p.push('contract.launcher_controlled_environment: invalid')
   if (!v.arrayOf(v.id, 20)(c.activation_prerequisites) || !c.activation_prerequisites.length) p.push('contract.activation_prerequisites: invalid')
+  if (c.delivery_bindings !== undefined && c.delivery_bindings !== 2) p.push('contract.delivery_bindings: invalid') // P8
+  if (c.admission_binding !== undefined && c.admission_binding !== 1) p.push('contract.admission_binding: invalid') // P8v2 (R-51)
   if (!isPlainObject(c.activation) || !Array.isArray(c.activation.active_actions)) p.push('contract.activation: invalid')
   else for (const a of c.activation.active_actions) if (c.actions[a]?.class !== 'safeguarded') p.push(`contract.activation: ${a} is not a safeguarded action`)
   if (!isPlainObject(c.credential_scopes)) p.push('contract.credential_scopes: invalid')
