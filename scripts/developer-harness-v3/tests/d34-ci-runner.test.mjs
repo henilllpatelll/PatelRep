@@ -49,3 +49,27 @@ test('REAL spawn on tiny fixture files: the spec-reporter output is parsed, a pa
   assert.deepEqual([by['a-ok.test.mjs'].tests, by['a-ok.test.mjs'].pass, by['a-ok.test.mjs'].problems], [2, 2, []])
   assert.ok(by['b-fail.test.mjs'].problems.includes('RESULT.FAILURES')); assert.ok(by['c-skip.test.mjs'].problems.includes('RESULT.SKIPS_NOT_ALLOWED')); assert.equal(r.ok, false)
 })
+// D3.9 CI compatibility: the runtime identity gate the V3 regression step runs first. It refuses an unsupported runtime BY NAME and never turns one into a pass; the check is functional (a real authorizer must really refuse).
+import { spawnSync } from 'node:child_process'
+import { atLeast, checkRuntime } from '../ci/assert-runtime.mjs'
+import { DatabaseSync, constants as SQLC } from 'node:sqlite'
+
+test('assert-runtime: the version comparison is exact (24.10.0 is the floor; a malformed version never passes)', () => {
+  assert.deepEqual([['24.10.0', '24.10.0'], ['24.19.0', '24.10.0'], ['25.0.0', '24.10.0'], ['24.9.9', '24.10.0'], ['22.23.5', '24.10.0'], ['24.10', '24.10.0'], ['garbage', '24.10.0'], ['24.x.0', '24.10.0']].map(([h, n]) => atLeast(h, n)), [true, true, true, false, false, false, false, false])
+})
+
+test('assert-runtime: the real runtime (Node >= 24.10.0) passes with an ENFORCING authorizer; Node 22, a runtime without setAuthorizer, a missing constant and an authorizer that does not enforce are each refused by name', () => {
+  const real = checkRuntime(); assert.equal(real.ok, true, JSON.stringify(real)); assert.equal(real.sqlite_authorizer, 'enforcing'); assert.deepEqual(real.problems, [])
+  const old = checkRuntime({ version: '22.23.5' }); assert.equal(old.ok, false); assert.deepEqual(old.problems, ['RUNTIME.NODE_TOO_OLD:22.23.5<24.10.0']); assert.equal(old.sqlite_authorizer, 'unavailable')
+  class NoAuthorizer { exec() {} close() {} }
+  const none = checkRuntime({ Db: NoAuthorizer }); assert.equal(none.ok, false); assert.ok(none.problems.includes('LEDGER.RUNTIME_UNSUPPORTED'))
+  const noConst = checkRuntime({ constants: { ...SQLC, SQLITE_DENY: undefined } }); assert.equal(noConst.ok, false); assert.ok(noConst.problems.includes('LEDGER.RUNTIME_UNSUPPORTED'))
+  class Inert { exec() {} setAuthorizer() {} prepare() { return { get: () => ({ n: 2 }) } } close() {} }
+  Object.setPrototypeOf(Inert.prototype, Object.getPrototypeOf(DatabaseSync.prototype)) // has the method, but it never refuses anything
+  const inert = checkRuntime({ Db: Inert }); assert.equal(inert.ok, false); assert.deepEqual(inert.problems, ['RUNTIME.AUTHORIZER_NOT_ENFORCING'])
+})
+
+test('assert-runtime CLI: exit 0 and one JSON identity record on a supported runtime (the record names the resolved Node, platform and authorizer state)', () => {
+  const r = spawnSync(process.execPath, [new URL('../ci/assert-runtime.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')], { encoding: 'utf8', env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_NO_WARNINGS: '1' } })
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`); const rec = JSON.parse(r.stdout.trim()); assert.equal(rec.ok, true); assert.equal(rec.node, process.versions.node); assert.equal(rec.min_node, '24.10.0'); assert.equal(rec.sqlite_authorizer, 'enforcing')
+})
