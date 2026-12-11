@@ -170,7 +170,7 @@ export const PINS = Object.freeze({
   'docs/developer-harness-v2/historical-provenance.json': 'f89abf65953044c1f2849300d06aed77564892168798a09b9802336db7988c0d',
   'docs/developer-harness-v2/phase-3-archive-manifest.json': '401df6c4d836d05b45e625da572d3cff98f9d377289107371eff911540f52c44',
   'graphify-out/auto_update.py': '8aebd40073c28d13758fc485b6a5adc552fadab55e701a1b22b084572cf10bf8',
-  'scripts/developer-harness-v2-ci-workflow.test.mjs': 'f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0',
+  'scripts/developer-harness-v2-ci-workflow.test.mjs': '096dc1a776c7727d704a76363eb934de91bb289ca0ef2b766ecbd92edf2ae89a',
   'scripts/developer-harness-v2/bypass-authorization.mjs': '53148bb3ec461039034c6d2a6e3566620f007f8c059b148b1351862b15e05ff3',
   'scripts/developer-harness-v2/bypass-authorization.test.mjs': '97f82fc1ee6c06c54f4331eadb1e4138c10aac545b8a5827f17168d2106d81fd',
   'scripts/developer-harness-v2/bypass-digest.mjs': '79fc4296a5368df224e92e9e059f23acbde92f605f861c179829a0d224fb091a',
