@@ -262,7 +262,8 @@ export class ReleaseController {
     if (plan.code !== 'RELEASE.MERGE_ORDER_UNKNOWN') L.db.prepare("DELETE FROM meta WHERE key LIKE 'release_order_unknown:%'").run() // D3.9-R A9 (REL-8): the counter is CONSECUTIVE — a read that places the receipts resets it
     if (plan.action === 'wait' && plan.code === 'RELEASE.MERGE_ORDER_UNKNOWN') { const r = this.orderUnknown(anchor, inp); if (r) return { task_id: anchor, ...r } }
     if (plan.action === 'wait') return { task_id: anchor, ...this.stallCheck(anchor, plan, tasks), ...this.wait(anchor, 'release_plan', plan.code) }
-    this.clearStall()
+    // D3.9-R2 (M1): the stall is cleared only once the planned release is WRITTEN (below) or the plan is blocked — clearing it before the insert restarted a UNIQUE-conflict wait's timer on every tick (never escalated)
+    if (plan.action === 'blocked') this.clearStall()
     if (plan.action === 'blocked') return { task_id: anchor, ...this.suspend(plan.include?.map((x) => x.task_id) ?? [anchor], 'RELEASE_PLAN_BLOCKED', [plan.code], true, 'The release planner found no coherent target that has not already been attempted. A fix must merge a newer change.') }
     const id = `rel-${digestOf({ target: plan.target.sha, anchor: plan.target.anchor_task_id }).slice(0, 20)}`; const req = `v3-rel-${hex(`${id}:1`).slice(0, 24)}`; const now = L.now()
     try {
@@ -273,6 +274,7 @@ export class ReleaseController {
         L.db.prepare("INSERT INTO release_reservations(reservation_id,kind,release_id,state,acquired_at) VALUES (?,'production',?,'held',?)").run(`prd-${hex(`${id}:${now}`).slice(0, 20)}`, id, now) // DB-unique: one owner
       })
     } catch (e) { const code = /UNIQUE|constraint/i.test(String(e?.message)) ? 'RELEASE.PRODUCTION_OWNED_OR_TARGET_USED' : 'RELEASE.PLAN_WRITE_FAILED'; return { task_id: anchor, ...this.stallCheck(anchor, { code }, tasks), ...this.wait(anchor, 'release_plan', code) } } // D3.9-R A9 (REL-1): this wait ESCALATES like every planner wait (an ownership that never frees is never silent)
+    this.clearStall() // D3.9-R2 (M1): only after a successful write
     this.status(anchor, 'release_planned', { release_id: id, target_sha: plan.target.sha, tasks: plan.include.map((x) => x.task_id), reentry: plan.reentry })
     return { task_id: anchor, ...P('release_planned') }
   }

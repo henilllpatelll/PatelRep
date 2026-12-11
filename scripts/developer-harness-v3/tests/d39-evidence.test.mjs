@@ -24,9 +24,12 @@ test('classifyOutcome: only green-baseline + completed-red mutated is DETECTED; 
   for (const o of ['INTERRUPTED', 'BASELINE_RED', 'BASELINE_INTERRUPTED', 'SURVIVED']) assert.equal(allDetected([{ outcome: 'DETECTED' }, { outcome: o }], 2), false, o)
 })
 
-test('the D3.9 mutation set is pinned: M81 onward, contiguous after the D3.8 registry, every entry names an existing D3.9 suite, applies exactly once and changes its file', () => {
+test('the D3.9 mutation set is pinned: M81 onward, contiguous after the D3.8 registry, every entry names an existing D3.9 suite, applies exactly once and changes its file', async () => {
   // the 98 definitions of the first D3.9 checkpoint (88cceafd: D3.8 M01-M80 + D3.9 M81-M98) are PINNED byte-for-byte; later definitions may only be APPENDED, contiguously
-  const pinned = createHash('sha256').update(JSON.stringify(MUTATIONS.slice(0, 98))).digest('hex'); assert.equal(pinned, '36d6757758697ecb65e7b1f99fda2bf238d935edc732e5a6aaf94a4d151b20cf', 'M01-M98 are unchanged since the first D3.9 checkpoint')
+  // D3.9-R2 (intentional): the pin is taken over the HISTORICAL definitions (byte-identical files); the EFFECTIVE registry may differ only by RECORDED amendments (M45 since D3.9-R2), each quoting the historical tuple
+  const { HISTORICAL_MUTATIONS: HIST, AMENDED_IDS: AM } = await import('../ops/sim/mutation-check.mjs')
+  const pinned = createHash('sha256').update(JSON.stringify(HIST.slice(0, 98))).digest('hex'); assert.equal(pinned, '36d6757758697ecb65e7b1f99fda2bf238d935edc732e5a6aaf94a4d151b20cf', 'M01-M98 are unchanged since the first D3.9 checkpoint')
+  for (let i = 0; i < 98; i += 1) if (JSON.stringify(MUTATIONS[i]) !== JSON.stringify(HIST[i])) assert.ok(AM.has(/^M\d+/.exec(MUTATIONS[i][0])[0]), `${MUTATIONS[i][0]}: only a recorded amendment may differ`)
   assert.ok(D39_MUTATIONS.length >= 18); const ids = D39_MUTATIONS.map(([l]) => idOf(l)); assert.deepEqual(ids, Array.from({ length: D39_MUTATIONS.length }, (_, i) => `M${81 + i}`))
   assert.deepEqual(MUTATIONS.slice(80, 80 + D39_MUTATIONS.length).map(([l]) => l), D39_MUTATIONS.map(([l]) => l), 'appended after the D3.8 registry, in order (labels never change, also when a definition is amended)')
   // D3.9-R A8 (intentional): the HISTORICAL definitions stay byte-identical (pinned below); what must apply to the CURRENT tree is the EFFECTIVE definition (historical, or its recorded amendment — mutation-amendments.mjs)

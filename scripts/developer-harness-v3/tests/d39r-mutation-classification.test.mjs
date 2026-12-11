@@ -28,9 +28,12 @@ test('A8 SEC-10 reproduction (fixed): a nonzero exit is NOT a detection — fail
   assert.equal(new Set(OUTCOMES).size, 12); for (const o of ['NOT_APPLIED', 'AMBIGUOUS_MATCH', 'NOT_EXECUTED', 'UNRELATED_FAILURE', 'INVALID_MUTATION']) assert.ok(OUTCOMES.includes(o))
 })
 
-test('A8: the historical registry M01-M201 is preserved; every amendment quotes its historical tuple EXACTLY, keeps label and suite, states a reason, and a mismatching amendment is refused (no silent redefinition)', () => {
+test('A8: the historical registry M01-M201 is preserved; every amendment quotes its historical tuple EXACTLY, keeps label and suite, states a reason, and a mismatching amendment is refused (no silent redefinition)', async () => {
   assert.equal(HISTORICAL_MUTATIONS.length, 201); assert.deepEqual(HISTORICAL_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: 201 }, (_, i) => `M${String(i + 1).padStart(2, '0')}`))
-  assert.deepEqual([...AMENDED_IDS].sort(), ['M130', 'M131', 'M135', 'M136', 'M141', 'M143', 'M144', 'M145', 'M146', 'M150', 'M200']) // D3.9-R checkpoint 3: M130 / M131 amended (A4 rewrote the reader's seal answers)
+  // D3.9-R checkpoint 3: M130 / M131 amended (A4 rewrote the reader's seal answers). D3.9-R2 (intentional): a second recorded layer (mutation-amendments-d39r2.mjs) for the anchors D3.9-R2 rewrote
+  assert.deepEqual([...AMENDED_IDS].sort(), ['M121', 'M130', 'M131', 'M135', 'M136', 'M141', 'M142', 'M143', 'M144', 'M145', 'M146', 'M150', 'M200', 'M206', 'M207', 'M252', 'M253', 'M254', 'M255', 'M256', 'M257', 'M258', 'M261', 'M263', 'M45'])
+  { const { D39R2_AMENDMENTS } = await import('../ops/sim/mutation-amendments-d39r2.mjs'); const layer1 = [...applyAmendments(HISTORICAL_MUTATIONS, AMENDMENTS), ...D39R_MUTATIONS]
+    for (const a of D39R2_AMENDMENTS) { const e = layer1.find(([l]) => idOf(l) === a.id); assert.deepEqual(a.original, e, `${a.id}: quotes the EFFECTIVE tuple`); assert.equal(a.amended[0], e[0]); assert.equal(a.amended[4], e[4]); assert.ok(a.reason.length >= 20); assert.notEqual(a.amended[2], e[2]) } }
   for (const a of AMENDMENTS) { const h = HISTORICAL_MUTATIONS.find(([l]) => idOf(l) === a.id); assert.deepEqual(a.original, h, a.id); assert.equal(a.amended[0], h[0]); assert.equal(a.amended[4], h[4]); assert.ok(a.reason.length >= 20); assert.notEqual(a.amended[2], h[2], `${a.id}: an amendment changes the anchor`) }
   assert.throws(() => applyAmendments(HISTORICAL_MUTATIONS, [{ ...AMENDMENTS[0], original: [...AMENDMENTS[0].original.slice(0, 4), 'other-suite'] }]), /AMENDMENT_ORIGINAL_MISMATCH/)
   assert.throws(() => applyAmendments(HISTORICAL_MUTATIONS, [{ ...AMENDMENTS[0], amended: [...AMENDMENTS[0].amended.slice(0, 4), 'other-suite'] }]), /AMENDMENT_INVALID/, 'an amendment cannot move a mutation to another suite')
@@ -52,7 +55,7 @@ test('A8: every mutation has a declared signature, and every signature names a t
 
 test('A8: the D3.9-R set is contiguous after M201, every entry names an existing suite, applies exactly once to the CURRENT tree and changes it; its signatures are complete', () => {
   assert.deepEqual(D39R_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: D39R_MUTATIONS.length }, (_, i) => `M${202 + i}`)); assert.deepEqual(MUTATIONS.slice(201).map(([l]) => l), D39R_MUTATIONS.map(([l]) => l))
-  for (const [label, rel, find, repl, suite] of D39R_MUTATIONS) {
+  for (const [label, rel, find, repl, suite] of MUTATIONS.slice(201)) { // D3.9-R2 (intentional): the EFFECTIVE definitions (recorded amendments applied) must apply to the current tree
     assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), label); const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: once in ${rel}`); assert.notEqual(find, repl)
     assert.ok(D39R_SIGNATURES[idOf(label)]?.length > 0, label)
   }
