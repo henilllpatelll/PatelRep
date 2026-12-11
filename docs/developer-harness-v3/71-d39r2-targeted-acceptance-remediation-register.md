@@ -236,6 +236,21 @@ timeout messages only).
 **Dev evidence (NOT binding):** full regression at cp 6, concurrency 3: **1242 / 1242, 0 skipped** (6.3 min). A full DEV mutation run of cp 7 (313 mutants) and the R4 configuration runs of cp 8 were started; results
 go to §4C.
 
+### 4C. R4 evidence (disposable LF clones of `339d437a`, `ops/sim/authority-configs.mjs`, scratchpad `cfg-*.json`; NOT binding, NOT an authoritative post-integration run)
+| Configuration | Scope | Result |
+|---|---|---|
+| historical P8 (default) | full registry (dev, cp 6) | 1242 / 1242 |
+| P8v2 admission-bound (pre_integration clone) | A4 + A9 (11 suites) | **107 / 107** |
+| integrated P8v2 → P9 → P11 → R31r1 (chain verified + applied in the clone, recognized `post_integration`, suites on the clone's OWN authority) | A4 + A9 (11 suites) | **107 / 107** (incl. the forged no-release completion invariant) |
+| integrated | full registry, 131 files | **1233 / 1253**, 20 failures in 13 files (doc 70: 55 in 23) |
+Disposition of the 20 (state-aware, none hidden): **pre-integration state assertions** (proposal applicability / repository pins / "this checkout is pre_integration"): d34-proposals 2, d36-proposals 3, d37-authority 2,
+d38-proposal 1, d38-rem-p11 2, d39-p8v2-admission-binding 2, d39-r31-proposal 1, d39r-post-integration-harness 2 — integration repair set: each gains an `authorityState` branch asserting the post invariant
+(pinned post digests; P8 / R31 never applicable; the chain reverses to the pinned pre bytes); **mutation registry anchors** of M01–M80 on authority files the chain rewrites: d38-final-evidence 1 — recorded
+amendments at integration; **obsolete pre-P9 assertions** (`NO_RELEASE_COMPLETION_REQUIRES_P9` expected without P9): d37-release 1, d37-rem-f3-decision-atomicity 1 — their continuing invariants (no completion
+without a reader-verified no-release decision; a disagreeing row is never acted on) are asserted under the integrated authority by `d39r2-release-operations` "R4 continuing invariant (P9)", which passes there;
+**environmental** (the clone lives under the OS temp directory, as in doc 70): d35-review-remediation 1, d35-lifecycle-proposal 1. **Owner-identity transition** (11 files in doc 70): resolved by the integrated
+configuration (`owner` identity) — all pass. The state-aware test edits change files only meaningful after the protected integration; they are an integration obligation (not applied here).
+
 ### 4B.1 Resume point (exact, supersedes §5.1)
 (1) Collect the dev mutation result (`dev-mutation-cp7.json`, scratchpad) and the R4 runs (`cfg-p8v2-a4a9.json`, `cfg-integrated-a4a9.json`, `cfg-integrated-all.json`); strengthen tests / signatures where a
 D3.9-R2 mutant is not DETECTED (classify equivalents truthfully; M131 / M252 defended in depth); (2) state-aware dispositions of the integrated failures (pre-state assertions → `authorityState` branches; owner
