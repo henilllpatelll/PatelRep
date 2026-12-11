@@ -54,11 +54,22 @@ test('A8: every mutation has a declared signature, and every signature names a t
 })
 
 test('A8: the D3.9-R set is contiguous after M201, every entry names an existing suite, applies exactly once to the CURRENT tree and changes it; its signatures are complete', () => {
-  assert.deepEqual(D39R_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: D39R_MUTATIONS.length }, (_, i) => `M${202 + i}`)); assert.deepEqual(MUTATIONS.slice(201).map(([l]) => l), D39R_MUTATIONS.map(([l]) => l))
-  for (const [label, rel, find, repl, suite] of MUTATIONS.slice(201)) { // D3.9-R2 (intentional): the EFFECTIVE definitions (recorded amendments applied) must apply to the current tree
+  // D3.9-R2 (intentional): the D3.9-R set is MUTATIONS[201 .. 201+|D39R|) — the D3.9-R2 set follows it (separate test below)
+  assert.deepEqual(D39R_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: D39R_MUTATIONS.length }, (_, i) => `M${202 + i}`)); assert.deepEqual(MUTATIONS.slice(201, 201 + D39R_MUTATIONS.length).map(([l]) => l), D39R_MUTATIONS.map(([l]) => l))
+  for (const [label, rel, find, repl, suite] of MUTATIONS.slice(201, 201 + D39R_MUTATIONS.length)) { // D3.9-R2 (intentional): the EFFECTIVE definitions (recorded amendments applied) must apply to the current tree
     assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), label); const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: once in ${rel}`); assert.notEqual(find, repl)
     assert.ok(D39R_SIGNATURES[idOf(label)]?.length > 0, label)
   }
+})
+
+test('D3.9-R2: the new set is contiguous after the D3.9-R set, appended after the amendment layers, applies exactly once to the CURRENT tree, changes it, and every entry has a signature declared before any run', async () => {
+  const { D39R2_MUTATIONS, D39R2_SIGNATURES } = await import('../ops/sim/mutations-d39r2.mjs'); const start = 202 + D39R_MUTATIONS.length
+  assert.deepEqual(D39R2_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: D39R2_MUTATIONS.length }, (_, i) => `M${start + i}`)); assert.deepEqual(MUTATIONS.slice(201 + D39R_MUTATIONS.length).map(([l]) => l), D39R2_MUTATIONS.map(([l]) => l))
+  for (const [label, rel, find, repl, suite] of D39R2_MUTATIONS) {
+    assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), label); const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: once in ${rel}`); assert.notEqual(find, repl)
+    assert.ok(D39R2_SIGNATURES[idOf(label)]?.length > 0, label); assert.equal(expectedFor(idOf(label)), D39R2_SIGNATURES[idOf(label)])
+  }
+  assert.equal(new Set(MUTATIONS.map(([l]) => idOf(l))).size, MUTATIONS.length, 'ids are unique across the whole effective registry')
 })
 
 test('A8 EVD-4: every sealed artifact states the scope of its hash — integrity relative to the recorded digest, not independent authenticity', () => {

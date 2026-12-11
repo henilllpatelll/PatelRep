@@ -13,6 +13,7 @@ import { D39_MUTATIONS } from './mutations-d39.mjs'
 import { D39R_MUTATIONS, D39R_SIGNATURES } from './mutations-d39r.mjs'
 import { AMENDMENTS } from './mutation-amendments.mjs'
 import { D39R2_AMENDMENTS } from './mutation-amendments-d39r2.mjs'
+import { D39R2_MUTATIONS, D39R2_SIGNATURES } from './mutations-d39r2.mjs'
 import { EXPECTED_FAILURES } from './mutation-signatures.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
@@ -80,10 +81,11 @@ export const SIGNATURE_AMENDMENTS = Object.freeze({
 })
 /** The EFFECTIVE registry: the historical definitions with the recorded amendments applied, then the D3.9-R set (M202-). */
 // D3.9-R2: a SECOND recorded amendment layer (mutation-amendments-d39r2.mjs) for anchors D3.9-R2 rewrote; each quotes the EFFECTIVE tuple it replaces (provenance chain: historical -> D3.9-R -> D3.9-R2)
-export const MUTATIONS = applyAmendments([...applyAmendments(HISTORICAL_MUTATIONS, AMENDMENTS), ...D39R_MUTATIONS], D39R2_AMENDMENTS)
+// D3.9-R2 (doc 71): the new D3.9-R2 set (M265-) is appended AFTER the amendment layers (no amendment can target it)
+export const MUTATIONS = [...applyAmendments([...applyAmendments(HISTORICAL_MUTATIONS, AMENDMENTS), ...D39R_MUTATIONS], D39R2_AMENDMENTS), ...D39R2_MUTATIONS]
 export const AMENDED_IDS = Object.freeze(new Set([...AMENDMENTS.map((a) => a.id), ...D39R2_AMENDMENTS.map((a) => a.id)]))
 /** The expected failure signature of a mutation id (declared before any run). */
-export const expectedFor = (id) => SIGNATURE_AMENDMENTS[id]?.expected ?? EXPECTED_FAILURES[id] ?? D39R_SIGNATURES[id] ?? null
+export const expectedFor = (id) => SIGNATURE_AMENDMENTS[id]?.expected ?? EXPECTED_FAILURES[id] ?? D39R_SIGNATURES[id] ?? D39R2_SIGNATURES[id] ?? null
 const LOAD_FAILURE = /ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|ERR_INVALID_ARG|(SyntaxError[\s\S]{0,400}(compileSourceTextModule|ModuleLoader|ModuleJob))/
 /**
  * D3.9-R A8 (SEC-10 / EVD-3) — the STRENGTHENED classification. A nonzero exit alone is never a detection:

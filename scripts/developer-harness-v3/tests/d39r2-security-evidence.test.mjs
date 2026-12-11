@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
 import { acquireKernelLock } from '../orchestrator/exclusion/kernel-lock.mjs'
@@ -81,7 +81,7 @@ test('OWN-4: the revocation read STAYS synchronous (the decision\'s linearizatio
   assert.equal(verifyRevocationAuthorityChain(src.read(), { revocationKeys: ra.publicKeys, ledgerIdentity: 'led-1', now, maxAgeMs: 3_600_000 }).ok, true, 'control: a bounded read of a valid chain')
   assert.throws(() => boundedChainSource(file, { maxBytes: 16 }).read(), (e) => e.code === 'REVOCATION.SOURCE_TOO_LARGE', 'oversized: refused BEFORE it is read'); assert.throws(() => boundedChainSource(path.join(d, 'missing.json')).read())
   const wf = path.join(d, 'w.json'); RevocationWitness.initialize(wf, { ledgerIdentity: 'led-1', revocationKeys: ra.publicKeys }); const w = new RevocationWitness(wf); assert.equal(w.read('led-1').ok, true)
-  writeFileSync(wf, JSON.stringify({ pad: 'x'.repeat(70 * 1024) })); assert.equal(w.read('led-1').code, 'REVOCATION.WITNESS_CORRUPT', 'an oversized witness store is never parsed')
+  writeFileSync(wf, readFileSync(wf, 'utf8') + ' '.repeat(70 * 1024)); assert.equal(w.read('led-1').code, 'REVOCATION.WITNESS_CORRUPT', 'an oversized (otherwise VALID) witness store is never parsed')
 })
 
 test('N-8 (reviewer: names pinned, not values; LD_PRELOAD / LD_AUDIT / DYLD_* not refused when pinned): executable-resolution VALUES are pinned, PATH is absolute-only, loader-injection names are refused unconditionally; the executable pin is absolute', () => {

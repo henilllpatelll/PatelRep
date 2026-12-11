@@ -7,7 +7,7 @@ import { tree } from '../ops/dashboard/pages.mjs'
 import { P as PAGES } from '../ops/dashboard/pages.mjs'
 import { render } from '../ops/telegram/render.mjs'
 import { createProjection } from '../ops/projection/index.mjs'
-import { observeAll } from '../ops/observer.mjs'
+import { observeAll, recordObservation } from '../ops/observer.mjs'
 import { observeTrustControls, readExclusionLosses } from '../ops/trust-observer.mjs'
 import { trustControlsOf } from '../ops/projection/trust.mjs'
 import { armHeldExclusion } from '../orchestrator/exclusion/trusted-exclusion.mjs'
@@ -36,9 +36,10 @@ test('OPS-3 (reproduced on 04d300e7: a loss without a successor was neither reco
 test('M10 (health half): with containment engaged the overview, the dashboard page and the Telegram status all say RESTRICTED (component reports alone never read "healthy"); read-only, carrier-only', async () => {
   const h = await rh(); const a = api(h); await h.drive({ until: () => st(h, a) === 'merge_eligible', maxRounds: 800 })
   writeFileSync(h.trust.containmentFile, JSON.stringify({ reason: 'drill' })); await h.delivery.tick(); h.clock.advance(60_000); await observeAll(h.ledger, h.operationsAdapters(), { now: h.clock.now() })
+  recordObservation(h.ledger, { kind: 'controller_heartbeat', subject: 'engine', observedAt: h.clock.now(), freshUntil: h.clock.now() + 180_000, payload: { ok: true, outcome: 'progressed' } }) // the engine component reports OK
   const before = h.ledger.db.prepare('SELECT COUNT(*) n FROM authority_log').get().n; const v = createProjection({ ledger: h.ledger, clock: h.clock.now }).overview()
   assert.equal(h.ledger.db.prepare('SELECT COUNT(*) n FROM authority_log').get().n, before, 'the projection wrote nothing')
-  assert.ok(v.health.trust_controls.overall.restrictive.includes('containment_engaged')); if (v.health.controller.value?.state !== 'engine_unknown') assert.equal(v.health.controller.value.state, 'restricted')
+  assert.ok(v.health.trust_controls.overall.restrictive.includes('containment_engaged')); assert.equal(v.health.controller.value.state, 'restricted', 'components report ok, yet the controller is RESTRICTED (never "healthy")'); assert.equal(v.health.controller.value.component_state, 'healthy')
   assert.match(PAGES.overview(v), /RESTRICTED: containment_engaged/); assert.match(render.status(v), /RESTRICTED: containment_engaged/); rmSync(h.trust.containmentFile); h.close()
 })
 
