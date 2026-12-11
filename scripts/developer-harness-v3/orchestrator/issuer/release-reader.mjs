@@ -163,21 +163,26 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         // runtime on the chain there is no window (everything is considered, still bounded below). Every receipt row is scanned (no recording-order LIMIT: a newer merge can never fall off the end).
         const p = prodOf(r.view); const rt = p ? runtimeOf(p) : null; const w = rt && index.has(rt.sha) ? index.get(rt.sha) : -1
         const after = params.after_index === undefined ? w : params.after_index; if (!Number.isSafeInteger(after) || after < w) return refuse('ISSUER.MERGE_ORDER_BAD_CURSOR')
-        const order = []; const unordered = []; let before = 0
+        const order = []; const unordered = []; const inProduction = []; let before = 0
+        // D3.9-R2 (M8): a PENDING task whose merge is at or before the production runtime is not "unordered" (before: reported as nothing and then owner-blocked as RANGE_MERGE_NOT_ON_MAIN) — it is listed explicitly
+        // as already in production (bounded, loud overflow), so the controller can name it accurately; it is never silently omitted
+        const pending = new Set(cap.ledger.db.prepare("SELECT task_id FROM tasks WHERE cancelled=0 AND state IN ('merged','production_incident')").all().map((t) => t.task_id))
         for (const rc of cap.ledger.db.prepare('SELECT task_id, candidate_sha, merge_commit_sha FROM merge_receipts ORDER BY rowid').all()) {
           // a receipt the reader did not issue itself, or a merge commit that is not on main's first-parent chain, has NO independent position (it is reported, never ranked)
           const i = index.get(rc.merge_commit_sha)
-          if (i !== undefined && i <= w) { before += 1; continue }
-          if (i === undefined && rt && w >= 0 && isAncestor(r.view.commits, rc.merge_commit_sha, rt.sha)) { before += 1; continue } // older than the chain the reader walked, and already in production
+          if ((i !== undefined && i <= w) || (i === undefined && rt && w >= 0 && isAncestor(r.view.commits, rc.merge_commit_sha, rt.sha))) { before += 1; if (pending.has(rc.task_id)) inProduction.push({ merge_commit_sha: rc.merge_commit_sha }); continue } // already in production
           if (!cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${rc.merge_commit_sha}`)) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_RECEIPT_NOT_ISSUED_BY_READER' })
           else if (i === undefined) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_MERGE_NOT_ON_MAIN' })
           else if (i > after) order.push({ merge_commit_sha: rc.merge_commit_sha, index: i })
         }
         if (unordered.length > MERGE_ORDER_LIMITS.unordered) return refuse('ISSUER.MERGE_ORDER_UNORDERED_OVERFLOW') // loud, never a silent truncation
-        order.sort((a, b) => a.index - b.index); const page = order.slice(0, MERGE_ORDER_LIMITS.page)
-        return cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'merge_order:main', state: 'present', remote_version: r.view.main, details: { main: r.view.main, chain_length: chain.length,
-          window: { production_sha: w >= 0 ? rt.sha : null, production_index: w, released_before: before }, order: page, unordered: params.after_index === undefined ? unordered : [],
-          ...(order.length > page.length ? { next_after_index: page.at(-1).index } : {}) } })
+        if (inProduction.length > MERGE_ORDER_LIMITS.unordered) return refuse('ISSUER.MERGE_ORDER_IN_PRODUCTION_OVERFLOW')
+        order.sort((a, b) => a.index - b.index); const first = params.after_index === undefined
+        // the page shrinks until the signed details fit the observation cap with margin (the unordered / in-production lists ride on the first page): bounded evidence, the cursor carries the rest
+        const details = (n) => { const page = order.slice(0, n); return { main: r.view.main, chain_length: chain.length, window: { production_sha: w >= 0 ? rt.sha : null, production_index: w, released_before: before }, order: page, unordered: first ? unordered : [], in_production: first ? inProduction : [], ...(order.length > page.length ? { next_after_index: page.at(-1).index } : {}) } }
+        let n = MERGE_ORDER_LIMITS.page; while (n > 1 && JSON.stringify(details(n)).length > MERGE_ORDER_LIMITS.details_bytes) n = Math.floor(n * 0.75)
+        if (JSON.stringify(details(n)).length > MERGE_ORDER_LIMITS.details_bytes) return refuse('ISSUER.MERGE_ORDER_DETAILS_OVERFLOW')
+        return cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'merge_order:main', state: 'present', remote_version: r.view.main, details: details(n) })
       }
       // ---------------------------------------------------------------- release admission: exact target, complete verified range, production compatible, nothing else running
       case 'issue_release_admission': {

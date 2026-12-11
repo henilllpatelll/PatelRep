@@ -18,7 +18,7 @@ import { verifyDocument } from './documents.mjs'
 import { acceptKept, dropKept } from './kept-documents.mjs'
 import { verifyReceiptLinkage, verifyReleaseMembers } from './receipt-linkage.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
-import { RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, WORKFLOWS } from './release-contract.mjs'
+import { DISPATCH_REFUSED_GAP_MS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, WORKFLOWS, refusalStreak } from './release-contract.mjs'
 import { planRelease, releaseMembers } from './release-planner.mjs'
 import { currentRequestId } from '../issuer/release-reader.mjs'
 import { installRecovery } from './release-recovery.mjs'
@@ -254,7 +254,8 @@ export class ReleaseController {
     const first = L.db.prepare('SELECT task_id FROM merge_receipts ORDER BY recorded_at, rowid LIMIT 1').get(); if (!first) return null
     await this.refreshMergeOrder(first.task_id) // R-54: before ANY receipt-order-dependent decision
     const inp = this.planInputs(); const { receipts, tasks } = inp; const isPending = (id) => ['merged', 'production_incident'].includes(tasks.find((t) => t.task_id === id)?.state)
-    const pending = receipts.filter((r) => isPending(r.task_id)); const stuck = inp.mergeOrder.unordered.filter(isPending); if (!pending.length && !stuck.length) { this.clearStall(); return null }
+    const pending = receipts.filter((r) => isPending(r.task_id)); const stuck = inp.mergeOrder.unordered.filter(isPending); const deferred = inp.mergeOrder.deferred.filter(isPending)
+    if (!pending.length && !stuck.length) { if (!deferred.length) { this.clearStall(); return null } return { task_id: deferred[0], ...this.stallCheck(deferred[0], { code: 'RELEASE.MERGE_ORDER_HORIZON' }, tasks), ...this.wait(deferred[0], 'release_plan', 'RELEASE.MERGE_ORDER_HORIZON') } } // D3.9-R2 (M8): never silent
     const anchor = pending.at(-1)?.task_id ?? stuck[0]; if (!pollDue(L, anchor, 'release_plan')) return null
     const o = await this.observeProduction(anchor)
     const plan = planRelease({ ...this.planInputs(), production: o.ok ? o.details : null, mergesInFlight: this.mergesInFlight() })
@@ -285,17 +286,19 @@ export class ReleaseController {
   async refreshMergeOrder(taskId) {
     // D3.9-R A9 (REL-2): the reader reports only the WINDOW after the production runtime on main's first-parent chain, in signed PAGES (`next_after_index`); every page must describe the SAME main. More pages
     // than `maxMergeOrderPages` is a loud refusal (the planner waits and its stall escalates), never a silent truncation.
-    const rank = new Map(); const unordered = new Map(); let main = null; let after = null
+    const rank = new Map(); const unordered = new Map(); const inProduction = new Set(); let main = null; let after = null
     for (let page = 0; page < (this.cfg.maxMergeOrderPages ?? 8); page += 1) {
       const o = await this.d.observe('observe_merge_order', { task_id: taskId, ...(after !== null ? { after_index: after } : {}) }, { task_id: taskId, subject: 'merge_order:main' })
       if (!o.ok) { this.mergeOrder = { ok: false, code: o.code, reset_at: o.reset_at }; return this.mergeOrder }
       const d = o.observation.details; if (main !== null && d.main !== main) { this.mergeOrder = { ok: false, code: 'RELEASE.MERGE_ORDER_INCONSISTENT' }; return this.mergeOrder }
-      main = d.main; for (const x of d.order) rank.set(x.merge_commit_sha, x.index); if (page === 0) for (const x of d.unordered) unordered.set(x.merge_commit_sha, x.reason)
-      if (!Number.isSafeInteger(d.next_after_index)) { this.mergeOrder = { ok: true, rank, unordered, main }; return this.mergeOrder }
+      main = d.main; for (const x of d.order) rank.set(x.merge_commit_sha, x.index); if (page === 0) { for (const x of d.unordered) unordered.set(x.merge_commit_sha, x.reason); for (const x of d.in_production ?? []) inProduction.add(x.merge_commit_sha) }
+      if (!Number.isSafeInteger(d.next_after_index)) { this.mergeOrder = { ok: true, rank, unordered, inProduction, main, horizon: null }; return this.mergeOrder }
       if (after !== null && d.next_after_index <= after) { this.mergeOrder = { ok: false, code: 'RELEASE.MERGE_ORDER_INCONSISTENT' }; return this.mergeOrder }
       after = d.next_after_index
     }
-    this.mergeOrder = { ok: false, code: 'RELEASE.MERGE_ORDER_TOO_LONG' }; return this.mergeOrder
+    // D3.9-R2 (M8): more pages than the budget is no longer a planner deadlock. The pages read are a COMPLETE PREFIX of the window (contiguous from production; the reader scanned every receipt and listed every
+    // unordered / in-production one on page 0), so a release can be planned inside it; every receipt past the HORIZON is ordered after it and is DEFERRED to a later release — listed, never omitted silently.
+    this.mergeOrder = { ok: true, rank, unordered, inProduction, main, horizon: after }; return this.mergeOrder
   }
   /**
    * Merges that may still be about to land. A merge that was DISPATCHED or is UNCERTAIN may exist at the remote; an `intended` one counts only while it is still the live intent of a task that is waiting to merge — a
@@ -312,8 +315,12 @@ export class ReleaseController {
     // D3.9 R-53: a receipt row whose evidence link does not hold (missing / foreign / unsigned / wrong candidate) is never planned around — it joins the unordered set with its own reason
     const linkBad = new Map(all.map((r) => [r, this.linkage(r)]).filter(([, l]) => !l.ok).map(([r, l]) => [r.merge_commit_sha, l.code]))
     const placed = (r) => mo?.ok && mo.rank.has(r.merge_commit_sha) && !linkBad.has(r.merge_commit_sha)
+    // D3.9-R2 (M8): past the horizon of a complete prefix = ordered after it by the reader's own statement (not unordered, not in production, link sound): deferred to a later release, never planned around
+    const beyond = (r) => mo?.ok && mo.horizon != null && !placed(r) && !mo.unordered.has(r.merge_commit_sha) && !mo.inProduction?.has(r.merge_commit_sha) && !linkBad.has(r.merge_commit_sha)
+    const why = (r) => linkBad.get(r.merge_commit_sha) ?? mo.unordered.get(r.merge_commit_sha) ?? (mo.inProduction?.has(r.merge_commit_sha) ? 'RANGE_ALREADY_IN_PRODUCTION' : 'RANGE_MERGE_NOT_ON_MAIN')
     const ranked = mo?.ok ? all.filter(placed).sort((a, b) => mo.rank.get(a.merge_commit_sha) - mo.rank.get(b.merge_commit_sha)) : all.filter((r) => !linkBad.has(r.merge_commit_sha))
-    const mergeOrder = mo?.ok ? { ok: true, unordered: all.filter((r) => !placed(r)).map((r) => r.task_id), reasons: Object.fromEntries(all.filter((r) => !placed(r)).map((r) => [r.task_id, linkBad.get(r.merge_commit_sha) ?? mo.unordered.get(r.merge_commit_sha) ?? 'RANGE_MERGE_NOT_ON_MAIN'])) } : { ok: false, code: mo?.code ?? 'RELEASE.MERGE_ORDER_NOT_READ', unordered: [] }
+    const loose = mo?.ok ? all.filter((r) => !placed(r) && !beyond(r)) : []
+    const mergeOrder = mo?.ok ? { ok: true, unordered: loose.map((r) => r.task_id), reasons: Object.fromEntries(loose.map((r) => [r.task_id, why(r)])), deferred: all.filter(beyond).map((r) => r.task_id), horizon: mo.horizon } : { ok: false, code: mo?.code ?? 'RELEASE.MERGE_ORDER_NOT_READ', unordered: [], deferred: [] }
     return { mergeOrder, receipts: ranked, decisions: L.db.prepare('SELECT * FROM release_decisions').all(), releases: L.db.prepare('SELECT * FROM releases').all(), releaseTasks: L.db.prepare('SELECT * FROM release_tasks').all(),
       tasks: L.db.prepare('SELECT task_id, state, cancelled, lifecycle_json FROM tasks').all().map((t) => ({ task_id: t.task_id, state: t.state, cancelled: t.cancelled === 1, production_required: JSON.parse(t.lifecycle_json).production_required })) }
   }
@@ -540,8 +547,10 @@ export class ReleaseController {
     if (r.decision) return T(() => { this.setState(rel, 'refused', { codes }); return this.suspend(this.tasksOf(rel), 'RELEASE_AUTHORITY_DENIED', codes.slice(0, 6), true) })
     { // D3.9-R A9 (REL-1): a dispatch that keeps being refused BEFORE the transport (containment, gate, busy / changed production, expired admission) is never an indefinite silent hold of production ownership:
       // after `dispatchRefusedMaxMs` the release is suspended (terminal) with an observable task suspension; its intent was never sent, so ownership then frees on an OBSERVED idle production (maybeReleaseOwnership)
-      const L = this.L; const key = `release_dispatch_refused_since:${rel.release_id}`; let since = Number(L.meta(key) ?? 0); if (!since) { since = L.now(); L.setMeta(key, since) }
-      if (L.now() - since > (this.cfg.dispatchRefusedMaxMs ?? this.cfg.providerWaitMaxMs)) return T(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(key); this.setState(rel, 'suspended', { code: 'DISPATCH_NOT_ADMITTED', last: r.code ?? null }); L.recordRecovery(rel.anchor_task_id, 'release_dispatch_not_admitted', { release_id: rel.release_id, code: r.code ?? null, since })
+      // D3.9-R2: CONSECUTIVE refusals — a streak {since, last, count}; a gap longer than dispatchRefusedGapMs between two refused attempts (the release was not trying to dispatch) starts a new streak, and a single
+      // refusal never escalates (count >= dispatchRefusedMinCount). Before: the first refusal ever was the start and only a success reset it (a later lone refusal escalated at once).
+      const L = this.L; const key = `release_dispatch_refused_since:${rel.release_id}`; const now = L.now(); const st = refusalStreak(L.meta(key), now, this.cfg.dispatchRefusedGapMs ?? DISPATCH_REFUSED_GAP_MS); L.setMeta(key, JSON.stringify(st)); const since = st.since
+      if (st.count >= (this.cfg.dispatchRefusedMinCount ?? 3) && now - since > (this.cfg.dispatchRefusedMaxMs ?? this.cfg.providerWaitMaxMs)) return T(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(key); this.setState(rel, 'suspended', { code: 'DISPATCH_NOT_ADMITTED', last: r.code ?? null }); L.recordRecovery(rel.anchor_task_id, 'release_dispatch_not_admitted', { release_id: rel.release_id, code: r.code ?? null, since })
         return this.suspend(this.tasksOf(rel).length ? this.tasksOf(rel) : [rel.anchor_task_id], 'RELEASE_DISPATCH_NOT_ADMITTED', [r.code ?? 'RELEASE_REFUSED']) })
     }
     if (/PRODUCTION_BUSY|PRODUCTION_CHANGED|ADMISSION_EXPIRED/.test(r.code ?? '')) { this.L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); return this.wait(rel.anchor_task_id, `release:${rel.release_id}`, r.code) } // re-admitted from fresh facts

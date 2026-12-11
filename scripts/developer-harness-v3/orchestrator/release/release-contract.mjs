@@ -57,5 +57,16 @@ export const RELEASE_DEFAULTS = Object.freeze({
   // D3.9-R A9: a release whose dispatch keeps being refused before the transport is suspended after this bound (REL-1); the reader's merge order is read in at most this many signed pages (REL-2)
   dispatchRefusedMaxMs: 6 * 3600_000, maxMergeOrderPages: 8,
 })
+/** D3.9-R2: two refused dispatch attempts further apart than this are NOT consecutive (the release was not trying to dispatch in between): a new refusal streak starts. */
+export const DISPATCH_REFUSED_GAP_MS = 3600_000
+/**
+ * D3.9-R2 (REL-1 timer): the CONSECUTIVE refusal streak after one more refused attempt at `now`. `stored` = the meta value (JSON {since,last,count}; a legacy bare number is a streak of one). Pure.
+ * @returns {{since:number, last:number, count:number}}
+ */
+export function refusalStreak(stored, now, gapMs = DISPATCH_REFUSED_GAP_MS) {
+  let s = null; try { const v = JSON.parse(String(stored ?? 'null')); s = typeof v === 'number' ? { since: v, last: v, count: 1 } : v } catch { s = null }
+  if (!s || !Number.isSafeInteger(s.since) || !Number.isSafeInteger(s.last) || !Number.isSafeInteger(s.count) || s.last > now || s.since > s.last || now - s.last > gapMs) return { since: now, last: now, count: 1 }
+  return { since: s.since, last: now, count: s.count + 1 }
+}
 /** D3.9-R A9 (REL-2): a merge-order page holds at most this many ranked receipts (≈76 canonical bytes each, well inside the 32 KB observation-details cap); more unordered entries than the cap is a loud refusal. */
-export const MERGE_ORDER_LIMITS = Object.freeze({ page: 250, unordered: 100 })
+export const MERGE_ORDER_LIMITS = Object.freeze({ page: 250, unordered: 100, details_bytes: 30_000 }) // D3.9-R2 (M8): details_bytes = the reader's own margin below the 32 KB observation cap

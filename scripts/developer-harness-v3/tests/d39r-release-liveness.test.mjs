@@ -28,11 +28,11 @@ test('REL-7: the release range is exact at its bound — EXACTLY 500 commits is 
 })
 
 // ----------------------------------------------------------------------------------------------- REL-2
-function readerCap({ n = 1000, prodAt = 100, receipts, ownIssued = () => ({}) }) {
+function readerCap({ n = 1000, prodAt = 100, receipts, ownIssued = () => ({}), pendingTasks = [] }) {
   const commits = {}; for (let i = 1; i <= n; i += 1) commits[sha(i)] = { parents: [sha(i - 1)] }; commits[sha(0)] = { parents: [] }
   const rt = sha(prodAt); const runtime = { api: { release_sha: rt, release_version: 'v1' }, web: { release_sha: rt, release_version: 'v1' }, ready: {} }
   const view = { commits, main: sha(n), production_unreachable: false, production: { runtime, runs: [], releases: [{ sha: rt }], incidents: [], artifacts: {}, deploy_health: [] } }
-  return { task: () => ({ ok: true, t: { task_id: 'task-1', repository: 'r/r' } }), remote: () => ({ view }), ledger: { db: { prepare: (sql) => ({ all: () => { const m = /\bLIMIT (\d+)/i.exec(sql); return m ? receipts.slice(0, Number(m[1])) : receipts } }) } }, ownIssued, /* the synthetic ledger honours a LIMIT like SQLite would */ observation: (f) => ({ ok: true, f }) }
+  return { task: () => ({ ok: true, t: { task_id: 'task-1', repository: 'r/r' } }), remote: () => ({ view }), ledger: { db: { prepare: (sql) => ({ all: () => { if (/FROM tasks/.test(sql)) return pendingTasks.map((task_id) => ({ task_id })); const m = /\bLIMIT (\d+)/i.exec(sql); return m ? receipts.slice(0, Number(m[1])) : receipts } }) } }, ownIssued, /* D3.9-R2: the pending-task read (M8) */ /* the synthetic ledger honours a LIMIT like SQLite would */ observation: (f) => ({ ok: true, f }) }
 }
 const rc = (i, task = `t${i}`) => ({ task_id: task, candidate_sha: sha(10_000 + i), merge_commit_sha: sha(i) })
 const order = (cap, params = {}) => RELEASE_READER_EXTENSION.handle('observe_merge_order', { task_id: 'task-1', ...params }, cap)
@@ -57,13 +57,29 @@ test('REL-2 reader: failures are LOUD, never truncation — too many unordered r
   assert.deepEqual(r.f.details.order.map((x) => x.index), [150]); assert.deepEqual(r.f.details.unordered.map((x) => x.reason).sort(), ['RANGE_MERGE_NOT_ON_MAIN', 'RANGE_RECEIPT_NOT_ISSUED_BY_READER'])
 })
 
-test('REL-2 controller: pages are merged only when every page names the SAME main and the cursor advances; more than maxMergeOrderPages is RELEASE.MERGE_ORDER_TOO_LONG (the planner waits and escalates)', async () => {
+test('REL-2 controller: pages are merged only when every page names the SAME main and the cursor advances; more than maxMergeOrderPages is a COMPLETE PREFIX with an explicit horizon (D3.9-R2 M8: before, RELEASE.MERGE_ORDER_TOO_LONG deadlocked the planner)', async () => {
   const page = (main, order, next) => ({ ok: true, observation: { details: { main, order, unordered: [], ...(next !== undefined ? { next_after_index: next } : {}) } } })
   const run = async (pages, max = 8) => { let k = 0; const self = { cfg: { maxMergeOrderPages: max }, d: { observe: async () => pages[Math.min(k++, pages.length - 1)] } }; return ReleaseController.prototype.refreshMergeOrder.call(self, 't') }
   const ok = await run([page('m', [{ merge_commit_sha: 'a', index: 1 }], 1), page('m', [{ merge_commit_sha: 'b', index: 2 }])]); assert.equal(ok.ok, true); assert.deepEqual([...ok.rank.keys()], ['a', 'b'])
   assert.equal((await run([page('m', [], 1), page('other', [])])).code, 'RELEASE.MERGE_ORDER_INCONSISTENT', 'main moved between pages')
   assert.equal((await run([page('m', [], 5), page('m', [], 5)])).code, 'RELEASE.MERGE_ORDER_INCONSISTENT', 'a cursor that does not advance')
-  assert.equal((await run([page('m', [], 1), page('m', [], 2), page('m', [], 3)], 2)).code, 'RELEASE.MERGE_ORDER_TOO_LONG')
+  const pre = await run([page('m', [{ merge_commit_sha: 'a', index: 1 }], 1), page('m', [{ merge_commit_sha: 'b', index: 2 }], 2), page('m', [{ merge_commit_sha: 'c', index: 3 }], 3)], 2)
+  assert.equal(pre.ok, true); assert.equal(pre.horizon, 2, 'the horizon is the last page read'); assert.deepEqual([...pre.rank.keys()], ['a', 'b'], 'only the complete prefix is ranked')
+})
+
+test('M8 (reviewer: pending tasks before the window looked unordered; >2000 ranked receipts deadlocked the planner): in-production pending tasks are LISTED (accurate reason), receipts past the horizon are DEFERRED (never planned around, never silent), pages always fit the cap', async () => {
+  const pre = [rc(50, 'p-pending'), rc(51, 'p-done')]; const r = await order(readerCap({ receipts: [...pre, rc(150)], pendingTasks: ['p-pending'] }))
+  assert.deepEqual(r.f.details.in_production, [{ merge_commit_sha: sha(50) }], 'only the PENDING pre-window task is listed'); assert.equal(r.f.details.window.released_before, 2)
+  const many = Array.from({ length: 101 }, (_, k) => rc(1 + (k % 99), `pp${k}`)); assert.equal((await order(readerCap({ receipts: many, pendingTasks: many.map((x) => x.task_id) }))).code, 'ISSUER.MERGE_ORDER_IN_PRODUCTION_OVERFLOW', 'loud, never truncated')
+  const full = [...Array.from({ length: 100 }, (_, k) => rc(1 + k, `ip${k}`)), ...Array.from({ length: 100 }, (_, k) => ({ task_id: `u${k}`, candidate_sha: sha(40_000 + k), merge_commit_sha: sha(50_000 + k) })), ...Array.from({ length: 400 }, (_, k) => rc(101 + k))]
+  const f = await order(readerCap({ receipts: full, pendingTasks: full.slice(0, 100).map((x) => x.task_id) })); assert.equal(f.ok, true, f.code); assert.ok(JSON.stringify(f.f.details).length <= 30_000, 'the page shrank to fit'); assert.ok(Number.isSafeInteger(f.f.details.next_after_index), 'the cursor carries the rest')
+  // controller classification over a partial (prefix) order
+  const mo = { ok: true, rank: new Map([[sha(101), 101]]), unordered: new Map(), inProduction: new Set([sha(50)]), main: 'm', horizon: 101 }
+  const rows = { merge_receipts: [rc(50, 'p-pending'), rc(101, 'in-prefix'), rc(900, 'beyond')], tasks: ['p-pending', 'in-prefix', 'beyond'].map((t) => ({ task_id: t, state: 'merged', cancelled: 0, lifecycle_json: '{"production_required":true}' })) }
+  const self = { L: { db: { prepare: (sql) => ({ all: () => rows[/FROM (\w+)/.exec(sql)[1]] ?? [] }) } }, mergeOrder: mo, linkage: () => ({ ok: true }) }
+  const inp = ReleaseController.prototype.planInputs.call(self)
+  assert.deepEqual(inp.receipts.map((x) => x.task_id), ['in-prefix']); assert.deepEqual(inp.mergeOrder.deferred, ['beyond'], 'past the horizon: deferred, listed'); assert.deepEqual(inp.mergeOrder.unordered, ['p-pending'])
+  assert.equal(inp.mergeOrder.reasons['p-pending'], 'RANGE_ALREADY_IN_PRODUCTION', 'an accurate reason (before: RANGE_MERGE_NOT_ON_MAIN)')
 })
 
 // ----------------------------------------------------------------------------------------------- REL-1
@@ -72,7 +88,9 @@ test('REL-1: a release whose dispatch is refused BEFORE the transport for longer
   h.release.validator = (action) => { const v = orig(action); return async (p, t) => { if (action === 'production_release') { calls += 1; if (calls >= 2) return { ok: false, code: 'RELEASE.PRODUCTION_BUSY' } } return v(p, t) } }
   await h.drive({ until: () => intents(h).length > 0, maxRounds: 1500 }); assert.equal(intents(h)[0].status, 'intended', 'authorized, never sent')
   assert.equal(classifyProductionIntent(h.ledger, intents(h)[0]), INTENT_CLASS.NEVER_DISPATCHED); assert.equal(reservation(h).state, 'held')
-  h.clock.advance(7 * HOUR); await h.drive({ until: () => reservation(h).state === 'released', maxRounds: 400 })
+  // D3.9-R2: the bound is on CONSECUTIVE refused attempts (the release keeps trying every poll) — the refusals now actually occur throughout the 7 h (before: one 7 h clock jump with no attempt in between)
+  for (let k = 0; k < 15 && reservation(h).state !== 'released'; k += 1) { h.clock.advance(HOUR / 2); await h.drive({ maxRounds: 6 }) }
+  await h.drive({ until: () => reservation(h).state === 'released', maxRounds: 400 })
   assert.equal(one(h, 'SELECT state FROM releases').state, 'suspended'); assert.equal(h.ledger.getSuspension(a)?.cause, 'RELEASE_DISPATCH_NOT_ADMITTED', 'an OBSERVABLE suspension')
   const r = reservation(h); assert.equal(r.state, 'released'); assert.match(r.release_basis, /^observed_idle:suspended:never_sent_retired$/)
   assert.equal(history(h, 'production_intent_retired')[0].intent_class, INTENT_CLASS.NEVER_DISPATCHED); assert.equal(prodDispatches(h, 'production-release.yml').length, 0, 'nothing ever reached production')

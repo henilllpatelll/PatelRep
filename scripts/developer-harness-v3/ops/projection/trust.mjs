@@ -19,7 +19,7 @@ import { GATES, liveExecutionAllowed } from '../../orchestrator/activation-gates
 import { restoreHistory } from '../../orchestrator/restore/restore-seal.mjs'
 import { readGenerationLog } from '../../orchestrator/exclusion/generation.mjs'
 import { fact, latestObservation } from './core.mjs'
-import { TRUST_KIND, TRUST_SUBJECTS, TRUST_FRESH_MS } from '../trust-observer.mjs'
+import { TRUST_KIND, TRUST_SUBJECTS, TRUST_FRESH_MS, readExclusionLosses } from '../trust-observer.mjs'
 import { safeText } from '../redact.mjs'
 
 export const TRUST_STATES = Object.freeze(['independently_verified', 'simulated', 'reported', 'stale', 'invalid', 'unavailable', 'unknown'])
@@ -122,13 +122,18 @@ export function exclusionOf(L, now, cfg = {}) {
   const t = trustState({ present: !!obs, valid: pr.ok && !takenOver && !untrusted, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && (pr.p.state === 'none' || pr.p.state === 'unavailable'), simulated: simulatedNow() || (pr.ok && pr.p.kind !== 'os_lock'), component: 'exclusion' })
   // D3.9-R A7 (OPS): a LOST report stays restrictive until an AUTHORITATIVE clear — a newer generation recorded after it (a new acquisition); a later unavailable / unknown report does not clear it
   const stickyLost = (() => { try { const l = L.db.prepare("SELECT obs_id, observed_at FROM controller_observations WHERE kind=? AND subject=? AND json_extract(payload_json,'$.state')='lost' ORDER BY obs_id DESC LIMIT 1").get(TRUST_KIND, TRUST_SUBJECTS.exclusion); if (!l) return false; const g = L.db.prepare("SELECT MAX(at) a FROM recovery_history WHERE kind='controller_generation' AND task_id IS NULL").get().a; return !(Number.isFinite(g) && g > l.observed_at) && !(pr.ok && pr.p.state === 'held') } catch { return true } })() && (!pr.ok || ['unavailable', 'unknown'].includes(pr.p.state)) // sticky only while the LATER report says nothing definite
-  const lost = takenOver || (pr.ok && pr.p.state === 'lost') || stickyLost; const held = pr.ok && pr.p.state === 'held' && !takenOver
+  // D3.9-R2 (OPS-3): a loss WITHOUT a successor is recorded in the observer's append-only sidecar (the closed handle can write nothing). Read-only, bounded, RESTRICTIVE only: it stays lost until a held report of a NEWER
+  // generation checked after it; an unreadable / overflowing sidecar is lost (fail closed). Never termination evidence.
+  const losses = typeof cfg.exclusionLossFile === 'string' ? readExclusionLosses(cfg.exclusionLossFile) : null; const lastLoss = losses?.at(-1) ?? null
+  const sidecarLost = !!losses && (losses.overflow === true || (!!lastLoss && !(pr.ok && pr.p.state === 'held' && Number.isFinite(pr.p.checked_at) && pr.p.checked_at > lastLoss.at && Number.isSafeInteger(pr.p.generation) && (lastLoss.generation === null || pr.p.generation > lastLoss.generation))))
+  const lost = takenOver || (pr.ok && pr.p.state === 'lost') || stickyLost || sidecarLost; const held = pr.ok && pr.p.state === 'held' && !takenOver && !sidecarLost
   const value = lost ? 'lost' : untrusted ? 'untrusted' : held ? 'held' : pr.ok && pr.p.state === 'none' ? 'none_configured' : 'unknown'
   // acceptable by a LIVE path only for an os_lock that is held AND independently verified (trustState: viewer-verified source + closed gate). Nothing here can reach that today, and a controller-reported kind alone never does.
   const liveTrusted = held && t === 'independently_verified' && pr.p.kind === 'os_lock'
   return shape('exclusion', { obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: held ? 'held' : null, restrictive: lost || untrusted, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
-    detail: { kind: pr.ok ? pr.p.kind : null, generation: pr.ok ? pr.p.generation : null, ledger_generation: gen, ledger_generation_authenticated: false, acceptable_for_live: liveTrusted === true, os_backed: pr.ok && pr.p.kind === 'os_lock' },
-    note: takenOver ? 'the ledger records a newer controller generation than the one reported' : untrusted ? 'the exclusion object was not minted by the trusted module' : null })
+    detail: { kind: pr.ok ? pr.p.kind : null, generation: pr.ok ? pr.p.generation : null, ledger_generation: gen, ledger_generation_authenticated: false, acceptable_for_live: liveTrusted === true, os_backed: pr.ok && pr.p.kind === 'os_lock',
+      ...(sidecarLost ? { loss_record: { source: 'observer sidecar (controller-written; restrictive only)', at: lastLoss?.at ?? null, generation: lastLoss?.generation ?? null, verified: false, termination_evidence: false, unreadable: losses.overflow === true } } : {}) },
+    note: takenOver ? 'the ledger records a newer controller generation than the one reported' : untrusted ? 'the exclusion object was not minted by the trusted module' : sidecarLost ? 'the holder observed its exclusion LOST without a successor (its handle can no longer write); unverified, not termination evidence' : null })
 }
 
 /** The whole section. `overall.operationally_verified` is true ONLY when every control is independently_verified — never from a fixture, a self-report, an absent field or a failed reader. */

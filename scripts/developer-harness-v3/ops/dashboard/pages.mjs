@@ -19,7 +19,8 @@ export const chip = (f) => (!f ? '' : f.status === 'current' ? `<span class="chi
 
 /** Generic, bounded, escaped rendering of a nested plain value (used for detail panels). */
 /** D3.9-R (review OPS-2): a TRUE adverse flag (emergency, engaged, lost, refused, …) is never rendered in the reassuring colour. */
-export const ADVERSE_FLAG = /emergency|engaged|lost|refus|block|stale|unresolved|stall|revok|fail|incident|suspend|rolled_?back|degraded|untrusted|conflict|unsafe|missing|breach/i
+// D3.9-R2 (OPS-2): exhausted / retained / owner attention / expired (and quarantine, unverified, rewound, rotated, restricted) are adverse too — they rendered as a green "yes"
+export const ADVERSE_FLAG = /emergency|engaged|lost|refus|block|stale|unresolved|stall|revok|fail|incident|suspend|rolled_?back|degraded|untrusted|conflict|unsafe|missing|breach|exhaust|retain|attention|expir|quarantin|(?<!independently_)unverified|rewound|rotated|restrict/i
 export function tree(v, depth = 0, key = '') {
   if (v === null || v === undefined) return '<span class="note">-</span>'
   if (typeof v === 'boolean') return v ? (ADVERSE_FLAG.test(key) ? '<span class="bad">YES</span>' : '<span class="good">yes</span>') : 'no'
@@ -45,7 +46,8 @@ export function layout({ title, body, view, csrf = null, refresh = 0 }) {
 
 export const P = {
   overview: (v) => `<h2>Tasks</h2><p>${e(v.tasks.total)} total — ${Object.entries(v.tasks.by_state).map(([k, n]) => `${T(k, 30)} ${e(n)}`).join(', ') || 'none'}</p>${table(['task', 'state', 'risk', 'head', 'updated'], v.tasks.active.map((t) => [link(`/task?id=${encodeURIComponent(t.task_id)}`, t.task_id), T(t.state, 30), T(t.risk_class, 20), T((t.head_sha ?? '').slice(0, 12), 12), e(iso(t.updated_at))]))}`
-    + `<h2>At a glance</h2>${tree({ blockers: v.blockers, recovery: v.recovery, governors: v.governors, controller: v.health.controller, backup: v.health.backup, transport: v.health.transport, outbox: v.health.outbox })}`,
+    + (v.health.trust_controls?.overall?.restrictive?.length ? `<p class="bad">RESTRICTED: ${v.health.trust_controls.overall.restrictive.map((x) => T(x, 40)).join(', ')} — nothing progresses until cleared</p>` : '') // D3.9-R2 (M10)
+    + `<h2>At a glance</h2>${tree({ blockers: v.blockers, recovery: v.recovery, governors: v.governors, controller: v.health.controller, trust_controls: v.health.trust_controls ? { status: v.health.trust_controls.overall.status, restrictive: v.health.trust_controls.overall.restrictive, operationally_verified: v.health.trust_controls.overall.operationally_verified } : null, backup: v.health.backup, transport: v.health.transport, outbox: v.health.outbox })}`,
   tasks: (v, q) => (v.error ? `<p class="bad">${T(v.error, 60)}</p>` : `<form method="get" action="/tasks"><label>state <input name="state" value="${e(q?.state ?? '')}" maxlength="32"></label> <button>filter</button></form>${table(['task', 'state', 'priority', 'risk', 'cancelled', 'head', 'created'], v.tasks.map((t) => [link(`/task?id=${encodeURIComponent(t.task_id)}`, t.task_id), T(t.state, 30), e(t.priority), T(t.risk_class, 20), t.cancelled ? 'yes' : 'no', T((t.head_sha ?? '').slice(0, 12), 12), e(iso(t.created_at))]))}${v.next_cursor ? link(`/tasks?cursor=${encodeURIComponent(v.next_cursor)}${q?.state ? `&state=${encodeURIComponent(q.state)}` : ''}`, 'next page →') : ''}<p class="note">${e(v.totals.tasks)} tasks in total</p>`),
   task: (v) => (v.error ? `<p class="bad">${T(v.error, 60)}</p>` : `<h2>State</h2>${tree({ task: v.task, lifecycle: v.lifecycle, dependencies: v.dependencies, owner: v.owner })}<h2>Plan (recorded progress — NOT verification)</h2>${tree(v.plan)}`
     + `<h2>Verification (independent facts for the CURRENT candidate)</h2>${tree({ completion: v.verification.completion, candidate: v.verification.candidate, latest_test_run: v.verification.latest_test_run, reviews: v.verification.reviews })}`

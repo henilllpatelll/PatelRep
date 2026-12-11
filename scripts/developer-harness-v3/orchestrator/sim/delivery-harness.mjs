@@ -166,10 +166,11 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const containmentDir = path.join(root, 'containment'); mkdirSync(containmentDir, { recursive: true }); if (!existsSync(path.join(containmentDir, '.dh3-containment-initialized'))) EmergencyContainment.initialize(containmentDir)
   const containment = new EmergencyContainment({ file: path.join(containmentDir, 'kill-switch'), ledger: h.ledger, now: clock.now })
   const sealGate = new RestoreSealGate({ ledger: h.ledger, policy: h.policy, fetchSeal: async () => issuers.delivery_verifier.handle('observe_restore_seal', {}), now: clock.now })
-  const trust = Object.freeze({ containment, sealGate, containmentFile: containment.file, gateFor: (getExclusion) => createEffectGate({ containment, sealGate, exclusion: getExclusion, simulated: true }) })
+  const exclusionLossFile = path.join(root, 'exclusion-loss.jsonl') // D3.9-R2 (OPS-3): the observer's append-only loss sidecar (read by the projection with cfg.exclusionLossFile)
+  const trust = Object.freeze({ containment, sealGate, containmentFile: containment.file, exclusionLossFile, gateFor: (getExclusion) => createEffectGate({ containment, sealGate, exclusion: getExclusion, simulated: true }) })
   delivery.effectGate = trust.gateFor(() => delivery.exclusion)
   // D3.9-R A7: the SIMULATED operations composition — the maintenance / observer job set receives the SAME containment and seal-gate objects the effect gates use (their own check times) and the controller's exclusion
-  const operationsAdapters = (base = {}) => ({ ...base, trustControls: { containment, restoreSeal: sealGate, exclusion: delivery.exclusion } })
+  const operationsAdapters = (base = {}) => ({ ...base, trustControls: { containment, restoreSeal: sealGate, exclusion: delivery.exclusion, exclusionLossFile } })
   const close = () => { for (const i of Object.values(issuers)) i.close(); for (const l of ro) l.close(); h.close() }
   /** Drive engine + delivery deterministically, advancing the fixture clock to the next wake-up when nothing is runnable. Stops when `until()` holds or nothing is scheduled. */
   async function drive({ until = () => false, maxRounds = 400, stepMs = 60_000, onRound = null } = {}) {

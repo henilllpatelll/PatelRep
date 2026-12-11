@@ -6,6 +6,7 @@
 //   * an observer pass NEVER performs a check on a control's behalf that has an effect (no seal request, no containment record, no acquisition): it reports the control's OWN last result;
 //   * the observation time is the time the control was last CHECKED (`checked_at`), not the time of the observer pass — a controller that stopped ticking cannot keep its last result "current" by being observed again;
 //   * a control that cannot be read, has never been checked, is not configured, or reports without a check time is recorded as such (unavailable / unknown) and is never recorded as healthy.
+import { closeSync, fsyncSync, openSync, readFileSync, statSync, writeSync } from 'node:fs'
 import { recordObservation } from './observer.mjs'
 import { describeExclusion } from '../orchestrator/exclusion/trusted-exclusion.mjs'
 import { restoreHistory } from '../orchestrator/restore/restore-seal.mjs'
@@ -83,5 +84,26 @@ export function observeTrustControls(L, trust, { now = L.now(), freshMs = TRUST_
   one('containment', () => containmentPayload(trust.containment))
   one('restore_seal', () => sealPayload(trust.restoreSeal))
   one('exclusion', () => exclusionPayload(trust.exclusion ?? null, now))
+  // D3.9-R2 (OPS-3): an exclusion LOST without a successor takeover closes the holder's handle (fencing: it can write nothing, not even this report). The loss is then recorded in the append-only SIDECAR next to the
+  // ledger — restrictive only (it can never grant anything), explicitly unverified, and never termination evidence; the read-only projection surfaces it (exclusionOf). Nothing about fencing is relaxed.
+  const d = describeExclusion(trust.exclusion ?? null)
+  if (d.configured && d.held === false && out.exclusion?.ok === false && typeof trust.exclusionLossFile === 'string') out.exclusion = { ...out.exclusion, sidecar: recordExclusionLoss(trust.exclusionLossFile, { generation: d.generation, kind: d.kind, at: now }) }
   return { ...out, ok: Object.values(out).every((x) => x?.ok !== false) }
+}
+export const LOSS_SIDECAR_MAX_BYTES = 64 * 1024
+/** Append ONE loss record per generation (O_APPEND, fsync). @returns {{ok:boolean, duplicate?:boolean, code?:string}} — a failure is reported, never thrown */
+export function recordExclusionLoss(file, { generation, kind, at }) {
+  try {
+    const prior = readExclusionLosses(file); if (prior.some((r) => r.generation === generation && r.kind === kind)) return { ok: true, duplicate: true }
+    if (prior.bytes > LOSS_SIDECAR_MAX_BYTES) return { ok: false, code: 'TRUST.LOSS_SIDECAR_FULL' }
+    const line = `${JSON.stringify({ schema: 'patelrep.dh3.exclusion-loss', at, generation: Number.isSafeInteger(generation) ? generation : null, kind: code(kind), basis: 'holder verify() false; no successor generation recorded', verified: false, termination_evidence: false })}\n`
+    const fd = openSync(file, 'a'); try { writeSync(fd, line); fsyncSync(fd) } finally { closeSync(fd) }
+    return { ok: true }
+  } catch (e) { return { ok: false, code: `TRUST.LOSS_SIDECAR_UNWRITABLE:${code(e?.code)}`.slice(0, 60) } }
+}
+/** Read the sidecar (bounded; malformed lines prove nothing and are skipped). @returns {Array<{at:number, generation:number|null, kind:string}> & {bytes:number}} */
+export function readExclusionLosses(file) {
+  let txt = ''; try { const st = statSync(file); if (st.size > LOSS_SIDECAR_MAX_BYTES * 2) { const out = []; out.bytes = st.size; out.overflow = true; return out } txt = readFileSync(file, 'utf8') } catch { const out = []; out.bytes = 0; return out }
+  const out = []; for (const l of txt.split('\n')) { try { const r = JSON.parse(l); if (r?.schema === 'patelrep.dh3.exclusion-loss' && Number.isFinite(r.at)) out.push({ at: r.at, generation: Number.isSafeInteger(r.generation) ? r.generation : null, kind: String(r.kind) }) } catch { /* skipped */ } }
+  out.bytes = txt.length; return out
 }
