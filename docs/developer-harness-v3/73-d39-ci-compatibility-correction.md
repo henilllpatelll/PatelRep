@@ -1,5 +1,7 @@
 # 73 — D3.9 protected-CI compatibility correction (record)
 
+> **Update (doc 74):** the runtime selection in this record (floating `"24"`) is SUPERSEDED by P13r1 (exact Node 24.24.0, digest-bound gate). This record, the original P13 patch and its digest stay unchanged as history.
+
 Status: ordinary corrections committed locally; protected Node 24 transition PROPOSED ONLY (inert); nothing pushed. PR #288 stays a draft at `c49418e7`.
 Not authorized and not done: merge, staging, workflow dispatch or rerun, protected control-plane application, activation, a runtime install, Bypass Permissions.
 
