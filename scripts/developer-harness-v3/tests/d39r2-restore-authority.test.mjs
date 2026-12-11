@@ -121,7 +121,7 @@ test('H2 / N-1: tasks, evidence, deadlines, deliveries, reviews and authority me
   const t = h.ledger.getTask(a); drop(h, 'tasks')
   h.ledger.db.prepare('UPDATE tasks SET state=?, lifecycle_json=json_set(lifecycle_json, \'$.state\', ?) WHERE task_id=?').run('completed', 'completed', a); await refused('RESTORE.SEAL_TASK_INCONSISTENT', 'a task state with no appended lifecycle event')
   h.ledger.db.prepare('UPDATE tasks SET state=?, lifecycle_json=? WHERE task_id=?').run(t.state, JSON.stringify(t.lifecycle), a); await ok('restored')
-  h.ledger.db.prepare('UPDATE tasks SET fencing_token=fencing_token-1, lifecycle_json=json_set(lifecycle_json, \'$.fencing_token\', fencing_token-1) WHERE task_id=?').run(a); await refused('RESTORE.SEAL_TRANSITION_UNAUTHENTICATED', 'fencing never goes back')
+  h.ledger.db.prepare('UPDATE tasks SET fencing_token = fencing_token - 1, lifecycle_json = json_set(lifecycle_json, \'$.fencing_token\', fencing_token - 1) WHERE task_id=?').run(a); await refused('RESTORE.SEAL_TRANSITION_UNAUTHENTICATED', 'fencing never goes back')
   h.ledger.db.prepare('UPDATE tasks SET fencing_token=?, lifecycle_json=? WHERE task_id=?').run(t.fencing_token, JSON.stringify(t.lifecycle), a); await ok('restored')
   // the milestone invalidated AT SEAL TIME revived without new signed evidence (doc 71 records the limit of a sealed-baseline check: a row put back to exactly its sealed values is the sealed state itself)
   drop(h, 'delivery_milestones'); const before = one(h, 'SELECT * FROM delivery_milestones WHERE task_id=? AND milestone=?', a, ms)

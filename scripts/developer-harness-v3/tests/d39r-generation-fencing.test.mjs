@@ -119,3 +119,20 @@ test('A2 inventory: the ONLY writable SQLite connection to a ledger is opened in
   assert.deepEqual(hits.sort(), ['orchestrator/issuer/delivery-issuer.mjs: storeFile', 'orchestrator/issuer/issuer-core.mjs: storeFile', 'orchestrator/ledger/backup.mjs: file, { readOnly: true }', 'orchestrator/ledger/disaster-recovery.mjs: file, { readOnly: true }', 'orchestrator/ledger/ledger.mjs: file', 'orchestrator/ledger/ledger.mjs: file, { readOnly: true }', 'orchestrator/ledger/ledger.mjs: this.file, { readOnly: true }']) // D3.9-R2 (N-3): the backup connection is READ-ONLY
   const src = readFileSync(path.join(ROOT, 'orchestrator/ledger/ledger.mjs'), 'utf8'); assert.equal(/writeFence/.test(src), false, 'no caller-settable fence hook'); assert.match(src, /setAuthorizer/)
 })
+
+// D3.9 CI compatibility: a runtime WITHOUT the SQLite authorizer (Node < 24.10.0) is refused by name BEFORE a writable ledger exists — no file, no fallback, no weaker fence. The unsupported runtime is simulated by removing the method from the
+// prototype for the duration of the call (and always restoring it); a read-only handle never installs an authorizer and is unaffected by the same condition.
+test('an unsupported runtime (no DatabaseSync#setAuthorizer) refuses a WRITABLE ledger with LEDGER.RUNTIME_UNSUPPORTED before the file is created; nothing weaker is offered', async () => {
+  const { DatabaseSync } = await import('node:sqlite'); const proto = DatabaseSync.prototype; const orig = Object.getOwnPropertyDescriptor(proto, 'setAuthorizer'); assert.ok(orig, 'the test runtime has the authorizer (this suite requires Node >= 24.10.0)')
+  const f = path.join(tmp(), 'unsupported.sqlite')
+  try {
+    delete proto.setAuthorizer
+    assert.throws(() => Ledger.open(f), (e) => e.code === 'LEDGER.RUNTIME_UNSUPPORTED' && /Node\.js >= 24\.10\.0/.test(e.message) && e.missing.includes('DatabaseSync#setAuthorizer'))
+    assert.equal(statSyncOrNull(f), null, 'no ledger file was created')
+    assert.throws(() => Ledger.open(':memory:'), (e) => e.code === 'LEDGER.RUNTIME_UNSUPPORTED')
+    assert.throws(() => Ledger.openFixture(':memory:'), (e) => e.code === 'LEDGER.RUNTIME_UNSUPPORTED', 'the historical-fixture path is not an exemption')
+  } finally { Object.defineProperty(proto, 'setAuthorizer', orig) }
+  const L = Ledger.open(f); assert.equal(typeof L.db.prepare, 'function', 'restored: a writable ledger opens again'); L.close()
+  const ro = Ledger.openReadOnly(f); ro.close() // the read-only handle never needed the authorizer
+})
+function statSyncOrNull(p) { try { return statSync(p) } catch { return null } }

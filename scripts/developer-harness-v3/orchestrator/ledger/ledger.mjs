@@ -29,6 +29,20 @@ const WRITE_CODES = new Set([SQL.SQLITE_INSERT, SQL.SQLITE_UPDATE, SQL.SQLITE_DE
 const READ_PRAGMAS_WITH_ARG = new Set(['table_info', 'table_xinfo', 'table_list', 'index_list', 'index_info', 'index_xinfo', 'foreign_key_list', 'foreign_key_check', 'quick_check', 'integrity_check', 'wal_checkpoint'])
 const fenceError = (code) => Object.assign(new Error(code), { code })
 
+/**
+ * D3.9 CI compatibility: the write boundary above REQUIRES `DatabaseSync#setAuthorizer` and the SQLite authorizer constants (Node.js >= 24.10.0). There is NO fallback, emulation or skip: on a runtime without them a WRITABLE
+ * ledger is refused with a precise code BEFORE any file is created, migrated or written (a read-only handle never installs an authorizer and is unaffected). This only names the failure; it never makes an unsupported runtime pass.
+ * A missing write-class constant would silently leave that class of statement unguarded (`Set#has(undefined)`), so it is refused the same way.
+ */
+export const LEDGER_MIN_NODE = '24.10.0'
+export function assertLedgerRuntime(proto = DatabaseSync.prototype, constants = SQL) {
+  const missing = []
+  if (typeof proto?.setAuthorizer !== 'function') missing.push('DatabaseSync#setAuthorizer')
+  for (const k of ['SQLITE_OK', 'SQLITE_DENY']) if (!Number.isInteger(constants?.[k])) missing.push(k)
+  if (WRITE_CODES.has(undefined)) missing.push('SQLITE_write_class_constants')
+  if (missing.length) throw Object.assign(new Error(`LEDGER.RUNTIME_UNSUPPORTED: the write fence needs Node.js >= ${LEDGER_MIN_NODE}; running ${process.versions.node}; unavailable: ${missing.join(', ')}`), { code: 'LEDGER.RUNTIME_UNSUPPORTED', missing })
+}
+
 /** D3.8: the sticky meta flag that turns authenticated owner actions ON for a ledger (set by every controller start; the database itself refuses to clear it). */
 export const OWNER_ENFORCEMENT_KEY = 'ops:owner_decision_enforced'
 export const MAX_LEDGER_BYTES = 512 * 1024 * 1024
@@ -54,7 +68,7 @@ export class Ledger {
   constructor(db, { clock = Date.now, file = null, proposalReducer = null, ownerActionVerifier = null, readOnly = false, generationAuthority = null } = {}) {
     this.#raw = db; this.#readOnly = readOnly === true; this.db = this.#facade(); this.clock = clock; this.file = file
     if (generationAuthority !== null) { const fp = authorityFingerprint(generationAuthority); if (!fp) throw new Error('LEDGER.GENERATION_AUTHORITY_INVALID'); this.#gen.pinned = fp; this.#gen.authority = Object.freeze({ key_id: generationAuthority.key_id, public_key: generationAuthority.public_key }) }
-    if (!this.#readOnly) db.setAuthorizer((code, a1, a2, dbName) => this.#authorize(code, a1, a2, dbName))
+    if (!this.#readOnly) { assertLedgerRuntime(Object.getPrototypeOf(db)); db.setAuthorizer((code, a1, a2, dbName) => this.#authorize(code, a1, a2, dbName)) }
     if (proposalReducer && (proposalReducer.label !== 'PROPOSAL_UNDER_TEST' || typeof proposalReducer.applyEvent !== 'function' || typeof proposalReducer.createTask !== 'function' || !proposalReducer.lc)) throw new Error('LEDGER.PROPOSAL_REDUCER_INVALID')
     if (proposalReducer && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.PROPOSAL_REDUCER_OUTSIDE_TEMP')
     this.reducer = proposalReducer ?? { applyEvent, createTask }; this.lc = proposalReducer?.lc ?? loadLifecycle(); this.proposal = !!proposalReducer; this.ownerActionVerifier = ownerActionVerifier
@@ -74,6 +88,7 @@ export class Ledger {
   static open(file, { clock = Date.now, maxBytes = MAX_LEDGER_BYTES, migrationHook = null, proposalReducer = null, ownerActionVerifier = null, historicalFixture = false, generationAuthority = null, authorize = null } = {}) {
     if (proposalReducer && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.PROPOSAL_REDUCER_OUTSIDE_TEMP') // refused BEFORE anything is created (review CR-7)
     if (historicalFixture === true && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.FIXTURE_OUTSIDE_TEMP')
+    assertLedgerRuntime() // D3.9 CI compatibility: an unsupported runtime is refused BEFORE the file is created (no fallback)
     if (file !== ':memory:' && existsSync(file) && statSync(file).size > maxBytes) throw new Error('LEDGER.TOO_LARGE')
     const db = new DatabaseSync(file)
     // D3.9-R2 (R6, d35-slots): busy_timeout FIRST — `journal_mode = WAL` itself needs the lock, and without a busy handler a concurrent opener failed at once with `database is locked`
