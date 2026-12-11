@@ -48,7 +48,7 @@ const TRANSITION = Object.freeze({
   releases: { pk: 'release_id', mutable: ['state', 'updated_at', 'outcome_json', 'run_id', 'version'], rule: (c, s, r) => releaseRule(c, s, r) },
   production_recoveries: { pk: 'recovery_id', mutable: ['state', 'detail_json', 'updated_at', 'target_sha'], rule: (c, s, r) => recoveryRule(c, s, r) },
   release_reservations: { pk: 'reservation_id', mutable: ['state', 'released_at', 'release_basis'], rule: (c, s, r) => reservationRule(c, s, r) },
-  staging_reservations: { pk: 'reservation_id', mutable: ['state', 'released_at', 'release_basis'], rule: (c, s, r) => (s.state === r.state ? null : s.state === 'held' && ['unresolved', 'released'].includes(r.state) ? null : 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED') }, // staging (non-production): an unresolved effect stays owned
+  staging_reservations: { pk: 'reservation_id', mutable: ['state', 'released_at', 'release_basis'], rule: (c, s, r) => stagingRule(c, s, r) }, // staging (non-production): an unresolved effect stays owned; a release needs the reader's idle observation (closeout C4)
   owner_challenges: { pk: 'challenge_id', mutable: ['status', 'evidence_id', 'consumed_at', 'applied_at', 'withdrawn_reason'], rule: (c, s, r) => challengeRule(c, s, r) },
   tasks: { pk: 'task_id', mutable: ['priority', 'lifecycle_json', 'state', 'state_revision', 'fencing_token', 'head_sha', 'policy_revision', 'environment_id', 'handoff_ready', 'cancelled', 'updated_at'], rule: (c, s, r) => taskRule(c, s, r) },
   evidence: { pk: 'evidence_id', mutable: ['invalidated_at'], rule: (c, s, r) => (s.aux.invalidated_at === null ? null : 'RESTORE.SEAL_EVIDENCE_REVIVED') }, // invalidating is restrictive (M9); reviving is never accepted
@@ -200,6 +200,21 @@ function reservationRule(c, s, r) {
   if (from === 'unresolved' && r.state === 'held') return j.some((e) => e.basis?.kind === 'intents' && Array.isArray(e.basis.intent_ids) && e.basis.intent_ids.length > 0 && e.basis.intent_ids.length <= 20 && e.basis.intent_ids.every((id) => { const i = c.L.db.prepare('SELECT * FROM action_intents WHERE intent_id=?').get(String(id)); return !!i && ['reconciled_succeeded', 'reconciled_absent'].includes(i.status) && intentConclusionAuthenticated(c, i, i.dispatched_at ?? i.updated_at) })) ? null : 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
   return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
 }
+/**
+ * D3.9-R2 closeout (C4): the shared-staging reservation is the ONLY cross-task mutual exclusion of the one staging environment, and its documented runtime rule (doc 33) is that it is "released only when an authenticated
+ * observation shows no queued or running staging run of the task". The seal therefore requires the same evidence for held -> released: the reader-signed delivery observation taken after the seal, journaled with the
+ * release, naming NO pending / in-progress eligible staging run. held -> unresolved is restrictive (an unresolved effect stays owned) and needs none. Staging is non-production — this never touches production
+ * release authority — but an unauthenticated release would let a second task's run share (and contaminate) the environment a first candidate's staging evidence is read from.
+ */
+function stagingRule(c, s, r) {
+  const from = s.state; if (r.state === from) return null
+  if (from === 'held' && r.state === 'unresolved') return null
+  if (from === 'held' && r.state === 'released') {
+    const j = transitionsOf(c, 'staging_reservations', r.reservation_id, 'released'); if (j === null) return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+    return j.some((e) => { const o = observationOk(c, e.basis, { task_id: r.task_id, subject: `delivery:${r.task_id}` }); return !!o && (o.details?.staging_runs ?? []).every((x) => !['pending', 'in_progress'].includes(x.status) || x.ineligible) }) ? null : 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+  }
+  return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+}
 /** An owner decision consumed / applied after the seal: its evidence row is an owner-issued, signed `owner_decision` for exactly this challenge, task and action, accepted after the seal. */
 function ownerDecisionOk(c, ch) {
   const row = evidenceRow(c, ch.evidence_id); const p = row ? verifiedEvidencePayload(c.policy, row) : null
@@ -236,8 +251,11 @@ function reviewRule(c, s, r) {
   if (from === 'open' && r.status === 'submitted') return null
   if (r.status === 'verified_fail') return null
   const row = evidenceRow(c, r.evidence_id); const p = row ? verifiedEvidencePayload(c.policy, row) : null // verified_pass: the signed review evidence for this task, accepted after the seal
-  return p && p.task_id === r.task_id && row.accepted_at >= c.sealAt ? null : 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+  // D3.9-R2 closeout (C4, security review reviewRule): the evidence must belong to THIS review — its kind (the evidence type), the CANDIDATE and the tree it judged — not merely to the same task (a valid review of another candidate is not this one's pass)
+  return p && p.task_id === r.task_id && p.evidence_type === r.kind && p.candidate_sha === r.candidate_sha && p.tree_digest === r.tree_digest && row.accepted_at >= c.sealAt ? null : 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
 }
+/** Exposed for the targeted regression of the review rule only (closeout C4). */
+export const reviewRuleForTest = reviewRule
 const DEADLINE_NEXT = Object.freeze({ running: ['settled', 'unresolved', 'settled_late', 'process_ended'], unresolved: ['settled_late', 'process_ended'], settled: [], settled_late: [], process_ended: [] })
 function deadlineRule(s, r) {
   const a = s.aux; if (a.settled_at !== null && r.settled_at !== a.settled_at) return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'

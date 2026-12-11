@@ -104,8 +104,32 @@ test('R-53 controller (completion): a task is never completed through a release 
   const realInputs = h.release.planInputs.bind(h.release); h.release.planInputs = () => { const i = realInputs(); return { ...i, receipts: i.receipts.filter((r) => r.task_id !== c) } } // a plan that lists only b
   h.release.plan = realPlan; await h.release.plan(); h.release.planInputs = realInputs; const rel = one(h, "SELECT * FROM releases WHERE state='planned'")
   assert.equal(one(h, 'SELECT COUNT(*) n FROM release_tasks WHERE release_id=? AND task_id=?', rel.release_id, c).n, 0, 'c is NOT a member of this release')
-  assert.equal(h.release.completeTask(rel, c, 'digest'), false, 'c cannot be completed through a release that does not list its merge'); assert.equal(st(h, c), 'blocked'); assert.match(blocks(h), /RELEASE_MEMBER_RECEIPT_MISMATCH/)
-  assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='release_member_unverified'").n, 1); assert.equal(h.release.completeTask(rel, c, 'digest'), false); assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='release_member_unverified'").n, 1, 'recorded once'); h.close()
+  // D3.9-R2 closeout (M117, doc 72): the CONTROLLER must refuse by returning false — never by letting the completion reach the database, whose no_false_completion trigger (LEDGER.COMPLETION_WITHOUT_VERIFIED_OUTCOME) is the independent backstop for THIS shape (no membership at all)
+  const complete = (x) => { try { return h.release.completeTask(rel, x, 'digest') } catch (e) { return assert.fail(`the controller did not refuse (the database trigger did: ${String(e?.message).slice(0, 80)})`) } }
+  assert.equal(complete(c), false, 'c cannot be completed through a release that does not list its merge'); assert.equal(st(h, c), 'blocked'); assert.match(blocks(h), /RELEASE_MEMBER_RECEIPT_MISMATCH/)
+  assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='release_member_unverified'").n, 1); assert.equal(complete(c), false); assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='release_member_unverified'").n, 1, 'recorded once'); h.close()
+})
+
+test('R-53 completion (closeout C2): AFTER the release was planned and listed, a task paired with a wrong merge commit or a broken receipt is never completed — task identity, merge SHA, membership and receipt linkage are re-verified at completion even though the database trigger would PERMIT the completion (the release is verified healthy and lists the task)', async () => {
+  const h = await rh(); const ids = ['c', 'b', 'd', 'e'].map((n) => api(h, n)); const [c, b, d, e] = ids; const realPlan = h.release.plan.bind(h.release); h.release.plan = async () => null
+  assert.ok((await h.drive({ until: () => ids.every((x) => st(h, x) === 'merged') && one(h, 'SELECT COUNT(*) n FROM release_decisions').n === 4, maxRounds: 3000 })).done, ids.map((x) => st(h, x)).join(','))
+  h.release.plan = realPlan; await h.release.plan(); h.release.plan = async () => null; const rel = one(h, "SELECT * FROM releases WHERE state='planned'"); assert.ok(rel); assert.equal(one(h, 'SELECT COUNT(*) n FROM release_tasks WHERE release_id=?', rel.release_id).n, 4, 'all four are listed members')
+  unappend(h); h.ledger.db.prepare("UPDATE releases SET state='verified_healthy' WHERE release_id=?").run(rel.release_id) // the release is verified healthy: the trigger permits a completion of ANY member — only the controller\'s own re-verification can refuse a wrongly paired one
+  const complete = (x) => { try { return h.release.completeTask(rel, x, 'digest') } catch (err) { return assert.fail(`the controller did not refuse (the database trigger did: ${String(err?.message).slice(0, 80)})`) } }
+  const mb = receiptOf(h, b).merge_commit_sha; const refused = (x, re) => { assert.equal(complete(x), false, `${x} must not complete`); assert.equal(st(h, x), 'blocked'); assert.match(blocks(h), re); assert.equal(one(h, "SELECT COUNT(*) n FROM recovery_history WHERE kind='release_member_unverified' AND task_id=?", x).n, 1, 'recorded once') }
+  // (1) the member row pairs c with ANOTHER task's merge commit (SHA mismatch between the listing and the task's own receipt)
+  h.ledger.db.prepare('UPDATE release_tasks SET merge_commit_sha=? WHERE release_id=? AND task_id=?').run(mb, rel.release_id, c); refused(c, /RELEASE_MEMBER_RECEIPT_MISMATCH:RECEIPT\.MEMBER_COMMIT_NOT_THIS_TASKS/)
+  // (2) b's receipt row loses its evidence link (receipt linkage; a foreign evidence id is impossible by the UNIQUE constraint on merge_receipts.evidence_id — asserted)
+  assert.throws(() => h.ledger.db.prepare('UPDATE merge_receipts SET evidence_id=? WHERE task_id=?').run(receiptOf(h, c).evidence_id, b), /UNIQUE constraint failed: merge_receipts\.evidence_id/)
+  h.ledger.db.prepare('UPDATE merge_receipts SET evidence_id=? WHERE task_id=?').run('ev-forged-missing', b); assert.equal(verifyReceiptLinkage(h.ledger, h.delivery.policy, receiptOf(h, b)).code, 'RECEIPT.EVIDENCE_MISSING'); refused(b, /RELEASE_MEMBER_RECEIPT_MISMATCH:RECEIPT\.EVIDENCE_MISSING/)
+  // (3) rewriting the member row AND the receipt row consistently to another merge commit is refused by the ledger's own constraints (merge_receipts.merge_commit_sha UNIQUE; release_tasks -> merge_receipts FOREIGN KEY): the shape is not constructible
+  const other = 'f'.repeat(40); assert.throws(() => h.ledger.db.prepare('UPDATE merge_receipts SET merge_commit_sha=? WHERE task_id=?').run(mb, d), /UNIQUE constraint failed: merge_receipts\.merge_commit_sha/)
+  assert.throws(() => h.ledger.db.prepare('UPDATE merge_receipts SET merge_commit_sha=? WHERE task_id=?').run(other, d), /FOREIGN KEY constraint failed/, 'the listing still references the real merge commit')
+  // and the reader-signed evidence link independently refuses a receipt row that names a merge the evidence does not (the check the completion relies on when the rows agree)
+  const forged = verifyReceiptLinkage(h.ledger, h.delivery.policy, { ...receiptOf(h, d), merge_commit_sha: other }); assert.equal(forged.ok, false); assert.match(forged.code, /^RECEIPT\.(MERGE_COMMIT_NOT_BOUND|EVIDENCE_PAYLOAD_MISMATCH|DOCUMENT_LINK_MISMATCH|DOCUMENT_UNAVAILABLE)$/)
+  assert.equal(one(h, "SELECT COUNT(*) n FROM tasks WHERE state='completed'").n, 0, 'nothing completed'); assert.equal(one(h, "SELECT COUNT(*) n FROM outbox WHERE kind='completion'").n, 0, 'no completion was announced')
+  // control: an UNTAMPERED member of the very same release completes (the refusals above are caused by the pairing, not by the release or the harness)
+  assert.equal(complete(e), true); assert.equal(st(h, e), 'completed'); h.close()
 })
 
 test('R-53 golden path: honest receipts, decisions and releases are unaffected (two tasks, one coherent release, both complete)', async () => {

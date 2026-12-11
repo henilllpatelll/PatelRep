@@ -1,8 +1,10 @@
 // D3.9-R2 targeted acceptance remediation (doc 71) — permanent mutations for every control D3.9-R2 adds (NOT production code, NOT part of CI). Same tuple format as mutations-d39r.mjs, numbered after it (M265-).
 // Each mutation re-introduces ONE reviewed defect (or the narrowest regression of its correction). Its EXPECTED SIGNATURE (D39R2_SIGNATURES, declared BEFORE any run) names the test whose ASSERTION must fail for a detection
 // (mutation-check.mjs classifyMutation, N-10: exact title or a prefix naming exactly one title; an assertion, never an incidental error).
-// Not written (recorded in doc 71 with the reason, never hidden): mutants whose removal leaves an independent defence that refuses the same case (the HISTORY_INCONSISTENT pre-check, the absolute-executable pin
-// next to the exact path compare, the read-only backup connection next to the constructed backup statement) — they would be equivalent for the invariant; and the newer-event task check, which no current test isolates.
+// Not written (recorded in doc 72 §3, never hidden): mutants whose removal leaves an independent defence that refuses the same case (the HISTORY_INCONSISTENT pre-check, the absolute-executable pin
+// next to the exact path compare, the read-only backup connection next to the constructed backup statement) — they would be equivalent for the invariant.
+// CORRECTION (closeout, doc 72 §3): this header once listed "the newer-event task check, which no current test isolates" as recorded in doc 71. Doc 71 did NOT record it — the omission was unrecorded. It is now covered:
+// M314 / M315 (appended after M313; M265-M313 and their historical results are untouched) are isolated by the test "newer-event task check (closeout C2)".
 export const D39R2_MUTATIONS = [
   // ---- R1: restore admission, epochs, store errors, authenticated transitions, one reconciliation rule, owner-path seal
   ["M265 R1 H1: the supported recovery path swaps WITHOUT the restore authority's admission", "orchestrator/ledger/disaster-recovery.mjs", "    const adm = admitRestore(restoreAuthority, chosen, { now, requireLive })\n", "    const adm = { ok: true, admission: null, simulated: true }\n", "d39r2-restore-authority"],
@@ -57,6 +59,13 @@ export const D39R2_MUTATIONS = [
   ["M311 R5 N-9: a live write port reads an UNBOUND switch", "orchestrator/live/adapter-ports.mjs", "if (this.containment.identityBound !== true) return { ok: false, code: 'ADAPTER.CONTAINMENT_IDENTITY_UNBOUND' }", "if (false) return { ok: false, code: 'ADAPTER.CONTAINMENT_IDENTITY_UNBOUND' }", "d39r2-security-evidence"],
   ["M312 R5 N-10: a signature prefix shared by several tests still detects", "ops/sim/mutation-check.mjs", "matchesSignature(n, e) && unique(e)))", "matchesSignature(n, e)))", "d39r2-security-evidence"],
   ["M313 R5 N-10: an incidental (non-assertion) failure of the intended test counts as detected", "ops/sim/mutation-check.mjs", "return !causes || intended.some((n) => causes.get(n) === 'assertion') ? 'DETECTED' : 'INCIDENTAL_FAILURE'", "return 'DETECTED'", "d39r2-security-evidence"],
+  // ---- closeout (doc 72 §3): the newer-event task check, both halves
+  ["M314 closeout: a task row WRITTEN BACK over a post-seal event (equal to its sealed values) passes the seal (the newer event is ignored)", "orchestrator/restore/seal-inventory.mjs", "const newerEvent = t === 'tasks' && (newest.get(r.task_id) ?? 0) > (inv.events?.[r.task_id] ?? 0)", "const newerEvent = false", "d39r2-restore-authority"],
+  ["M315 closeout: a task row ADVANCED to a state no appended event produced passes the seal", "orchestrator/restore/seal-inventory.mjs", "  return e.to_state === r.state && e.resulting_revision === r.state_revision ? null : 'RESTORE.SEAL_TASK_INCONSISTENT'\n}", "  return null\n}", "d39r2-restore-authority"],
+  // ---- closeout (doc 72 §4): candidate-bound review evidence and the staging reservation release
+  ["M316 closeout C4: a post-seal verified_pass accepts a valid review of ANOTHER candidate / tree / kind of the same task", "orchestrator/restore/seal-inventory.mjs", "p && p.task_id === r.task_id && p.evidence_type === r.kind && p.candidate_sha === r.candidate_sha && p.tree_digest === r.tree_digest && row.accepted_at >= c.sealAt ? null", "p && p.task_id === r.task_id && row.accepted_at >= c.sealAt ? null", "d39r2-restore-authority"],
+  ["M317 closeout C4: a staging reservation is released after the seal without the reader's idle observation", "orchestrator/restore/seal-inventory.mjs", "  if (from === 'held' && r.state === 'released') {\n    const j = transitionsOf(c, 'staging_reservations'", "  if (from === 'held' && r.state === 'released') {\n    return null\n    const j = transitionsOf(c, 'staging_reservations'", "d39r2-restore-authority"],
+  ["M318 closeout C4: the delivery controller does not journal the idle observation its staging release rests on", "orchestrator/delivery/controller.mjs", "if (x.ok && !x.duplicate) journalTransition(this.L, { table: 'staging_reservations', pk: o.reservation_id, to: 'released', basis: { kind: 'observation', envelope: v.envelope } })", "if (x.ok && !x.duplicate) { /* not journaled */ }", "d39r2-restore-authority"],
 ]
 /** Test-title signatures (exact title or a unique prefix) that must fail BY AN ASSERTION for a detection — declared before any run. */
 const S = (...t) => Object.freeze(t)
@@ -72,4 +81,15 @@ export const D39R2_SIGNATURES = Object.freeze({
   M295: S('R-D38-8:'), M296: S('R-D38-8:'), M297: S('R-D38-8:'), M298: S('R-D38-8:'), M299: S('R-D38-8:'),
   M300: S('EVD-7 (reviewer'), M301: S('EVD-7 (reviewer'), M302: S('EVD-7 (reviewer'), M303: S('EVD-7 (reviewer'), M304: S('OWN-4:'), M305: S('OWN-4:'),
   M306: S('N-8 (reviewer'), M307: S('N-8 (reviewer'), M308: S('N-8 (reviewer'), M309: S('N-9:'), M310: S('N-9:'), M311: S('N-9:'), M312: S('N-10 (reviewer'), M313: S('N-10 (reviewer'),
+  M314: S('newer-event task check (closeout C2)'), M315: S('newer-event task check (closeout C2)'),
+  M316: S('review rule candidate binding (closeout C4)'), M317: S('staging reservation release (closeout C4)'), M318: S('staging reservation release (closeout C4)'),
+})
+/**
+ * Closeout (doc 72 §3): ADDITIONAL expected-failure titles for HISTORICAL mutants. The mutation DEFINITIONS (label, file, find, replace, suite) and their original signatures are untouched; each entry only ADDS a
+ * test that was written at the closeout to isolate a defence the original signature could not reach (it is appended to the original list by `expectedFor`). Historical results (e47d6fc2: M131 SURVIVED, M117 INCIDENTAL_FAILURE)
+ * are not reclassified. Each new title must live in the mutation's own declared suite.
+ */
+export const D39R2_SIGNATURE_ADDITIONS = Object.freeze({
+  M131: S('M131 isolation (closeout C2)'),
+  M117: S('R-53 completion (closeout C2)'),
 })

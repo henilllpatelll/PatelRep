@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { RestoreSealGate, buildSealDetails, restoreHistory, verifyRestoreSeal } from '../orchestrator/restore/restore-seal.mjs'
+import { checkInventory } from '../orchestrator/restore/seal-inventory.mjs'
 import { rh, api, st } from './d37-helpers.mjs'
 
 const MANIFEST = (c = 'a') => ({ sha256: c.repeat(64), file: 'simulated-backup', authority_seq: 1 })
@@ -109,4 +110,28 @@ test('F-1 KNOWN RESIDUAL (stays open, activation-blocking): interference BEFORE 
   sealAfterRestore(h.ledger, { manifest: MANIFEST('c'), admission: h.admitRestore(MANIFEST('c')) })
   h.ledger.db.prepare("INSERT INTO evidence(evidence_id,task_id,evidence_type,issuer_identity,nonce,idempotency_id,payload_digest,envelope_json,candidate_sha,tree_digest,policy_revision,fencing_token,expires_at,accepted_at,invalidated_at) SELECT 'ev-preseal-forged', task_id, evidence_type, issuer_identity, 'n-pre', idempotency_id, payload_digest, envelope_json, candidate_sha, tree_digest, policy_revision, fencing_token, expires_at, accepted_at, accepted_at FROM evidence LIMIT 1").run()
   const env = await fetchSeal(h)(); assert.equal(verify(h, env).ok, true, 'NOT detected: this is the documented residual, not a pass of the security property'); assert.equal(env.payload.details.witness_checkpoint_id, null); h.close()
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------- D3.9-R2 closeout, C2 (doc 72 §3): isolation of redundant defences
+test('M131 isolation (closeout C2): a STILL-FRESH authority attestation of an OLDER epoch cannot re-open a rolled-back ledger — the reader\'s OWN monotone memory of the highest sequence it sealed answers with its newest seal and RESTORE.EPOCH_ROLLED_BACK; the primary authority-epoch defence (H3) stays intact and independent', async () => {
+  const { h } = await restored('a'); const id = h.ledger.meta('ledger_id'); const v = h.issuers.delivery_verifier
+  const stale = h.restoreAuthority.attestEpoch({ ledgerIdentity: id, at: h.clock.now() }); assert.equal(stale.doc.restore_seq, 1, 'the attestation taken while restore 1 was the latest')
+  h.clock.advance(60_000); sealAfterRestore(h.ledger, { manifest: MANIFEST('b'), admission: h.admitRestore(MANIFEST('b')) }); const newest = await fetchSeal(h)(); assert.ok(newest, 'the reader sealed restore 2'); assert.equal(h.restoreAuthority.sequence(id), 2, 'the authority admitted two restores')
+  // PRIMARY defence, control: the CURRENT attestation (seq 2) refuses a ledger whose history shows only restore 1 — by the authority epoch, BEFORE the reader's memory is consulted
+  dropTriggers(h, ...triggersOn(h, 'recovery_history')); const rows = h.ledger.db.prepare("SELECT rowid r FROM recovery_history WHERE kind='ledger_restored' ORDER BY rowid").all(); assert.equal(rows.length, 2)
+  h.ledger.setMeta('restored_from', MANIFEST('a').sha256); h.ledger.db.prepare('DELETE FROM recovery_history WHERE rowid=?').run(rows[1].r) // the ledger is rolled back to the state right after restore 1 (no ledger write follows: the handle itself would notice the backwards log)
+  const primary = await rawSeal(h)(); assert.equal(primary.code, 'RESTORE.EPOCH_NOT_LATEST', 'primary: the authority\'s current epoch (2) is ahead of the rolled-back history (1)')
+  // SECONDARY defence, isolated: the replayed authority statement is STILL FRESH (< 10 min) and AGREES with the rolled-back history (1 = 1), so the authority epoch alone lets it pass
+  v.restoreEpochWitness = () => stale; h.clock.advance(60_000); assert.equal(restoreHistory(h.ledger, { authorities: [h.restoreAuthority.authority] }).restore_seq, 1, 'the history agrees with the stale attestation')
+  const r = await rawSeal(h)(); assert.equal(r.code, 'RESTORE.EPOCH_ROLLED_BACK', 'the reader remembers it sealed sequence 2'); assert.equal(r.epoch_mismatch, true); assert.deepEqual(r.envelope, newest, 'the reader answers with its NEWEST seal, never the older epoch\'s own seal')
+  assert.equal((await gateOf(h).ensure()).code, 'RESTORE.SEAL_WRONG_EPOCH', 'and the controller refuses it'); h.close()
+})
+
+test('M126 isolation (closeout C2): a revived PRE-seal invalidated evidence row is refused by the mandatory INVENTORY evidence rule — NOT by the post-seal history continuity check, which has no record of it (a redundant defence beside the seal\'s own usable-evidence check)', async () => {
+  const { h } = await restored('a'); const raw = await rawSeal(h)(); const d = raw.envelope.payload.details; assert.ok(raw.inventory, 'the reader\'s sealed inventory'); const at = { sealAt: d.seal_at, sealAuthoritySeq: d.authority_seq }
+  assert.equal(checkInventory(h.ledger, h.delivery.policy, raw.inventory, at).ok, true, 'control: the sealed state verifies')
+  const revived = h.ledger.db.prepare('UPDATE evidence SET invalidated_at=NULL WHERE invalidated_at IS NOT NULL AND consumed_at IS NULL').run().changes; assert.ok(revived >= 1, 'a pre-seal invalidated row was revived')
+  assert.equal(one(h, "SELECT COUNT(*) n FROM authority_log WHERE seq > ? AND kind='evidence_invalidated'", d.authority_seq).n, 0, 'the post-seal history has NO invalidation record for it (nothing for the continuity check to reverse)')
+  const c = checkInventory(h.ledger, h.delivery.policy, raw.inventory, at); assert.deepEqual([c.ok, c.code, c.table], [false, 'RESTORE.SEAL_EVIDENCE_REVIVED', 'evidence'], 'the inventory rule alone refuses it')
+  assert.equal((await gateOf(h).ensure()).code, 'RESTORE.SEAL_EVIDENCE_REVIVED'); h.close()
 })

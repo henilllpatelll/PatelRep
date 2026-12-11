@@ -19,6 +19,7 @@ import { acquireStaging, advanceBase, branchFor, ensureDelivery, invalidateStale
 import { withDeadline } from './watchdog.mjs'
 import { EffectRefused, admitEffect, ensureEffectGate, isPreTransportRefusal, refuseBeforeTransport } from '../effects/effect-gate.mjs'
 import { revertUnsentDispatch } from '../ledger/intents.mjs'
+import { journalTransition } from '../restore/seal-inventory.mjs'
 import { basisOf as resultBasis, clearWithdrawal, deliveryEligibility, recordBasis, recordBasisFromPackage, supersededResult, withdrawEligibility, withdrawalOf } from './eligibility.mjs'
 import { PUBLISHER_AUTHOR } from '../issuer/delivery-issuer.mjs'
 
@@ -50,7 +51,7 @@ export class DeliveryController {
     let r; try { r = await this.verifier.handle(op, params) } catch { r = { ok: false, code: 'VERIFIER.UNAVAILABLE' } }
     if (!r?.ok) return { ok: false, code: r?.code ?? 'VERIFIER.UNAVAILABLE', reset_at: r?.more?.[1] ?? null }
     const v = verifyRemoteObservation(r.envelope, { policy: this.policy, now: this.L.now(), expect })
-    return v.ok ? { ok: true, observation: v.observation } : { ok: false, code: v.problems[0] }
+    return v.ok ? { ok: true, observation: v.observation, envelope: r.envelope } : { ok: false, code: v.problems[0] } // the envelope is returned so a transition of a sealed row can journal its authenticated basis (closeout C4)
   }
   evalFacts() {
     const self = this
@@ -503,7 +504,8 @@ export class DeliveryController {
     const own = (v.observation.details.staging_runs ?? []).filter((r) => ['pending', 'in_progress'].includes(r.status) && !r.ineligible)
     const unresolvedIntent = this.L.db.prepare("SELECT 1 FROM action_intents WHERE task_id=? AND action='dispatch_staging_candidate' AND status IN ('intended','dispatched','uncertain')").get(taskId)
     if (o.state === 'unresolved' && !unresolvedIntent && own.length === 0) resolveStaging(this.L, taskId, { observedIdle: true }) // review O3: an unresolved hold becomes releasable only with proof
-    releaseStaging(this.L, taskId, { observedIdle: own.length === 0, basis })
+    // D3.9-R2 closeout (C4): on a RESTORED ledger the reader-signed idle observation this release rests on is journaled IN THE SAME TRANSACTION (the seal re-verifies it: a staging reservation is never freed without it)
+    this.L.tx(() => { const x = releaseStaging(this.L, taskId, { observedIdle: own.length === 0, basis }); if (x.ok && !x.duplicate) journalTransition(this.L, { table: 'staging_reservations', pk: o.reservation_id, to: 'released', basis: { kind: 'observation', envelope: v.envelope } }) })
   }
   suspend(taskId, cause, codes = [], extra = {}) { this.clearHolds(this.L.getTask(taskId)); suspendTechnically(this.e, taskId, { cause, stage: this.L.getTask(taskId).state, codes, ...extra }); return P('technically_suspended') }
   ownerBlock(taskId, code) { this.e.applyWait(taskId, { kind: 'blocked', reason: 'OWNER_DECISION_REQUIRED', codes: [`OWNER_DECISION_REQUIRED:${code}`] }); return P('owner_blocked') }

@@ -6,7 +6,8 @@ import { writeFileSync, existsSync } from 'node:fs'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { createBackup, fileWitness, recoverLedger, sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { RestoreSealGate, buildSealDetails, restoreHistory } from '../orchestrator/restore/restore-seal.mjs'
-import { CLASSIFIED_TABLES, buildInventory } from '../orchestrator/restore/seal-inventory.mjs'
+import { CLASSIFIED_TABLES, buildInventory, journalTransition, reviewRuleForTest } from '../orchestrator/restore/seal-inventory.mjs'
+import { markStagingUnresolved } from '../orchestrator/delivery/state.mjs'
 import { verifyRestoreAdmission, verifyRestoreEpoch } from '../orchestrator/restore/restore-admission.mjs'
 import { RestoreAdmissionAuthority } from '../orchestrator/issuer/restore-admission-authority.mjs'
 import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
@@ -192,4 +193,49 @@ test('inventory completeness: EVERY ledger table is classified (frozen / transit
   } finally { L.close() }
   const A = RestoreAdmissionAuthority.create({ file: path.join(d, 'ra.json') }); const adm = A.admit({ ledgerIdentity: 'L', manifestSha256: 'a'.repeat(64) }); assert.equal(adm.doc.simulated, true)
   assert.equal(verifyRestoreAdmission(adm, { authorities: [A.authority], requireLive: true }).code, 'RESTORE.ADMISSION_SIMULATED'); assert.equal(verifyRestoreAdmission({ ...adm, doc: { ...adm.doc, simulated: false } }, { authorities: [A.authority] }).code, 'RESTORE.ADMISSION_MALFORMED')
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------- D3.9-R2 closeout, C2 (doc 72 §3)
+test('newer-event task check (closeout C2): after the seal a task row WRITTEN BACK over a post-seal event (equal to its sealed values) or ADVANCED to a state no appended event produced is refused — the row must reflect the NEWEST event; legitimate post-seal progress stays accepted', async () => {
+  const h = await rh(); const a = api(h); await h.drive({ maxRounds: 30 }); await sealNow(h)
+  const sealed = one(h, 'SELECT * FROM tasks WHERE task_id=?', a); const evAtSeal = one(h, 'SELECT MAX(seq) s FROM task_events WHERE task_id=?', a).s
+  await h.drive({ maxRounds: 25 }); const now = one(h, 'SELECT * FROM tasks WHERE task_id=?', a); assert.ok(one(h, 'SELECT MAX(seq) s FROM task_events WHERE task_id=?', a).s > evAtSeal, 'post-seal events exist'); assert.notEqual(now.state_revision, sealed.state_revision)
+  assert.equal(now.fencing_token, sealed.fencing_token, 'no fencing advance and no cancellation: the authority log records nothing that would refuse the write-back by itself')
+  assert.deepEqual(await gate(h).ensure(), { ok: true }, 'legitimate post-seal progress is accepted')
+  const put = (row) => { const cols = Object.keys(row).filter((k) => k !== 'task_id'); h.ledger.db.prepare(`UPDATE tasks SET ${cols.map((c) => `${c}=?`).join(',')} WHERE task_id=?`).run(...cols.map((c) => row[c]), a) }
+  drop(h, 'tasks') // a writer not bound by the ledger's own triggers: the seal's check is the layer under test (the triggers are not what is being isolated, so they are removed for this probe only)
+  put(sealed); assert.equal((await gate(h).ensure()).code, 'RESTORE.SEAL_TASK_INCONSISTENT', '(1) a row written back over a post-seal event is not the sealed state — it is a write around the event log')
+  put(now); assert.deepEqual(await gate(h).ensure(), { ok: true }, 'control: the true row verifies again')
+  const lc = JSON.parse(now.lifecycle_json); const rev = now.state_revision + 5; put({ ...now, state: 'completed', state_revision: rev, lifecycle_json: JSON.stringify({ ...lc, state: 'completed', state_revision: rev }) })
+  assert.equal((await gate(h).ensure()).code, 'RESTORE.SEAL_TASK_INCONSISTENT', '(2) a lifecycle-consistent state that NO appended event produced is refused'); h.close()
+})
+
+test('review rule candidate binding (closeout C4): a post-seal verified_pass needs the signed review evidence of THIS review — same task, kind, candidate AND tree; a valid review of ANOTHER candidate, tree or kind is refused', async () => {
+  const h = await rh(); api(h); await h.drive({ until: () => one(h, "SELECT COUNT(*) n FROM reviews WHERE status='verified_pass'").n >= 1, maxRounds: 600 })
+  const rv = one(h, "SELECT * FROM reviews WHERE status='verified_pass'"); const c = { L: h.ledger, policy: h.delivery.policy, sealAt: 0 }; const sealed = { aux: { status: 'submitted', evidence_id: null } }; const U = 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+  assert.equal(reviewRuleForTest(c, sealed, rv), null, 'control: the review\'s own signed evidence (same task, kind, candidate, tree) is the basis')
+  assert.equal(reviewRuleForTest(c, sealed, { ...rv, candidate_sha: 'e'.repeat(40) }), U, 'a valid review of ANOTHER candidate of the same task')
+  assert.equal(reviewRuleForTest(c, sealed, { ...rv, tree_digest: 'd'.repeat(64) }), U, 'a valid review of another TREE')
+  assert.equal(reviewRuleForTest(c, sealed, { ...rv, kind: rv.kind === 'independent_review' ? 'security_review' : 'independent_review' }), U, 'a valid review of another KIND')
+  assert.equal(reviewRuleForTest(c, sealed, { ...rv, task_id: 'task-someone-else' }), U, 'another task (the original requirement, kept)')
+  assert.equal(reviewRuleForTest({ ...c, sealAt: h.clock.now() + 1 }, sealed, rv), U, 'evidence accepted BEFORE the seal is not a post-seal basis (kept)')
+  h.close()
+})
+
+test('staging reservation release (closeout C4): held -> released needs the reader-signed idle observation journaled with the release (the documented runtime rule); a forged release, a wrong-subject observation or an unresolved reservation is refused; the legitimate controller release and the restrictive held -> unresolved are accepted', async () => {
+  const held = async () => { const h = await rh(); const a = api(h); await h.drive({ until: () => one(h, "SELECT COUNT(*) n FROM staging_reservations WHERE state='held'").n > 0, maxRounds: 800 }); const res = one(h, "SELECT reservation_id FROM staging_reservations WHERE state='held'").reservation_id; await sealNow(h); return { h, a, res } }
+  const U = 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+  { // (1) a release written around the controller: no authenticated basis at all
+    const { h, res } = await held(); h.ledger.db.prepare("UPDATE staging_reservations SET state='released', released_at=?, release_basis='forged:no_evidence' WHERE reservation_id=?").run(h.clock.now(), res)
+    assert.equal((await gate(h).ensure()).code, U, 'the shared staging environment is never freed without the reader\'s idle observation'); h.close() }
+  { // (2) an authenticated observation of SOMETHING ELSE (the main ref) is no basis for this task's staging idleness
+    const { h, res } = await held(); const other = await h.delivery.verifier.handle('observe_main', {}); assert.equal(other.ok, true)
+    h.ledger.tx(() => { h.ledger.db.prepare("UPDATE staging_reservations SET state='released', released_at=?, release_basis='forged:wrong_observation' WHERE reservation_id=?").run(h.clock.now(), res); journalTransition(h.ledger, { table: 'staging_reservations', pk: res, to: 'released', basis: { kind: 'observation', envelope: other.envelope } }) })
+    assert.equal((await gate(h).ensure()).code, U, 'a signed observation of another subject is refused'); h.close() }
+  { // (3) restrictive held -> unresolved is accepted; a release out of the unresolved hold without proof is refused
+    const { h, a, res } = await held(); assert.equal(markStagingUnresolved(h.ledger, a), true); assert.deepEqual(await gate(h).ensure(), { ok: true }, 'restrictive: an unresolved effect stays owned')
+    h.ledger.db.prepare("UPDATE staging_reservations SET state='released', released_at=?, release_basis='forged' WHERE reservation_id=?").run(h.clock.now(), res); assert.equal((await gate(h).ensure()).code, U); h.close() }
+  { // (4) the LEGITIMATE controller release: its own reader-signed idle observation is journaled in the same transaction and the seal accepts it
+    const { h, a, res } = await held(); await h.delivery.maybeReleaseStaging(a, 'closeout'); assert.equal(one(h, 'SELECT state FROM staging_reservations WHERE reservation_id=?', res).state, 'released')
+    assert.equal(one(h, "SELECT COUNT(*) n FROM meta WHERE key LIKE ?", `sealed_transition:staging_reservations:${res}:released:%`).n, 1, 'journaled with the release'); assert.deepEqual(await gate(h).ensure(), { ok: true }); h.close() }
 })

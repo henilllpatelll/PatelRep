@@ -13,7 +13,7 @@ import { D39_MUTATIONS } from './mutations-d39.mjs'
 import { D39R_MUTATIONS, D39R_SIGNATURES } from './mutations-d39r.mjs'
 import { AMENDMENTS } from './mutation-amendments.mjs'
 import { D39R2_AMENDMENTS } from './mutation-amendments-d39r2.mjs'
-import { D39R2_MUTATIONS, D39R2_SIGNATURES } from './mutations-d39r2.mjs'
+import { D39R2_MUTATIONS, D39R2_SIGNATURES, D39R2_SIGNATURE_ADDITIONS } from './mutations-d39r2.mjs'
 import { EXPECTED_FAILURES } from './mutation-signatures.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
@@ -85,7 +85,10 @@ export const SIGNATURE_AMENDMENTS = Object.freeze({
 export const MUTATIONS = [...applyAmendments([...applyAmendments(HISTORICAL_MUTATIONS, AMENDMENTS), ...D39R_MUTATIONS], D39R2_AMENDMENTS), ...D39R2_MUTATIONS]
 export const AMENDED_IDS = Object.freeze(new Set([...AMENDMENTS.map((a) => a.id), ...D39R2_AMENDMENTS.map((a) => a.id)]))
 /** The expected failure signature of a mutation id (declared before any run). */
-export const expectedFor = (id) => SIGNATURE_AMENDMENTS[id]?.expected ?? EXPECTED_FAILURES[id] ?? D39R_SIGNATURES[id] ?? D39R2_SIGNATURES[id] ?? null
+export const expectedFor = (id) => {
+  const base = SIGNATURE_AMENDMENTS[id]?.expected ?? EXPECTED_FAILURES[id] ?? D39R_SIGNATURES[id] ?? D39R2_SIGNATURES[id] ?? null
+  return base && D39R2_SIGNATURE_ADDITIONS[id] ? Object.freeze([...base, ...D39R2_SIGNATURE_ADDITIONS[id]]) : base // closeout (doc 72 §3): additive only — the original signature stays first and unchanged
+}
 const LOAD_FAILURE = /ERR_MODULE_NOT_FOUND|Cannot find module|does not provide an export named|ERR_INVALID_ARG|(SyntaxError[\s\S]{0,400}(compileSourceTextModule|ModuleLoader|ModuleJob))/
 /**
  * D3.9-R A8 (SEC-10 / EVD-3) — the STRENGTHENED classification. A nonzero exit alone is never a detection:

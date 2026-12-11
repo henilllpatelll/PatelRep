@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { rh, api, st } from './d37-helpers.mjs'
+import { rh, api, st, AUTHORITY_CONFIG } from './d37-helpers.mjs'
 import { pathToFileURL } from 'node:url'
 import { P8V2, P9, P11 } from '../orchestrator/sim/release-harness.mjs'
 import { disposableCopy } from '../orchestrator/sim/delivery-harness.mjs'
@@ -46,13 +46,20 @@ test('R-51 chain reconciliation: P8v2 -> P9 -> P11 apply in order on a disposabl
   assert.throws(() => disposableCopy(['P8-d37-merge-release-recovery-authority.patch', P8V2], files, 'dh39-p8-p8v2-'), 'P8 and P8v2 never both')
 })
 
-test('R-51 gap and fix: a controller that dispatches a request id / digest the reader never admitted (same target sha) is AUTHORIZED under the original P8 and REFUSED under P8v2', async () => {
-  const p8 = await rh(); const a = api(p8); compromise(p8)
-  await p8.drive({ until: () => dispatches(p8).length > 0 || !!p8.ledger.getSuspension(a) || st(p8, a) === 'blocked', maxRounds: 1200 })
-  assert.equal(dispatches(p8).length, 1, 'original P8: the forged request was authorized and dispatched (the gap)'); assert.equal(dispatches(p8)[0].inputs.automation_source_run_id, FORGED_REQ); p8.close()
-  const v2 = await rh({ config: 'p8v2' }); const b = api(v2); compromise(v2)
+// D3.9-R2 closeout (R-51, doc 72 §5): the historical GAP can only be shown on the reconstructed ORIGINAL P8, i.e. under the default (p8) configuration; under p8v2 / integrated no original-P8 harness exists (rh() returns the
+// admission-bound authority), so that half does not apply there — and an obsolete historical P8 assertion must never stop the FIX half from executing on the ACTUAL authority (the integrated one included).
+if (AUTHORITY_CONFIG === 'p8') {
+  test('R-51 gap (historical P8 reconstruction only): a controller that dispatches a request id / digest the reader never admitted (same target sha) is AUTHORIZED under the original P8', async () => {
+    const p8 = await rh({ config: 'p8' }); const a = api(p8); compromise(p8)
+    await p8.drive({ until: () => dispatches(p8).length > 0 || !!p8.ledger.getSuspension(a) || st(p8, a) === 'blocked', maxRounds: 1200 })
+    assert.equal(dispatches(p8).length, 1, 'original P8: the forged request was authorized and dispatched (the gap)'); assert.equal(dispatches(p8)[0].inputs.automation_source_run_id, FORGED_REQ); p8.close()
+  })
+}
+
+test('R-51 fix: a controller that dispatches a request id / digest the reader never admitted (same target sha) is REFUSED by the admission-bound authority — P8v2, and under the integrated configuration the checkout\'s OWN integrated authority', async () => {
+  const v2 = await rh({ config: 'p8v2' }); const b = api(v2); compromise(v2) // under DH3_AUTHORITY_CONFIG=integrated the harness runs on the integrated authority itself (nothing reconstructed)
   await v2.drive({ until: () => dispatches(v2).length > 0 || !!v2.ledger.getSuspension(b) || st(v2, b) === 'blocked', maxRounds: 1200 })
-  assert.equal(dispatches(v2).length, 0, 'P8v2: nothing reached production'); const s = v2.ledger.getSuspension(b); assert.equal(s?.cause, 'RELEASE_AUTHORITY_DENIED')
+  assert.equal(dispatches(v2).length, 0, `${AUTHORITY_CONFIG}: nothing reached production`); const s = v2.ledger.getSuspension(b); assert.equal(s?.cause, 'RELEASE_AUTHORITY_DENIED')
   assert.match(JSON.stringify(s), /EVIDENCE\.(MISSING|NOT_PASSING):release_admission/, 'refused because the PRESENTED admission does not name that request / document'); v2.close()
 })
 
