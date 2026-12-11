@@ -23,32 +23,33 @@ const codes = (d) => d.reason_codes
 const publishEvidenceFor = (t, p = ACTIVE) => [ev('task_authority', { over: { authority_digest: digestOf(t.task.authority) } }, p), ev('test_results', {}, p)]
 
 test('a fully evidenced publication is allowed only once the policy ACTIVATES it; under the shipped policy it is dry-run only', () => {
-  const ok = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), publishEvidence())
+  // R-31: publish_candidate_branch now requires independent_review as contract evidence (the delivery layer already did), so "fully evidenced" includes it
+  const ok = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [...publishEvidence(), ev('independent_review')])
   assert.equal(ok.decision, 'allow', JSON.stringify(ok))
   assert.equal(ok.verified, true)
   assert.deepEqual(codes(ok), ['SAFEGUARDED_VERIFIED'])
   assert.equal(ok.policy_revision, ACTIVE.revision)
-  assert.equal(ok.accepted_evidence.length, 2)
+  assert.equal(ok.accepted_evidence.length, 3)
 
-  const dry = run(SHIPPED, request('publish_candidate_branch'), publishTrusted(), publishEvidence(SHIPPED))
+  const dry = run(SHIPPED, request('publish_candidate_branch'), publishTrusted(), [...publishEvidence(SHIPPED), ev('independent_review', {}, SHIPPED)])
   assert.equal(dry.decision, 'deny')
   assert.deepEqual(codes(dry), ['ACTIVATION.NOT_ACTIVE:publish_candidate_branch'])
   assert.equal(dry.dry_run.requirements_met, true)
 })
 
 test('the evaluator is deterministic: same inputs, byte-identical decision', () => {
-  const evd = publishEvidence()
+  const evd = [...publishEvidence(), ev('independent_review')] // R-31: a complete publish evidence set now includes independent_review (keeps the ALLOW path under test)
   const a = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), evd)
   const b = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), evd)
   assert.equal(JSON.stringify(a), JSON.stringify(b))
 })
 
 test('missing required evidence denies and names what is missing', () => {
-  const d = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [ev('task_authority')])
+  const d = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [ev('task_authority'), ev('independent_review')]) // R-31: independent_review is now required too
   assert.equal(d.decision, 'deny')
   assert.deepEqual(codes(d), ['EVIDENCE.MISSING:test_results'])
   assert.deepEqual(d.missing_evidence, ['test_results'])
-  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [])).sort(), ['EVIDENCE.MISSING:task_authority', 'EVIDENCE.MISSING:test_results'])
+  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [])).sort(), ['EVIDENCE.MISSING:independent_review', 'EVIDENCE.MISSING:task_authority', 'EVIDENCE.MISSING:test_results'])
 })
 
 test('implementation identity cannot self-approve, merge, publish or review', () => {
@@ -192,11 +193,11 @@ test('replay: nonce reuse with different content and re-presented single-use evi
 
 test('failing or open-finding verdicts do not satisfy a requirement', () => {
   const t = publishTrusted()
-  const failing = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { verdict: 'fail' } })])
+  const failing = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { verdict: 'fail' } })])
   assert.deepEqual(codes(failing), ['EVIDENCE.NOT_PASSING:test_results'])
-  const open = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: false }] } })])
+  const open = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: false }] } })])
   assert.deepEqual(codes(open), ['EVIDENCE.NOT_PASSING:test_results'])
-  const resolved = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: true }] } })])
+  const resolved = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: true }] } })])
   assert.equal(resolved.decision, 'allow')
 })
 
@@ -245,7 +246,7 @@ test('customer-agent activation is prohibited as an action, as a declared effect
   assert.ok(codes(d).includes('CUSTOMER_AGENT.ACTIVATION_TRIPWIRE'))
   const benign = publishTrusted({ candidate: candidate({ changes: [{ status: 'M', path: 'apps/api/agent_runtime/notes.md' }], added_lines: { 'apps/api/agent_runtime/notes.md': ['document the worker'] } }) })
   benign.task.authority.allowed_paths = ['apps/**']
-  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), benign, publishEvidenceFor(benign))), ['EVIDENCE.MISSING:security_review'], 'customer-agent paths add a security review but are not denied outright')
+  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), benign, [...publishEvidenceFor(benign), ev('independent_review')])), ['EVIDENCE.MISSING:security_review'], 'customer-agent paths add a security review but are not denied outright')
 })
 
 test('unauthorized spending and paid authentication are refused; subscription-only launch is the only way in', () => {
@@ -389,7 +390,7 @@ test('every prohibited action is denied for every identity with every kind of ev
 })
 
 test('evaluation never mutates its inputs (pure)', () => {
-  const t = publishTrusted(); const e = publishEvidence(); const r = request('publish_candidate_branch')
+  const t = publishTrusted(); const e = [...publishEvidence(), ev('independent_review')]; const r = request('publish_candidate_branch') // R-31: complete evidence set (ALLOW path)
   const before = JSON.stringify([t, e, r])
   run(ACTIVE, r, t, e)
   assert.equal(JSON.stringify([t, e, r]), before)
@@ -409,7 +410,7 @@ test('task scope is bound to the signed task_authority: widening the scope witho
   assert.equal(d.decision, 'deny')
   assert.ok(d.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.WRONG_AUTHORITY_DIGEST')))
   assert.ok(codes(d).includes('EVIDENCE.MISSING:task_authority'))
-  assert.equal(run(ACTIVE, request('publish_candidate_branch'), widened, publishEvidenceFor(widened)).decision, 'allow', 'fresh ingress evidence over the new scope is a new owner decision')
+  assert.equal(run(ACTIVE, request('publish_candidate_branch'), widened, [...publishEvidenceFor(widened), ev('independent_review')]).decision, 'allow', 'fresh ingress evidence over the new scope is a new owner decision')
 })
 
 test('single-use evidence needs a replay ledger: no ledger means no decision', () => {

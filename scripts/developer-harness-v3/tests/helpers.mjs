@@ -51,11 +51,20 @@ export const ISOLATED_ENV = Object.freeze({ id: ENV_ID, kind: 'isolated_vm', wor
 export const AUTHORITY = Object.freeze({ repository: REPO, base_sha: BASE, allowed_paths: Object.freeze(['apps/mobile/**', 'supabase/migrations/**']), denied_paths: Object.freeze([]) })
 export const authorityDigest = (a = AUTHORITY) => digestOf(a)
 
+// R-31: publish_candidate_branch and mark_pull_request_ready now carry the delivery_target check. The shared fixtures therefore describe ONE exact, task-owned remote target
+// (trusted side: what the controller's delivery record says the task owns; requested side: what a request names), so every existing assertion keeps the meaning it had.
+export const DELIVERY_BRANCH = 'dh3/task-1'
+export const DELIVERY_PR = 17
+export const TRUSTED_DELIVERY = Object.freeze({ repository: REPO, task_branch: DELIVERY_BRANCH, owned_pr_number: DELIVERY_PR })
+export const DELIVERY_REQUESTED = Object.freeze({
+  publish_candidate_branch: Object.freeze({ repository: REPO, branch: DELIVERY_BRANCH, head_sha: HEAD }),
+  mark_pull_request_ready: Object.freeze({ repository: REPO, branch: DELIVERY_BRANCH, pr_number: DELIVERY_PR, head_sha: HEAD }) })
+
 export function trustedFor(identity, over = {}) {
   // P8 (R-40): an ABSENT security_review_required now means REQUIRED; these fixtures are not about risk, so they say `false` explicitly (a dedicated test covers the default)
   return { identity, task: { task_id: 'task-1', fencing_token: 7, state_revision: 3, author_context_id: 'ctx-author', security_review_required: false,
     authority: structuredClone(AUTHORITY) },
-  environment: structuredClone(ISOLATED_ENV), candidate: candidate(), target_tip_sha: BASE,
+  environment: structuredClone(ISOLATED_ENV), candidate: candidate(), target_tip_sha: BASE, delivery: structuredClone(TRUSTED_DELIVERY),
   resources: { 'res-own-stale': { owner_task_id: 'task-1', kind: 'container', lifecycle: 'stale' }, 'res-other': { owner_task_id: 'task-2', kind: 'container', lifecycle: 'stale' },
     'res-own-running': { owner_task_id: 'task-1', kind: 'process', lifecycle: 'running' }, 'res-own-migration': { owner_task_id: 'task-1', kind: 'migration', lifecycle: 'idle' } },
   ...over }
@@ -81,7 +90,11 @@ export function evidence(type, { policy, keys, over = {}, keyId = null, signWith
   return { schema: 'patelrep.developer-harness-v3.evidence', version: 1, payload, signature: { alg: 'ed25519', key_id, value } }
 }
 
-export const request = (action, over = {}) => ({ action, task_id: 'task-1', ...over })
+/** R-31: the two actions that gained delivery_target get their exact, valid delivery target by default (explicit `over.params` entries are merged over it, never replaced). */
+export const request = (action, over = {}) => {
+  const d = Object.hasOwn(DELIVERY_REQUESTED, action) ? DELIVERY_REQUESTED[action] : null
+  return { action, task_id: 'task-1', ...over, ...(d ? { params: { delivery: { ...d }, ...(over.params ?? {}) } } : {}) }
+}
 
 // D3.6: reconciliation accepts ONLY verified observations signed by the policy-pinned reader (delivery_verifier). Test-only signing of such observations:
 import { OBSERVATION_DOMAIN, OBSERVATION_SCHEMA, verifyRemoteObservation } from '../orchestrator/delivery/observation.mjs'

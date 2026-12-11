@@ -14,7 +14,7 @@ import { isSatisfying } from '../authority/evidence.mjs'
 import { BASE, ENV_ID, HEAD, PATCH, REPO, TREE, buildPolicy, evidence, NOW, proveAbsent } from './helpers.mjs'
 
 const AUTH = { allowed_paths: ['apps/mobile/**', 'supabase/migrations/**'], denied_paths: [] }
-const PUBLISH = 'publish_candidate_branch' // requires task_authority + test_results
+const PUBLISH = 'publish_candidate_branch' // requires task_authority + test_results + independent_review (R-31)
 const READY = 'mark_pull_request_ready' // requires task_authority + test_results + independent_review + publication_receipt + ci_gate
 const OPEN_HIGH = { id: 'f-1', severity: 'high', resolved: false }
 const RESOLVED_HIGH = { id: 'f-1', severity: 'high', resolved: true }
@@ -36,7 +36,7 @@ function setup({ activate = [PUBLISH, READY], mutate = null } = {}) {
   const accept = (type, over = {}) => { const e = ev(type, over); const r = acceptEvidence(L, e, { policy: pol.policy }); assert.ok(r.ok, `${type}: ${JSON.stringify(r)}`); return { id: e.payload.evidence_id, satisfying: r.satisfying } }
   return { L, pol, clock, policy: pol.policy, ev, accept, reviewRecord }
 }
-const publishIds = (S, over = {}) => ({ ids: [S.accept('task_authority').id, S.accept('test_results', over).id] })
+const publishIds = (S, over = {}) => { const ids = [S.accept('task_authority').id, S.accept('test_results', over).id]; S.reviewRecord('independent_review'); ids.push(S.accept('independent_review').id); return { ids } } // R-31: independent_review appended LAST (ids[0] / ids[1] keep their meaning)
 const begin = (S, ids, over = {}) => beginIntent(S.L, { taskId: 'task-1', action: PUBLISH, idempotencyKey: 'pub-1', params: { branch: 'feature/x' }, evidenceIds: ids, policy: S.policy, candidateSha: HEAD, ...over })
 const consumedCount = (S) => S.L.db.prepare('SELECT COUNT(*) c FROM evidence WHERE consumed_at IS NOT NULL').get().c
 const intentCount = (S) => S.L.db.prepare('SELECT COUNT(*) c FROM action_intents').get().c
