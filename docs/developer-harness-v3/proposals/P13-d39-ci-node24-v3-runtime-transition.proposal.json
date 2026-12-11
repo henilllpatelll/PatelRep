@@ -1,0 +1,121 @@
+{
+  "schema": "patelrep.developer-harness-v3.design-proposal",
+  "version": 1,
+  "id": "P13-ci-node24",
+  "status": "inert_proposal_not_applied",
+  "requires_independent_review": true,
+  "requires_owner_authorization": true,
+  "title": "D3.9 CI compatibility: an explicit Node 24 runtime for the V3 regression step only",
+  "why": "Protected Linux CI (run 48801813809) executed the V3 registry on Node v22.23.5. The ledger write fence needs DatabaseSync#setAuthorizer (Node >= 24.10.0). 94 of 100 failing files fail only with 'db.setAuthorizer is not a function'. The authorizer is NOT made optional, skipped or emulated; the V3 steps run on a supported runtime instead.",
+  "base": { "main_sha": "83b263db7b58b5f6030ea2d86a8f9ee78e386a92", "note": "all three target files are byte-identical on main and on the D3.9 branch (blob ids below)" },
+  "patch": {
+    "file": "P13-d39-ci-node24-v3-runtime-transition.patch",
+    "sha256": "3e5c16f82304b7915d5dcd35a052877edf451464aaae09119d6391cac16e70ea",
+    "bytes": 15565,
+    "applies_with": "git apply --check docs/developer-harness-v3/proposals/P13-d39-ci-node24-v3-runtime-transition.patch  (clean on e87fa037 and on 83b263db)"
+  },
+  "digest_convention": "sha256 of LF-normalized content (as the V2 trusted-provenance verifier and the workflow test compute it); git blob ids are of the LF content",
+  "changes": [
+    {
+      "path": ".github/workflows/ci.yml",
+      "class": "control-plane workflow (human-only automation category github-automation); pinned in full by scripts/developer-harness-v2-ci-workflow.test.mjs (BASELINE_WORKFLOW_SHA256); NOT in the V2 enforcement set",
+      "from_sha256": "d137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd",
+      "to_sha256": "2bea266e63ce416e3d84be113bf42aac66aa846ed15a12f5adc76cc15c0ec18c",
+      "from_blob": "3dd3cbeeb97ed5e6d38f602760e3e23b4a19356e",
+      "to_blob": "c3eb9829dc1fe8d43c9d4facc7667bc602d47f08",
+      "edit": "ONE hunk in job release-workflow-contract: after the V2 suites step and before the V3 suites step, insert a comment, `actions/setup-node@v7` with the single input node-version \"24\", and a runtime identity gate step. Nothing else changes (Node 22 setup, contract list, provenance preparation, V2 step, V3 step, CI Gate all byte-identical)."
+    },
+    {
+      "path": "scripts/developer-harness-v2-ci-workflow.test.mjs",
+      "class": "V2 enforcement set member (pinned in enforcement-set.mjs PINS) - needs a protected-transition entry",
+      "from_sha256": "f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0",
+      "to_sha256": "b9cb70ab388f3300b0032ec352d9b763774aac39c24568e269074ad9b31e8224",
+      "from_blob": "42b6ff85044dcfaa1a0086b5fed397415b767e6f",
+      "to_blob": "f8a3859396dcd9ce7121d30eecf7d13f593a4b53",
+      "edit": "Two new exact-step rules (V3_NODE_STEP, V3_GATE_STEP), step count 6 -> 8, V3 step index 5 -> 7, uniqueness rules, 15 new disposable mutations (each must trip its structural rule AND the release-block pin), an order assertion (V2 suites -> Node 24 -> gate -> V3), a 'moved after the V3 suites' assertion, and the two re-pinned digests below."
+    },
+    {
+      "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+      "class": "V2 enforcement ROOT file (holds PINS; cannot pin itself) - needs a protected-transition entry",
+      "from_sha256": "d2a243e6a34d5c5917eca3fb36342f6b08ea3443cc11b6b07a94fe1753eecd9f",
+      "to_sha256": "fcc3cd6238c7df2d0840bf64ad391ee045c5f16d4c264faa4be6d5cf9f2d7f42",
+      "from_blob": "f63a6ae66bbecc8a2834329b55c6ca63c383f033",
+      "to_blob": "e1c1f6a2d9079a94e0b10165198485aefdddbc83",
+      "edit": "ONE line: the PINS value for scripts/developer-harness-v2-ci-workflow.test.mjs (f0d04e23... -> b9cb70ab...)."
+    }
+  ],
+  "pins_inside_the_workflow_test": {
+    "BASELINE_RELEASE_BLOCK_SHA256": { "from": "59024bf6f65c7cf9c753beb80407ad61150d660a90780c5abf5afc96aceec8e2", "to": "71b9f55af982deefe25eca6986ebd189b50b9dd38dba148b5847c538e3302aa5" },
+    "BASELINE_WORKFLOW_SHA256": { "from": "d137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd", "to": "2bea266e63ce416e3d84be113bf42aac66aa846ed15a12f5adc76cc15c0ec18c" },
+    "unchanged": "BASELINE_GATE_BLOCK_SHA256 (CI Gate), BASELINE_RELEASE_SHA256 (the 67-file contract list), PREP_STEP, HARNESS_STEP, V3_STEP, permissions and secrets counts"
+  },
+  "companion_ordinary_file": {
+    "path": "scripts/developer-harness-v3/ci/assert-runtime.mjs",
+    "git_blob": "c3574b6241e461e39093891a80ee96daf25cf3dd",
+    "sha256": "7bf63d38bd1d1b92244d200129430079d22321678f2e1705cafeb64ef635b2ea",
+    "rule": "Self-contained (node: built-ins only), so the SAME BYTES are valid on main and on the D3.9 branch. The transition PR must carry exactly this file (and its tests) so that later merging main into the D3.9 branch is a clean identical-add, not a conflict. It is an ordinary V3 file, not part of the enforcement set."
+  },
+  "runtime_selection": {
+    "selected": "24 (major, floating) - the repository's established policy: all 16 existing setup-node steps pin the major only; actions are pinned by tag (@v7)",
+    "floor": "24.10.0 (DatabaseSync#setAuthorizer introduced), enforced by the gate on the RESOLVED runtime, not assumed from the setting",
+    "locally_verified_runtime": "v24.19.0 (released 2026-08-03, not security-flagged in the official index)",
+    "finding": "v24.19.0 is NOT the current patch. The official release index (https://nodejs.org/dist/index.json, fetched 2026-12-11, sha256 14a06218...) lists security-flagged releases after it: v24.22.1 (2026-10-20), v24.22.3 (2026-11-10), v24.24.0 (2026-12-07, current). A floating \"24\" resolves to v24.24.0 today. Pinning exactly v24.19.0 would deliberately select a runtime with known later security releases.",
+    "consequence": "The V3 registry has been verified only on v24.19.0 (Windows). Its first Linux execution on Node 24 will be on the runner-resolved patch (v24.24.0 today). That is an UNVERIFIED combination until the protected run; the gate prints the resolved identity so evidence is exact.",
+    "owner_decision_required": "Floating \"24\" (recommended, repo convention, receives security patches, identity recorded per run) versus an exact patch such as \"24.24.0\" (reproducible; every Node security release then needs its own protected transition). Nothing is silently introduced: this proposal states the choice."
+  },
+  "preserved_enforcement": [
+    "Node 22 stays for the 67 release contracts, the provenance preparation and the V2 suites (steps 1-5 byte-identical)",
+    "V3 failure propagation: the V3 step is unchanged; no continue-on-error, no if:, no || true; the gate and the V3 step are each pinned exactly, including their timeouts",
+    "the gate runs BEFORE any suite: an unsupported runtime is one named failure, not hundreds of downstream failures, and never a pass",
+    "CI Gate block, its needs and required checks, job permissions, secrets, the 'release-workflow-contract' check name: unchanged",
+    "no new network access, secret, permission or action: setup-node@v7 is already an approved action in the same job"
+  ],
+  "cannot_be_skipped_weakened_or_run_under_an_incompatible_runtime": [
+    "removal of either new step: RELEASE_STEP_COUNT + release-block pin",
+    "Node lowered/floated (22, lts/*): V3_NODE_STEP_NOT_EXACT; extra input, if:, duplication: V3_NODE_STEP_NOT_EXACT / _NOT_UNIQUE",
+    "gate removed, if:false, continue-on-error, || true, swapped command, extra argument, timeout removed, duplicated: each has a named rule",
+    "the two steps moved after the V3 suites, or the V3 suites before them: order assertion + exact-index rules",
+    "even if the setting were edited in a way the pin missed, the gate fails closed on the resolved runtime (Node < 24.10.0, no setAuthorizer, a missing constant, or an authorizer that does not actually refuse) and the ledger refuses a writable open with LEDGER.RUNTIME_UNSUPPORTED"
+  ],
+  "effects": {
+    "V2": "none beyond the two pin edits; V2 suites keep Node 22",
+    "staging_trusted_provenance": "the two enforcement-set changes are protected changes: Staging Gate reports PROV.UNAUTHORIZED_PROTECTED_CHANGE until a register entry exists; ci.yml is not in the enforcement set but is a human-only path",
+    "release_tooling": "none: no release, deployment, production or migration workflow is touched",
+    "activation": "none: all 43 activation gates stay unclosed; this is a CI runtime change, not an activation",
+    "DH-01": "the owner-installed launch-guard pins were NOT inspected (inspection of the launch guard is denied to this session by DH01.SELF_PROTECTION). The owner must check, after the merge, whether those pins cover enforcement-set.mjs or the workflow test, and re-pin by hand if they do"
+  },
+  "register_entry_template": {
+    "note": "INERT TEMPLATE. Not added to docs/developer-harness-v2/protected-transitions.json. The register is read only from trusted main; an entry must name a pull request numbered LOWER than the register PR, the exact originally-reviewed head X, a window of at most 31 days, and exactly the two enforcement-set changes below.",
+    "id": "PT-0003",
+    "pull_request": "<number of the runtime-transition PR (PR-T), opened BEFORE the register PR>",
+    "head_sha": "<X: the exact PR-T head the owner reviewed>",
+    "approved_by": "owner",
+    "approved_on": "<owner-chosen UTC date>",
+    "expires_on": "<approved_on + at most 31 days>",
+    "reason": "D3.9 CI compatibility: Node 24 for the V3 regression step; two exact-step rules and re-pins in the pinned workflow test.",
+    "changes": [
+      { "path": "scripts/developer-harness-v2-ci-workflow.test.mjs", "from": "f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0", "to": "b9cb70ab388f3300b0032ec352d9b763774aac39c24568e269074ad9b31e8224" },
+      { "path": "scripts/developer-harness-v2/context/enforcement-set.mjs", "from": "d2a243e6a34d5c5917eca3fb36342f6b08ea3443cc11b6b07a94fe1753eecd9f", "to": "fcc3cd6238c7df2d0840bf64ad391ee045c5f16d4c264faa4be6d5cf9f2d7f42" }
+    ],
+    "caveat": "`from` is main's digest at approval time: if main changes either file first (or PT-0002 consumption alters enforcement-set.mjs), the digests must be re-derived and the entry renewed. PT-0001/PT-0002 are expired (2026-12-10) and may be pruned in the same register-only PR."
+  },
+  "recommended_sequence": [
+    "0. Owner decides the runtime selection above and authorizes the transition (this session has no such authorization).",
+    "1. PR-T: a NEW branch from CURRENT origin/main (not from the D3.9 branch) with exactly: the P13 patch applied, scripts/developer-harness-v3/ci/assert-runtime.mjs (blob c3574b62...), and the assert-runtime tests (the d34-ci-runner additions). No D3.9 content. Open it BEFORE the register PR so its number is lower. Do not merge it.",
+    "2. PR-T's CI runs the EXISTING main V3 registry on Linux Node 24 for the first time and prints the resolved runtime. Its Staging Gate fails with PROV.UNAUTHORIZED_PROTECTED_CHANGE for the two paths and lists both digests: the owner reviews exactly that commit X.",
+    "3. Register-only PR-R (only on the owner's explicit request): adds PT-0003 for PR-T and X with exactly the two changes. Its Staging Gate validates the register and requires PR-T to exist and be older. The owner merges PR-R by hand.",
+    "4. Merge origin/main into PR-T's branch with a plain merge commit (default settings, nothing else pushed). CI + Staging Candidate run for H; the trusted job proves H = merge(X, main) and passes with PT-0003. Owner merges PR-T by hand.",
+    "5. Update the D3.9 branch (PR #288) by merging the new origin/main into it: assert-runtime.mjs and its tests are byte-identical on both sides (clean); the three protected files come from main. Then run the exact-candidate verification below on the merged head.",
+    "6. Protected CI + Staging Gate on #288 run on the new head. Only then can ready_for_human_review be evaluated. #288 stays draft and unmerged throughout."
+  ],
+  "remaining_before_protected_publication": [
+    "owner decision on runtime selection and authorization of PR-T / PR-R",
+    "independent review of this proposal and of the two ordinary commits",
+    "local run of the EXISTING main V3 registry on Node 24 from a git-archive export of origin/main (not done here) to pre-empt a PR-T surprise",
+    "exact-candidate binding after step 5: full V3 regression on Node 24 locally AND the protected Linux result; the 318-mutant registry is not repeated for this change (see doc 73 section 8)"
+  ],
+  "not_done_here": [
+    "no protected file was modified in the worktree; no branch, PR or register entry was created; nothing was pushed; no workflow was dispatched or rerun",
+    "no Node runtime was installed or replaced; the only runtime used is C:\\Program Files\\nodejs\\node.exe v24.19.0"
+  ]
+}
