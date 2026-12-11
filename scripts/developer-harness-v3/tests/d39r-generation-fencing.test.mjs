@@ -136,7 +136,11 @@ test('an unsupported runtime (no DatabaseSync#setAuthorizer) refuses a WRITABLE 
   const ro = Ledger.openReadOnly(f); ro.close() // the read-only handle never needed the authorizer
 })
 function statSyncOrNull(p) { try { return statSync(p) } catch { return null } }
-// the self-contained CI runtime gate and the ledger's own refusal name the SAME floor (a drift between them would let the gate pass a runtime the ledger refuses, or the reverse)
-test('the CI runtime gate and the ledger require the same Node floor', async () => {
-  const { MIN_NODE } = await import('../ci/assert-runtime.mjs'); const { LEDGER_MIN_NODE } = await import('../orchestrator/ledger/ledger.mjs'); assert.equal(MIN_NODE, LEDGER_MIN_NODE)
+// the self-contained CI runtime gate and the ledger's own refusal name the SAME floor and the SAME constants, and both equal what the ledger source actually uses (a drift in either direction would let the gate pass a runtime the ledger
+// refuses, or leave a write class the ledger depends on unprobed)
+test('the CI runtime gate and the ledger require the same Node floor and exactly the SQLITE_* constants the ledger source uses', async () => {
+  const gate = await import('../ci/assert-runtime.mjs'); const ledger = await import('../orchestrator/ledger/ledger.mjs'); assert.equal(gate.MIN_NODE, ledger.LEDGER_MIN_NODE)
+  assert.deepEqual([...gate.REQUIRED_CONSTANTS].sort(), [...ledger.LEDGER_REQUIRED_CONSTANTS].sort())
+  const used = [...new Set([...readFileSync(path.join(ROOT, 'orchestrator/ledger/ledger.mjs'), 'utf8').matchAll(/\bSQL\.(SQLITE_[A-Z_]+)/g)].map((m) => m[1]))].sort()
+  assert.deepEqual(used, [...ledger.LEDGER_REQUIRED_CONSTANTS].sort(), 'every SQL.SQLITE_* the ledger references is required by its refusal AND probed by the gate')
 })

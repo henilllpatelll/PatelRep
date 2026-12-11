@@ -35,10 +35,14 @@ const fenceError = (code) => Object.assign(new Error(code), { code })
  * A missing write-class constant would silently leave that class of statement unguarded (`Set#has(undefined)`), so it is refused the same way.
  */
 export const LEDGER_MIN_NODE = '24.10.0'
+/** EVERY `SQL.SQLITE_*` constant this module uses (a test pins this list to the source and to the CI runtime gate's own list). */
+export const LEDGER_REQUIRED_CONSTANTS = Object.freeze(['SQLITE_ALTER_TABLE', 'SQLITE_ANALYZE', 'SQLITE_ATTACH', 'SQLITE_CREATE_INDEX', 'SQLITE_CREATE_TABLE', 'SQLITE_CREATE_TEMP_INDEX', 'SQLITE_CREATE_TEMP_TABLE', 'SQLITE_CREATE_TEMP_TRIGGER',
+  'SQLITE_CREATE_TEMP_VIEW', 'SQLITE_CREATE_TRIGGER', 'SQLITE_CREATE_VIEW', 'SQLITE_CREATE_VTABLE', 'SQLITE_DELETE', 'SQLITE_DENY', 'SQLITE_DETACH', 'SQLITE_DROP_INDEX', 'SQLITE_DROP_TABLE', 'SQLITE_DROP_TEMP_INDEX', 'SQLITE_DROP_TEMP_TABLE',
+  'SQLITE_DROP_TEMP_TRIGGER', 'SQLITE_DROP_TEMP_VIEW', 'SQLITE_DROP_TRIGGER', 'SQLITE_DROP_VIEW', 'SQLITE_DROP_VTABLE', 'SQLITE_INSERT', 'SQLITE_OK', 'SQLITE_PRAGMA', 'SQLITE_REINDEX', 'SQLITE_UPDATE'])
 export function assertLedgerRuntime(proto = DatabaseSync.prototype, constants = SQL) {
   const missing = []
   if (typeof proto?.setAuthorizer !== 'function') missing.push('DatabaseSync#setAuthorizer')
-  for (const k of ['SQLITE_OK', 'SQLITE_DENY']) if (!Number.isInteger(constants?.[k])) missing.push(k)
+  for (const k of LEDGER_REQUIRED_CONSTANTS) if (!Number.isInteger(constants?.[k])) missing.push(k)
   if (WRITE_CODES.has(undefined)) missing.push('SQLITE_write_class_constants')
   if (missing.length) throw Object.assign(new Error(`LEDGER.RUNTIME_UNSUPPORTED: the write fence needs Node.js >= ${LEDGER_MIN_NODE}; running ${process.versions.node}; unavailable: ${missing.join(', ')}`), { code: 'LEDGER.RUNTIME_UNSUPPORTED', missing })
 }

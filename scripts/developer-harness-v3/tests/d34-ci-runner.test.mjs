@@ -49,32 +49,66 @@ test('REAL spawn on tiny fixture files: the spec-reporter output is parsed, a pa
   assert.deepEqual([by['a-ok.test.mjs'].tests, by['a-ok.test.mjs'].pass, by['a-ok.test.mjs'].problems], [2, 2, []])
   assert.ok(by['b-fail.test.mjs'].problems.includes('RESULT.FAILURES')); assert.ok(by['c-skip.test.mjs'].problems.includes('RESULT.SKIPS_NOT_ALLOWED')); assert.equal(r.ok, false)
 })
-// D3.9 CI compatibility: the runtime identity gate the V3 regression step runs first. It refuses an unsupported runtime BY NAME and never turns one into a pass; the check is functional (a real authorizer must really refuse).
+// D3.9 CI compatibility: the runtime identity / capability gate the V3 regression step runs first. It refuses an unsupported runtime BY NAME and never turns one into a pass. The check is functional and covers EVERY write class
+// the ledger's fence uses (not one convenient statement). Three requirements stay distinct: general capability (no argument), exact protected-CI certification (--exact X.Y.Z, supplied by the pinned workflow), and (not provided) live runtime identity.
 import { spawnSync } from 'node:child_process'
-import { atLeast, checkRuntime } from '../ci/assert-runtime.mjs'
+import { CLASSES, MIN_NODE, REQUIRED_CONSTANTS, atLeast, checkRuntime, parseArgs } from '../ci/assert-runtime.mjs'
 import { DatabaseSync, constants as SQLC } from 'node:sqlite'
 
-test('assert-runtime: the version comparison is exact (24.10.0 is the floor; a malformed version never passes)', () => {
-  assert.deepEqual([['24.10.0', '24.10.0'], ['24.19.0', '24.10.0'], ['25.0.0', '24.10.0'], ['24.9.9', '24.10.0'], ['22.23.5', '24.10.0'], ['24.10', '24.10.0'], ['garbage', '24.10.0'], ['24.x.0', '24.10.0'], ['24.10.1.5', '24.10.0'], ['25', '24.10.0'], ['24.10.0', '24.10']].map(([h, n]) => atLeast(h, n)), [true, true, true, false, false, false, false, false, false, false, false])
+const GATE = new URL('../ci/assert-runtime.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')
+const gateCli = (args, nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, GATE, ...args], { encoding: 'utf8', env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_NO_WARNINGS: '1' } })
+/** A DatabaseSync whose authorizer enforces everything EXCEPT the given class(es), or hands the callback altered arguments. */
+const wrapped = (transform) => class extends DatabaseSync { setAuthorizer(cb) { super.setAuthorizer(typeof cb === 'function' ? (code, a1, a2, d) => transform(cb, code, a1, a2, d) : cb) } }
+
+test('assert-runtime: the version comparison is exact (24.10.0 is the floor; a malformed or non-triple version never passes)', () => {
+  assert.deepEqual([['24.10.0', '24.10.0'], ['24.19.0', '24.10.0'], ['25.0.0', '24.10.0'], ['24.9.9', '24.10.0'], ['22.23.5', '24.10.0'], ['24.10', '24.10.0'], ['garbage', '24.10.0'], ['24.x.0', '24.10.0'], ['24.10.1.5', '24.10.0'], ['25', '24.10.0'], ['24.10.0', '24.10']].map(([h, n]) => atLeast(h, n)),
+    [true, true, true, false, false, false, false, false, false, false, false])
 })
 
-test('assert-runtime: the real runtime (Node >= 24.10.0) passes with an ENFORCING authorizer; Node 22, a runtime without setAuthorizer, a missing constant and an authorizer that does not enforce are each refused by name', () => {
+test('assert-runtime: the argument grammar is exactly [] or [--exact X.Y.Z]; anything else is refused', () => {
+  assert.deepEqual(parseArgs([]), { exact: null }); assert.deepEqual(parseArgs(['--exact', '24.24.0']), { exact: '24.24.0' })
+  for (const bad of [['--exact'], ['--exact', '24'], ['--exact', '24.24.0', 'x'], ['24.24.0'], ['--exact=24.24.0'], ['--skip'], ['--exact', '24.24.0-rc.1']]) assert.equal(parseArgs(bad), null, bad.join(' '))
+})
+
+test('assert-runtime: the REAL runtime passes with every write class ENFORCED (all constants present, every class refused when denied and runnable once the authorizer is cleared, callback arguments as the ledger relies on)', () => {
   const real = checkRuntime(); assert.equal(real.ok, true, JSON.stringify(real)); assert.equal(real.sqlite_authorizer, 'enforcing'); assert.deepEqual(real.problems, [])
-  const old = checkRuntime({ version: '22.23.5' }); assert.equal(old.ok, false); assert.deepEqual(old.problems, ['RUNTIME.NODE_TOO_OLD:22.23.5<24.10.0']); assert.equal(old.sqlite_authorizer, 'unavailable')
-  class NoAuthorizer { exec() {} close() {} }
-  const none = checkRuntime({ Db: NoAuthorizer }); assert.equal(none.ok, false); assert.ok(none.problems.includes('RUNTIME.SETAUTHORIZER_UNAVAILABLE'))
-  const noConst = checkRuntime({ constants: { ...SQLC, SQLITE_DENY: undefined } }); assert.equal(noConst.ok, false); assert.deepEqual(noConst.problems, ['RUNTIME.CONSTANT_UNAVAILABLE:SQLITE_DENY'])
-  class Inert { exec() {} setAuthorizer() {} prepare() { return { get: () => ({ n: 2 }) } } close() {} }
-  Object.setPrototypeOf(Inert.prototype, Object.getPrototypeOf(DatabaseSync.prototype)) // has the method, but it never refuses anything
-  const inert = checkRuntime({ Db: Inert }); assert.equal(inert.ok, false); assert.deepEqual(inert.problems, ['RUNTIME.AUTHORIZER_NOT_ENFORCING'])
+  assert.ok(real.classes_probed >= CLASSES.length && real.classes_probed <= CLASSES.length + 2, 'every class was probed (virtual-table classes only where the build has a module)'); assert.ok(['enforcing', 'constant_only'].includes(real.virtual_tables))
+  assert.equal(CLASSES.length + 2, REQUIRED_CONSTANTS.filter((k) => !['SQLITE_OK', 'SQLITE_DENY'].includes(k)).length, 'every non-control constant has a probe class (virtual tables included)')
+  for (const [k] of CLASSES) assert.ok(REQUIRED_CONSTANTS.includes(k), k)
 })
 
-test('assert-runtime CLI: exit 0 and one JSON identity record on a supported runtime (the record names the resolved Node, platform and authorizer state)', () => {
-  const r = spawnSync(process.execPath, [new URL('../ci/assert-runtime.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')], { encoding: 'utf8', env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_NO_WARNINGS: '1' } })
-  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`); const rec = JSON.parse(r.stdout.trim()); assert.equal(rec.ok, true); assert.equal(rec.node, process.versions.node); assert.equal(rec.min_node, '24.10.0'); assert.equal(rec.sqlite_authorizer, 'enforcing')
+test('assert-runtime: ONE unenforced write class, a wrong callback shape, a missing constant, no setAuthorizer, Node 22 and an authorizer that never refuses are each refused BY NAME', () => {
+  const old = checkRuntime({ version: '22.23.5' }); assert.deepEqual(old.problems, ['RUNTIME.NODE_TOO_OLD:22.23.5<24.10.0']); assert.equal(old.sqlite_authorizer, 'unavailable')
+  for (const [k] of CLASSES) { // an authorizer that enforces every class except k: only k is reported (so no class is covered by another's probe)
+    const r = checkRuntime({ Db: wrapped((cb, code, a1, a2, d) => (code === SQLC[k] ? SQLC.SQLITE_OK : cb(code, a1, a2, d))) })
+    assert.equal(r.ok, false, k); assert.ok(r.problems.includes(`RUNTIME.AUTHORIZER_NOT_ENFORCING:${k}`), `${k}: ${r.problems.join(',')}`)
+  }
+  assert.ok(checkRuntime({ Db: wrapped((cb, code, a1, a2) => cb(code, a1, a2, undefined)) }).problems.includes('RUNTIME.CALLBACK_SHAPE:database_name'))
+  assert.ok(checkRuntime({ Db: wrapped((cb, code, a1) => cb(code, a1, null, 'main')) }).problems.includes('RUNTIME.CALLBACK_SHAPE:pragma_argument'))
+  for (const k of ['SQLITE_ATTACH', 'SQLITE_PRAGMA', 'SQLITE_DENY', 'SQLITE_DROP_TEMP_TRIGGER', 'SQLITE_CREATE_VTABLE']) assert.deepEqual(checkRuntime({ constants: { ...SQLC, [k]: undefined } }).problems, [`RUNTIME.CONSTANT_UNAVAILABLE:${k}`])
+  class NoAuthorizer { exec() {} close() {} }; assert.ok(checkRuntime({ Db: NoAuthorizer }).problems.includes('RUNTIME.SETAUTHORIZER_UNAVAILABLE'))
+  class Inert { exec() {} setAuthorizer() {} close() {} }; Object.setPrototypeOf(Inert.prototype, Object.getPrototypeOf(DatabaseSync.prototype))
+  assert.ok(checkRuntime({ Db: Inert }).problems.includes('RUNTIME.AUTHORIZER_NOT_ENFORCING:SQLITE_INSERT'), 'an authorizer that never refuses is not accepted')
 })
 
-test('assert-runtime CLI: a runtime without node:sqlite exits NON-ZERO with a named record (never a silent pass, never a crash without a code)', () => {
-  const r = spawnSync(process.execPath, ['--no-experimental-sqlite', new URL('../ci/assert-runtime.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')], { encoding: 'utf8', env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_NO_WARNINGS: '1' } })
-  assert.equal(r.status, 1, `${r.stdout}${r.stderr}`); const rec = JSON.parse(r.stdout.trim()); assert.equal(rec.ok, false); assert.equal(rec.sqlite_authorizer, 'unavailable'); assert.ok(rec.problems.includes('RUNTIME.SQLITE_UNAVAILABLE') && rec.problems.includes('RUNTIME.SETAUTHORIZER_UNAVAILABLE'))
+test('assert-runtime: exact certification demands the exact resolved version; an invalid or sub-floor exact value is refused; the general mode is unaffected', () => {
+  const here = process.versions.node
+  assert.equal(checkRuntime({ exact: here }).ok, true); assert.equal(checkRuntime({ exact: here }).exact, here)
+  assert.deepEqual(checkRuntime({ exact: '99.0.0' }).problems, [`RUNTIME.EXACT_VERSION_MISMATCH:${here}!=99.0.0`])
+  assert.deepEqual(checkRuntime({ exact: '24.9.9', version: '24.9.9' }).problems.slice(0, 2), ['RUNTIME.NODE_TOO_OLD:24.9.9<24.10.0', 'RUNTIME.EXACT_INVALID:24.9.9'])
+  assert.ok(checkRuntime({ exact: '24.x' }).problems.includes('RUNTIME.EXACT_INVALID:24.x')); assert.equal(checkRuntime({ exact: null }).ok, true)
+  assert.equal(MIN_NODE, '24.10.0')
+})
+
+test('assert-runtime CLI: exit 0 with one JSON identity record (general and exact modes); a mismatching exact version, bad arguments and a runtime without node:sqlite each exit NON-ZERO with a named record', () => {
+  const g = gateCli([]); assert.equal(g.status, 0, `${g.stdout}${g.stderr}`); const rec = JSON.parse(g.stdout.trim()); assert.equal(rec.ok, true); assert.equal(rec.node, process.versions.node); assert.equal(rec.min_node, '24.10.0'); assert.equal(rec.sqlite_authorizer, 'enforcing'); assert.equal(rec.exact, null)
+  const e = gateCli(['--exact', process.versions.node]); assert.equal(e.status, 0, e.stdout); assert.equal(JSON.parse(e.stdout.trim()).exact, process.versions.node)
+  const m = gateCli(['--exact', '99.0.0']); assert.equal(m.status, 1); assert.deepEqual(JSON.parse(m.stdout.trim()).problems, [`RUNTIME.EXACT_VERSION_MISMATCH:${process.versions.node}!=99.0.0`])
+  const b = gateCli(['--skip']); assert.equal(b.status, 1); assert.deepEqual(JSON.parse(b.stdout.trim()).problems, ['RUNTIME.BAD_ARGUMENTS'])
+  const n = gateCli([], ['--no-experimental-sqlite']); assert.equal(n.status, 1, `${n.stdout}${n.stderr}`); const nr = JSON.parse(n.stdout.trim()); assert.equal(nr.ok, false); assert.equal(nr.sqlite_authorizer, 'unavailable'); assert.ok(nr.problems.includes('RUNTIME.SQLITE_UNAVAILABLE') && nr.problems.includes('RUNTIME.SETAUTHORIZER_UNAVAILABLE'))
+})
+
+test('assert-runtime: a statement that cannot run even WITHOUT the authorizer is reported as a failed baseline (the refusal could not be attributed to the authorizer), never as enforcement', () => {
+  class Broken extends DatabaseSync { exec(sql) { if (/INSERT INTO t VALUES \(9\)/.test(sql)) throw new Error('broken'); return super.exec(sql) } }
+  const r = checkRuntime({ Db: Broken }); assert.equal(r.ok, false); assert.deepEqual(r.problems, ['RUNTIME.PROBE_BASELINE_FAILED:SQLITE_INSERT'])
 })
