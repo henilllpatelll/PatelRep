@@ -136,3 +136,7 @@ test('an unsupported runtime (no DatabaseSync#setAuthorizer) refuses a WRITABLE 
   const ro = Ledger.openReadOnly(f); ro.close() // the read-only handle never needed the authorizer
 })
 function statSyncOrNull(p) { try { return statSync(p) } catch { return null } }
+// the self-contained CI runtime gate and the ledger's own refusal name the SAME floor (a drift between them would let the gate pass a runtime the ledger refuses, or the reverse)
+test('the CI runtime gate and the ledger require the same Node floor', async () => {
+  const { MIN_NODE } = await import('../ci/assert-runtime.mjs'); const { LEDGER_MIN_NODE } = await import('../orchestrator/ledger/ledger.mjs'); assert.equal(MIN_NODE, LEDGER_MIN_NODE)
+})

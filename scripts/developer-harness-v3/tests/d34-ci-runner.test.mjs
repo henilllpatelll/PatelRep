@@ -55,15 +55,15 @@ import { atLeast, checkRuntime } from '../ci/assert-runtime.mjs'
 import { DatabaseSync, constants as SQLC } from 'node:sqlite'
 
 test('assert-runtime: the version comparison is exact (24.10.0 is the floor; a malformed version never passes)', () => {
-  assert.deepEqual([['24.10.0', '24.10.0'], ['24.19.0', '24.10.0'], ['25.0.0', '24.10.0'], ['24.9.9', '24.10.0'], ['22.23.5', '24.10.0'], ['24.10', '24.10.0'], ['garbage', '24.10.0'], ['24.x.0', '24.10.0']].map(([h, n]) => atLeast(h, n)), [true, true, true, false, false, false, false, false])
+  assert.deepEqual([['24.10.0', '24.10.0'], ['24.19.0', '24.10.0'], ['25.0.0', '24.10.0'], ['24.9.9', '24.10.0'], ['22.23.5', '24.10.0'], ['24.10', '24.10.0'], ['garbage', '24.10.0'], ['24.x.0', '24.10.0'], ['24.10.1.5', '24.10.0'], ['25', '24.10.0'], ['24.10.0', '24.10']].map(([h, n]) => atLeast(h, n)), [true, true, true, false, false, false, false, false, false, false, false])
 })
 
 test('assert-runtime: the real runtime (Node >= 24.10.0) passes with an ENFORCING authorizer; Node 22, a runtime without setAuthorizer, a missing constant and an authorizer that does not enforce are each refused by name', () => {
   const real = checkRuntime(); assert.equal(real.ok, true, JSON.stringify(real)); assert.equal(real.sqlite_authorizer, 'enforcing'); assert.deepEqual(real.problems, [])
   const old = checkRuntime({ version: '22.23.5' }); assert.equal(old.ok, false); assert.deepEqual(old.problems, ['RUNTIME.NODE_TOO_OLD:22.23.5<24.10.0']); assert.equal(old.sqlite_authorizer, 'unavailable')
   class NoAuthorizer { exec() {} close() {} }
-  const none = checkRuntime({ Db: NoAuthorizer }); assert.equal(none.ok, false); assert.ok(none.problems.includes('LEDGER.RUNTIME_UNSUPPORTED'))
-  const noConst = checkRuntime({ constants: { ...SQLC, SQLITE_DENY: undefined } }); assert.equal(noConst.ok, false); assert.ok(noConst.problems.includes('LEDGER.RUNTIME_UNSUPPORTED'))
+  const none = checkRuntime({ Db: NoAuthorizer }); assert.equal(none.ok, false); assert.ok(none.problems.includes('RUNTIME.SETAUTHORIZER_UNAVAILABLE'))
+  const noConst = checkRuntime({ constants: { ...SQLC, SQLITE_DENY: undefined } }); assert.equal(noConst.ok, false); assert.deepEqual(noConst.problems, ['RUNTIME.CONSTANT_UNAVAILABLE:SQLITE_DENY'])
   class Inert { exec() {} setAuthorizer() {} prepare() { return { get: () => ({ n: 2 }) } } close() {} }
   Object.setPrototypeOf(Inert.prototype, Object.getPrototypeOf(DatabaseSync.prototype)) // has the method, but it never refuses anything
   const inert = checkRuntime({ Db: Inert }); assert.equal(inert.ok, false); assert.deepEqual(inert.problems, ['RUNTIME.AUTHORIZER_NOT_ENFORCING'])
@@ -72,4 +72,9 @@ test('assert-runtime: the real runtime (Node >= 24.10.0) passes with an ENFORCIN
 test('assert-runtime CLI: exit 0 and one JSON identity record on a supported runtime (the record names the resolved Node, platform and authorizer state)', () => {
   const r = spawnSync(process.execPath, [new URL('../ci/assert-runtime.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')], { encoding: 'utf8', env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_NO_WARNINGS: '1' } })
   assert.equal(r.status, 0, `${r.stdout}${r.stderr}`); const rec = JSON.parse(r.stdout.trim()); assert.equal(rec.ok, true); assert.equal(rec.node, process.versions.node); assert.equal(rec.min_node, '24.10.0'); assert.equal(rec.sqlite_authorizer, 'enforcing')
+})
+
+test('assert-runtime CLI: a runtime without node:sqlite exits NON-ZERO with a named record (never a silent pass, never a crash without a code)', () => {
+  const r = spawnSync(process.execPath, ['--no-experimental-sqlite', new URL('../ci/assert-runtime.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')], { encoding: 'utf8', env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_NO_WARNINGS: '1' } })
+  assert.equal(r.status, 1, `${r.stdout}${r.stderr}`); const rec = JSON.parse(r.stdout.trim()); assert.equal(rec.ok, false); assert.equal(rec.sqlite_authorizer, 'unavailable'); assert.ok(rec.problems.includes('RUNTIME.SQLITE_UNAVAILABLE') && rec.problems.includes('RUNTIME.SETAUTHORIZER_UNAVAILABLE'))
 })
