@@ -251,6 +251,22 @@ without a reader-verified no-release decision; a disagreeing row is never acted 
 **environmental** (the clone lives under the OS temp directory, as in doc 70): d35-review-remediation 1, d35-lifecycle-proposal 1. **Owner-identity transition** (11 files in doc 70): resolved by the integrated
 configuration (`owner` identity) — all pass. The state-aware test edits change files only meaningful after the protected integration; they are an integration obligation (not applied here).
 
+### 4D. Binding verification (system Node v24.19.0, win32 x64; artifacts `C:\Users\Henil\PatelRep-private\d3.9\d39r2\`; local, NOT protected Linux Node 22 CI)
+| Run | Candidate (tree) | Result | Execution evidence (EVD-7) | Artifact sha256 |
+|---|---|---|---|---|
+| R6 isolated repetitions | `03676f90` (`3189d9d3`) | `d35-slots` **10 / 10**, `d35-rem2-f3-runner` **10 / 10** | — | `ea63413b…20c881a7` |
+| full sequential regression #1 | `03676f90` | **FAILED 1242 / 1243** — `d38-final-evidence` registry-size assertion did not include the new D3.9-R2 set (an omission of this session, genuine; preserved) | EXACT_CANDIDATE (start = end, clean, ignored set empty) | `23ffc921…62ea379651` |
+| full strengthened mutation #1 | `03676f90` | 308 DETECTED / 2 SURVIVED / 3 INCIDENTAL of 313 (superseded) | EXACT_CANDIDATE | `1182260c…eb71a` |
+| **full sequential regression #2** | **`e47d6fc2` (`a484b385`)** | **PASS 1243 / 1243, 133 files, 0 skipped** | **EXACT_CANDIDATE** | `d40b164d913183dcac3771061642fed40320fe3389379d282bc3c6a5443d3701` |
+| **full strengthened mutation #2** | **`e47d6fc2`** | **313: 308 DETECTED, 2 SURVIVED (M126, M131), 3 INCIDENTAL_FAILURE (M15, M22, M117)**; 0 invalid / unrelated / ambiguous / interrupted / baseline-red; 19 detections with collateral failures; 119 unique-prefix matches | **EXACT_CANDIDATE** | `cc2af1dfb3991a14b9f4643fdae12598404d12be09b258e5ad687eaf8731d6e0` |
+`e47d6fc2` differs from `03676f90` by that one test assertion only (no runtime or timing code): the R6 repetitions stay applicable. All 49 D3.9-R2 mutants (M265–M313) and the amended M51 / M230 / M234 / M241
+are DETECTED. **Non-detections, classified (no defence weakened):** M126 (revived pre-seal evidence) — the inventory evidence rule and the post-seal continuity check refuse the same row with the same code:
+equivalent for the invariant; M131 (reader's monotone seal memory) — the authority epoch refuses first (H3 defence in depth, predicted in §5); M15 / M22 / M117 — the intended test fails, but by the DATABASE
+constraint / trigger that independently refuses the same operation (UNIQUE fan-out row, LEDGER.OWNER_RESUME_UNAUTHENTICATED, LEDGER.COMPLETION_WITHOUT_VERIFIED_OUTCOME), not by the test's assertion: under N-10 an
+incidental failure, never counted as detected. The dev run of `aa055a50` (303 / 313) led to five strengthened tests (assertions instead of dereferences, contain-or-fail, a non-increasing signed log) — recorded.
+R31r1 re-verified: sha256 `f20e4278f0ca723f35a0db8f78d787aa299da19c66c031e0649d58b0a4d931f8`, 46 510 bytes, applicable (A10 harness tests in the binding regression); historical chain digests unchanged.
+Scope at `e47d6fc2`: 40 commits / 134 paths above the baseline, all under the V3 trees; protected-path diff empty.
+
 ### 4B.1 Resume point (exact, supersedes §5.1)
 (1) Collect the dev mutation result (`dev-mutation-cp7.json`, scratchpad) and the R4 runs (`cfg-p8v2-a4a9.json`, `cfg-integrated-a4a9.json`, `cfg-integrated-all.json`); strengthen tests / signatures where a
 D3.9-R2 mutant is not DETECTED (classify equivalents truthfully; M131 / M252 defended in depth); (2) state-aware dispositions of the integrated failures (pre-state assertions → `authorityState` branches; owner
