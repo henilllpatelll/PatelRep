@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { classifyChange, planRelease } from '../orchestrator/release/release-planner.mjs'
 import { RELEASE_DEFAULTS, WORKFLOWS } from '../orchestrator/release/release-contract.mjs'
-import { rh, api, docs, st, until, prodDispatches, ownerActions, intentsOf, tmp } from './d37-helpers.mjs'
+import { rh, api, docs, st, until, prodDispatches, ownerActions, intentsOf, tmp, AUTHORITY_CONFIG } from './d37-helpers.mjs'
 
 test('planner (pure): docs/harness/tests need no release, API/web/migrations/unknown do, mobile is an owner decision; it waits for in-flight merges, busy or unknown production, and never re-uses a release identity', () => {
   assert.equal(classifyChange(['docs/x.md', 'scripts/developer-harness-v3/tests/a.test.mjs', 'README.md']).decision, 'no_release_required')
@@ -41,12 +41,18 @@ test('golden release: the exact target through the EXISTING production-release.y
   h.close()
 })
 
-test('no-release outcome: a docs-only merge completes WITHOUT any deployment evidence under the P9 proposal lifecycle; the authoritative lifecycle fails closed (technical suspension), never a manufactured release', async () => {
+// D3.9-F1 (doc 76 §4): the second half of this test asserted the PRE-P9 refusal under "the authoritative lifecycle". After the owner-authorized integration the repository lifecycle IS the P9 lifecycle, so that assertion described a
+// state that no longer exists in the repository. It is kept as its own, labelled HISTORICAL test on the digest-verified pre-integration reconstruction (config `p8_pre_p9`: the historical P8 authority + the pre-P9 lifecycle), and the integrated behaviour is asserted separately.
+test(`no-release outcome [${AUTHORITY_CONFIG}]: a docs-only merge completes WITHOUT any deployment evidence under the P9 lifecycle (the integrated lifecycle under the integrated configuration, the labelled P9 proposal reducer under a historical one), never a manufactured release`, async () => {
   const h = await rh({ p9: true }); const d = docs(h)
+  assert.equal(h.ledger.proposal, AUTHORITY_CONFIG !== 'integrated', 'integrated: the repository lifecycle itself; historical: the labelled temp-only P9 reducer')
   assert.ok((await h.drive({ until: until(h, d, 'completed'), maxRounds: 600 })).done && st(h, d) === 'completed', st(h, d))
   assert.equal(h.ledger.db.prepare('SELECT decision FROM release_decisions WHERE task_id=?').get(d).decision, 'no_release_required'); assert.equal(prodDispatches(h).length, 0); assert.equal(h.ledger.db.prepare('SELECT COUNT(*) c FROM releases').get().c, 0)
   h.close()
-  const g = await rh(); const e = docs(g, 'e')
+})
+
+test('no-release outcome [HISTORICAL p8_pre_p9, labelled]: under the PRE-P9 lifecycle (the D3.9 chain reversed on a digest-verified copy, with the historical P8 authority) a docs-only merge fails closed (technical suspension NO_RELEASE_COMPLETION_REQUIRES_P9), never a manufactured release', async () => {
+  const g = await rh({ config: 'p8_pre_p9' }); const e = docs(g, 'e'); assert.match(g.label, /^P8_PROPOSAL_TEST_ACTIVATION\+PRE_P9_LIFECYCLE\(HISTORICAL\)/)
   await g.drive({ until: () => !!g.ledger.getSuspension(e) || st(g, e) === 'completed', maxRounds: 600 })
   assert.equal(g.ledger.getSuspension(e)?.cause, 'NO_RELEASE_COMPLETION_REQUIRES_P9'); assert.equal(st(g, e) === 'completed', false); assert.equal(prodDispatches(g).length, 0); g.close()
 })

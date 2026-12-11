@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { P8V2, P9, P11 } from '../orchestrator/sim/release-harness.mjs'
-import { disposableCopy } from '../orchestrator/sim/delivery-harness.mjs'
+import { disposableCopy, reverseD39Chain } from '../orchestrator/sim/delivery-harness.mjs'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'); const PROP = path.join(REPO, 'docs/developer-harness-v3/proposals')
 const R31 = 'R31-d39-publish-ready-delivery-target-after-chain.patch'; const R31R1 = 'R31r1-d39-publish-ready-delivery-target-after-chain-rebased.patch'
@@ -22,13 +22,20 @@ test('R-31 artifact: digest-pinned, LF-only, recorded in the manifest as a PROPO
   const files = [...buf.toString('utf8').matchAll(/^diff --git a\/(\S+) b\//gm)].map((m) => m[1]); assert.equal(files.length, 10); for (const f of files) assert.doesNotMatch(f, /^(\.github|\.claude|docs\/developer-harness-v2|scripts\/developer-harness-v2)\//, f)
 })
 
-test('R-31 on a DISPOSABLE copy: applies in order after the chain and only then; the resulting contract keeps every existing check / evidence requirement and ADDS delivery_target (+ independent_review for publish); the AUTHORITATIVE contract and evaluator are unchanged', async () => {
-  const live = JSON.parse(readFileSync(path.join(REPO, 'docs/developer-harness-v3/authority-contract.json'), 'utf8')).actions
-  assert.ok(!live.publish_candidate_branch.checks.includes('delivery_target') && !live.mark_pull_request_ready.checks.includes('delivery_target'), 'the repository contract is not patched'); assert.doesNotMatch(readFileSync(path.join(REPO, 'scripts/developer-harness-v3/authority/evaluator.mjs'), 'utf8'), /publish_candidate_branch: Object\.freeze\(\['head_sha'\]\)/)
+// D3.9-F1 (doc 76 §4): the repository is the integrated authority. The previous facts "the repository contract is not patched" / "unchanged" are kept as HISTORICAL facts about the reconstructed pre-integration base (the D3.9 chain
+// reversed on a copy, digest-verified), the proposal's behaviour on that base is unchanged (R31r1 applies only after the chain, and only there), and the INTEGRATED repository is asserted to equal that outcome exactly.
+test('R-31 on a DISPOSABLE copy: applies in order after the chain and only then; relative to the pre-integration base the contract keeps every existing check / evidence requirement and ADDS delivery_target (+ independent_review for publish); the INTEGRATED repository equals that outcome', async () => {
+  const EV = 'scripts/developer-harness-v3/authority/evaluator.mjs'; const CT = 'docs/developer-harness-v3/authority-contract.json'; const BOUND = /publish_candidate_branch: Object\.freeze\(\['head_sha'\]\)/
+  const base = disposableCopy([], FILES, 'dh39-r31-base-'); reverseD39Chain(base); const live = JSON.parse(readFileSync(path.join(base, CT), 'utf8')).actions // the HISTORICAL (pre-integration) contract
+  assert.ok(!live.publish_candidate_branch.checks.includes('delivery_target') && !live.mark_pull_request_ready.checks.includes('delivery_target'), 'historical: the pre-integration contract is not patched'); assert.doesNotMatch(readFileSync(path.join(base, EV), 'utf8'), BOUND, 'historical: nor is its evaluator')
   // D3.9-R checkpoint 3: the APPLICABLE artifact is R31r1, a pure re-base of R31 onto the candidate (protected hunks byte-identical; manifest d39r_chain). R31 itself stays pinned above, byte for byte.
   assert.throws(() => disposableCopy([R31R1], FILES, 'dh39-r31-alone-'), 'NOT offered without the chain (it would invalidate the digest-pinned proposal-replay tests)')
-  const t = disposableCopy([P8V2, P9, P11, R31R1], FILES, 'dh39-r31-chain-'); const c = JSON.parse(readFileSync(path.join(t, 'docs/developer-harness-v3/authority-contract.json'), 'utf8')).actions
+  const t = disposableCopy([P8V2, P9, P11, R31R1], FILES, 'dh39-r31-chain-'); const c = JSON.parse(readFileSync(path.join(t, CT), 'utf8')).actions
   for (const a of ['publish_candidate_branch', 'mark_pull_request_ready']) { assert.ok(c[a].checks.includes('delivery_target')); for (const k of live[a].checks) assert.ok(c[a].checks.includes(k), `${a}: ${k} kept`); for (const k of live[a].required_evidence) assert.ok(c[a].required_evidence.includes(k), `${a}: ${k} kept`); assert.equal(c[a].class, live[a].class); assert.equal(c[a].requires_activation, true) }
   assert.ok(c.publish_candidate_branch.required_evidence.includes('independent_review'))
-  const ev = await import(pathToFileURL(path.join(t, 'scripts/developer-harness-v3/authority/evaluator.mjs')).href); assert.equal(typeof ev.evaluate, 'function')
+  const ev = await import(pathToFileURL(path.join(t, EV)).href); assert.equal(typeof ev.evaluate, 'function')
+  // integrated: the repository's own contract and evaluator ARE that outcome (nothing reconstructed)
+  const integrated = JSON.parse(readFileSync(path.join(REPO, CT), 'utf8')).actions
+  for (const a of ['publish_candidate_branch', 'mark_pull_request_ready']) assert.deepEqual(integrated[a], c[a], `integrated: ${a} equals base + chain + R31r1`)
+  assert.match(readFileSync(path.join(REPO, EV), 'utf8'), BOUND, 'integrated: the authoritative evaluator names the publish delivery_target requirement')
 })

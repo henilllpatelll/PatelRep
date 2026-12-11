@@ -5,12 +5,12 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import os from 'node:os'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GATES } from '../orchestrator/activation-gates.mjs'
-import { disposableCopy, inReconstructionScope, integratedChain } from '../orchestrator/sim/delivery-harness.mjs'
+import { AUTHORITY_STATE_PINS, authorityState } from '../orchestrator/sim/authority-state.mjs'
+import { disposableCopy, inReconstructionScope, integratedChain, reverseD39Chain } from '../orchestrator/sim/delivery-harness.mjs'
 import { applyEvent, createTask, loadLifecycle } from '../lifecycle/lifecycle.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'); const DIR = path.join(ROOT, 'docs/developer-harness-v3/proposals')
@@ -53,21 +53,35 @@ test('D3.6 integration status is exact: four proposals integrated in order, the 
   assert.deepEqual(integratedChain().map((c) => c.id), CHAIN, 'the applied chain, in order: no member removed, reordered or added')
 })
 
-test('the integrated chain is applied EXACTLY to the V3 root of trust: reversed on a disposable copy it yields the pre-integration base; replayed on that base it reproduces every such file byte-for-byte', () => {
+// D3.9-F1 (integrated-state repair; doc 76 §4): the repository is now the D3.9 POST-INTEGRATION authority (P8v2 -> P9 -> P11 -> R31r1 applied on top of the D3.6 chain). The previous invariant — "every pinned D3.6 post-chain file
+// equals the repository" — described the PRE-D3.9 state and is split into two layers that JOIN without a gap: (A) the D3.6 post-chain digests (manifest, pinned independently here) are exactly what the D3.6 chain replayed on the
+// pre-D3.6 base produces AND exactly what reversing the D3.9 chain on a copy of the repository produces; (B) the repository's own bytes equal the reviewed D3.9 post-integration pins (authority-state.mjs), file for file.
+test('the integrated chains are applied EXACTLY to the V3 root of trust: (A) the D3.6 chain replayed on the reconstructed base reproduces the pinned D3.6 post-chain state, and reversing the D3.9 chain on a copy of the repository yields that same state; (B) the repository IS the pinned D3.9 post-integration state', () => {
   const chain = integratedChain(); const files = [...new Set(chain.flatMap((c) => c.touches))].filter(inReconstructionScope)
   assert.ok(files.includes('scripts/developer-harness-v3/authority/evaluator.mjs') && files.includes('docs/developer-harness-v3/task-lifecycle.json') && files.includes('scripts/developer-harness-v3/authority/trusted-git.mjs'), 'the scope covers the root of trust')
   assert.ok(!files.some((f) => /^\.github\/|developer-harness-v2|\/tests\/|\/orchestrator\/issuer\//.test(f)), 'review M1: no control-plane, V2, test or development-scope file is ever reverse-applied (later ordinary edits there cannot break the reconstruction)')
   // review O1: base + chain == repository is circular on its own (the base is derived FROM the repository); the post-chain bytes are therefore ALSO pinned independently
   const post = manifest.integration.post_chain_sha256; assert.ok(Object.keys(post).length >= 11)
   assert.equal(post[CONTRACT], C3_TO, 'the contract post-chain digest is the one the reviewed C3 produces (pinned in this test, not only in the manifest)')
-  for (const [f, d] of Object.entries(post)) assert.equal(sha(Buffer.from(readFileSync(path.join(ROOT, f), 'utf8').replace(/\r\n/g, '\n'))), d, `${f} equals its pinned post-integration digest`)
+  const lf = (f) => sha(Buffer.from(readFileSync(path.join(ROOT, f), 'utf8').replace(/\r\n/g, '\n')))
+  // (B) the repository: a file the D3.9 chain changed equals its reviewed post-integration pin AND its D3.6 post-chain digest is exactly its pre-integration pin; every other file still equals its D3.6 pin
+  assert.deepEqual(authorityState(ROOT), { state: 'post_integration' }, 'the checkout is the D3.9 post-integration authority, recognized by digest (never assumed)')
+  const changedByD39 = []
+  for (const [f, d] of Object.entries(post)) {
+    if (Object.hasOwn(AUTHORITY_STATE_PINS.post_integration, f)) { changedByD39.push(f); assert.equal(AUTHORITY_STATE_PINS.pre_integration[f], d, `${f}: the D3.6 post-chain digest is the D3.9 pre-integration pin (the layers join)`); assert.equal(lf(f), AUTHORITY_STATE_PINS.post_integration[f], `${f} equals its pinned D3.9 post-integration digest`) } else assert.equal(lf(f), d, `${f} equals its pinned post-integration digest (the D3.9 chain does not touch it)`)
+  }
+  assert.deepEqual(changedByD39.sort(), ['docs/developer-harness-v3/authority-contract.json', 'docs/developer-harness-v3/task-lifecycle.json', 'scripts/developer-harness-v3/authority/contract.mjs', 'scripts/developer-harness-v3/authority/evaluator.mjs', 'scripts/developer-harness-v3/authority/evidence.mjs', 'scripts/developer-harness-v3/lifecycle/lifecycle.mjs'], 'exactly the six D3.6-pinned files the D3.9 chain changes (the seventh authority-state file, key-custody.mjs, is outside the D3.6 reconstruction scope)')
   for (const n of readdirSync(path.join(ROOT, 'scripts/developer-harness-v3/authority'))) assert.ok(Object.hasOwn(post, `scripts/developer-harness-v3/authority/${n}`), `authority/${n} is pinned`)
-  const base = disposableCopy([], [], 'dh34-integration-base-', { preIntegration: true }) // throws unless EVERY reverse step applies
+  // (A1) reversing ONLY the D3.9 chain on a copy of the repository reproduces the D3.6 post-chain digests (digest-verified inside reverseD39Chain, and again here against the independent manifest pins)
+  const d39base = disposableCopy([], Object.keys(post), 'dh34-d39-base-'); reverseD39Chain(d39base)
+  for (const [f, d] of Object.entries(post)) assert.equal(sha(readFileSync(path.join(d39base, f))), d, `${f}: repository - D3.9 chain == the pinned D3.6 post-chain state`)
+  // (A2) the D3.6 chain replayed on the fully reconstructed pre-D3.6 base reproduces the same pinned state
+  const base = disposableCopy([], [], 'dh34-integration-base-', { preIntegration: true }) // throws unless EVERY reverse step (the D3.9 chain, then the D3.6 chain) applies
   const replay = disposableCopy([], [], 'dh34-integration-replay-', { preIntegration: true })
   for (const c of chain) { const inc = c.touches.filter(inReconstructionScope); if (!inc.length) continue; const r = spawnSync('git', ['-c', 'core.autocrlf=false', 'apply', '-p1', ...inc.map((f) => `--include=${f}`), path.join(DIR, c.file)], { cwd: replay, encoding: 'utf8' }); assert.equal(r.status, 0, `${c.id} replays on the base: ${r.stderr}`) }
   for (const f of files) {
-    const here = existsSync(path.join(ROOT, f)) ? sha(readFileSync(path.join(ROOT, f))) : null; const again = existsSync(path.join(replay, f)) ? sha(readFileSync(path.join(replay, f))) : null
-    assert.equal(again, here, `${f}: base + chain == repository`)
+    const want = Object.hasOwn(post, f) ? post[f] : (existsSync(path.join(ROOT, f)) ? lf(f) : null); const again = existsSync(path.join(replay, f)) ? sha(readFileSync(path.join(replay, f))) : null
+    assert.equal(again, want, `${f}: pre-D3.6 base + D3.6 chain == the pinned D3.6 post-chain state`)
   }
   // P1v2's move: the old location exists only in the base, the new one only in the repository
   assert.ok(existsSync(path.join(base, 'scripts/developer-harness-v3/orchestrator/trusted-git.mjs')) && !existsSync(path.join(ROOT, 'scripts/developer-harness-v3/orchestrator/trusted-git.mjs')))
@@ -82,17 +96,19 @@ test('Phase E correction C3 is exact: digest-pinned, last in the chain, one file
   // the patch text: ONE removed line, which returns unchanged plus a trailing comma, and two added lines; nothing else is removed
   const lines = buf.toString('utf8').split('\n'); const removed = lines.filter((l) => l.startsWith('-') && !l.startsWith('---')); const added = lines.filter((l) => l.startsWith('+') && !l.startsWith('+++'))
   assert.equal(removed.length, 1, removed.join('\n')); assert.equal(added.length, 3, added.join('\n')); assert.equal(added[0], `+${removed[0].slice(1)},`, 'the only removed line comes back byte-identical except for its new trailing comma')
-  // semantics: reverse ONLY C3 on a disposable copy of the repository contract
-  const t = mkdtempSync(path.join(os.tmpdir(), 'dh3-phase-e-c3-')); mkdirSync(path.join(t, 'docs/developer-harness-v3'), { recursive: true })
-  writeFileSync(path.join(t, CONTRACT), readFileSync(path.join(ROOT, CONTRACT), 'utf8').replace(/\r\n/g, '\n'))
-  assert.equal(sha(readFileSync(path.join(t, CONTRACT))), C3_TO, 'the repository contract is exactly the post-C3 bytes')
+  // semantics: reverse ONLY C3 on a disposable copy of the D3.6-integrated contract. D3.9-F1: the repository contract is the D3.9 post-integration one, so the copy is FIRST taken back through the D3.9 chain
+  // (reverseD39Chain verifies the result against the pinned pre-integration digest, which is exactly C3's `to`); the repository's own contract must then keep C3's six paths, in place, unchanged.
+  const t = disposableCopy([], [CONTRACT], 'dh3-phase-e-c3-'); reverseD39Chain(t)
+  assert.equal(sha(readFileSync(path.join(t, CONTRACT))), C3_TO, 'the repository contract minus the D3.9 chain is exactly the post-C3 bytes')
+  const after = JSON.parse(readFileSync(path.join(t, CONTRACT), 'utf8')); const live = JSON.parse(readFileSync(path.join(ROOT, CONTRACT), 'utf8'))
   const r = spawnSync('git', ['-c', 'core.autocrlf=false', 'apply', '--reverse', '-p1', path.join(DIR, c3.file)], { cwd: t, encoding: 'utf8' }); assert.equal(r.status, 0, `C3 reverse-applies: ${r.stderr}`)
   assert.equal(sha(readFileSync(path.join(t, CONTRACT))), C3_FROM, 'reversing C3 alone gives back the D3.6 post-chain contract byte-for-byte')
-  const before = JSON.parse(readFileSync(path.join(t, CONTRACT), 'utf8')); const after = JSON.parse(readFileSync(path.join(ROOT, CONTRACT), 'utf8'))
+  const before = JSON.parse(readFileSync(path.join(t, CONTRACT), 'utf8'))
   assert.ok(PHASE_E_PATHS.every((p) => !before.protected_paths.includes(p)), 'none of the six was protected before C3')
   assert.deepEqual(after.protected_paths, [...before.protected_paths, ...PHASE_E_PATHS], 'C3 appends exactly the six paths, in order, after every existing protected path')
   assert.deepEqual({ ...after, protected_paths: null }, { ...before, protected_paths: null }, 'nothing else in the contract changed: actions, evidence, root of trust, migrations, limits, credentials, activation')
-  assert.deepEqual(after.activation.active_actions, [], 'V3 stays inactive: no action is active')
+  assert.deepEqual(live.protected_paths, after.protected_paths, 'D3.9 integrated: the D3.9 chain neither removes, reorders nor adds a protected path — C3\'s six stay appended last, in place')
+  assert.deepEqual(live.activation.active_actions, [], 'V3 stays inactive: no action is active (integrated contract)'); assert.deepEqual(after.activation.active_actions, [], 'and none was active before the D3.9 chain')
   const v2 = JSON.parse(readFileSync(path.join(ROOT, 'docs/developer-harness-v2/contract.json'), 'utf8'))
   assert.deepEqual(v2.phase_e_production_authorization.added_protected_paths, PHASE_E_PATHS, 'the same six paths, in the same order, as the V2 Phase E transition')
   assert.deepEqual(v2.protected_paths.slice(-PHASE_E_PATHS.length), PHASE_E_PATHS, 'V2 appended them last as well (the V3-covers-V2 superset itself is tests/foundation.test.mjs)')

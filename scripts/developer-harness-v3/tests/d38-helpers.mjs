@@ -3,7 +3,7 @@ import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { createProjection } from '../ops/projection/index.mjs'
 import { observeAll } from '../ops/observer.mjs'
 export * from './d37-helpers.mjs'
-import { rh, api, st, tmp, toMergeEligible } from './d37-helpers.mjs'
+import { rh, api, st, tmp, toMergeEligible, AUTHORITY_CONFIG, HISTORICAL_CONFIGS } from './d37-helpers.mjs'
 import path from 'node:path'
 import { sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { DeliveryIssuer } from '../orchestrator/issuer/delivery-issuer.mjs'
@@ -71,9 +71,11 @@ export { OwnerDecisions, issueChallenge, signOwnerDecision, Ledger }
 export const P11_MODE = process.env.DH3_P11 === '1'
 // D3.9-R2 (R4): in the INTEGRATED configuration (DH3_AUTHORITY_CONFIG=integrated, a digest-recognized post-integration checkout) P11 IS the repository authority: the owner key is registered under the dedicated `owner`
 // identity (the intended P11 transition — owner authentication is unchanged, only the identity name) and every configuration is the repository's own authority with test activation (nothing reconstructed)
-const INTEGRATED = process.env.DH3_AUTHORITY_CONFIG === 'integrated'
+// D3.9-F1: the SAME resolved configuration as d37-helpers (digest-recognized; an absent variable is `integrated` on a post-integration checkout) — this file no longer reads the variable itself. The labelled HISTORICAL
+// `pre_integration` configuration is passed through untouched in every mode (identities are then the caller's explicit choice).
+const INTEGRATED = AUTHORITY_CONFIG === 'integrated'
 export const OWNER_IDENTITY = P11_MODE || INTEGRATED ? 'owner' : 'task_ingress'
-const cfgFor = (c) => (INTEGRATED ? (c === 'authoritative' ? c : 'authoritative_test') : P11_MODE ? ({ p8: 'p8p11', authoritative_test: 'p11' })[c] ?? c : c)
+const cfgFor = (c) => (HISTORICAL_CONFIGS.includes(c) ? c : INTEGRATED ? (c === 'authoritative' ? c : 'authoritative_test') : P11_MODE ? ({ p8: 'p8p11', authoritative_test: 'p11' })[c] ?? c : c)
 /** The repository authority + an ISOLATED TEST owner key (identity task_ingress today, `owner` in P11 mode; its own key id) pinned in a temp-only policy; the controller side gets only the key id. */
 export async function ownerHarness(o = {}) {
   const h = await opsHarness({ extraKeys: [{ name: 'owner_decision', identity: OWNER_IDENTITY }], ...o, config: cfgFor(o.config ?? 'authoritative_test') })

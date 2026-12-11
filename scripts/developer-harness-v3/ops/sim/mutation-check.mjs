@@ -15,6 +15,7 @@ import { AMENDMENTS } from './mutation-amendments.mjs'
 import { D39R2_AMENDMENTS } from './mutation-amendments-d39r2.mjs'
 import { D39R2_MUTATIONS, D39R2_SIGNATURES, D39R2_SIGNATURE_ADDITIONS } from './mutations-d39r2.mjs'
 import { EXPECTED_FAILURES } from './mutation-signatures.mjs'
+import { AUTHORITY_CONFIGS, resolveAuthorityConfig } from '../../orchestrator/sim/authority-state.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 /** The HISTORICAL registry M01-M201 exactly as recorded (never edited; see mutation-amendments.mjs for recorded amendments). */
@@ -181,13 +182,22 @@ export function parseSelection(sel, all = MUTATIONS) {
 /** @returns {boolean} true ONLY when something ran: at least one result, exactly the selected mutations, and every one of them DETECTED. An empty result set is never a success. */
 export const allDetected = (results, expected) => Array.isArray(results) && results.length > 0 && results.length === expected && results.every((r) => r.outcome === 'DETECTED')
 
+/** The authority configuration the LAST run() used (resolved from the copied tree's digest-recognized state, or the validated explicit value). */
+let LAST_RUN_CONFIG = null
+export const authorityConfigOf = () => LAST_RUN_CONFIG
 /** @param {string[]|null} only mutation ids (e.g. ['M21']); null runs EVERY mutation. An invalid selection throws before anything is copied or run. */
-export function run(only = null) {
+export function run(only = null, { authorityConfig } = {}) {
   const sel = parseSelection(only, MUTATIONS); if (!sel.ok) throw new Error(`MUTATION.SELECTION_INVALID: ${sel.problems.join(',')}`)
+  // D3.9-F1 (doc 76 §7): the suites' authority configuration is EXPLICIT: a validated `authorityConfig` is the only variable added to the child environment; absent, the suites resolve it from the digest-recognized state of the
+  // copied tree (an integrated checkout is `integrated`, never an implicit P8). The resolved configuration is returned by authorityConfigOf() for the sealed record.
+  if (authorityConfig !== undefined && !AUTHORITY_CONFIGS.includes(authorityConfig)) throw new Error(`AUTHORITY_CONFIG.UNKNOWN:${String(authorityConfig).slice(0, 20)}`)
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'dh38-mut-')); const base = path.join(tmp, 'scripts/developer-harness-v3'); const results = []
   try {
     cpSync(path.join(ROOT, 'scripts/developer-harness-v3'), base, { recursive: true }); cpSync(path.join(ROOT, 'docs/developer-harness-v3'), path.join(tmp, 'docs/developer-harness-v3'), { recursive: true })
-    const test = (name) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', '--test-timeout=90000', '--test-concurrency=1', path.join(base, `tests/${name}.test.mjs`)], { cwd: tmp, encoding: 'utf8', timeout: 300_000, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' } })
+    const resolved = resolveAuthorityConfig({ root: tmp, requested: authorityConfig }); if (!resolved.ok) throw new Error(`AUTHORITY_CONFIG.REFUSED:${resolved.code}`)
+    const testEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1', ...(authorityConfig !== undefined ? { DH3_AUTHORITY_CONFIG: authorityConfig } : {}) }
+    const test = (name) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', '--test-timeout=90000', '--test-concurrency=1', path.join(base, `tests/${name}.test.mjs`)], { cwd: tmp, encoding: 'utf8', timeout: 300_000, env: testEnv })
+    LAST_RUN_CONFIG = { state: resolved.state, config: resolved.config, source: resolved.source }
     // each suite is run UNMUTATED once: a mutation only counts as DETECTED when the suite passed before it and fails with it (a suite that was already red proves nothing)
     const baseline = {}; const names = (out) => [...new Set([...(out ?? '').matchAll(/^✖ (.+?) \(\d+(?:\.\d+)?ms\)$/gm)].map((m) => m[1].slice(0, 140)))]; let aborted = null
     for (const [label, rel, find, repl, suite] of MUTATIONS) {
@@ -209,11 +219,15 @@ export function run(only = null) {
   return results
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const sel = parseSelection(process.argv.length > 3 ? process.argv[3] : null) // an explicit but empty / unknown / duplicate selection is refused (exit 2) BEFORE any provenance, copy or run
+  // D3.9-F1: an optional `--authority-config=<integrated|p8|p8v2>` flag (validated; anything else exits 2 before any copy or run); the positional arguments are unchanged: [out.json] [selection]
+  const cfgFlag = process.argv.slice(2).find((a) => a.startsWith('--authority-config=')); const authorityConfig = cfgFlag === undefined ? undefined : cfgFlag.slice('--authority-config='.length)
+  if (authorityConfig !== undefined && !AUTHORITY_CONFIGS.includes(authorityConfig)) { process.stderr.write(`${JSON.stringify({ ok: false, problems: [`AUTHORITY_CONFIG.UNKNOWN:${authorityConfig.slice(0, 20)}`] })}\n`); process.exit(2) }
+  const pos = process.argv.slice(2).filter((a) => !a.startsWith('--authority-config='))
+  const sel = parseSelection(pos.length > 1 ? pos[1] : null) // an explicit but empty / unknown / duplicate selection is refused (exit 2) BEFORE any provenance, copy or run
   if (!sel.ok) { process.stderr.write(`${JSON.stringify({ ok: false, problems: sel.problems })}\n`); process.exit(2) }
   const only = sel.only; const startedAt = new Date().toISOString(); const planned = only ? only.length : MUTATIONS.length
   const prov = captureProvenance({ command: ['node', 'scripts/developer-harness-v3/ops/sim/mutation-check.mjs', ...process.argv.slice(2)], kind: only ? 'incremental_mutation_run' : 'full_mutation_run', mutations_run: only ? MUTATIONS.filter(([l]) => only.includes(idOf(l))).map(([l]) => l) : MUTATIONS.map(([l]) => l), startedAt })
-  const res = run(only); const counts = Object.fromEntries(OUTCOMES.map((o) => [o, res.filter((r) => r.outcome === o).length]))
-  const out = sealArtifact(prov, { generated_by: 'D3.8 mutation check, D3.9-R intended-invariant classification (SIMULATED evidence)', classification: 'D3.9-R2 N-10: DETECTED only when a declared expected test (exact title, or a prefix naming exactly one title of the suite) failed BY AN ASSERTION; not comparable with the historical exit-code totals nor with the D3.9-R prefix classification', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS (historical with recorded amendments + D3.9-R)', results: res, counts, detected: counts.DETECTED, amended_detected: res.filter((r) => r.amended && r.outcome === 'DETECTED').length, total: res.length })
-  if (process.argv[2]) writeFileSync(process.argv[2], JSON.stringify(out, null, 1)); process.stdout.write(`${JSON.stringify(out, null, 1)}\n`); process.exit(allDetected(res, planned) ? 0 : 1)
+  const res = run(only, { authorityConfig }); const counts = Object.fromEntries(OUTCOMES.map((o) => [o, res.filter((r) => r.outcome === o).length]))
+  const out = sealArtifact(prov, { authority_config: authorityConfigOf(), generated_by: 'D3.8 mutation check, D3.9-R intended-invariant classification (SIMULATED evidence)', classification: 'D3.9-R2 N-10: DETECTED only when a declared expected test (exact title, or a prefix naming exactly one title of the suite) failed BY AN ASSERTION; not comparable with the historical exit-code totals nor with the D3.9-R prefix classification', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS (historical with recorded amendments + D3.9-R)', results: res, counts, detected: counts.DETECTED, amended_detected: res.filter((r) => r.amended && r.outcome === 'DETECTED').length, total: res.length })
+  if (pos[0]) writeFileSync(pos[0], JSON.stringify(out, null, 1)); process.stdout.write(`${JSON.stringify(out, null, 1)}\n`); process.exit(allDetected(res, planned) ? 0 : 1)
 }
