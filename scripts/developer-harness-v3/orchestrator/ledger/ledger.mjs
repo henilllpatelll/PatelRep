@@ -84,8 +84,10 @@ export class Ledger {
     // armHeldExclusion) — may arm this handle first. Without it a fenced ledger with a pending migration fails closed, exactly as before; nothing is ever written around the fence.
     // D3.9-R2 (Low: connection leak): EVERY failure after the connection exists closes it (a malformed generation row, a fenced write, a reducer mismatch, corruption)
     try {
+      const fresh = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_history'").get()
       ledger.#preMigrationFence(authorize)
       ledger.#migrate(migrationHook)
+      if (fresh && typeof authorize === 'function' && ledger.#gen.state !== 'armed') ledger.#preMigrationFence(authorize) // D3.9-R2 (R-D38-8): a BRAND-NEW ledger is fenced right after its schema exists, before its first authority write
       const mark = ledger.meta('reducer'); const tasks = db.prepare('SELECT COUNT(*) c FROM tasks').get().c
       if (proposalReducer ? (mark !== 'PROPOSAL_UNDER_TEST' && tasks > 0) : mark === 'PROPOSAL_UNDER_TEST') throw new Error('LEDGER.REDUCER_MISMATCH')
       if (proposalReducer && !mark) ledger.setMeta('reducer', 'PROPOSAL_UNDER_TEST')

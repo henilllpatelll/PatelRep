@@ -8,14 +8,15 @@ import { GATES } from '../orchestrator/activation-gates.mjs'
 import { LIVE_PORTS, PortRuntime, assembleTrusted, createLivePort, evaluateAssembly } from '../orchestrator/live/adapter-ports.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
 import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
-import { EmergencyContainment } from '../orchestrator/containment/containment.mjs'
+import { EmergencyContainment, containmentIdentity } from '../orchestrator/containment/containment.mjs'
 import { mkdtempSync } from 'node:fs'
 import os from 'node:os'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const allClosed = GATES.map((g) => ({ ...g, status: 'closed' }))
 const cred = (scope) => ({ scope })
-const CDIR = mkdtempSync(path.join(os.tmpdir(), 'dh39r-port-')); EmergencyContainment.initialize(CDIR); const C = new EmergencyContainment({ file: path.join(CDIR, 'kill-switch') }) // D3.9-R A5: a write port reads the switch itself
+// D3.9-R A5: a write port reads the switch itself; D3.9-R2 (N-9, intentional): the switch is bound to its INTENDED identity (a live write port refuses an unbound one)
+const CDIR = mkdtempSync(path.join(os.tmpdir(), 'dh39r-port-')); const CID = containmentIdentity(CDIR, { ledgerIdentity: 'led-1', authority: 'a'.repeat(64) }); EmergencyContainment.initialize(CDIR, CID); const C = new EmergencyContainment({ file: path.join(CDIR, 'kill-switch'), expected: CID })
 const ISS = new GenerationIssuer(); const T = [null, 1, 2, 3, 4, 5].map((n) => (n === null ? null : ISS.issue({ ledgerIdentity: 'led-1', holder: `h${n}` }))) // D3.9-R A2: signed generation tokens (T[n].doc.generation === n), never bare numbers
 const spy = () => { const calls = []; const t = async (op, args) => { calls.push([op, args]); return { status: 200, body: {} } }; return { t, calls } }
 

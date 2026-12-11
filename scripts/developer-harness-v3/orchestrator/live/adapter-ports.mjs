@@ -44,7 +44,7 @@ export class PortRuntime {
     if (!plain(args) || Buffer.byteLength(JSON.stringify(args)) > MAX_ARGS_BYTES) return { ok: false, code: 'ADAPTER.BAD_ARGUMENTS' }
     if (!credential || credential.scope !== this.port.role) return { ok: false, code: 'ADAPTER.CREDENTIAL_SCOPE_MISMATCH' }
     if (this.port.ops[opName].effect === 'write') { if (!this.fence) return { ok: false, code: 'ADAPTER.NO_GENERATION_FENCE' }; const a = this.fence.admit(generation); if (!a.ok) return { ok: false, code: a.code } }
-    if (this.port.ops[opName].effect === 'write') { if (!CONTAINMENT_BRAND.has(this.containment)) return { ok: false, code: 'ADAPTER.NO_CONTAINMENT' }; let c; try { c = this.containment.guard() } catch { c = { ok: false } } if (!c?.ok) return { ok: false, code: 'ADAPTER.CONTAINMENT_ENGAGED' } } // D3.9-R A1/A5: the port reads the switch ITSELF
+    if (this.port.ops[opName].effect === 'write') { if (!CONTAINMENT_BRAND.has(this.containment)) return { ok: false, code: 'ADAPTER.NO_CONTAINMENT' }; if (this.containment.identityBound !== true) return { ok: false, code: 'ADAPTER.CONTAINMENT_IDENTITY_UNBOUND' } /* D3.9-R2 (N-9): a live write port reads only the INTENDED switch */; let c; try { c = this.containment.guard() } catch { c = { ok: false } } if (!c?.ok) return { ok: false, code: 'ADAPTER.CONTAINMENT_ENGAGED' } } // D3.9-R A1/A5: the port reads the switch ITSELF
     if (signal?.aborted) return { ok: false, code: 'ADAPTER.ABORTED' }
     return { ok: true }
   }

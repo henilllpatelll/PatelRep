@@ -47,4 +47,7 @@ export const D39R2_AMENDMENTS = Object.freeze([
     'if ((i !== undefined && i <= w) || (i === undefined', 'if ((false) || (i === undefined', 'D3.9-R2 (M8) merged both already-in-production branches (and lists pending ones); same defect: a receipt at or before the production runtime on the chain is ranked'),
   A('M241', H(['M241 A9 REL-1: a dispatch refused before the transport waits forever (no escalation)', 'orchestrator/release/release-controller.mjs', 'if (L.now() - since > (this.cfg.dispatchRefusedMaxMs ?? this.cfg.providerWaitMaxMs)) return T(', 'if (false) return T(', 'd39r-release-liveness']),
     'if (st.count >= (this.cfg.dispatchRefusedMinCount ?? 3) && now - since > (this.cfg.dispatchRefusedMaxMs ?? this.cfg.providerWaitMaxMs)) return T(', 'if (false) return T(', 'D3.9-R2 (dispatch-refusal timer) bounds a CONSECUTIVE streak; same defect: the refused dispatch never escalates'),
+  // ---- recorded at D3.9-R2 checkpoint 6 (R5): the classifier line rewritten by N-10
+  A('M230', H(['M230 A8 SEC-10: a red suite that failed only UNRELATED tests counts as detected', 'ops/sim/mutation-check.mjs', "  return failing.some((n) => expected.some((e) => n.startsWith(e) || e.startsWith(n))) ? 'DETECTED' : 'UNRELATED_FAILURE'", "  return 'DETECTED'", 'd39r-mutation-classification']),
+    '  if (!intended.length) return failing.some(', '  if (false) return failing.some(', 'D3.9-R2 (N-10) split the decision (unique signature, assertion cause); same defect: a red suite whose failures are all unrelated reaches the DETECTED return'),
 ])

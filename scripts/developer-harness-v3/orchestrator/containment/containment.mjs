@@ -26,13 +26,28 @@ export function containmentPathProblem(file) {
   return null
 }
 
+/**
+ * D3.9-R2 (N-9): the INTENDED containment identity — the canonical directory LOCATION, the ledger it contains and the owner-switch AUTHORITY (an opaque fingerprint of who administers the switch). Live: the pinned value
+ * comes from the protected configuration (P12 `containment_identity`, inert); the ACL and the independent owner-switch custody that make it real stay B-INFRA (not provisioned here).
+ */
+export const containmentLocation = (dir) => { const r = path.resolve(String(dir)); return process.platform === 'win32' ? r.toLowerCase().replace(/\//g, '\\') : r }
+export function containmentIdentity(dir, { ledgerIdentity, authority }) {
+  if (typeof ledgerIdentity !== 'string' || !ledgerIdentity || typeof authority !== 'string' || !/^[0-9a-f]{64}$/.test(authority)) throw Object.assign(new Error('CONTAINMENT.IDENTITY_INVALID'), { code: 'CONTAINMENT.IDENTITY_INVALID' })
+  return Object.freeze({ location: containmentLocation(dir), ledger_identity: ledgerIdentity, authority })
+}
+const sameIdentity = (a, b) => !!a && !!b && a.location === b.location && a.ledger_identity === b.ledger_identity && a.authority === b.authority
+
 export class EmergencyContainment {
   #last = null; #checkedAt = null
-  constructor({ file, ledger = null, now = () => Date.now() }) { this.file = file; this.L = ledger; this.now = now; this.configProblem = containmentPathProblem(file); BRAND.add(this) }
-  /** Explicit trusted initialization of a containment directory (live: by the owner / administrator at provisioning). Refuses an existing marker. */
-  static initialize(dir) {
+  /** `expected` (D3.9-R2 N-9) = containmentIdentity(...) of the INTENDED directory: the marker must name exactly it AND the directory must really be there (a copied / relocated / foreign directory is engaged). */
+  constructor({ file, ledger = null, now = () => Date.now(), expected = null }) { this.file = file; this.L = ledger; this.now = now; this.expected = expected ? Object.freeze({ ...expected }) : null; this.configProblem = containmentPathProblem(file); BRAND.add(this) }
+  /** D3.9-R2 (N-9): true only when this switch is bound to an intended identity (every LIVE write port requires it). */
+  get identityBound() { return this.expected !== null }
+  /** Explicit trusted initialization of a containment directory (live: by the owner / administrator at provisioning). Refuses an existing marker. `identity` (N-9): the intended identity recorded in the marker. */
+  static initialize(dir, identity = null) {
     if (containmentPathProblem(path.join(String(dir), 'x'))) throw Object.assign(new Error('CONTAINMENT.PATH_INVALID'), { code: 'CONTAINMENT.PATH_INVALID' })
-    writeFileSync(path.join(dir, CONTAINMENT_MARKER), JSON.stringify({ schema: MARKER_SCHEMA, version: 1 }), { flag: 'wx' })
+    if (identity !== null && identity.location !== containmentLocation(dir)) throw Object.assign(new Error('CONTAINMENT.IDENTITY_INVALID'), { code: 'CONTAINMENT.IDENTITY_INVALID' })
+    writeFileSync(path.join(dir, CONTAINMENT_MARKER), JSON.stringify({ schema: MARKER_SCHEMA, version: 1, ...(identity ? { identity } : {}) }), { flag: 'wx' })
   }
   /** @returns {{engaged:boolean, reason?:string, since?:number|null, unreadable?:boolean}} */
   engaged() {
@@ -43,6 +58,7 @@ export class EmergencyContainment {
       if (!d.isDirectory() || d.isSymbolicLink()) return { engaged: true, reason: 'CONTAINMENT.DIRECTORY_INVALID', since: null, unreadable: true }
       let m; try { const ms = lstatSync(path.join(dir, CONTAINMENT_MARKER)); if (!ms.isFile()) throw new Error('x'); m = JSON.parse(readFileSync(path.join(dir, CONTAINMENT_MARKER), 'utf8')) } catch { return { engaged: true, reason: 'CONTAINMENT.NOT_INITIALIZED', since: null, unreadable: true } }
       if (m?.schema !== MARKER_SCHEMA || m.version !== 1) return { engaged: true, reason: 'CONTAINMENT.NOT_INITIALIZED', since: null, unreadable: true }
+      if (this.expected && (!sameIdentity(m.identity, this.expected) || containmentLocation(dir) !== this.expected.location)) return { engaged: true, reason: 'CONTAINMENT.IDENTITY_MISMATCH', since: null, unreadable: true } // D3.9-R2 (N-9)
       try { lstatSync(this.file) } catch (e) { return e?.code === 'ENOENT' ? { engaged: false } : { engaged: true, reason: 'CONTAINMENT.SWITCH_UNREADABLE', since: null, unreadable: true } } // ONLY a positive absence is clear
       let reason = 'CONTAINMENT.SWITCH_PRESENT'; let since = null; let raw
       try { raw = readFileSync(this.file, 'utf8') } catch { return { engaged: true, reason: 'CONTAINMENT.SWITCH_UNREADABLE', unreadable: true, since: null } } // present but unreadable (a directory, a permission): engaged

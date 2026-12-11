@@ -174,11 +174,22 @@ const WITNESS_SCHEMA = 'patelrep.developer-harness-v3.revocation-witness'
  * or a restore of the witness store itself are outside it (B-INFRA, G-LEDGER-FRESHNESS-WITNESS).
  */
 const LOCK_WAIT_MS = 2000; const LOCK_STALE_MS = 30_000
+/**
+ * D3.9-R2 (OWN-4). The revocation read STAYS SYNCHRONOUS on purpose: it is the linearization point of the owner decision (read again inside the consuming transaction, so a revocation published between admission and
+ * consumption refuses the decision). An asynchronous read or a cached / prefetched snapshot would open exactly that authorization race, so it is NOT introduced. What is resolved is the unbounded part of the I/O:
+ * the witness store and a file chain source are size-checked BEFORE they are read and parsed (a larger file refuses, fail closed), and the chain itself is bounded (MAX_REVOCATION_ENTRIES).
+ */
+export const WITNESS_MAX_BYTES = 64 * 1024
+export const CHAIN_SOURCE_MAX_BYTES = 8 * 1024 * 1024 // > MAX_REVOCATION_ENTRIES x the largest well-formed entry
+/** A bounded, synchronous FILE source of the revocation-authority chain ({entries, head} JSON). `read()` throws (=> OWNER.REVOCATION_SOURCE_UNREADABLE) when the file is missing, oversized or malformed. */
+export function boundedChainSource(file, { maxBytes = CHAIN_SOURCE_MAX_BYTES } = {}) {
+  return Object.freeze({ read: () => { const st = statSyncW(file); if (!st.isFile() || st.size > maxBytes) throw Object.assign(new Error('REVOCATION.SOURCE_TOO_LARGE'), { code: 'REVOCATION.SOURCE_TOO_LARGE' }); return JSON.parse(readFileSyncW(file, 'utf8')) } })
+}
 const pause = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* no wait available: spin once */ } }
 export class RevocationWitness {
   constructor(file) { this.file = file; this.#load() } // validates once for early configuration errors; every operation re-reads
   #load() {
-    let j; try { j = JSON.parse(readFileSyncW(this.file, 'utf8')) } catch (e) { return { kind: e?.code === 'ENOENT' ? 'uninitialized' : 'corrupt' } }
+    let j; try { if (statSyncW(this.file).size > WITNESS_MAX_BYTES) return { kind: 'corrupt' }; j = JSON.parse(readFileSyncW(this.file, 'utf8')) } catch (e) { return { kind: e?.code === 'ENOENT' ? 'uninitialized' : 'corrupt' } } // D3.9-R2 (OWN-4): bounded before it is read
     const ok = isPlain(j) && j.schema === WITNESS_SCHEMA && typeof j.ledger_identity === 'string' && okKeySet(j.revocation_keys) && revocationAuthorityFingerprint(j.revocation_keys) === j.authority && (j.head === null || (isPlain(j.head) && Number.isSafeInteger(j.head.count) && j.head.count >= 0 && /^[0-9a-f]{64}$/.test(String(j.head.head_digest))))
     return ok ? { kind: 'ok', ...j } : { kind: 'corrupt' }
   }

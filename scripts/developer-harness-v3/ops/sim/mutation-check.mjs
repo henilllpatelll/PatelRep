@@ -96,7 +96,15 @@ const LOAD_FAILURE = /ERR_MODULE_NOT_FOUND|Cannot find module|does not provide a
  *   UNRELATED_FAILURE                     the suite failed, but none of the expected tests
  *   UNSIGNED_FAILURE                      the suite failed and the mutation has no declared signature (never counted as detected)
  */
-export function classifyMutation({ baseline, mutated, expected, failing = [], stdout = '' }) {
+/**
+ * D3.9-R2 (N-10) — the STRENGTHENED intended-failure match:
+ *   * a failing test counts only when its title EQUALS a declared signature or starts with it AND that signature names exactly ONE test of the suite (`titles`, read from the unmutated run) — a prefix shared by several
+ *     tests is AMBIGUOUS_SIGNATURE (never a detection); the former reverse match (a short failing name that prefixes the signature) is gone;
+ *   * the intended test must fail BY AN ASSERTION (`causes`, parsed from the reporter): an expected test that failed only through a TypeError / ReferenceError / timeout / loader or any other non-assertion error is
+ *     INCIDENTAL_FAILURE, never a detection; other tests failing beside it are recorded as COLLATERAL (the detection stands, the count is reported).
+ * Without `titles` / `causes` (unit use) the respective check is not applied.
+ */
+export function classifyMutation({ baseline, mutated, expected, failing = [], stdout = '', titles = null, causes = null }) {
   const legacy = classifyOutcome(baseline, mutated)
   if (legacy === 'BASELINE_INTERRUPTED' || legacy === 'BASELINE_RED') return legacy
   if (legacy === 'INTERRUPTED') return mutated?.signal || /ETIMEDOUT/.test(String(mutated?.error?.code ?? mutated?.error ?? '')) || (!mutated?.error && mutated?.status == null) ? 'INTERRUPTED' : 'INFRASTRUCTURE_FAILURE'
@@ -104,9 +112,31 @@ export function classifyMutation({ baseline, mutated, expected, failing = [], st
   const fileLevelOnly = failing.length === 0 || failing.every((n) => /\.test\.mjs$/.test(n))
   if (LOAD_FAILURE.test(stdout) || fileLevelOnly) return 'INVALID_MUTATION'
   if (!Array.isArray(expected) || expected.length === 0) return 'UNSIGNED_FAILURE'
-  return failing.some((n) => expected.some((e) => n.startsWith(e) || e.startsWith(n))) ? 'DETECTED' : 'UNRELATED_FAILURE'
+  const intended = intendedFailures({ expected, failing, titles })
+  if (!intended.length) return failing.some((n) => expected.some((e) => matchesSignature(n, e))) ? 'AMBIGUOUS_SIGNATURE' : 'UNRELATED_FAILURE'
+  return !causes || intended.some((n) => causes.get(n) === 'assertion') ? 'DETECTED' : 'INCIDENTAL_FAILURE'
 }
-export const OUTCOMES = Object.freeze(['DETECTED', 'SURVIVED', 'INVALID_MUTATION', 'UNRELATED_FAILURE', 'UNSIGNED_FAILURE', 'INFRASTRUCTURE_FAILURE', 'INTERRUPTED', 'BASELINE_RED', 'BASELINE_INTERRUPTED', 'NOT_APPLIED', 'AMBIGUOUS_MATCH', 'NOT_EXECUTED'])
+export const matchesSignature = (n, e) => n === e || n.startsWith(e)
+/** The failing tests that are the INTENDED ones: matching a signature that names exactly one title of the suite (when the titles are known). */
+export function intendedFailures({ expected, failing, titles = null }) {
+  const unique = (e) => !Array.isArray(titles) || titles.filter((t) => matchesSignature(t, e)).length === 1
+  return failing.filter((n) => expected.some((e) => matchesSignature(n, e) && unique(e)))
+}
+const TITLE_LINE = /^\s*[✔✖] (.+?) \(\d+(?:\.\d+)?ms\)(?: # .*)?$/
+/** Every test title the spec reporter printed (passing and failing), truncated like the failing names. */
+export const titlesOf = (out) => [...new Set(String(out ?? '').split(/\r?\n/).map((l) => TITLE_LINE.exec(l)?.[1]?.slice(0, 140)).filter(Boolean))]
+/** title -> 'assertion' | 'incidental' | 'error': the class of the FIRST error the reporter printed under each failing test. */
+export function failureCauses(out) {
+  const causes = new Map(); let cur = null
+  for (const l of String(out ?? '').split(/\r?\n/)) {
+    const m = /^\s*✖ (.+?) \(\d+(?:\.\d+)?ms\)$/.exec(l); if (m) { cur = m[1].slice(0, 140); continue }
+    if (cur === null || causes.has(cur)) continue
+    const e = /^\s+\[?([A-Za-z]*Error)\b(?: \[([A-Z_]+)\])?/.exec(l); if (!e) continue
+    causes.set(cur, e[1] === 'AssertionError' || e[2] === 'ERR_ASSERTION' ? 'assertion' : /^(TypeError|ReferenceError|RangeError|SyntaxError|EvalError|URIError)$/.test(e[1]) || /^ERR_(TEST_FAILURE|MODULE|REQUIRE|IMPORT|UNKNOWN_FILE)/.test(e[2] ?? '') ? 'incidental' : 'error')
+  }
+  return causes
+}
+export const OUTCOMES = Object.freeze(['DETECTED', 'SURVIVED', 'INVALID_MUTATION', 'UNRELATED_FAILURE', 'UNSIGNED_FAILURE', 'INFRASTRUCTURE_FAILURE', 'INTERRUPTED', 'BASELINE_RED', 'BASELINE_INTERRUPTED', 'NOT_APPLIED', 'AMBIGUOUS_MATCH', 'NOT_EXECUTED', 'AMBIGUOUS_SIGNATURE', 'INCIDENTAL_FAILURE'])
 
 /**
  * D3.9 evidence integrity: classify ONE mutation run. Only a suite that ran to completion GREEN unmutated and ran to completion RED mutated is DETECTED. A run killed by the timeout or failing to spawn (status null /
@@ -161,12 +191,14 @@ export function run(only = null) {
       if (aborted) { results.push({ ...common, outcome: 'NOT_EXECUTED', reason: aborted }); continue }
       const file = path.join(base, rel); const orig = readFileSync(file, 'utf8'); const hits = orig.split(find).length - 1
       if (hits !== 1) { results.push({ ...common, outcome: hits === 0 ? 'NOT_APPLIED' : 'AMBIGUOUS_MATCH', matches: hits }); continue }
-      if (!(suite in baseline)) { const b = test(suite); baseline[suite] = { status: b.status, error: b.error ? String(b.error.code ?? 'SPAWN_ERROR') : null } }
+      if (!(suite in baseline)) { const b = test(suite); baseline[suite] = { status: b.status, error: b.error ? String(b.error.code ?? 'SPAWN_ERROR') : null, titles: titlesOf(b.stdout) } } // D3.9-R2 (N-10): the suite's titles, for unique-signature matching
       const mutatedSrc = orig.replace(find, () => repl); writeFileSync(file, mutatedSrc); const r = test(suite); writeFileSync(file, orig)
       const restored = sha(readFileSync(file, 'utf8')) === sha(orig); if (!restored) aborted = `RESTORATION_FAILED:${id}` // every later result would run on an unknown tree: stop
-      const failing = names(r.stdout); const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]
-      const outcome = restored ? classifyMutation({ baseline: baseline[suite], mutated: { status: r.status, signal: r.signal, error: r.error }, expected: common.expected, failing, stdout: r.stdout ?? '' }) : 'INFRASTRUCTURE_FAILURE'
-      results.push({ ...common, outcome, legacy_exit_code_outcome: classifyOutcome(baseline[suite], r), applications: 1, changed: mutatedSrc !== orig, restored, baseline_exit_status: baseline[suite].status, exit_status: r.status, signal: r.signal ?? null, failing_tests: Number(fails ?? NaN), failing_test_names: failing.slice(0, 20) })
+      const failing = names(r.stdout); const fails = /^ℹ fail (\d+)/m.exec(r.stdout ?? '')?.[1]; const causes = failureCauses(r.stdout)
+      const outcome = restored ? classifyMutation({ baseline: baseline[suite], mutated: { status: r.status, signal: r.signal, error: r.error }, expected: common.expected, failing, stdout: r.stdout ?? '', titles: baseline[suite].titles, causes }) : 'INFRASTRUCTURE_FAILURE'
+      const intended = intendedFailures({ expected: common.expected ?? [], failing, titles: baseline[suite].titles })
+      results.push({ ...common, outcome, legacy_exit_code_outcome: classifyOutcome(baseline[suite], r), applications: 1, changed: mutatedSrc !== orig, restored, baseline_exit_status: baseline[suite].status, exit_status: r.status, signal: r.signal ?? null, failing_tests: Number(fails ?? NaN), failing_test_names: failing.slice(0, 20),
+        intended_failures: intended.slice(0, 10), intended_causes: intended.slice(0, 10).map((n) => causes.get(n) ?? 'unknown'), collateral_failures: failing.filter((n) => !intended.includes(n)).length, match: intended.some((n) => common.expected?.includes(n)) ? 'exact' : intended.length ? 'unique_prefix' : 'none' })
     }
   } finally { rmSync(tmp, { recursive: true, force: true }) }
   return results
@@ -177,6 +209,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const only = sel.only; const startedAt = new Date().toISOString(); const planned = only ? only.length : MUTATIONS.length
   const prov = captureProvenance({ command: ['node', 'scripts/developer-harness-v3/ops/sim/mutation-check.mjs', ...process.argv.slice(2)], kind: only ? 'incremental_mutation_run' : 'full_mutation_run', mutations_run: only ? MUTATIONS.filter(([l]) => only.includes(idOf(l))).map(([l]) => l) : MUTATIONS.map(([l]) => l), startedAt })
   const res = run(only); const counts = Object.fromEntries(OUTCOMES.map((o) => [o, res.filter((r) => r.outcome === o).length]))
-  const out = sealArtifact(prov, { generated_by: 'D3.8 mutation check, D3.9-R intended-invariant classification (SIMULATED evidence)', classification: 'D3.9-R A8: DETECTED only when a declared expected test failed; not comparable with the historical exit-code totals', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS (historical with recorded amendments + D3.9-R)', results: res, counts, detected: counts.DETECTED, amended_detected: res.filter((r) => r.amended && r.outcome === 'DETECTED').length, total: res.length })
+  const out = sealArtifact(prov, { generated_by: 'D3.8 mutation check, D3.9-R intended-invariant classification (SIMULATED evidence)', classification: 'D3.9-R2 N-10: DETECTED only when a declared expected test (exact title, or a prefix naming exactly one title of the suite) failed BY AN ASSERTION; not comparable with the historical exit-code totals nor with the D3.9-R prefix classification', scope: only ? 'INCREMENTAL: only the listed mutations; this is NOT a full-run result' : 'FULL: every mutation in MUTATIONS (historical with recorded amendments + D3.9-R)', results: res, counts, detected: counts.DETECTED, amended_detected: res.filter((r) => r.amended && r.outcome === 'DETECTED').length, total: res.length })
   if (process.argv[2]) writeFileSync(process.argv[2], JSON.stringify(out, null, 1)); process.stdout.write(`${JSON.stringify(out, null, 1)}\n`); process.exit(allDetected(res, planned) ? 0 : 1)
 }

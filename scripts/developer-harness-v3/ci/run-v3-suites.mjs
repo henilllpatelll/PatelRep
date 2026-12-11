@@ -35,7 +35,7 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
   // D3.8 remaining boundary corrections G-1..G-6 (deliberate registry addition)
   'd38-g-boundaries',
   // D3.9-R2 targeted acceptance remediation (deliberate registry additions; doc 71) — placed here so the protected R31r1 registry hunk keeps its exact context
-  'd39r2-fencing-effects-witness', 'd39r2-release-operations', 'd39r2-restore-authority',
+  'd39r2-fencing-effects-witness', 'd39r2-release-operations', 'd39r2-restore-authority', 'd39r2-security-evidence',
   // D3.8 protected-CI repair (deliberate registry additions: CI-1 awaited-deadline liveness, CI-2 nested runner strictness, CI-3 F-2 reminders, CI-4 mutation-checker selection)
   'd38-ci-liveness', 'd38-ci-mutation-check', 'd38-ci-nested', 'd38-ci-reminders',
   // D3.9 bounded engineering (deliberate registry additions)

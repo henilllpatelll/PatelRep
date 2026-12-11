@@ -4,7 +4,8 @@
 //   pin       exactly { node_version, exec_path, exec_sha256, exec_argv, env_allow, closure:{paths, digest} } — a missing, unknown or ill-typed field refuses (no ambiguous configuration);
 //   runtime   Node version, executable path AND the sha256 of the executable's RAW BYTES equal the pin; the executable is a regular file, not a link / reparse point;
 //   argv      process.execArgv must EQUAL the pinned list (default: empty) — any other option, short or long, is refused;
-//   env       every variable name must be in BASE_ENV_ALLOW or the pinned `env_allow`; the known code-injecting / mode names stay refused even if someone pins them;
+//   env       every variable name must be in BASE_ENV_ALLOW or the pinned `env_allow`; the known code-injecting / mode names stay refused even if someone pins them; D3.9-R2 (N-8): the VALUES of the executable-
+//             resolution names (VALUE_PINNED_ENV) must equal the pinned `env_values`, PATH must be absolute entries only, loader-injection names (LD_*, DYLD_*, ...) are refused unconditionally;
 //   closure   sha256 over the RAW BYTES of every file below the pinned paths (no newline normalization); a symlink / junction, a hard-linked file, a non-regular file or a missing path changes or refuses it.
 // ASSURANCE: this VERIFIES files at check time. It does NOT enforce that the file executed later is the file verified (substitution after the check); that needs OS enforcement (an application-control policy or a launch
 // from a verified handle, B-INFRA). `validateRuntime` reports `assurance: 'verified_at_check_time'` and nothing more.
@@ -13,10 +14,17 @@ import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
 const FORBIDDEN_ENV = Object.freeze(['NODE_OPTIONS', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS', 'NODE_REDIRECT_WARNINGS', 'NODE_PENDING_DEPRECATION', 'NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_V8_COVERAGE', 'UV_THREADPOOL_SIZE', 'OPENSSL_CONF', 'NODE_ICU_DATA', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'NODE_REPL_EXTERNAL_MODULE', 'NODE_DEBUG', 'NODE_DEBUG_NATIVE'])
-const FORBIDDEN_ENV_PATTERN = /(^|_)(FIXTURE|HISTORICAL|SIMULATED|TEST_ACTIVATION)(_|$)/i
+// D3.9-R2 (N-8): dynamic-loader and interpreter injection names (LD_PRELOAD / LD_AUDIT / LD_LIBRARY_PATH / every LD_* and DYLD_*, BASH_ENV, ...) are refused UNCONDITIONALLY, pinned or not
+const FORBIDDEN_ENV_PATTERN = /(^|_)(FIXTURE|HISTORICAL|SIMULATED|TEST_ACTIVATION)(_|$)|^(LD_|DYLD_)|^(BASH_ENV|ENV|PERL5OPT|PERL5LIB|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|RUBYOPT|RUBYLIB|_JAVA_OPTIONS|JAVA_TOOL_OPTIONS|GIT_EXEC_PATH|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)$/i
 /** Names a controller process may inherit without a pin entry (case-insensitive on win32). Everything else must be pinned in `env_allow`. */
 export const BASE_ENV_ALLOW = Object.freeze(['PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'HOME', 'LANG', 'TZ'])
-const PIN_KEYS = Object.freeze(['closure', 'env_allow', 'exec_argv', 'exec_path', 'exec_sha256', 'node_version'])
+/** D3.9-R2 (N-8): names that decide EXECUTABLE RESOLUTION — their VALUES must equal the pin (`env_values`), and PATH must consist of absolute entries only (no empty, relative or `..` entry). */
+export const VALUE_PINNED_ENV = Object.freeze(['PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR'])
+const PIN_KEYS = Object.freeze(['closure', 'env_allow', 'env_values', 'exec_argv', 'exec_path', 'exec_sha256', 'node_version']) // env_values: optional; absent = no value-pinned name may be present
+export function unsafeSearchPath(value, platform) {
+  const P = platform === 'win32' ? path.win32 : path.posix; const parts = String(value).split(platform === 'win32' ? ';' : ':')
+  return parts.length === 0 || parts.some((p) => !p || !P.isAbsolute(p) || p.split(/[\\/]/).includes('..') || (platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(p)))
+}
 const isPlain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 
 /**
@@ -54,6 +62,8 @@ function pinProblem(pin) {
   if (typeof pin.node_version !== 'string' || !isPlain(pin.closure) || !Array.isArray(pin.closure.paths) || !/^[0-9a-f]{64}$/.test(pin.closure.digest ?? '') || Object.keys(pin.closure).sort().join() !== 'digest,paths') return 'RUNTIME.PIN_MISSING'
   if (!pin.closure.paths.every((p) => typeof p === 'string' && p && !path.isAbsolute(p) && !p.split(/[\\/]/).includes('..'))) return 'RUNTIME.PIN_MISSING'
   if (typeof pin.exec_path !== 'string') return 'RUNTIME.EXECUTABLE_PIN_MISSING'
+  if (!path.win32.isAbsolute(pin.exec_path) && !path.posix.isAbsolute(pin.exec_path)) return 'RUNTIME.EXECUTABLE_PIN_NOT_ABSOLUTE' // D3.9-R2 (N-8): never resolved through a search path
+  if (pin.env_values !== undefined && (!isPlain(pin.env_values) || !Object.entries(pin.env_values).every(([k, v]) => VALUE_PINNED_ENV.includes(k.toUpperCase()) && typeof v === 'string' && v.length <= 4096))) return 'RUNTIME.PIN_MISSING'
   if (typeof pin.exec_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(pin.exec_sha256)) return 'RUNTIME.EXECUTABLE_DIGEST_PIN_MISSING'
   if (!Array.isArray(pin.exec_argv) || !pin.exec_argv.every((a) => typeof a === 'string') || !Array.isArray(pin.env_allow) || !pin.env_allow.every((n) => typeof n === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(n))) return 'RUNTIME.PIN_MISSING'
   return null
@@ -77,6 +87,10 @@ export function validateRuntime({ pin, root, env = process.env, execArgv = proce
   for (const k of Object.keys(env ?? {})) {
     if (FORBIDDEN_ENV.includes(k.toUpperCase()) || FORBIDDEN_ENV_PATTERN.test(k)) problems.push(`RUNTIME.ENV_REFUSED:${k.slice(0, 40)}`)
     else if (!allow.has(k.toUpperCase())) problems.push(`RUNTIME.ENV_REFUSED:${k.slice(0, 40)}`) // positive allowlist: anything not named is refused
+    else if (VALUE_PINNED_ENV.includes(k.toUpperCase())) { // D3.9-R2 (N-8): names alone are not enough — the value that resolves executables is pinned
+      const pv = Object.entries(pin.env_values ?? {}).find(([n]) => n.toUpperCase() === k.toUpperCase())?.[1]
+      if (pv === undefined) problems.push(`RUNTIME.ENV_VALUE_UNPINNED:${k.slice(0, 40)}`); else if (String(env[k]) !== pv) problems.push(`RUNTIME.ENV_VALUE_MISMATCH:${k.slice(0, 40)}`); else if (k.toUpperCase() === 'PATH' && unsafeSearchPath(env[k], platform)) problems.push('RUNTIME.ENV_PATH_UNSAFE')
+    }
   }
   for (const hz of closureHazards(root, pin.closure.paths)) problems.push(`RUNTIME.CLOSURE_HAZARD:${hz}`)
   if (closureDigest(root, pin.closure.paths) !== pin.closure.digest) problems.push('RUNTIME.CLOSURE_DIGEST_MISMATCH')

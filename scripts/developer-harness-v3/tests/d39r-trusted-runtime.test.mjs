@@ -8,16 +8,18 @@ import path from 'node:path'
 import { BASE_ENV_ALLOW, closureDigest, closureHazards, executableDigest, validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
 import { LIVE_PORTS, PortRuntime, assembleTrusted, createLivePort, isLivePort } from '../orchestrator/live/adapter-ports.mjs'
-import { EmergencyContainment } from '../orchestrator/containment/containment.mjs'
+import { EmergencyContainment, containmentIdentity } from '../orchestrator/containment/containment.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
 import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
 import { rh } from './d37-helpers.mjs'
 
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'dh39r-a5-'))
+const SAFE_PATH = process.platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/bin'
 function fixture() {
   const root = tmp(); mkdirSync(path.join(root, 'code')); writeFileSync(path.join(root, 'code', 'a.mjs'), 'export const a = 1\n'); const paths = ['code']
-  const pin = { node_version: process.version, exec_path: process.execPath, exec_sha256: executableDigest(process.execPath), exec_argv: [], env_allow: [], closure: { paths, digest: closureDigest(root, paths) } }
-  const base = { pin, root, env: { PATH: 'x' }, execArgv: [], version: process.version, execPath: process.execPath, platform: process.platform }
+  // D3.9-R2 (N-8, intentional): PATH's VALUE is pinned (env_values) and must be absolute entries — the former unpinned relative `PATH: 'x'` is now refused
+  const pin = { node_version: process.version, exec_path: process.execPath, exec_sha256: executableDigest(process.execPath), exec_argv: [], env_allow: [], env_values: { PATH: SAFE_PATH }, closure: { paths, digest: closureDigest(root, paths) } }
+  const base = { pin, root, env: { PATH: SAFE_PATH }, execArgv: [], version: process.version, execPath: process.execPath, platform: process.platform }
   return { root, pin, base, bad: (o) => validateRuntime({ ...base, ...o }).problems }
 }
 
@@ -29,7 +31,7 @@ test('A5 TRU-5 reproduction (fixed): every bypass of the former deny-lists is re
 
 test('A5: the allowlists are POSITIVE — the exact pinned option list (order included) and pinned environment names pass; anything else, and a pinned forbidden name, is refused; an unknown pin field refuses', () => {
   const f = fixture(); const pin = { ...f.pin, exec_argv: ['--max-old-space-size=512'], env_allow: ['DH3_ROLE', 'NODE_OPTIONS'] }
-  assert.equal(validateRuntime({ ...f.base, pin, execArgv: ['--max-old-space-size=512'], env: { PATH: 'x', DH3_ROLE: 'controller' } }).ok, true)
+  assert.equal(validateRuntime({ ...f.base, pin, execArgv: ['--max-old-space-size=512'], env: { PATH: SAFE_PATH, DH3_ROLE: 'controller' } }).ok, true)
   assert.deepEqual(validateRuntime({ ...f.base, pin, execArgv: [] }).problems, ['RUNTIME.OPTION_REFUSED:<not-the-pinned-list>'], 'a missing pinned option')
   assert.deepEqual(validateRuntime({ ...f.base, pin, execArgv: ['--max-old-space-size=512', '--max-old-space-size=512'] }).problems, ['RUNTIME.OPTION_REFUSED:<not-the-pinned-list>'], 'a repeated option')
   assert.deepEqual(validateRuntime({ ...f.base, pin, execArgv: ['--max-old-space-size=512'], env: { NODE_OPTIONS: '--require x' } }).problems, ['RUNTIME.ENV_REFUSED:NODE_OPTIONS'], 'pinning a forbidden name does not allow it')
@@ -58,7 +60,7 @@ test('A5 TRU-9 / SEC-15 reproduction (fixed): the trusted assembly establishes i
 test('A5 TRU-10: each write port accepts exactly the credential scope its CALLERS present (they used to disagree); writes need the generation fence AND read the containment switch themselves; transport errors are sanitized and in-flight aborts are explicit', async () => {
   const h = await rh(); assert.equal(LIVE_PORTS.publisher.role, h.credential.scope); assert.equal(LIVE_PORTS.merger.role, h.credentials.merge.scope); assert.equal(LIVE_PORTS.releaser.role, h.credentials.production_release.scope); assert.equal(LIVE_PORTS.recovery.role, h.credentials.production_recovery.scope); h.close()
   const closed = GATES.map((g) => ({ ...g, status: 'closed' })); const iss = new GenerationIssuer(); const tok = iss.issue({ ledgerIdentity: 'led-1', holder: 'x' }); const fence = new BrokerFence(null, { authority: iss.authority, ledgerIdentity: 'led-1' })
-  const d = tmp(); EmergencyContainment.initialize(d); const C = new EmergencyContainment({ file: path.join(d, 'kill-switch') }); const calls = []
+  const d = tmp(); const cid = containmentIdentity(d, { ledgerIdentity: 'led-1', authority: 'a'.repeat(64) }); EmergencyContainment.initialize(d, cid); const C = new EmergencyContainment({ file: path.join(d, 'kill-switch'), expected: cid }); const calls = [] // D3.9-R2 (N-9, intentional): bound to its intended identity
   const rt = (o = {}) => new PortRuntime('merger', { transport: async (op) => { calls.push(op); return { status: 200 } }, gates: closed, fence, containment: C, ...o })
   assert.equal((await rt().call('merge_pull', {}, { credential: { scope: 'merge' }, generation: tok })).status, 200)
   await assert.rejects(() => rt({ containment: { guard: () => ({ ok: true }) } }).call('merge_pull', {}, { credential: { scope: 'merge' }, generation: tok }), (e) => e.code === 'ADAPTER.NO_CONTAINMENT', 'a look-alike switch')
