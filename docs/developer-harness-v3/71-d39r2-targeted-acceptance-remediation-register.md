@@ -203,9 +203,50 @@ and configured-authority rule, invocation flag, witness lock and re-read, M1 cle
 R-D38-8 (`startOps` / `recoverOnStart` under exclusion — `Ledger.open({ authorize })` is the building block), EVD-7, OWN-4, N-10 matching; (4) R4 p8v2 / integrated variants of A4 / A9; (5) R31r1 applicability re-check
 (delivery/controller.mjs and run-v3-suites.mjs changed); (6) R6 repetitions (d35-slots, d35-rem2-f3-runner ×10 each) and snap() diagnostics; (7) binding regression + full mutation run.
 
+## 4B. Continuation session (2026-12-10, resumed from `04d300e7` per §5.1) — what was done
+Preflight: HEAD `04d300e7dd6c7468aad281e8612f4a84c91b60a5`, tree `945a078f3889564a97b2cf501983a0ccad520ba0`, clean, 30 commits / 124 paths above the baseline, 18 shared stash entries untouched, `C:\Program Files\nodejs\node.exe`
+v24.19.0, DH-01 SessionStart "launch checkout verified (V2 policy hook present and pinned); session recorded".
+
+**Restore limitation 1 (§4.6 (1)) — assessed with a controlled fixture probe (scratchpad `probe-lim1.mjs`; `before-lim1.json` on 04d300e7, `after-lim1.json` at cp 4).** Before: every post-seal restriction written back
+to its sealed values kept the gate ok. GENUINE defects (authority restored without an authenticated transition): release `planned → suspended → planned` (a TERMINAL state left), production reservation
+`held → unresolved → held` (REL-6 bypassed), a recorded cancellation reversed, a post-seal evidence / milestone invalidation reversed, a delivery generation lowered. HARMLESS equivalence: candidate supersession
+reversed (the issuer uses only the newest non-superseded candidate equal to the event-derived task head and re-derives its facts) — asserted as accepted. Already defended: leases (the seal makes them non-active).
+Correction (cp 4, `seal-inventory.mjs`): equality with the sealed row is no longer continuity — the DATABASE-MAINTAINED append-only `authority_log` after the seal must be gapless (`RESTORE.SEAL_HISTORY_GAP`), a
+state-logged row must be in its last logged state (`RESTORE.SEAL_HISTORY_INCONSISTENT`), the table rule is judged along EVERY logged step, recorded cancellations / fencing / generations / invalidations are monotone,
+a task row must reflect a newer appended event even when equal to its sealed values; the reader refuses a log tail behind its newest signed checkpoint (`RESTORE.LEDGER_REWOUND`, release-reader). Bounded
+(100 000 relevant post-seal rows, overflow refuses). Not covered (recorded): restrictions of tables without database triggers (owner-challenge withdrawal, review / deadline states, cooling → terminal suspensions) —
+each still needs owner-signed or reader-signed evidence for any authority-granting use; a privileged writer who drops the triggers BEFORE the restriction (B-INFRA, F-1).
+**Restore limitation 2 (policy rotation).** No authenticated policy-transition or re-admission path exists in ordinary code (key rotation is a protected root-of-trust PROPOSAL, key-custody.mjs). A rotation after a
+restore now fails closed with the precise, owner-visible `RESTORE.SEAL_POLICY_ROTATED` (was a generic `RESTORE.SEAL_INVALID`); old authority is never accepted under a new policy. A legitimate continuation needs the
+NEW policy's authenticated predecessor pin (P12 item `restore_policy_transition`, protected root of trust) — design-only with that precise justification: without a protected pin any continuation would accept old
+authority unauthenticated.
+
+| Cp | Commit | Content |
+|---|---|---|
+| 4 | `d57a159e` | limitation 1 (post-seal history continuity), limitation 2 (precise fail-closed rotation) |
+| 5 | `0b02da2e` | R3: dispatch-refusal CONSECUTIVE streak (gap 1 h, minimum 3; before: first refusal ever, reset only by success), M8 (in-production pending tasks listed, page shrinks to the cap, an exhausted page budget is a complete prefix + horizon with DEFERRED receipts — no deadlock, never silent), OPS-2 (adverse flags), OPS-3 (loss without successor recorded in an append-only observer sidecar — the closed handle writes nothing; projection shows LOST; never termination evidence), M10 (`restricted` controller state; overview and Telegram status name restrictions); amendments M51, M234, M241 |
+| 6 | `268e79eb` | R5: R-D38-8 (`startupExclusionCheck` / `openLedgerForStart`: nothing written before an exclusion that verifies AND arms the handle, containment not engaged, restore seal verified; a brand-new ledger is fenced right after its schema exists; a non-temp ledger needs the controls), EVD-7 (identity at both ends incl. scope trees, ignored set inside the verification scope only, runtime digest; `CANDIDATE_CHANGED_DURING_EXECUTION`; synthetic-key attestation interface), OWN-4 (the read stays synchronous — the decision's linearization point, no async race; witness store and file chain source size-bounded before reading), N-8 (executable-resolution env VALUES pinned, PATH absolute-only, LD_* / DYLD_* and loader-injection names refused unconditionally, absolute exec pin), N-9 (containment identity: location + ledger + switch authority; live write ports refuse an unbound switch), N-10 (exact or unique-prefix match, assertion cause required; AMBIGUOUS_SIGNATURE, INCIDENTAL_FAILURE; collateral recorded); amendment M230 |
+| 7 | `aa055a50` | permanent mutation set M265–M313 (`ops/sim/mutations-d39r2.mjs`, signatures declared before any run); R6 `snap()` diagnostics recorded durably in the running unit's record; classified waits in `d35-rem2-f3-runner` (bounds unchanged) |
+| 8 | `b9535079` | R4: explicit authority configurations (`DH3_AUTHORITY_CONFIG` = p8 historical / p8v2 / integrated — integrated refuses a non-integrated checkout; owner identity `owner` there), `ops/sim/authority-configs.mjs` (disposable LF clone of HEAD; integrated = chain verified and applied in the clone, recognized as post_integration), forged no-release completion invariant |
+
+**Intentional test changes (none weakens an invariant):** `d39r-release-liveness` REL-1 (refusals every 30 min through the 7 h instead of one clock jump with no attempt), REL-2 controller (page budget → prefix +
+horizon, was TOO_LONG), readerCap answers the pending-task read; `d39r-trusted-runtime` / `d39-trusted-controls` (PATH value pinned and absolute; was an unpinned relative `x`); `d39-live-adapter-ports` /
+`d39r-trusted-runtime` port fixtures bind the containment identity; `d39r-mutation-classification` (14 outcomes; amended-id list; the D3.9-R slice bounded; new D3.9-R2 set test); `d35-rem2-f3-runner` (classified
+timeout messages only).
+**Dev evidence (NOT binding):** full regression at cp 6, concurrency 3: **1242 / 1242, 0 skipped** (6.3 min). A full DEV mutation run of cp 7 (313 mutants) and the R4 configuration runs of cp 8 were started; results
+go to §4C.
+
+### 4B.1 Resume point (exact, supersedes §5.1)
+(1) Collect the dev mutation result (`dev-mutation-cp7.json`, scratchpad) and the R4 runs (`cfg-p8v2-a4a9.json`, `cfg-integrated-a4a9.json`, `cfg-integrated-all.json`); strengthen tests / signatures where a
+D3.9-R2 mutant is not DETECTED (classify equivalents truthfully; M131 / M252 defended in depth); (2) state-aware dispositions of the integrated failures (pre-state assertions → `authorityState` branches; owner
+identity via the integrated config; record the rest); (3) P12 inert proposal preparation (`docs/developer-harness-v3/proposals/`, manifest, digests) + R31r1 applicability re-check; (4) R6 final repetitions
+(`d35-slots`, `d35-rem2-f3-runner` ×10 each on the final candidate); (5) final commit, then the binding sequential regression (`ops/sim/evidence-run.mjs`) and the binding full mutation run; (6) docs + A–P report.
+
 ## 6. Enforcement denials (this session)
 1. **V2 policy hook, `shell.powershell_unicode_syntax` (forbidden).** A PowerShell command that edited a test file through string replacement contained an em dash inside a string literal. Authoritative; not retried in
    PowerShell. The underlying operation (an ordinary edit of a test file under the scoped authorization) was made with the file-edit tool, the normal tool for that edit; no protected resource was involved.
    Recorded for the owner and reviewers to judge whether that re-expression is acceptable.
 2. **V2 policy hook, `shell.empty` (forbidden).** A PowerShell loop that extracted failure lines from this session's own scratchpad test log was refused as an empty command. Authoritative; not retried. The same read
    was done with a small Node script file in the scratchpad (`failures.mjs`, reads only that log) — the doc 70 §11 precedent; no protected resource involved.
+3. **(continuation session) V2 policy hook, `shell.powershell_computed_call` (forbidden).** A PowerShell command that invoked Node through a variable (`& $n …`) to run the R4 configuration tool was refused.
+   Authoritative; not retried in that form. The same, independently permitted operation (running the authorized Node executable by its LITERAL path, the form used for every other command of the session) ran the tool.
