@@ -8,7 +8,7 @@ import { authorizeIntent, reauthorize } from '../delivery/authorize.mjs'
 import { confirmResponse, effectSubject } from '../delivery/effect-subjects.mjs'
 import { withDeadline } from '../delivery/watchdog.mjs'
 import { getIntent, recordOutcome, reconcileIntent, revertUnsentDispatch } from '../ledger/intents.mjs'
-import { EffectRefused, admitEffect, ensureEffectGate } from '../effects/effect-gate.mjs'
+import { EffectRefused, admitEffect, ensureEffectGate, isPreTransportRefusal, refuseBeforeTransport } from '../effects/effect-gate.mjs'
 import { RELEASE_ACTION_IDENTITY } from './release-contract.mjs'
 
 const codeOf = (e) => String(e?.code ?? e?.status ?? 'ERROR').replace(/[^A-Z0-9_.:-]/gi, '').slice(0, 60)
@@ -58,16 +58,17 @@ export class ReleaseEffects {
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
     // D3.9-R A1 (SEC-01): everything awaited during reauthorization may have changed — the gate runs AGAIN, and once more at the transport itself (gatedCall). A refusal here is a PROVEN non-dispatch.
     { const g = this.#admit(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } }
-    let out
+    let out; let invoked = false
     try {
       const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {
-        const g = this.#admit(i.action); if (!g.ok) throw new EffectRefused(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
+        const g = this.#admit(i.action); if (!g.ok) throw refuseBeforeTransport(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
+        invoked = true // D3.9-R2 (N-5): from here on the transport MAY have run — nothing thrown after this line is ever "not sent"
         return this.adapter.call(api.op, api.args(params), { signal, credential: this.credentials[i.action], generation: this.generation?.() ?? g.generation ?? undefined })
       })
       out = w.timedOut ? { ok: false, code: 'WATCHDOG.NETWORK_TIMEOUT' } : confirmResponse(i.action, params, w.value)
     } catch (e) {
       if (e?.code === 'SIM_CRASH') throw e
-      if (e instanceof EffectRefused) { revertUnsentDispatch(L, i.intent_id, e.code); return { status: 'refused', code: e.code, intent_id: i.intent_id } }
+      if (!invoked && isPreTransportRefusal(e)) { if (e instanceof EffectRefused) { revertUnsentDispatch(L, i.intent_id, e.code); return { status: 'refused', code: e.code, intent_id: i.intent_id } } } // D3.9-R2 (N-5): origin, not class
       out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null }
     }
     // every failure — including an explicit remote error — is UNCERTAIN here (a `failed` outcome needs a signed rejection-before-effect observation, ledger rule)

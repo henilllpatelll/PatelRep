@@ -18,6 +18,7 @@ import { safeId } from '../redact.mjs'
 import { OWNER_ENFORCEMENT_KEY } from '../../orchestrator/ledger/ledger.mjs'
 import { RevocationWitness, revocationAuthorityFingerprint, revocationContinuity, revocationRoleProblem, verifyRevocationAuthorityChain } from '../../orchestrator/restore/witness.mjs'
 import { recordObservation } from '../observer.mjs'
+import { RestoreSealGate, restoreHistory } from '../../orchestrator/restore/restore-seal.mjs'
 
 class Refuse extends Error { constructor(code, more = []) { super(code); this.code = code; this.more = more } }
 const ID = /^oa-[0-9a-f]{40}$/
@@ -48,6 +49,7 @@ export function installDenyAll(ledger, reason = 'NO_OWNER_DECISIONS_CONFIGURED')
 export class OwnerDecisions {
   #applying = null
   #src = null; #maxAgeMs = 3600_000
+  #seal = null // D3.9-R2: the restore seal gate (never reassignable after construction)
   #chain = null // PRIVATE (D3.9, D3.9-R A3): { read, revocationKeys, witness, maxAgeMs, bad, why } — the REVOCATION-AUTHORITY chain source and its external witness. Never reassignable after construction.
   #recon = null // PRIVATE (G-1): { ledgerId, epoch, source, at, as_of } — the one authoritative record that a trusted revocation source was read for THIS initialization. Never persisted, never settable by a caller.
   /**
@@ -57,9 +59,12 @@ export class OwnerDecisions {
    * SIMULATED ONLY (R-D38-13): `trusted` is a SELF-ASSERTED boolean of the source object. It is NOT authenticated, live evidence that a custodian vouched for the list; real authenticated source custody
    * and completeness are D3.9 requirements. The source and the freshness bound are private to this instance (never reassignable after construction).
    */
-  constructor({ ledger, engine = null, policy, ownerKeyIds = [], validate = undefined, revocationSource = null, revocationMaxAgeMs = 3600_000, revocationChain = null }) {
+  constructor({ ledger, engine = null, policy, ownerKeyIds = [], validate = undefined, revocationSource = null, revocationMaxAgeMs = 3600_000, revocationChain = null, sealGate = null }) {
     Object.assign(this, { L: ledger, engine, policy, validate, ownerKeyIds: new Set((ownerKeyIds ?? []).filter((k) => typeof k === 'string' && k)) })
     this.#src = revocationSource; this.#maxAgeMs = revocationMaxAgeMs
+    // D3.9-R2 (doc 63 §5): `sealGate` = the RestoreSealGate the effect gate uses. On a RESTORED ledger an owner decision is admitted, consumed and enforced ONLY while that gate verified the restore seal of the CURRENT
+    // epoch (its synchronous guard()); without a gate a restored ledger accepts no owner decision at all (fail closed). An unrestored ledger without a gate keeps the pre-D3.9-R2 behaviour.
+    this.#seal = sealGate === null || sealGate === undefined ? null : sealGate instanceof RestoreSealGate ? sealGate : 'untrusted' // a look-alike object is never a seal gate (fails closed for every decision)
     // D3.9: `revocationChain` = { read(): {entries, head}, ownerKeys: { [key_id]: { public_key } }, maxAgeMs? }. When configured it is the ONLY revocation authority consulted: the chain is verified cryptographically (owner signatures, hash chain,
     // signed head bound to THIS ledger and fresh) and the controller-asserted `revocationSource.trusted` flag is ignored. A malformed configuration fails closed (every decision refused), never open.
     // D3.9-R A3 (SEC-02 / OWN-1): `revocationChain` = { read(), revocationKeys: { [key_id]: { public_key } }, witness: RevocationWitness, maxAgeMs? }. The chain is signed by the REVOCATION AUTHORITY, never by an owner
@@ -204,7 +209,15 @@ export class OwnerDecisions {
     return null
   }
   /** Before a decision is considered: when reconciliation is needed try it once; @returns {string|null} the refusal code, or null when the revocation state is trustworthy. */
+  /** D3.9-R2 (doc 63 §5): null when the restore state permits an owner decision now, else the refusal code. Called at admission, inside the consumption transaction and by the enforcement hook. */
+  #sealProblem() {
+    if (this.#seal === 'untrusted') return 'OWNER.RESTORE_SEAL_GATE_UNTRUSTED'
+    let restored = true; try { restored = restoreHistory(this.L).restored } catch { restored = true }
+    if (this.#seal) { let g; try { g = this.#seal.guard() } catch { g = { ok: false } } return g?.ok === true ? null : 'OWNER.RESTORE_SEAL_NOT_VERIFIED' }
+    return restored ? 'OWNER.RESTORE_SEAL_GATE_REQUIRED' : null
+  }
   #revocationGate() {
+    const s = this.#sealProblem(); if (s) return s
     if (this.#chain) { const r = this.reconcileRevocations(); return r.ok ? null : r.code } // D3.9: with a chain, EVERY submission starts from a fresh verified read (admission boundary)
     if (!this.#revocationNeeded()) return null
     if (!this.#src) return 'OWNER.REVOCATION_RECONCILIATION_REQUIRED'
@@ -213,6 +226,7 @@ export class OwnerDecisions {
   #verifyBound(taskId, id) {
     const a = this.#applying; if (!a || a.taskId !== taskId || a.id !== id) return false // only the decision being applied right now, only for its own task
     if (this.#revocationNeeded()) return false // G-1: the ledger hook is an enforcement boundary too — never true while the revocation state is untrusted
+    if (this.#sealProblem()) return false // D3.9-R2 (doc 63 §5): the enforcement boundary re-checks the restore seal
     if (this.#chain) { const c = this.#readChain(); if (!c.ok || c.revoked.includes(a.keyId) || this.L.meta(REVOKED(a.keyId))) return false } // D3.9 consumption boundary: the chain is read AGAIN at the moment the effect is applied
     const r = this.L.db.prepare('SELECT status, task_id FROM owner_challenges WHERE challenge_id=?').get(id)
     return r?.status === 'consumed' && r.task_id === taskId
@@ -233,6 +247,7 @@ export class OwnerDecisions {
     if (!p || typeof p !== 'object' || p.evidence_type !== 'owner_decision') throw new Refuse('OWNER.NOT_AN_OWNER_DECISION')
     if (this.ownerKeyIds.size === 0) throw new Refuse('OWNER.NO_OWNER_KEYS_CONFIGURED') // no verifier -> fail closed
     if (this.#revocationNeeded()) throw new Refuse('OWNER.REVOCATION_RECONCILIATION_REQUIRED') // re-checked inside the transaction (the state may have changed since the gate)
+    { const s = this.#sealProblem(); if (s) throw new Refuse(s) } // D3.9-R2 (doc 63 §5): the consumption boundary re-checks the restore seal inside the transaction
     if (!this.ownerKeyIds.has(env.signature?.key_id)) throw new Refuse('OWNER.KEY_NOT_AN_OWNER_KEY')
     if (this.#chain) { // D3.9: the chain is read AGAIN inside the decision transaction (a revocation published between admission and consumption refuses this decision)
       const c = this.#readChain(); if (!c.ok) throw new Refuse(c.code, c.more ?? [])

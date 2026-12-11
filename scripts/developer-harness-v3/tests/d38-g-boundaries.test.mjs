@@ -15,7 +15,7 @@ import { DatabaseSync } from 'node:sqlite'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ownerHarness, botHarness, api, tmp, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision, fanOut, enqueueOutbox, createFanoutNotifier } from './d38-helpers.mjs'
+import { ownerHarness, botHarness, api, tmp, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision, fanOut, enqueueOutbox, createFanoutNotifier, restoreUnderSeal } from './d38-helpers.mjs'
 import { createBackup, listBackups, sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { restoreState } from '../ops/owner/challenge.mjs'
 import { Maintenance } from '../ops/maintenance.mjs'
@@ -34,14 +34,14 @@ const revSource = (h, R, ids = [], over = {}) => ({ trusted: over.trusted ?? tru
 async function restored() {
   const h = await ownerHarness(); const a = api(h, 'g1'); h.block(a); const dir = tmpd(); assert.ok(createBackup(h.ledger, dir, { freeMb: () => 1e9, minFreeMb: 0 }).ok); const m = listBackups(dir).manifests[0]
   const live = revSource(h, h.ledger, []); const od1 = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationSource: live }); od1.install(); od1.revokeOwnerKey(h.ownerKeyId, 'COMPROMISED') // AFTER the backup
-  const file = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), file); const R = Ledger.open(file, { clock: h.clock.now }); sealAfterRestore(R, { manifest: m })
+  const file = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), file); const R = Ledger.open(file, { clock: h.clock.now }); const sg = await restoreUnderSeal(h, R, file, m) // D3.9-R2 (H1 + doc 63 §5, intentional): admitted, sealed, owner path behind the verified gate
   assert.equal(R.meta(`ops:owner_key_revoked:${h.ownerKeyId}`), null, 'the restored ledger genuinely does NOT know about the revocation')
-  const mk = (src = null) => { const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, ...(src ? { revocationSource: src } : {}) }); od.install(); return od }
+  const mk = (src = null) => { const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, sealGate: sg.sealGate, ...(src ? { revocationSource: src } : {}) }); od.install(); return od }
   const ch = issueChallenge(R, h.policy, { taskId: a, action: 'cancel', channel: 'dashboard' }); assert.ok(ch.ok, JSON.stringify(ch))
   const env = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }).envelope
   const reissue = () => { const c = issueChallenge(R, h.policy, { taskId: a, action: 'cancel', channel: 'dashboard' }); assert.ok(c.ok, JSON.stringify(c)); return signOwnerDecision({ document: c.document, claimedId: c.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }).envelope } // what an attacker/owner does after the tamper: ask again
   const second = () => Ledger.open(file, { clock: h.clock.now }) // ANOTHER ordinary handle on the same file (it runs the schema's triggers; it is not a hostile file holder)
-  return { h, R, a, m, mk, env, live, file, second, reissue, source: (ids = [], over = {}) => revSource(h, R, ids, over), close: () => { R.close(); h.close() } }
+  return { h, R, a, m, mk, env, live, file, second, reissue, sg, source: (ids = [], over = {}) => revSource(h, R, ids, over), close: () => { sg.close(); R.close(); h.close() } }
 }
 const cancelled = (x) => x.R.getTask(x.a).cancelled
 
@@ -68,7 +68,9 @@ test('G-1 / restore provenance cannot be deleted or rewritten through another ha
   const before = restoreState(x.R); assert.equal(before.count, 1); assert.match(before.epoch, /^r1:[0-9a-f]{64}$/)
   const src = x.source([x.h.ownerKeyId]); const od = x.mk(src); assert.equal(od.reconcileRevocations().ok, true); assert.equal(od.submit(x.env).code, 'OWNER.KEY_REVOKED')
   // a second legitimate restore (a different backup) appends another provenance row
-  const m2 = { ...x.m, file: 'second.sqlite', sha256: 'b'.repeat(64) }; sealAfterRestore(x.R, { manifest: m2 }); const after = restoreState(x.R); assert.equal(after.count, 2); assert.notEqual(after.epoch, before.epoch)
+  const m2 = { ...x.m, file: 'second.sqlite', sha256: 'b'.repeat(64) }; sealAfterRestore(x.R, { manifest: m2, admission: x.h.restoreAuthority.admit({ ledgerIdentity: x.R.meta('ledger_id'), manifestSha256: m2.sha256, at: x.h.clock.now() }) }); const after = restoreState(x.R); assert.equal(after.count, 2); assert.notEqual(after.epoch, before.epoch)
+  // D3.9-R2 (doc 63 §5, intentional addition): until the NEW epoch is sealed the owner path is closed by the seal gate itself; the reader then seals the admitted second restore
+  assert.equal(od.submit(x.env).code, 'OWNER.RESTORE_SEAL_NOT_VERIFIED'); assert.deepEqual(await x.sg.sealGate.ensure(), { ok: true })
   src.down = true; const r = od.submit(x.env); assert.deepEqual([r.ok, r.code], [false, 'OWNER.REVOCATION_SOURCE_UNREADABLE'], 'the earlier reconciliation was for the EARLIER epoch: with the source dark the path is closed again')
   src.down = false; assert.equal(od.reconcileRevocations().ok, true); assert.equal(od.submit(x.env).code, 'OWNER.KEY_REVOKED', 'and once reconciled for the NEW epoch the revoked key is refused again')
   s2.close(); x.close()

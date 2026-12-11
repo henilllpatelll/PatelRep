@@ -6,7 +6,7 @@ import { copyFileSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { ownerHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision } from './d38-helpers.mjs'
+import { ownerHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision, restoreUnderSeal } from './d38-helpers.mjs'
 import { createBackup, listBackups, sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { MAX_REVOCATION_ENTRIES, REVOCATION_HEAD_DOMAIN, RevocationWitness, revocationRoleProblem, verifyRevocationAuthorityChain } from '../orchestrator/restore/witness.mjs'
 import { RevocationAuthority } from '../orchestrator/issuer/revocation-authority.mjs'
@@ -21,7 +21,7 @@ async function world({ maxAgeMs = HOUR } = {}) {
   const h = await ownerHarness(); const a = api(h, 'ra'); h.block(a); const ch = h.ask(a, 'cancel'); assert.ok(ch.ok); const env = h.sign(ch).envelope
   const id = h.ledger.meta('ledger_id'); const ra = new RevocationAuthority({ ledgerIdentity: id }); const witness = RevocationWitness.initialize(path.join(tmpd(), 'w.json'), { ledgerIdentity: id, revocationKeys: ra.publicKeys })
   const src = { list: null, read() { return this.list ?? ra.list(h.clock.now()) } }
-  const make = (L = h.ledger) => { const od = new OwnerDecisions({ ledger: L, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => src.read(), revocationKeys: ra.publicKeys, witness, maxAgeMs } }); od.install(); return od }
+  const make = (L = h.ledger, sealGate = null) => { const od = new OwnerDecisions({ ledger: L, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => src.read(), revocationKeys: ra.publicKeys, witness, maxAgeMs }, sealGate }); od.install(); return od }
   return { h, a, env, id, ra, witness, src, make, od: make() }
 }
 
@@ -60,9 +60,9 @@ test('A3 OWN-1: a RESTORE forgets the ledger-side memory, but not the EXTERNAL w
   const w = await world(); const dir = tmpd(); assert.ok(createBackup(w.h.ledger, dir, { freeMb: () => 1e9, minFreeMb: 0 }).ok); const m = listBackups(dir).manifests[0] // backup BEFORE the revocation
   const olderButFresh = w.ra.list(w.h.clock.now()) // the authority's genuine head of the EMPTY history, signed now
   w.ra.revoke(w.h.ownerKeyId, { at: w.h.clock.now() }); assert.equal(w.od.reconcileRevocations().ok, true); assert.equal(w.witness.read(w.id).head.count, 1)
-  const file = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), file); const R = Ledger.open(file, { clock: w.h.clock.now }); sealAfterRestore(R, { manifest: m })
+  const file = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), file); const R = Ledger.open(file, { clock: w.h.clock.now }); const sg = await restoreUnderSeal(w.h, R, file, m) // D3.9-R2 (H1 + doc 63 §5, intentional)
   assert.equal(R.db.prepare("SELECT COUNT(*) n FROM controller_observations WHERE subject='owner_revocation_head'").get().n, 0, 'the restored ledger remembers no head')
-  const od = w.make(R); const ch = issueChallenge(R, w.h.policy, { taskId: w.a, action: 'cancel', channel: 'dashboard' }); assert.ok(ch.ok)
+  const od = w.make(R, sg.sealGate); const ch = issueChallenge(R, w.h.policy, { taskId: w.a, action: 'cancel', channel: 'dashboard' }); assert.ok(ch.ok)
   const env = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: w.h.dirs.keys, keyId: w.h.ownerKeyId, confirm: () => true, now: w.h.clock.now(), issuerIdentity: w.h.ownerIdentity }).envelope
   w.src.list = olderButFresh; const r = od.submit(env); assert.deepEqual([r.ok, r.code], [false, 'OWNER.REVOCATION_CHAIN_ROLLED_BACK'], JSON.stringify(r)); assert.equal(R.getTask(w.a).cancelled, 0)
   w.src.list = null; const r2 = od.submit(env); assert.deepEqual([r2.ok, r2.code], [false, 'OWNER.KEY_REVOKED'], 'the restored ledger learns the revocation from the authority'); R.close(); w.h.close()

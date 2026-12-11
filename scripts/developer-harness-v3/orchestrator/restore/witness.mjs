@@ -96,7 +96,8 @@ function verifyBoundUnsafe(list, ownerKeys, { ledgerIdentity, now, maxAgeMs }) {
 //   * AVAILABILITY: heads are re-attested by the revocation authority's AUTOMATED signer within `maxAgeMs` (issuer/revocation-authority.mjs fixture); the owner signs nothing hourly. While no fresh head is readable,
 //     owner decisions are refused (fail closed) — they are never accepted on a stale or unverifiable chain.
 // NOT established (B-INFRA / OWNER): the revocation authority's separate account and device, the witness account, real keys, the owner's signing algorithm. Fixture keys only.
-import { readFileSync as readFileSyncW, renameSync as renameSyncW, writeFileSync as writeFileSyncW } from 'node:fs'
+import { closeSync as closeSyncW, fsyncSync as fsyncSyncW, openSync as openSyncW, readFileSync as readFileSyncW, renameSync as renameSyncW, statSync as statSyncW, unlinkSync as unlinkSyncW, writeFileSync as writeFileSyncW, writeSync as writeSyncW } from 'node:fs'
+import { dirname as pathDirname } from 'node:path'
 export const MAX_REVOCATION_ENTRIES = 10_000
 const ZERO = '0'.repeat(64)
 const isPlain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
@@ -165,13 +166,37 @@ const WITNESS_SCHEMA = 'patelrep.developer-harness-v3.revocation-witness'
  * FIXTURE of the INDEPENDENT MONOTONIC WITNESS of revocation heads. Its store is NOT the ledger (a restore of the ledger cannot rewind it); it is explicitly initialized for ONE ledger identity and ONE pinned
  * revocation-authority key set, re-verifies every chain itself before advancing, and never lowers its head. Missing / corrupt state refuses. LIVE: a separate account and store (G-LEDGER-FRESHNESS-WITNESS, B-INFRA).
  */
+/**
+ * D3.9-R2 (N-6 / M7 / OWN-1): the witness is MONOTONIC ACROSS INSTANCES. Nothing is cached from the constructor: every read() re-reads the durable store, and every advance() runs under an EXCLUSIVE lock file
+ * (`<store>.lock`, created with O_EXCL; bounded wait, then refused), RE-READS the store under the lock, re-verifies the chain and its continuity against THAT head (a lower / conflicting chain is refused —
+ * REVOCATION.ROLLED_BACK / FORK / DISCONTINUOUS — never written), and writes with an fsync'd temporary file + atomic rename. An interrupted update leaves the previous store intact (the temporary file is never read).
+ * Durability guarantee (exact): crash-consistent on the local file system for cooperating processes of the same host that use this class. NOT independent custody: a privileged writer of the file, another account
+ * or a restore of the witness store itself are outside it (B-INFRA, G-LEDGER-FRESHNESS-WITNESS).
+ */
+const LOCK_WAIT_MS = 2000; const LOCK_STALE_MS = 30_000
+const pause = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* no wait available: spin once */ } }
 export class RevocationWitness {
-  #state
-  constructor(file) {
-    this.file = file
-    let j; try { j = JSON.parse(readFileSyncW(file, 'utf8')) } catch (e) { this.#state = { kind: e?.code === 'ENOENT' ? 'uninitialized' : 'corrupt' }; return }
+  constructor(file) { this.file = file; this.#load() } // validates once for early configuration errors; every operation re-reads
+  #load() {
+    let j; try { j = JSON.parse(readFileSyncW(this.file, 'utf8')) } catch (e) { return { kind: e?.code === 'ENOENT' ? 'uninitialized' : 'corrupt' } }
     const ok = isPlain(j) && j.schema === WITNESS_SCHEMA && typeof j.ledger_identity === 'string' && okKeySet(j.revocation_keys) && revocationAuthorityFingerprint(j.revocation_keys) === j.authority && (j.head === null || (isPlain(j.head) && Number.isSafeInteger(j.head.count) && j.head.count >= 0 && /^[0-9a-f]{64}$/.test(String(j.head.head_digest))))
-    this.#state = ok ? { kind: 'ok', ...j } : { kind: 'corrupt' }
+    return ok ? { kind: 'ok', ...j } : { kind: 'corrupt' }
+  }
+  /** @returns {(() => void)|null} the release function, or null when the lock could not be taken within the bound */
+  #lock() {
+    const lf = `${this.file}.lock`; const until = Date.now() + LOCK_WAIT_MS
+    for (;;) {
+      try { const fd = openSyncW(lf, 'wx'); try { writeSyncW(fd, JSON.stringify({ pid: process.pid, at: Date.now() })) } finally { closeSyncW(fd) } return () => { try { unlinkSyncW(lf) } catch { /* gone */ } } } catch (e) { if (e?.code !== 'EEXIST') return null }
+      try { if (Date.now() - statSyncW(lf).mtimeMs > LOCK_STALE_MS) { unlinkSyncW(lf); continue } } catch { continue } // a crashed holder's lock: bounded staleness, then broken (recorded limit)
+      if (Date.now() >= until) return null
+      pause(10)
+    }
+  }
+  #writeDurably(next) {
+    const tmp = `${this.file}.tmp`; const fd = openSyncW(tmp, 'w')
+    try { writeSyncW(fd, JSON.stringify(next)); fsyncSyncW(fd) } finally { closeSyncW(fd) }
+    renameSyncW(tmp, this.file)
+    try { const d = openSyncW(pathDirname(this.file), 'r'); try { fsyncSyncW(d) } finally { closeSyncW(d) } } catch { /* directory fsync is not available on every platform (Windows): the rename itself is atomic */ }
   }
   static initialize(file, { ledgerIdentity, revocationKeys }) {
     const authority = revocationAuthorityFingerprint(revocationKeys); if (!authority || typeof ledgerIdentity !== 'string' || !ledgerIdentity) throw Object.assign(new Error('REVOCATION.WITNESS_CONFIG_INVALID'), { code: 'REVOCATION.WITNESS_CONFIG_INVALID' })
@@ -179,18 +204,21 @@ export class RevocationWitness {
   }
   /** @returns {{ok:true, head:{count:number, head_digest:string}|null, authority:string}|{ok:false, code:string}} */
   read(ledgerIdentity) {
-    const s = this.#state; if (s.kind === 'uninitialized') return { ok: false, code: 'REVOCATION.WITNESS_UNINITIALIZED' }; if (s.kind !== 'ok') return { ok: false, code: 'REVOCATION.WITNESS_CORRUPT' }
+    const s = this.#load(); if (s.kind === 'uninitialized') return { ok: false, code: 'REVOCATION.WITNESS_UNINITIALIZED' }; if (s.kind !== 'ok') return { ok: false, code: 'REVOCATION.WITNESS_CORRUPT' }
     if (s.ledger_identity !== ledgerIdentity) return { ok: false, code: 'REVOCATION.WITNESS_WRONG_LEDGER' }
     return { ok: true, head: s.head ? { count: s.head.count, head_digest: s.head.head_digest } : null, authority: s.authority }
   }
-  /** Verify `list` ITSELF (its own pinned keys) and advance to its head if it extends the witnessed one. Never lowers. @returns {{ok:true, advanced:boolean}|{ok:false, code:string}} */
+  /** Verify `list` ITSELF (its own pinned keys) and advance to its head if it extends the witnessed one — under the lock, against the head RE-READ under the lock. Never lowers. @returns {{ok:true, advanced:boolean}|{ok:false, code:string}} */
   advance(list, { now, maxAgeMs, decisionKeys = [] }) {
-    const s = this.#state; if (s.kind !== 'ok') return { ok: false, code: s.kind === 'uninitialized' ? 'REVOCATION.WITNESS_UNINITIALIZED' : 'REVOCATION.WITNESS_CORRUPT' }
-    const v = verifyRevocationAuthorityChain(list, { revocationKeys: s.revocation_keys, decisionKeys, ledgerIdentity: s.ledger_identity, now, maxAgeMs }); if (!v.ok) return v
-    const c = revocationContinuity(v, s.head); if (!c.ok) return c
-    if (s.head && v.count === s.head.count) return { ok: true, advanced: false }
-    const next = { ...s, head: { count: v.count, head_digest: v.head_digest, as_of: v.as_of } }; delete next.kind
-    try { writeFileSyncW(`${this.file}.tmp`, JSON.stringify(next)); renameSyncW(`${this.file}.tmp`, this.file) } catch { return { ok: false, code: 'REVOCATION.WITNESS_UNWRITABLE' } }
-    this.#state = { kind: 'ok', ...next }; return { ok: true, advanced: true }
+    const release = this.#lock(); if (!release) return { ok: false, code: 'REVOCATION.WITNESS_BUSY' }
+    try {
+      const s = this.#load(); if (s.kind !== 'ok') return { ok: false, code: s.kind === 'uninitialized' ? 'REVOCATION.WITNESS_UNINITIALIZED' : 'REVOCATION.WITNESS_CORRUPT' }
+      const v = verifyRevocationAuthorityChain(list, { revocationKeys: s.revocation_keys, decisionKeys, ledgerIdentity: s.ledger_identity, now, maxAgeMs }); if (!v.ok) return v
+      const c = revocationContinuity(v, s.head); if (!c.ok) return c
+      if (s.head && v.count === s.head.count) return { ok: true, advanced: false }
+      const next = { ...s, head: { count: v.count, head_digest: v.head_digest, as_of: v.as_of } }; delete next.kind
+      try { this.#writeDurably(next) } catch { return { ok: false, code: 'REVOCATION.WITNESS_UNWRITABLE' } }
+      return { ok: true, advanced: true }
+    } finally { release() }
   }
 }

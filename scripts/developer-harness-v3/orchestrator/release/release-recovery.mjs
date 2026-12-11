@@ -58,6 +58,7 @@ export function installRecovery(C) {
           // first: a crash in between left `planned`-less state with a request id that was never dispatched and spent the whole retry budget (maxReleaseRequestsPerTarget = 2 -> one retry).
           L.tx(() => { const rec = this.addRecovery(rel, 'retry_release', failure.class, { request_id: req, previous_request_id: this.requestOf(rel) })
             L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); L.db.prepare("UPDATE releases SET state='planned', run_id=NULL, updated_at=? WHERE release_id=?").run(L.now(), rel.release_id)
+            this.journal('releases', rel.release_id, 'planned', o.ok && o.envelope ? { kind: 'observation', envelope: o.envelope } : null) // D3.9-R2: the reader-signed production observation the retry was decided on
             for (const tid of this.tasksOf(rel)) { const t = L.getTask(tid); if (t.state === 'production_incident' && !t.lifecycle.owner_hold) L.transition(tid, L.resumeTarget(tid)) } this.endRecovery(rec, 'succeeded', { note: 'a NEW request id after the reader proved the earlier run never reached production' }) })
           return P('release_retry_planned')
         }
@@ -73,7 +74,7 @@ export function installRecovery(C) {
       const L = this.L; const id = rel.anchor_task_id; const sub = `release:${rel.release_id}`; const detail = JSON.parse(rec.detail_json)
       if (rec.strategy === 'forward_fix') {
         const t = L.getTask(detail.corrective_task); if (!t) { this.endRecovery(rec, 'failed', { code: 'CORRECTIVE_TASK_MISSING' }); return P('forward_fix_failed') }
-        if (t.state === 'completed') { this.endRecovery(rec, 'succeeded'); return P('forward_fix_completed') }
+        if (t.state === 'completed') { L.tx(() => { this.endRecovery(rec, 'succeeded'); this.journal('production_recoveries', rec.recovery_id, 'succeeded', o.ok && o.envelope ? { kind: 'observation', envelope: o.envelope } : null) }); return P('forward_fix_completed') }
         if (L.getSuspension(t.task_id)?.disposition === 'terminal' || t.state === 'blocked' || t.cancelled) return L.tx(() => { this.endRecovery(rec, 'failed', { code: 'CORRECTIVE_TASK_STOPPED' }); return this.suspend(this.tasksOf(rel), 'RECOVERY_EXHAUSTED:FORWARD_FIX', [t.state], true) })
         return this.wait(id, sub, 'FORWARD_FIX_IN_PROGRESS')
       }
@@ -90,7 +91,8 @@ export function installRecovery(C) {
           const v = verifyDocument(this.policy, 'recovery_admission', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id))
           if (!v.ok || v.document.recovery_id !== rec.recovery_id || v.document.request_id !== detail.request_id) return this.wait(id, sub, v.code ?? 'RECOVERY.ADMISSION_NOT_THIS_RECOVERY')
           L.tx(() => { L.setMeta(`recovery_admission:${rec.recovery_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id }))
-            L.db.prepare('UPDATE production_recoveries SET target_sha=? WHERE recovery_id=?').run(v.document.target_sha, rec.recovery_id); dropKept(L, 'recovery_admission', rec.recovery_id) })
+            L.db.prepare('UPDATE production_recoveries SET target_sha=? WHERE recovery_id=?').run(v.document.target_sha, rec.recovery_id); dropKept(L, 'recovery_admission', rec.recovery_id)
+            this.journal('production_recoveries', rec.recovery_id, 'target', { kind: 'document', doc_kind: 'recovery_admission', document: v.document, evidence_id: a.evidence_id }) })
         }
         const ri = L.db.prepare("SELECT * FROM action_intents WHERE task_id=? AND action='production_recovery' AND (idempotency_key=? OR idempotency_key LIKE ?) ORDER BY created_at DESC, rowid DESC LIMIT 1").get(id, `recovery:${rec.recovery_id}`, `recovery:${rec.recovery_id}:%`)
         // D3.9-R A9 (REL-4, ordinary-code half): the reader PROVED (P10 request-expiry fence) that the rollback request never ran -> the request id is ROTATED (never reused: a late run of the old id is the
@@ -100,7 +102,8 @@ export function installRecovery(C) {
           if (n >= (this.cfg.maxAbsentRetries ?? 2)) return this.failRecovery(rel, rec, 'ROLLBACK_DISPATCH_REPEATEDLY_ABSENT')
           const req = `v3-rec-${hex(`${rel.release_id}:rollback:${rec.attempt}:a${n + 1}`).slice(0, 24)}`
           L.tx(() => { L.db.prepare('UPDATE production_recoveries SET detail_json=json_patch(detail_json, ?), updated_at=? WHERE recovery_id=?').run(JSON.stringify({ request_id: req, previous_request_id: detail.request_id, absent_rotations: n + 1 }), L.now(), rec.recovery_id)
-            L.db.prepare('DELETE FROM meta WHERE key=?').run(`recovery_admission:${rec.recovery_id}`); L.recordRecovery(id, 'recovery_request_proven_absent', { recovery_id: rec.recovery_id, intent_id: ri.intent_id, previous_request_id: detail.request_id, request_id: req }) })
+            L.db.prepare('DELETE FROM meta WHERE key=?').run(`recovery_admission:${rec.recovery_id}`); L.recordRecovery(id, 'recovery_request_proven_absent', { recovery_id: rec.recovery_id, intent_id: ri.intent_id, previous_request_id: detail.request_id, request_id: req })
+            this.journal('production_recoveries', rec.recovery_id, 'request', { kind: 'intent', intent_id: ri.intent_id }) })
           return P('rollback_request_reissued')
         }
         if (!ri || !['succeeded', 'reconciled_succeeded'].includes(ri.status)) {
@@ -129,7 +132,8 @@ export function installRecovery(C) {
       const v = verifyDocument(this.policy, 'recovery_receipt', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id)); if (!v.ok || v.document.recovery_id !== rec.recovery_id) return this.wait(id, sub, v.code ?? 'RECOVERY.RECEIPT_NOT_THIS_RECOVERY')
       if (v.document.release_id !== rel.release_id || v.document.task_id !== id) return this.wait(id, sub, 'RECOVERY.RECEIPT_NOT_THIS_RELEASE')
       // production is SAFE again; the tasks' change is NOT in production — they stay in production_incident (never "completed") until a forward fix release containing them is verified healthy
-      const commit = () => { dropKept(L, 'recovery_receipt', rec.recovery_id); this.endRecovery(rec, 'succeeded', { receipt_digest: v.digest, restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by }); this.setState(rel, 'recovered', { restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by }) }
+      const commit = () => { dropKept(L, 'recovery_receipt', rec.recovery_id); this.endRecovery(rec, 'succeeded', { receipt_digest: v.digest, restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by }); this.setState(rel, 'recovered', { restored_sha: v.document.restored_sha, restored_version: v.document.restored_version, by: v.document.by })
+        const basis = { kind: 'document', doc_kind: 'recovery_receipt', document: v.document, evidence_id: a.evidence_id }; this.journal('production_recoveries', rec.recovery_id, 'succeeded', basis); this.journal('releases', rel.release_id, 'recovered', basis) }
       const r = await this.startForwardFix(rel, { class: JSON.parse(rel.outcome_json ?? '{}').failure_class ?? 'post_release_regression' }, o, { afterRollback: true, commit })
       if (this.L.db.prepare('SELECT state FROM releases WHERE release_id=?').get(rel.release_id).state === 'recovered') this.status(id, 'recovered', { release_id: rel.release_id, restored_version: v.document.restored_version, by: v.document.by, receipt_digest: v.digest })
       return r

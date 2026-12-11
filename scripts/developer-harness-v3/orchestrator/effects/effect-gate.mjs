@@ -15,7 +15,15 @@ import { isContainment } from '../containment/containment.mjs'
 import { RestoreSealGate } from '../restore/restore-seal.mjs'
 
 import { EFFECT_GATE_BRAND as GATES } from './brands.mjs'
-export class EffectRefused extends Error { constructor(code) { super(code); this.code = code; this.notSent = true } }
+/**
+ * D3.9-R2 (N-5 / M4): "provably never sent" is decided by WHERE the error came from, never by its class. Anyone (an adapter, a transport) can construct an EffectRefused; only refuseBeforeTransport() — called by this
+ * module's gatedCall and by the dispatch closures BEFORE they set their `invoked` flag — registers an error as a pre-transport refusal (`notSent: true`). A dispatch reverts an intent only when its own `invoked` flag
+ * is still false AND the error is registered here; anything thrown once the adapter MAY have run is uncertain.
+ */
+export class EffectRefused extends Error { constructor(code) { super(code); this.code = code; this.notSent = false } }
+const PRE_TRANSPORT = new WeakSet()
+export const refuseBeforeTransport = (code) => { const e = new EffectRefused(code); e.notSent = true; PRE_TRANSPORT.add(e); return e }
+export const isPreTransportRefusal = (e) => typeof e === 'object' && e !== null && PRE_TRANSPORT.has(e)
 
 /**
  * @param {{containment:object, sealGate:RestoreSealGate, exclusion:()=>object, simulated?:boolean}} o  `exclusion` is a GETTER (the controller's current exclusion object)
@@ -56,7 +64,7 @@ export const isEffectGate = (g) => GATES.has(g)
 /** @returns {{ok:true, generation:object|null}|{ok:false, code:string}} */
 export const admitEffect = (gate, action) => (isEffectGate(gate) ? gate.admit(action) : { ok: false, code: 'EFFECT_GATE.NOT_CONFIGURED' })
 /** THE TRANSPORT BOUNDARY: admit synchronously, then call — no await in between. A refusal throws EffectRefused (notSent: the adapter was never invoked). */
-export function gatedCall(gate, action, call) { const a = admitEffect(gate, action); if (!a.ok) throw new EffectRefused(a.code); return call(a) }
+export function gatedCall(gate, action, call) { const a = admitEffect(gate, action); if (!a.ok) throw refuseBeforeTransport(a.code); return call(a) }
 /** The tick: a missing gate blocks the tick (never an implicit pass). */
 export const ensureEffectGate = async (gate) => (isEffectGate(gate) ? gate.ensure() : { ok: false, code: 'EFFECT_GATE.NOT_CONFIGURED' })
 

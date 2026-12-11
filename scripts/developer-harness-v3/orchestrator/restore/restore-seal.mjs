@@ -23,14 +23,26 @@ export const SEAL_REPOSITORY_TASK = 'repository'
 export const SEAL_SUBJECT = (epoch) => `restore_seal:${epoch}`
 export const SEAL_REVERIFY_MS = 60_000
 
-/** The restore state as the APPEND-ONLY history shows it (same derivation as ops/owner/challenge.mjs restoreState, without importing the ops layer). */
-export function restoreHistory(L) {
+/**
+ * The restore state as the APPEND-ONLY history shows it (same derivation as ops/owner/challenge.mjs restoreState, without importing the ops layer).
+ * D3.9-R2 (H3): the history row is NEVER the source of recency (that is the restore authority's signed epoch, verified by the reader). It must only be CONSISTENT: the LATEST restore row must carry the HIGHEST
+ * admission sequence any row carries — an appended copy of an older admission, an unadmitted row after an admitted one, or a malformed latest row yields an `inconsistent:` / `unadmitted:` epoch that no seal names.
+ * With `authorities` (the reader) only admissions whose signature verifies for THIS ledger and THAT row's manifest count; without (the controller) well-formed sequences are compared (the reader decides).
+ */
+export function restoreHistory(L, { authorities = null } = {}) {
   const rows = L.db.prepare("SELECT detail_json FROM recovery_history WHERE kind='ledger_restored' AND task_id IS NULL ORDER BY recovery_id").all(); const meta = L.meta('restored_from'); const count = rows.length
-  if (count === 0 && meta === null) return { restored: false, count: 0, epoch: 'none', manifest_sha256: null, admission: null, restore_seq: null }
-  let sha = null; let admission = null; try { const d = JSON.parse(rows.at(-1)?.detail_json ?? 'null'); if (typeof d?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(d.sha256)) sha = d.sha256; admission = d?.admission ?? null } catch { sha = null; admission = null }
-  // D3.9-R A4 (SEC-04): the epoch is the INDEPENDENT authority's restore sequence from the admission the latest restore carries — never the count of controller-writable history rows (appending a row re-baselined the seal)
-  const seq = Number.isSafeInteger(admission?.doc?.restore_seq) && admission.doc.restore_seq > 0 ? admission.doc.restore_seq : null; const tag = String(sha ?? meta ?? 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64)
-  return { restored: true, count, epoch: seq !== null ? `a${seq}:${tag}` : `unadmitted:${count}:${tag}`, manifest_sha256: sha, admission, restore_seq: seq }
+  if (count === 0 && meta === null) return { restored: false, count: 0, epoch: 'none', manifest_sha256: null, admission: null, restore_seq: null, consistent: true }
+  const id = authorities ? L.meta('ledger_id') : undefined
+  const parsed = rows.map((r) => { try { const d = JSON.parse(r.detail_json); const sha = typeof d?.sha256 === 'string' && /^[0-9a-f]{64}$/.test(d.sha256) ? d.sha256 : null; const admission = d?.admission ?? null
+    const wf = Number.isSafeInteger(admission?.doc?.restore_seq) && admission.doc.restore_seq > 0 ? admission.doc.restore_seq : null
+    const v = wf !== null && authorities ? (sha === null ? { ok: false, code: 'RESTORE.ADMISSION_WRONG_BACKUP' } : verifyRestoreAdmission(admission, { authorities, ledgerIdentity: id, manifestSha256: sha })) : null // an admission binds a NAMED backup
+    return { sha, admission, seq: wf === null || (v && !v.ok) ? null : wf, code: wf === null ? 'RESTORE.EPOCH_NOT_ADMITTED' : v && !v.ok ? v.code : null } } catch { return { sha: null, admission: null, seq: null, code: 'RESTORE.EPOCH_NOT_ADMITTED' } } })
+  const last = parsed.at(-1) ?? { sha: null, admission: null, seq: null, code: 'RESTORE.EPOCH_NOT_ADMITTED' }; const maxSeq = Math.max(0, ...parsed.map((p) => p.seq ?? 0))
+  const tag = String(last.sha ?? meta ?? 'unknown').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64)
+  const consistent = last.seq !== null && last.seq === maxSeq
+  const epoch = last.seq === null ? `unadmitted:${count}:${tag}` : consistent ? `a${last.seq}:${tag}` : `inconsistent:${count}:${tag}`
+  // `code`: why this history names no sealable epoch (the latest row's own admission problem, or a latest row older than the highest admission)
+  return { restored: true, count, epoch, manifest_sha256: last.sha, admission: last.admission, restore_seq: consistent ? last.seq : null, max_restore_seq: maxSeq, consistent, code: consistent ? null : last.seq === null ? last.code : 'RESTORE.EPOCH_NOT_LATEST' }
 }
 const evidenceFacts = (L, at) => {
   const rows = L.db.prepare('SELECT evidence_id, payload_digest, invalidated_at, consumed_at FROM evidence WHERE accepted_at <= ? ORDER BY evidence_id').all(at)
@@ -42,17 +54,20 @@ const authoritySeq = (L) => L.db.prepare('SELECT COALESCE(MAX(seq),0) s FROM aut
  * What the READER signs, computed from ITS OWN read-only handle. @returns {{ok:true, epoch:string, details:object}|{ok:false, code:string}}
  * Refused when the ledger was never restored, or when the restore is NOT sealed yet (usable pre-seal evidence exists): a seal is a statement about a sealed ledger.
  */
-export function buildSealDetails(L, at, { authorities = [], witness = null } = {}) {
-  const rs = restoreHistory(L); if (!rs.restored) return { ok: false, code: 'RESTORE.NOT_RESTORED' }
+export function buildSealDetails(L, at, { authorities = [], witness = null, epochSeq = null } = {}) {
+  const rs = restoreHistory(L, { authorities }); if (!rs.restored) return { ok: false, code: 'RESTORE.NOT_RESTORED' }
   const ev = evidenceFacts(L, at); if (ev.usable !== 0) return { ok: false, code: 'RESTORE.NOT_YET_SEALED' }
   const id = L.meta('ledger_id'); if (typeof id !== 'string' || !id) return { ok: false, code: 'RESTORE.LEDGER_IDENTITY_MISSING' }
   // D3.9-R A4: only an ADMITTED restore is sealed (the independent authority's signed admission for THIS ledger and THIS backup), and the seal commits to the COMPLETE authority state (seal-inventory.mjs)
-  if (rs.restore_seq === null) return { ok: false, code: 'RESTORE.EPOCH_NOT_ADMITTED' }
+  if (!rs.consistent) return { ok: false, code: rs.code }
+  // D3.9-R2 (H3): the restore being sealed must be the LATEST one the authority ever admitted (its signed epoch, verified by the caller) — an older admitted restore never obtains a seal again
+  if (!Number.isSafeInteger(epochSeq) || epochSeq !== rs.restore_seq) return { ok: false, code: 'RESTORE.EPOCH_NOT_LATEST' }
   const a = verifyRestoreAdmission(rs.admission, { authorities, ledgerIdentity: id, manifestSha256: rs.manifest_sha256 ?? undefined }); if (!a.ok) return { ok: false, code: a.code }
   let wv = null; if (witness) { const w = witness(id); if (!w?.ok) return { ok: false, code: 'RESTORE.WITNESS_UNAVAILABLE' }; wv = w.head ? { count: w.head.count, head_digest: w.head.head_digest } : { count: 0, head_digest: null } }
-  const inventory = buildInventory(L)
+  const b = buildInventory(L); if (!b.ok) return { ok: false, code: b.code, table: b.table }
+  const inventory = b.inventory
   return { ok: true, epoch: rs.epoch, inventory, details: { ledger_identity: id, restore_epoch: rs.epoch, manifest_sha256: rs.manifest_sha256, seal_at: at, pre_seal_evidence_count: ev.count, pre_seal_evidence_digest: ev.digest, authority_seq: authoritySeq(L), witness_checkpoint_id: null,
-    restore_seq: a.restore_seq, admission_digest: a.digest, inventory_digest: digestOf(inventory), inventory_counts: inventoryCounts(inventory), revocation_witness: wv } }
+    restore_seq: a.restore_seq, admission_digest: a.digest, admission_simulated: a.simulated, inventory_digest: digestOf(inventory), inventory_counts: inventoryCounts(inventory), revocation_witness: wv } }
 }
 
 /**
@@ -73,7 +88,8 @@ export function verifyRestoreSeal(L, policy, envelope, { now = L.now(), inventor
   if (ev.count !== d.pre_seal_evidence_count || ev.digest !== d.pre_seal_evidence_digest) return { ok: false, code: 'RESTORE.SEAL_EVIDENCE_ALTERED' } // inserted, back-dated, removed or rewritten
   if (authoritySeq(L) < d.authority_seq) return { ok: false, code: 'RESTORE.SEAL_AUTHORITY_REWOUND' }
   // D3.9-R A4: the seal names the ADMITTED restore (sequence + admission digest of the restore the history shows NOW) and the reader's inventory of the complete authority state, re-checked against the ledger
-  if (!Number.isSafeInteger(d.restore_seq) || d.restore_seq !== rs.restore_seq || d.admission_digest !== digestOf(rs.admission)) return { ok: false, code: 'RESTORE.SEAL_WRONG_EPOCH' }
+  // D3.9-R2 (H3): the history must still be consistent (its latest restore row carries its highest admission): an appended copy of an older admission is refused here too
+  if (!rs.consistent || !Number.isSafeInteger(d.restore_seq) || d.restore_seq !== rs.restore_seq || d.admission_digest !== digestOf(rs.admission)) return { ok: false, code: 'RESTORE.SEAL_WRONG_EPOCH' }
   if (!inventory || digestOf(inventory) !== d.inventory_digest) return { ok: false, code: 'RESTORE.SEAL_INVENTORY_MISMATCH' }
   const c = checkInventory(L, policy, inventory, { sealAt: d.seal_at }); if (!c.ok) return { ok: false, code: c.code, table: c.table }
   // the external monotonic revocation witness (outside the restorable ledger) may only have moved FORWARD since the seal; it is required whenever the seal recorded it
@@ -99,9 +115,10 @@ export class RestoreSealGate {
     let r
     if (!rs.restored) r = a?.ok === true && a.envelope ? { ok: false, code: 'RESTORE.SEAL_HISTORY_ERASED' } : a?.ok === false && a.code === 'RESTORE.NOT_RESTORED' ? { ok: true } : { ok: false, code: 'RESTORE.SEAL_READER_UNAVAILABLE' }
     else r = verifyRestoreSeal(L, this.policy, a?.ok === true ? a.envelope : null, { now: t, inventory: a?.ok === true ? a.inventory ?? null : null, witness: this.witness })
-    this.#status = { ok: r.ok === true, code: r.ok ? null : String(r.code).slice(0, 60), restored: rs.restored, epoch: rs.epoch, checked_at: t } // D3.9-R A7: the gate's OWN last result, for the health observer
-    if (!r.ok) { this.#cache = null; if (L.meta('restore_seal_refused') !== r.code) L.tx(() => { L.setMeta('restore_seal_refused', r.code); L.recordRecovery(null, 'restore_seal_refused', { code: r.code, epoch: rs.epoch }); enqueueOutbox(L, { taskId: null, kind: 'delivery_status', dedupeKey: `restore_seal_refused:${rs.epoch}:${r.code}`, payload: { milestone: 'restore_seal_refused', code: r.code, epoch: rs.epoch, simulated: true } }) }); return { ok: false, code: r.code } } // the refusal, its history and its notification in ONE transaction (A7)
-    this.#cache = { epoch: rs.epoch, at: t }; if (L.meta('restore_seal_refused')) L.db.prepare('DELETE FROM meta WHERE key=?').run('restore_seal_refused')
+    const readerCode = typeof a?.code === 'string' ? a.code.slice(0, 60) : null // D3.9-R2: the reader's own refusal / mismatch code (epoch, store, admission) — diagnostics only; the decision above is unchanged
+    this.#status = { ok: r.ok === true, code: r.ok ? null : String(r.code).slice(0, 60), reader_code: readerCode, restored: rs.restored, epoch: rs.epoch, checked_at: t } // D3.9-R A7: the gate's OWN last result, for the health observer
+    if (!r.ok) { this.#cache = null; let prior = null; try { prior = L.meta('restore_seal_refused') } catch { prior = null } if (prior !== r.code) try { L.tx(() => { L.setMeta('restore_seal_refused', r.code); L.recordRecovery(null, 'restore_seal_refused', { code: r.code, epoch: rs.epoch }); enqueueOutbox(L, { taskId: null, kind: 'delivery_status', dedupeKey: `restore_seal_refused:${rs.epoch}:${r.code}`, payload: { milestone: 'restore_seal_refused', code: r.code, epoch: rs.epoch, simulated: true } }) }) } catch { /* D3.9-R2: a handle that can no longer write (closed / fenced) still REFUSES; the record is best effort */ } return { ok: false, code: r.code } } // the refusal, its history and its notification in ONE transaction (A7)
+    this.#cache = { epoch: rs.epoch, at: t }; try { if (L.meta('restore_seal_refused')) L.db.prepare('DELETE FROM meta WHERE key=?').run('restore_seal_refused') } catch { /* clearing the mirror is best effort */ }
     return { ok: true }
   }
   /**

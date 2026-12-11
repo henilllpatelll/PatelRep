@@ -117,8 +117,10 @@ test('A1: a proven non-dispatch is the ONLY way back to `intended` — revertUns
 test('A1 inventory: every effect transport call in the controllers sits behind the gate in the same synchronous closure (publisher, merger, releaser, recovery); nothing else in orchestrator/ calls a write adapter', () => {
   const src = (f) => readFileSync(path.join(ROOT, f), 'utf8')
   const d = src('orchestrator/delivery/controller.mjs'); const r = src('orchestrator/release/release-effects.mjs')
-  assert.equal((d.match(/this\.publisher\.call\(/g) ?? []).length, 1); assert.match(d, /const g = this\.admitEffect\(i\.action\); if \(!g\.ok\) throw new EffectRefused\(g\.code\)[^\n]*\n\s*return this\.publisher\.call\(/)
-  assert.equal((r.match(/this\.adapter\.call\(/g) ?? []).length, 1); assert.match(r, /const g = this\.#admit\(i\.action\); if \(!g\.ok\) throw new EffectRefused\(g\.code\)[^\n]*\n\s*return this\.adapter\.call\(/)
+  // D3.9-R2 (N-5, intentional): the refusal is the gate's registered pre-transport refusal and the `invoked` flag is set on the line right before the call (nothing thrown after it is ever "not sent")
+  assert.equal((d.match(/this\.publisher\.call\(/g) ?? []).length, 1); assert.match(d, /const g = this\.admitEffect\(i\.action\); if \(!g\.ok\) throw refuseBeforeTransport\(g\.code\)[^\n]*\n\s*invoked = true[^\n]*\n\s*return this\.publisher\.call\(/)
+  assert.equal((r.match(/this\.adapter\.call\(/g) ?? []).length, 1); assert.match(r, /const g = this\.#admit\(i\.action\); if \(!g\.ok\) throw refuseBeforeTransport\(g\.code\)[^\n]*\n\s*invoked = true[^\n]*\n\s*return this\.adapter\.call\(/)
+  for (const s of [d, r]) assert.match(s, /if \(!invoked && isPreTransportRefusal\(e\)\)/, 'reverts only a registered refusal raised before the transport was invoked')
   for (const f of ['orchestrator/release/merge-controller.mjs', 'orchestrator/release/release-controller.mjs', 'orchestrator/release/release-recovery.mjs']) assert.doesNotMatch(src(f), /\.(call)\(\s*'(push_ref|create_pull|update_pull|mark_ready|rerun_failed_jobs|dispatch_staging|merge_pull|dispatch_workflow)'/, f)
   for (const f of ['orchestrator/delivery/controller.mjs', 'orchestrator/release/merge-controller.mjs', 'orchestrator/release/release-controller.mjs']) assert.match(src(f), /ensureEffectGate\(this\.effectGate\)/, `${f}: the tick ensures the mandatory gate`)
 })

@@ -59,9 +59,11 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 export class DeliveryIssuer {
   /** @param {{identity:string, keyId:string, keyDir:string, ledger:object, policy:object, reader:{view:Function, jobLog:Function}, facts:{candidate:Function}, clock?:Function, storeFile:string}} o  `ledger` MUST be read-only. */
   /** `extensions` (D3.7): [{ops:{identity:[op]}, handle(op, params, capability)}] — further READER operations built on the SAME derivation, signing and emission rules (no sign-this operation). */
-  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [], p10WorkflowBlobs = null, restoreAuthorities = [], revocationWitness = null }) {
+  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [], p10WorkflowBlobs = null, restoreAuthorities = [], revocationWitness = null, restoreEpochWitness = null }) {
     // D3.9-R A4: `restoreAuthorities` = the PINNED public keys of the independent restore admission authority (none = no restore is ever sealed: fail closed); `revocationWitness(ledgerIdentity)` = a read of the external witness
+    // D3.9-R2 (H3): `restoreEpochWitness(ledgerIdentity)` = the restore authority's SIGNED statement of the highest sequence it ever admitted (verified by the reader against the same pinned keys); none = no restored ledger is ever sealed
     this.restoreAuthorities = Object.freeze([...restoreAuthorities].map((a) => Object.freeze({ key_id: a.key_id, public_key: a.public_key }))); this.revocationWitness = typeof revocationWitness === 'function' ? revocationWitness : null
+    this.restoreEpochWitness = typeof restoreEpochWitness === 'function' ? restoreEpochWitness : null
     if (!DELIVERY_OPS[identity]) throw new Error('ISSUER.IDENTITY_HAS_NO_OPERATIONS')
     // D3.9-R A9 (REL-3): the fence pin is DERIVED from the release contract the reader extension was built with; an explicit pin that disagrees with it (or two extensions that disagree) refuses construction
     const pins = extensions.map((e) => e?.p10WorkflowBlobs).filter(Array.isArray).map((a) => [...a].sort().join(','))
@@ -102,7 +104,7 @@ export class DeliveryIssuer {
       ownIssued: (type, key) => this.#ownIssued(type, key),
       checkpoints: grant.checkpoints === true ? Object.freeze({ latest: () => this.#cpLatest(), put: (details, env) => this.#cpPut(details, env) }) : null,
       restoreSeals: grant.restoreSeals === true ? Object.freeze({ get: (epoch) => this.#sealGet(epoch), latest: () => this.#sealLatest(), put: (epoch, env, at, inv) => this.#sealPut(epoch, env, at, inv), inventory: (epoch) => this.#sealInventory(epoch) }) : null,
-      restoreAuthorities: grant.restoreSeals === true ? this.restoreAuthorities : Object.freeze([]), revocationWitness: grant.restoreSeals === true ? this.revocationWitness : null,
+      restoreAuthorities: grant.restoreSeals === true ? this.restoreAuthorities : Object.freeze([]), revocationWitness: grant.restoreSeals === true ? this.revocationWitness : null, restoreEpoch: grant.restoreSeals === true ? this.restoreEpochWitness : null,
       signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
   }
   /**
@@ -181,16 +183,19 @@ export class DeliveryIssuer {
     } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* already rolled back */ } throw e }
     return { ok: true, duplicate: false, envelope, bundle }
   }
-  #cpLatest() { try { const r = this.store.prepare('SELECT checkpoint_seq, authority_seq, ledger_identity FROM ledger_checkpoints ORDER BY checkpoint_seq DESC LIMIT 1').get(); return r ? { checkpoint_seq: r.checkpoint_seq, authority_seq: r.authority_seq, ledger_identity: r.ledger_identity } : null } catch { return null } }
+  // D3.9-R2 (M3): the reader's stores distinguish CONFIRMED ABSENCE (null) from a read / parse failure or corrupt state, which THROWS `RESTORE.SEAL_STORE_UNREADABLE` / `WITNESS.CHECKPOINT_STORE_UNREADABLE` — the caller
+  // refuses. Before, every failure returned null ("no seal / no checkpoint"), which skipped the latest-epoch guard and the rollback check (fail open).
+  #storeRead(code, fn) { try { return fn() } catch { throw Object.assign(new Error(code), { code }) } }
+  #cpLatest() { return this.#storeRead('WITNESS.CHECKPOINT_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT checkpoint_seq, authority_seq, ledger_identity FROM ledger_checkpoints ORDER BY checkpoint_seq DESC LIMIT 1').get(); if (r && (!Number.isSafeInteger(r.checkpoint_seq) || !Number.isSafeInteger(r.authority_seq) || typeof r.ledger_identity !== 'string')) throw new Error('corrupt'); return r ? { checkpoint_seq: r.checkpoint_seq, authority_seq: r.authority_seq, ledger_identity: r.ledger_identity } : null }) }
   #cpPut(d, env) { this.store.prepare('INSERT INTO ledger_checkpoints(checkpoint_seq,authority_seq,ledger_identity,envelope_json) VALUES (?,?,?,?)').run(d.checkpoint_seq, d.authority_seq, d.ledger_identity, JSON.stringify(env)) }
-  #sealGet(epoch) { try { const r = this.store.prepare('SELECT envelope_json FROM restore_seals WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.envelope_json) : null } catch { return null } }
-  /** The newest sealed epoch (by the ADMITTED restore sequence encoded in it, `a<seq>:<manifest>` — D3.9-R A4): the reader's monotone memory of what it has sealed. A store row it cannot parse counts as the highest (fail closed). */
-  #sealLatest() { try { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => ({ epoch: r.epoch, seq: /^a(\d+):/.test(r.epoch) ? Number(/^a(\d+):/.exec(r.epoch)[1]) : Number.MAX_SAFE_INTEGER, envelope: JSON.parse(r.envelope_json) })); return rows.sort((a, b) => b.seq - a.seq)[0] ?? null } catch { return null } }
+  #sealGet(epoch) { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT envelope_json FROM restore_seals WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.envelope_json) : null }) }
+  /** The newest sealed epoch (by the ADMITTED restore sequence encoded in it, `a<seq>:<manifest>` — D3.9-R A4): the reader's monotone memory of what it has sealed. A row whose epoch it cannot parse, or an unreadable store, refuses. */
+  #sealLatest() { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => { const m = /^a(\d+):/.exec(r.epoch); if (!m || !Number.isSafeInteger(Number(m[1]))) throw new Error('corrupt'); return { epoch: r.epoch, seq: Number(m[1]), envelope: JSON.parse(r.envelope_json) } }); return rows.sort((a, b) => b.seq - a.seq)[0] ?? null }) }
   #sealPut(epoch, envelope, at, inventory) {
     this.store.exec('BEGIN IMMEDIATE')
     try { this.store.prepare('INSERT OR IGNORE INTO restore_seals(epoch,envelope_json,sealed_at) VALUES (?,?,?)').run(String(epoch), JSON.stringify(envelope), at); if (inventory) this.store.prepare('INSERT OR IGNORE INTO restore_seal_inventories(epoch,inventory_json) VALUES (?,?)').run(String(epoch), JSON.stringify(inventory)); this.store.exec('COMMIT') } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* rolled back */ } throw e }
   }
-  #sealInventory(epoch) { try { const r = this.store.prepare('SELECT inventory_json FROM restore_seal_inventories WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.inventory_json) : null } catch { return null } }
+  #sealInventory(epoch) { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT inventory_json FROM restore_seal_inventories WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.inventory_json) : null }) }
   /** The document bundle stored with an issued envelope (null for a pre-R-50 entry or an envelope issued without one). */
   #keptBundle(evidenceId) { try { const r = this.store.prepare('SELECT document_json FROM issued_documents WHERE evidence_id=?').get(evidenceId); return r ? JSON.parse(r.document_json) : null } catch { return null } }
   /** REL-9: does the reader's OWN store hold the admission document it issued for this request (same digest, request id, valid_until), under an envelope that re-verifies as its own? */

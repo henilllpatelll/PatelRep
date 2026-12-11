@@ -78,10 +78,13 @@ test('A2 TRU-8: a corrupt, non-increasing or re-issued generation log is never r
     const tamper = new (await import('node:sqlite')).DatabaseSync(file) // a PRIVILEGED writer of the file (outside every application boundary: only the account / ACL boundary can stop this one)
     const lower = (() => { const g = new GenerationIssuer(); const t = g.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'z' }); return JSON.stringify({ generation: 1, holder: 'z', token: t, authority: 'f'.repeat(64) }) })()
     tamper.prepare('INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (NULL,?,?,1)').run(GENERATION_KIND, detail ?? lower); tamper.close()
-    assert.equal(readGenerationLog(L.db).state, 'corrupt', label); assert.throws(() => currentGeneration(L), /GENERATION.LOG_CORRUPT/, label)
-    assert.equal(refused(() => L.setMeta('x', '1')), true, `${label}: the holder is fenced off (fail closed)`); assert.equal(a.exclusion.verify(), false)
-    const L2 = Ledger.openFixture(file); assert.equal(L2.fenceState().state, 'closed'); assert.match(L2.appendGeneration(iss.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'n' }), iss.authority).code, /GENERATION.LOG_/, `${label}: nothing builds on a corrupt log`)
-    await a.release(); L.close(); L2.close()
+    // D3.9-R2 (N-4 / M6, intentional): an unsigned / malformed / foreign row is never a generation — structurally the log is still CORRUPT (never read as "no generation"), but under the configured authority it is
+    // IGNORED: it neither fences the legitimate holder out (the availability attack) nor raises the generation; an UNCONFIGURED handle still cannot build on it (fail closed)
+    assert.equal(readGenerationLog(L.db).state, 'corrupt', label); assert.equal(readGenerationLog(L.db, { authority: iss.authority, ledgerIdentity: L.meta('ledger_id') }).ignored, 1, label); assert.equal(currentGeneration(L), a.generation, label)
+    assert.equal(refused(() => L.setMeta('x', '1')), false, `${label}: the holder is NOT fenced off by a row its authority never signed`); assert.equal(a.exclusion.verify(), true)
+    const L2 = Ledger.openFixture(file); assert.equal(L2.fenceState().state, 'closed'); assert.equal(L2.appendGeneration(iss.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'n' }), iss.authority).code, 'GENERATION.AUTHORITY_MISMATCH', `${label}: an unconfigured handle builds on nothing it cannot verify`)
+    const L3 = Ledger.openFixture(file, { generationAuthority: iss.authority }); assert.equal(L3.appendGeneration(iss.issue({ ledgerIdentity: L.meta('ledger_id'), holder: 'n' }), iss.authority).ok, true, `${label}: the configured authority continues`); assert.equal(a.exclusion.verify(), false, 'a GENUINE newer generation still displaces the holder')
+    await a.release(); L.close(); L2.close(); L3.close()
   }
 })
 
@@ -106,6 +109,6 @@ test('A2: arming needs a MINTED exclusion — a look-alike, a copy, an exclusion
 test('A2 inventory: the ONLY writable SQLite connection to a ledger is opened in ledger/ledger.mjs (issuer stores are their own files; backup / disaster recovery open read-only); the old caller-settable `writeFence` hook is gone', () => {
   const hits = []; const walk = (d) => { for (const e of readdirSync(d)) { const p = path.join(d, e); if (statSync(p).isDirectory()) { if (e !== 'tests' && e !== 'node_modules') walk(p) } else if (e.endsWith('.mjs')) { const s = readFileSync(p, 'utf8'); for (const m of s.matchAll(/new DatabaseSync\(([^)]*)\)/g)) hits.push(`${path.relative(ROOT, p).replace(/\\/g, '/')}: ${m[1]}`) } } }
   walk(ROOT)
-  assert.deepEqual(hits.sort(), ['orchestrator/issuer/delivery-issuer.mjs: storeFile', 'orchestrator/issuer/issuer-core.mjs: storeFile', 'orchestrator/ledger/backup.mjs: file, { readOnly: true }', 'orchestrator/ledger/disaster-recovery.mjs: file, { readOnly: true }', 'orchestrator/ledger/ledger.mjs: file', 'orchestrator/ledger/ledger.mjs: file, { readOnly: true }'])
+  assert.deepEqual(hits.sort(), ['orchestrator/issuer/delivery-issuer.mjs: storeFile', 'orchestrator/issuer/issuer-core.mjs: storeFile', 'orchestrator/ledger/backup.mjs: file, { readOnly: true }', 'orchestrator/ledger/disaster-recovery.mjs: file, { readOnly: true }', 'orchestrator/ledger/ledger.mjs: file', 'orchestrator/ledger/ledger.mjs: file, { readOnly: true }', 'orchestrator/ledger/ledger.mjs: this.file, { readOnly: true }']) // D3.9-R2 (N-3): the backup connection is READ-ONLY
   const src = readFileSync(path.join(ROOT, 'orchestrator/ledger/ledger.mjs'), 'utf8'); assert.equal(/writeFence/.test(src), false, 'no caller-settable fence hook'); assert.match(src, /setAuthorizer/)
 })

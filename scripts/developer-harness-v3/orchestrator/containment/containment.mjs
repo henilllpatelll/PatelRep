@@ -55,7 +55,9 @@ export class EmergencyContainment {
   /** The tick gate. Records an engagement / release ONCE each, atomically (state + history in one transaction). A failure to record is itself a refusal. */
   async ensure() {
     const e = this.engaged()
-    if (this.L) {
+    // D3.9-R2 (Low): the write transaction (BEGIN IMMEDIATE) is taken only when a transition must be recorded — an unchanged state is a read; the decision is re-checked under the lock
+    let was = null; let readable = true; if (this.L) { try { was = this.L.meta('containment_state') } catch { readable = false } }
+    if (this.L && (!readable || (e.engaged && was !== 'engaged') || (!e.engaged && was === 'engaged'))) {
       try {
         this.L.tx(() => {
           const was = this.L.meta('containment_state')

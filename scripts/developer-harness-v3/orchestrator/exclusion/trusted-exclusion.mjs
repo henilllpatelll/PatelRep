@@ -12,7 +12,6 @@
 import { acquireKernelLock } from './kernel-lock.mjs'
 import { assertCurrentGeneration } from './generation.mjs'
 import { claimRegistrar } from './fencing-registry.mjs'
-import { enqueueOutbox } from '../ledger/intents.mjs'
 const MINTED = new WeakMap() // exclusion object -> { kind }
 const register = claimRegistrar() // D3.9-R A2: this module alone registers fencing credentials for the ledger write boundary
 
@@ -33,16 +32,28 @@ export function mintSimulatedExclusion({ label = 'SIMULATED single-controller ex
 export async function acquireFixtureExclusion(L, name, { holder = `pid:${process.pid}`, platform, issuer = null } = {}) {
   if (!issuer || typeof issuer.issue !== 'function' || !issuer.authority) return { ok: false, code: 'EXCLUSION.GENERATION_ISSUER_REQUIRED' } // checked BEFORE the lock: nothing is acquired without an authority
   const lock = await acquireKernelLock(name, platform ? { platform } : {}); if (!lock.ok) return lock
+  const a = armHeldExclusion(L, lock, { holder, issuer }); if (!a.ok) { await lock.release(); return a }
+  return { ...a, release: async () => { L.disarmFence(a.exclusion); await lock.release() } }
+}
+/**
+ * D3.9-R2 (M5, R-D38-8) — SYNCHRONOUS half of the fixture exclusion: with a kernel lock ALREADY HELD by the caller, obtain a NEW generation from the independent issuer (signed, strictly newer), append it at the write
+ * lock and arm THIS handle. This is how an authorized maintenance path (restore, migration, start-up recovery) writes to a FENCED ledger before Ledger.open's migration: `Ledger.open(file, { authorize: (L) => … })`.
+ * Never a bypass: the generation, the registry credential and the arm check are exactly acquireFixtureExclusion's. The caller releases the lock; `disarm()` closes the handle for good.
+ * @returns {{ok:true, exclusion:object, generation:number, disarm:()=>void}|{ok:false, code:string}}
+ */
+export function armHeldExclusion(L, lock, { holder = `pid:${process.pid}`, issuer = null } = {}) {
+  if (!issuer || typeof issuer.issue !== 'function' || !issuer.authority) return { ok: false, code: 'EXCLUSION.GENERATION_ISSUER_REQUIRED' }
+  let heldNow = false; try { heldNow = lock?.ok === true && lock.held() === true } catch { heldNow = false }
+  if (!heldNow) return { ok: false, code: 'EXCLUSION.KERNEL_LOCK_NOT_HELD' }
   let token; let rec
   try { token = issuer.issue({ ledgerIdentity: L.meta('ledger_id'), holder, at: L.now() }); rec = L.appendGeneration(token, issuer.authority) } catch (e) { rec = { ok: false, code: String(e?.code ?? 'ERROR') } }
-  if (!rec.ok) { await lock.release(); return { ok: false, code: `EXCLUSION.GENERATION_FAILED:${String(rec.code).slice(0, 40)}` } }
+  if (!rec.ok) return { ok: false, code: `EXCLUSION.GENERATION_FAILED:${String(rec.code).slice(0, 40)}` }
   const generation = rec.generation
-  const x = Object.freeze({ kind: 'os_fixture', label: 'kernel-lifetime FIXTURE exclusion (one holder, released by the kernel on death; NOT account-bound; never live)', generation, generationToken: token, verify: () => lock.held() && assertCurrentGeneration(L, generation).ok })
-  MINTED.set(x, Object.freeze({ kind: 'os_fixture' })); register(x, { ledgerIdentity: L.meta('ledger_id'), rowId: rec.row_id, digest: rec.digest, held: () => lock.held() })
-  const armed = L.armFence(x); if (!armed.ok) { await lock.release(); return { ok: false, code: `EXCLUSION.ARM_FAILED:${armed.code}` } }
-  // D3.9-R A7: a takeover is announced by the NEW holder (the stale one can no longer write anything): the previous holder lost the exclusion
-  if (generation > 1) { try { L.tx(() => enqueueOutbox(L, { taskId: null, kind: 'delivery_status', dedupeKey: `exclusion_lost:${generation - 1}`, payload: { milestone: 'exclusion_lost', previous_generation: generation - 1, generation, simulated: true } })) } catch { /* the generation is recorded; the projection derives the loss from the log even without this row */ } }
-  return { ok: true, exclusion: x, generation, release: async () => { L.disarmFence(x); await lock.release() } }
+  const x = Object.freeze({ kind: 'os_fixture', label: 'kernel-lifetime FIXTURE exclusion (one holder, released by the kernel on death; NOT account-bound; never live)', generation, generationToken: token, verify: () => lock.held() && assertCurrentGeneration(L, generation, issuer.authority).ok })
+  MINTED.set(x, Object.freeze({ kind: 'os_fixture' })); register(x, { ledgerIdentity: L.meta('ledger_id'), rowId: rec.row_id, digest: rec.digest, held: () => lock.held(), authority: issuer.authority }) // D3.9-R2 (N-4): the holder is displaced only by a generation THIS authority signed
+  const armed = L.armFence(x); if (!armed.ok) return { ok: false, code: `EXCLUSION.ARM_FAILED:${armed.code}` }
+  // D3.9-R A7 / D3.9-R2 (M10): the takeover's `exclusion_lost` announcement is written by Ledger.appendGeneration IN THE SAME TRANSACTION as the successor generation (atomic; nothing to do here)
+  return { ok: true, exclusion: x, generation, disarm: () => L.disarmFence(x) }
 }
 
 /** The live OS-enforced exclusion. FAIL CLOSED until a reviewed kernel-lifetime mechanism exists (G-CONTROLLER-EXCLUSION). @returns {{ok:false, code:string}} */

@@ -8,7 +8,7 @@ import { copyFileSync, mkdtempSync } from 'node:fs'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { ownerHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision } from './d38-helpers.mjs'
+import { ownerHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision, restoreUnderSeal } from './d38-helpers.mjs'
 import { createBackup, listBackups, sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { REVOCATION_DOMAIN, REVOCATION_HEAD_DOMAIN, RevocationWitness, entryDigest, verifyBoundRevocationChain } from '../orchestrator/restore/witness.mjs'
 import { canonicalize } from '../lib/canonical.mjs'
@@ -50,13 +50,13 @@ async function scenario({ chainOpts = {} } = {}) {
 }
 async function restored() {
   const h = await ownerHarness(); const a = api(h, 'rr'); h.block(a); const dir = tmpd(); assert.ok(createBackup(h.ledger, dir, { freeMb: () => 1e9, minFreeMb: 0 }).ok); const m = listBackups(dir).manifests[0]
-  const file = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), file); const R = Ledger.open(file, { clock: h.clock.now }); sealAfterRestore(R, { manifest: m })
+  const file = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), file); const R = Ledger.open(file, { clock: h.clock.now }); const sg = await restoreUnderSeal(h, R, file, m) // D3.9-R2 (H1 + doc 63 §5, intentional)
   const ch = issueChallenge(R, h.policy, { taskId: a, action: 'cancel', channel: 'dashboard' }); assert.ok(ch.ok, JSON.stringify(ch))
   const env = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }).envelope
   const state = { list: chainFor(R.meta('ledger_id'), h.clock.now(), []) }
   const witness = RevocationWitness.initialize(path.join(tmpd(), 'revocation-witness.json'), { ledgerIdentity: R.meta('ledger_id'), revocationKeys: KEYS })
-  const make = () => { const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => state.list, revocationKeys: KEYS, witness } }); od.install(); return od }
-  return { h, R, a, env, state, make, close: () => { R.close(); h.close() } }
+  const make = () => { const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationChain: { read: () => state.list, revocationKeys: KEYS, witness }, sealGate: sg.sealGate }); od.install(); return od }
+  return { h, R, a, env, state, make, close: () => { sg.close(); R.close(); h.close() } }
 }
 const refuse = (od, env, code) => { const r = od.submit(env); assert.deepEqual([r.ok, r.code], [false, code], JSON.stringify(r)); return r }
 

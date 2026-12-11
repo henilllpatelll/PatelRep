@@ -48,30 +48,44 @@ export function verifyGenerationToken(token, authority, { ledgerIdentity } = {})
 }
 
 /**
- * STRICT read of the generation log of a ledger (append-only rows). Every row must parse, carry a token whose document repeats its generation, the generations must be strictly increasing and every row must name the
- * SAME issuer as the first one (the first record pins the issuer). @returns {{state:'uninitialized'}|{state:'ok', generation:number, digest:string, row_id:number, authority:string, rows:number}|{state:'corrupt', code:string}}
+ * STRICT read of the generation log of a ledger (append-only rows). D3.9-R2 (N-4 / M6): a row is a GENERATION only when its token's signature verifies under the `authority` the CALLER supplies from trusted configuration
+ * (the ledger handle's configured / caller-pinned authority) and binds `ledgerIdentity`; an unsigned, malformed-signature or foreign-issuer row is IGNORED (counted in `ignored`): it can neither raise the generation,
+ * pin an issuer nor fence the legitimate issuer out. Nothing is pinned from the first record any more. Among AUTHENTICATED rows generations must be strictly increasing (else corrupt).
+ * Without an authority the read is STRUCTURAL only (`authenticated: false`): enough to know a ledger is fenced (any generation row closes fresh handles), never a basis for a generation decision.
+ * @returns {{state:'uninitialized', ignored?:number}|{state:'ok', generation:number, digest:string, row_id:number, rows:number, ignored:number, authenticated:boolean}|{state:'corrupt', code:string}}
  */
-export function readGenerationLog(db) {
+export function readGenerationLog(db, { authority = null, ledgerIdentity } = {}) {
   let rows; try { rows = db.prepare('SELECT recovery_id, detail_json FROM recovery_history WHERE kind=? AND task_id IS NULL ORDER BY recovery_id LIMIT ?').all(GENERATION_KIND, MAX_LOG_ROWS + 1) } catch { return { state: 'corrupt', code: 'GENERATION.LOG_UNREADABLE' } }
   if (rows.length === 0) return { state: 'uninitialized' }
   if (rows.length > MAX_LOG_ROWS) return { state: 'corrupt', code: 'GENERATION.LOG_TOO_LONG' }
-  let prev = 0; let pinned = null; let last = null
+  if (authority !== null && authorityFingerprint(authority) === null) return { state: 'corrupt', code: 'GENERATION.AUTHORITY_INVALID' }
+  let prev = 0; let last = null; let ignored = 0
   for (const r of rows) {
-    let d; try { d = JSON.parse(r.detail_json) } catch { return { state: 'corrupt', code: 'GENERATION.LOG_MALFORMED' } }
-    const t = d?.token
-    if (!t || !t.doc || !Number.isSafeInteger(d.generation) || t.doc.generation !== d.generation || typeof d.authority !== 'string' || !/^[0-9a-f]{64}$/.test(d.authority)) return { state: 'corrupt', code: 'GENERATION.LOG_MALFORMED' }
-    if (d.generation <= prev) return { state: 'corrupt', code: 'GENERATION.LOG_NOT_INCREASING' }
-    pinned ??= d.authority; if (d.authority !== pinned) return { state: 'corrupt', code: 'GENERATION.LOG_ISSUER_CHANGED' }
+    let d = null; try { d = JSON.parse(r.detail_json) } catch { d = null }
+    const t = d?.token; const shaped = !!t && !!t.doc && Number.isSafeInteger(d.generation) && t.doc.generation === d.generation
+    if (authority === null) {
+      if (!shaped) return { state: 'corrupt', code: 'GENERATION.LOG_MALFORMED' }
+      if (d.generation <= prev) return { state: 'corrupt', code: 'GENERATION.LOG_NOT_INCREASING' }
+    } else {
+      const v = shaped ? verifyGenerationToken(t, authority, { ledgerIdentity }) : { ok: false }
+      if (!v.ok || v.generation !== d.generation) { ignored += 1; continue } // authenticates nothing
+      if (d.generation <= prev) return { state: 'corrupt', code: 'GENERATION.LOG_NOT_INCREASING' }
+    }
     prev = d.generation; last = { generation: d.generation, digest: tokenDigest(t), row_id: r.recovery_id }
   }
-  return { state: 'ok', ...last, authority: pinned, rows: rows.length }
+  if (!last) return { state: 'uninitialized', ignored }
+  return { state: 'ok', ...last, rows: rows.length, ignored, authenticated: authority !== null }
 }
-/** The newest generation recorded in the ledger (0 = none). THROWS `GENERATION.LOG_CORRUPT` for a malformed / non-increasing / re-issued log — never reads corruption as 0 (TRU-8). */
-export function currentGeneration(L) {
-  const g = readGenerationLog(L.db); if (g.state === 'corrupt') throw fail('GENERATION.LOG_CORRUPT'); return g.state === 'ok' ? g.generation : 0
+/**
+ * The newest AUTHENTICATED generation recorded in the ledger (0 = none) under `authority` (default: the authority the handle was configured / pinned with). THROWS `GENERATION.LOG_CORRUPT` for a malformed / non-increasing
+ * log and `GENERATION.AUTHORITY_NOT_CONFIGURED` without an authority — never reads corruption or an unauthenticated log as a generation (TRU-8, N-4).
+ */
+export function currentGeneration(L, authority = typeof L.generationAuthority === 'function' ? L.generationAuthority() : null) {
+  if (!authority) throw fail('GENERATION.AUTHORITY_NOT_CONFIGURED')
+  const g = readGenerationLog(L.db, { authority, ledgerIdentity: L.meta('ledger_id') }); if (g.state === 'corrupt') throw fail('GENERATION.LOG_CORRUPT'); return g.state === 'ok' ? g.generation : 0
 }
-/** @returns {{ok:true}|{ok:false, code:string}} — `GENERATION.STALE` also for a corrupt log (fail closed). */
-export const assertCurrentGeneration = (L, gen) => { let c; try { c = currentGeneration(L) } catch { return { ok: false, code: 'GENERATION.STALE' } } return Number.isSafeInteger(gen) && gen === c ? { ok: true } : { ok: false, code: 'GENERATION.STALE' } }
+/** @returns {{ok:true}|{ok:false, code:string}} — `GENERATION.STALE` also for a corrupt log or a missing authority (fail closed). */
+export const assertCurrentGeneration = (L, gen, authority) => { let c; try { c = currentGeneration(L, authority) } catch { return { ok: false, code: 'GENERATION.STALE' } } return Number.isSafeInteger(gen) && gen === c ? { ok: true } : { ok: false, code: 'GENERATION.STALE' } }
 
 /**
  * Record a successor generation on `L` (what a takeover does) — ONLY with an issuer: the issuer chooses and signs the number, the ledger verifies it at the write lock. A caller-chosen number is impossible.
@@ -91,14 +105,17 @@ export class BrokerFence {
    */
   constructor(file = null, { authority = null, ledgerIdentity = undefined } = {}) {
     this.file = file
-    if (!file) { this.#state = authority ? { kind: 'ok', highest: 0, authority, ledgerIdentity } : { kind: 'uninitialized' }; return }
+    // D3.9-R2 (Low: null broker ledger identity): a fence is ALWAYS bound to one ledger identity (a token for another ledger is never admitted); a missing identity is an unusable configuration
+    const idOk = (x) => typeof x === 'string' && x.length > 0
+    if (!file) { this.#state = authority && idOk(ledgerIdentity) ? { kind: 'ok', highest: 0, authority, ledgerIdentity } : { kind: 'uninitialized' }; return }
     let j; try { j = JSON.parse(readFileSync(file, 'utf8')) } catch (e) { this.#state = { kind: e?.code === 'ENOENT' ? 'uninitialized' : 'corrupt' }; return }
-    const ok = j && j.schema === FENCE_SCHEMA && Number.isSafeInteger(j.highest) && j.highest >= 0 && j.authority && authorityFingerprint(j.authority) !== null && (j.ledger_identity === null || typeof j.ledger_identity === 'string')
-    this.#state = ok ? { kind: 'ok', highest: j.highest, authority: j.authority, ledgerIdentity: j.ledger_identity ?? undefined } : { kind: 'corrupt' }
+    const ok = j && j.schema === FENCE_SCHEMA && Number.isSafeInteger(j.highest) && j.highest >= 0 && j.authority && authorityFingerprint(j.authority) !== null && idOk(j.ledger_identity)
+    this.#state = ok ? { kind: 'ok', highest: j.highest, authority: j.authority, ledgerIdentity: j.ledger_identity } : { kind: 'corrupt' }
   }
-  /** Explicit trusted initialization of the broker's store (never overwrites). */
+  /** Explicit trusted initialization of the broker's store (never overwrites). The ledger identity is REQUIRED. */
   static initialize(file, { authority, ledgerIdentity = null }) {
     if (authorityFingerprint(authority) === null) throw fail('GENERATION.AUTHORITY_NOT_CONFIGURED')
+    if (typeof ledgerIdentity !== 'string' || !ledgerIdentity) throw fail('GENERATION.FENCE_LEDGER_IDENTITY_REQUIRED')
     writeFileSync(file, JSON.stringify({ schema: FENCE_SCHEMA, highest: 0, authority: { key_id: authority.key_id, public_key: authority.public_key }, ledger_identity: ledgerIdentity }), { flag: 'wx' }); return new BrokerFence(file)
   }
   /** The highest generation served, or null when the state is not usable. */

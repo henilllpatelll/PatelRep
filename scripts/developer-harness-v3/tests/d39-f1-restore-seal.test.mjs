@@ -41,6 +41,9 @@ test('F-1: an UNRESTORED ledger passes the gate untouched, and the reader refuse
 test('F-1: the reader refuses to seal a restore that is NOT sealed yet (usable pre-restore evidence still exists) — a seal is a statement about a sealed ledger', async () => {
   const h = await rh(); api(h); await h.drive({ until: () => one(h, 'SELECT COUNT(*) n FROM evidence').n >= 2, maxRounds: 600 })
   h.ledger.recordRecovery(null, 'ledger_restored', { sha256: 'b'.repeat(64) }) // history says restored, but sealAfterRestore never ran
+  // D3.9-R2 (intentional): an UNADMITTED restore is refused before anything else (the authority's epoch is checked first); the not-yet-sealed invariant is then exercised with an ADMITTED restore
+  const u = await h.delivery.verifier.handle('observe_restore_seal', {}); assert.equal(u.ok, false); assert.equal(u.code, 'RESTORE.EPOCH_NOT_ADMITTED')
+  h.ledger.recordRecovery(null, 'ledger_restored', { sha256: 'b'.repeat(64), admission: h.admitRestore(MANIFEST('b')) })
   const r = await h.delivery.verifier.handle('observe_restore_seal', {}); assert.equal(r.ok, false); assert.equal(r.code, 'RESTORE.NOT_YET_SEALED'); h.close()
 })
 
@@ -90,8 +93,10 @@ test('F-1 second restore: a NEW epoch needs a NEW seal — the old seal is refus
 
 test('F-1: erasing the restore history AND every mirror makes the ledger LOOK unrestored — the gate still refuses (RESTORE.SEAL_HISTORY_ERASED), because it always asks the reader and the reader remembers what it sealed; an unreachable reader is a refusal, never a pass', async () => {
   const { h } = await restored(); dropTriggers(h, ...triggersOn(h, 'recovery_history'), ...triggersOn(h, 'meta'))
-  h.ledger.db.prepare("DELETE FROM recovery_history WHERE kind='ledger_restored'").run(); h.ledger.db.prepare("DELETE FROM meta WHERE key IN ('restored_from','restored_at')").run(); assert.equal(restoreHistory(h.ledger).restored, false, 'the ledger now looks unrestored')
-  const g = gateOf(h); assert.deepEqual(await g.ensure(), { ok: false, code: 'RESTORE.SEAL_HISTORY_ERASED' }); h.delivery.sealGate = g; assert.equal((await h.delivery.tick()).blocked, 'RESTORE.SEAL_HISTORY_ERASED')
+  h.ledger.tx(() => { h.ledger.db.prepare("DELETE FROM recovery_history WHERE kind='ledger_restored'").run(); h.ledger.db.prepare("DELETE FROM meta WHERE key IN ('restored_from','restored_at')").run() }); assert.equal // one erasure (D3.9-R2: a handle whose log went backwards writes nothing afterwards)(restoreHistory(h.ledger).restored, false, 'the ledger now looks unrestored')
+  const g = gateOf(h); assert.deepEqual(await g.ensure(), { ok: false, code: 'RESTORE.SEAL_HISTORY_ERASED' }); h.delivery.sealGate = g
+  // D3.9-R2 (Low, intentional): the erasure went backwards UNDER the controller's own (unfenced) handle, which is now closed for good — the tick fails closed by refusing or by the fence error; nothing progresses
+  const t = await h.delivery.tick().then((x) => x.blocked, (e) => String(e?.code ?? e?.message)); assert.match(String(t), /RESTORE\.SEAL_HISTORY_ERASED|LEDGER\.GENERATION_LOG_ROLLED_BACK/)
   const down = new RestoreSealGate({ ledger: h.ledger, policy: h.delivery.policy, fetchSeal: async () => { throw new Error('reader down') }, now: h.clock.now, reverifyMs: 0 }); assert.equal((await down.ensure()).code, 'RESTORE.SEAL_READER_UNAVAILABLE'); h.close()
 })
 

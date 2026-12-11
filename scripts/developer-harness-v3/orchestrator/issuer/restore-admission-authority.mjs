@@ -4,7 +4,7 @@
 import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { canonicalize } from '../../lib/canonical.mjs'
-import { RESTORE_ADMISSION_DOMAIN, RESTORE_ADMISSION_SCHEMA } from '../restore/restore-admission.mjs'
+import { RESTORE_ADMISSION_DOMAIN, RESTORE_ADMISSION_SCHEMA, RESTORE_EPOCH_DOMAIN, RESTORE_EPOCH_SCHEMA } from '../restore/restore-admission.mjs'
 const fail = (code) => Object.assign(new Error(code), { code })
 const STORE = `${RESTORE_ADMISSION_SCHEMA}.authority`
 
@@ -31,7 +31,13 @@ export class RestoreAdmissionAuthority {
     if (!/^[0-9a-f]{64}$/.test(String(manifestSha256))) throw fail('RESTORE.MANIFEST_REQUIRED')
     const j = RestoreAdmissionAuthority.#load(this.#file); const seq = (j.sequences[ledgerIdentity] ?? 0) + 1
     writeFileSync(`${this.#file}.tmp`, JSON.stringify({ ...j, sequences: { ...j.sequences, [ledgerIdentity]: seq } })); renameSync(`${this.#file}.tmp`, this.#file)
-    const doc = { schema: RESTORE_ADMISSION_SCHEMA, ledger_identity: ledgerIdentity, restore_seq: seq, manifest_sha256: manifestSha256, admitted_at: at, key_id: this.keyId }
+    const doc = { schema: RESTORE_ADMISSION_SCHEMA, ledger_identity: ledgerIdentity, restore_seq: seq, manifest_sha256: manifestSha256, admitted_at: at, key_id: this.keyId, simulated: true } // D3.9-R2 (H1): a fixture admission says so
     return Object.freeze({ doc: Object.freeze(doc), signature: Object.freeze({ alg: 'ed25519', key_id: this.keyId, value: sign(null, Buffer.from(`${RESTORE_ADMISSION_DOMAIN}${canonicalize(doc)}`, 'utf8'), this.#priv).toString('base64') }) })
+  }
+  /** D3.9-R2 (H3): a signed statement of the HIGHEST sequence this authority ever admitted for `ledgerIdentity` (0 = never) — read from its own durable memory (a missing / corrupt store throws: no statement). */
+  attestEpoch({ ledgerIdentity, at = Date.now() }) {
+    if (typeof ledgerIdentity !== 'string' || !ledgerIdentity) throw fail('RESTORE.LEDGER_IDENTITY_REQUIRED')
+    const doc = { schema: RESTORE_EPOCH_SCHEMA, ledger_identity: ledgerIdentity, restore_seq: this.sequence(ledgerIdentity), attested_at: at, key_id: this.keyId, simulated: true }
+    return Object.freeze({ doc: Object.freeze(doc), signature: Object.freeze({ alg: 'ed25519', key_id: this.keyId, value: sign(null, Buffer.from(`${RESTORE_EPOCH_DOMAIN}${canonicalize(doc)}`, 'utf8'), this.#priv).toString('base64') }) })
   }
 }

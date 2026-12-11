@@ -25,6 +25,8 @@ import { installRecovery } from './release-recovery.mjs'
 import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { ensureEffectGate } from '../effects/effect-gate.mjs'
 import { neverSentIntents, resolveUnresolvedReservations } from './reservation-disposition.mjs'
+import { envelopeOf } from '../delivery/observation.mjs'
+import { journalTransition } from '../restore/seal-inventory.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
@@ -111,8 +113,11 @@ export class ReleaseController {
   }
   async observeProduction(taskId, releaseId = null) {
     const o = await this.d.observe('observe_production', { task_id: taskId, ...(releaseId ? { release_id: releaseId } : {}) }, { task_id: taskId, subject: `production:${releaseId ?? 'current'}` })
-    return o.ok ? { ok: true, details: o.observation.details } : { ok: false, code: o.code, reset_at: o.reset_at }
+    return o.ok ? { ok: true, details: o.observation.details, envelope: envelopeOf(o.observation) } : { ok: false, code: o.code, reset_at: o.reset_at } // D3.9-R2: the signed envelope, journaled as the basis of a sealed-row transition
   }
+  /** D3.9-R2 (R1): journal the independently signed basis of a release-path transition (a no-op unless the ledger was restored; restore/seal-inventory.mjs decides whether it is enough). Call inside the transaction. */
+  journal(table, pk, to, basis) { if (basis) journalTransition(this.L, { table, pk, to, basis }) }
+  admissionBasis(rel) { const a = this.admission(rel.release_id); return a?.document && a.evidence_id ? { kind: 'document', doc_kind: 'release_admission', document: a.document, evidence_id: a.evidence_id } : null }
 
   // ------------------------------------------------------------------ the loop
   async tick() {
@@ -350,6 +355,7 @@ export class ReleaseController {
     this.L.tx(() => {
       for (const x of ns.retire) { this.L.setMeta(`intent_retired:${x.intent.intent_id}`, JSON.stringify({ release_id: rel.release_id, intent_class: x.intent_class, at: this.L.now() })); this.L.recordRecovery(x.intent.task_id, 'production_intent_retired', { intent_id: x.intent.intent_id, release_id: rel.release_id, intent_class: x.intent_class }) }
       this.L.db.prepare("UPDATE release_reservations SET state='released', released_at=?, release_basis=? WHERE reservation_id=? AND state='held'").run(this.L.now(), `observed_idle:${rel.state}${ns.retire.length ? ':never_sent_retired' : ''}`, r.reservation_id)
+      this.journal('release_reservations', r.reservation_id, 'released', o.envelope ? { kind: 'observation', envelope: o.envelope } : null) // D3.9-R2 (N-1): the reader-signed idle observation
     })
   }
   retain(i, code) {
@@ -378,7 +384,7 @@ export class ReleaseController {
     const intent = (action) => L.db.prepare("SELECT * FROM action_intents WHERE task_id=? AND action=? ORDER BY created_at DESC LIMIT 1").get(id, action)
     if (rel.state === 'planned') {
       const ri = intent('production_release'); if (ri && ri.status === 'uncertain') return this.wait(id, sub, 'RELEASE_EFFECT_UNRESOLVED')
-      if (ri && ['succeeded', 'reconciled_succeeded'].includes(ri.status) && JSON.parse(ri.params_json).request_id === this.requestOf(rel)) { this.setState(rel, 'requested'); return P('release_requested') }
+      if (ri && ['succeeded', 'reconciled_succeeded'].includes(ri.status) && JSON.parse(ri.params_json).request_id === this.requestOf(rel)) { L.tx(() => { this.setState(rel, 'requested'); this.journal('releases', rel.release_id, 'requested', this.admissionBasis(rel)) }); return P('release_requested') }
       { const m = verifyReleaseMembers(L, this.policy, rel.release_id) // D3.9 R-53: before any admission or dispatch, every listed member must be its own task's linked receipt
         if (!m.ok) return L.tx(() => { this.setState(rel, 'refused', { code: m.code, task_id: m.task_id }); return this.ownerBlock(this.tasksOf(rel).length ? this.tasksOf(rel) : [id], `RELEASE_MEMBER_RECEIPT_MISMATCH:${m.code}`) }) }
       if (!this.admission(rel.release_id)) {
@@ -391,7 +397,7 @@ export class ReleaseController {
       const a = this.admission(rel.release_id).document
       const params = { repository: L.getTask(id).repository, workflow: WORKFLOWS.release, release_sha: rel.target_sha, version_bump: a.version_bump, request_id: this.requestOf(rel), reentry_source_run_id: a.reentry_source_run_id, admission_digest: this.admission(rel.release_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}) }
       const r = await this.effects.effect(id, 'production_release', `release:${rel.release_id}:${params.request_id}${params.valid_until !== undefined ? `:${params.valid_until}` : ''}`, params) // R-49: a re-admitted (new valid_until) request is a NEW intent, never a reuse of an expired one
-      if (['uncertain', 'in_flight', 'succeeded'].includes(r.status)) { L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_dispatch_refused_since:${rel.release_id}`); this.setState(rel, 'requested'); this.status(id, 'release_requested', { release_id: rel.release_id, target_sha: rel.target_sha, request_id: params.request_id }); return P('release_requested') }
+      if (['uncertain', 'in_flight', 'succeeded'].includes(r.status)) { L.tx(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_dispatch_refused_since:${rel.release_id}`); this.setState(rel, 'requested'); this.journal('releases', rel.release_id, 'requested', this.admissionBasis(rel)) }); this.status(id, 'release_requested', { release_id: rel.release_id, target_sha: rel.target_sha, request_id: params.request_id }); return P('release_requested') }
       return this.effectRefused(rel, r)
     }
     if (rel.state === 'requested') {
@@ -408,7 +414,8 @@ export class ReleaseController {
       const a = await this.acceptKept('release_receipt', 'issue_release_receipt', { task_id: id, release_id: rel.release_id }, `${rel.release_id}:${run.run_id}`)
       if (!a.ok) return /RUNTIME_NOT_THE_RELEASE|RELEASE_NOT_RELEASED|RECORD_MISSING/.test(a.code) ? this.toRecovery(rel, a.code, o.details) : this.wait(id, sub, a.code)
       const v = verifyDocument(this.policy, 'release_receipt', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id)); if (!v.ok || v.document.target_sha !== rel.target_sha || v.document.release_id !== rel.release_id || v.document.task_id !== id) return this.wait(id, sub, v.code ?? 'RELEASE.RECEIPT_NOT_THIS_RELEASE')
-      L.tx(() => { L.db.prepare("UPDATE releases SET state='released', version=?, run_id=?, updated_at=? WHERE release_id=?").run(v.document.version, v.document.run_id, L.now(), rel.release_id); this.moveTasks(rel, 'production_verification'); dropKept(L, 'release_receipt', `${rel.release_id}:${run.run_id}`) })
+      L.tx(() => { L.db.prepare("UPDATE releases SET state='released', version=?, run_id=?, updated_at=? WHERE release_id=?").run(v.document.version, v.document.run_id, L.now(), rel.release_id); this.moveTasks(rel, 'production_verification'); dropKept(L, 'release_receipt', `${rel.release_id}:${run.run_id}`)
+        this.journal('releases', rel.release_id, 'released', { kind: 'document', doc_kind: 'release_receipt', document: v.document, evidence_id: a.evidence_id }) })
       this.status(id, 'released', { release_id: rel.release_id, version: v.document.version, target_sha: rel.target_sha, receipt_digest: v.digest })
       return P('released')
     }
@@ -420,7 +427,7 @@ export class ReleaseController {
         const o = await this.observeProduction(id, rel.release_id); return this.toRecovery(rel, a.code, o.ok ? o.details : null)
       }
       const v = verifyDocument(this.policy, 'production_verification', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id)); if (!v.ok || v.document.target_sha !== rel.target_sha || v.document.release_id !== rel.release_id || v.document.task_id !== id) return this.wait(id, sub, v.code ?? 'RELEASE.VERIFICATION_NOT_THIS_RELEASE')
-      return this.verifiedHealthy(rel, v)
+      return this.verifiedHealthy(rel, v, a.evidence_id)
     }
     if (['unhealthy', 'recovery_required', 'recovering'].includes(rel.state)) return this.recover(rel)
     return NONE
@@ -437,15 +444,17 @@ export class ReleaseController {
     const req = `v3-rel-${hex(`${rel.release_id}:${done + 2}`).slice(0, 24)}`
     L.tx(() => { const rec = this.addRecovery(rel, 'retry_release', 'dispatch_proven_absent', { request_id: req, previous_request_id: this.requestOf(rel), proven_by: 'workflow_request_expiry_fence', intent_id: ri.intent_id })
       L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); L.db.prepare("UPDATE releases SET state='planned', run_id=NULL, updated_at=? WHERE release_id=?").run(L.now(), rel.release_id)
+      this.journal('releases', rel.release_id, 'planned', { kind: 'intent', intent_id: ri.intent_id }) // the fence-proven absence of the earlier dispatch (its reads are re-judged by the seal)
       this.endRecovery(rec, 'succeeded', { note: 'a NEW request id after the reader proved the earlier dispatch never ran (workflow-enforced expiry)' })
       this.status(rel.anchor_task_id, 'release_request_proven_absent', { release_id: rel.release_id, code: `attempt${done + 1}` }) })
     return P('release_request_reissued')
   }
   /** Every task of the release reaches `completed` in ONE transaction with the verified-healthy release (the DB trigger refuses any completion without it). */
-  verifiedHealthy(rel, v) {
+  verifiedHealthy(rel, v, evidenceId = null) {
     const L = this.L; const ids = this.tasksOf(rel)
     L.tx(() => {
       this.setState(rel, 'verified_healthy', { verification_digest: v.digest, verified_at: L.now() }); dropKept(L, 'production_verification', rel.release_id)
+      this.journal('releases', rel.release_id, 'verified_healthy', evidenceId ? { kind: 'document', doc_kind: 'production_verification', document: v.document, evidence_id: evidenceId } : null)
       for (const tid of ids) this.completeTask({ ...rel, version: rel.version ?? v.document.version }, tid, v.digest)
     })
     this.status(rel.anchor_task_id, 'production_verified_healthy', { release_id: rel.release_id, target_sha: rel.target_sha, tasks: ids })

@@ -8,6 +8,7 @@ import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '
 import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, MERGE_ORDER_LIMITS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
 import { SEAL_REPOSITORY_TASK, SEAL_SUBJECT, buildSealDetails, restoreHistory } from '../restore/restore-seal.mjs'
+import { verifyRestoreEpoch } from '../restore/restore-admission.mjs'
 import { CHECKPOINT_SUBJECT, buildCheckpoint } from '../restore/witness.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
@@ -78,7 +79,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
     // D3.9 F-1: repository-level, no task: the READER's own read-only view of the restored ledger, signed ONCE per restore epoch and kept in the reader's store
     // D3.9 witness: a signed checkpoint of the ledger the reader reads; strictly increasing; a rolled-back ledger is never signed
     if (op === 'observe_ledger_checkpoint') {
-      const b = buildCheckpoint(cap.ledger, cap.checkpoints.latest(), cap.clock()); if (!b.ok) return refuse(b.code)
+      let prev; try { prev = cap.checkpoints.latest() } catch (e) { return refuse(e?.code ?? 'WITNESS.CHECKPOINT_STORE_UNREADABLE') } // D3.9-R2 (M3): an unreadable store is never "no checkpoint"
+      const b = buildCheckpoint(cap.ledger, prev, cap.clock()); if (!b.ok) return refuse(b.code)
       const o = cap.observation({ repository: contract.repository, task_id: SEAL_REPOSITORY_TASK, subject: CHECKPOINT_SUBJECT, state: 'present', remote_version: String(b.details.checkpoint_seq), details: b.details }); if (!o.ok) return o
       cap.checkpoints.put(b.details, o.envelope); return { ok: true, envelope: o.envelope }
     }
@@ -86,12 +88,29 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
       // (1) the seal of THIS epoch, if the reader already issued one, is returned UNCHANGED whatever the ledger looks like now (a tampered ledger cannot obtain a different one);
       // (2) otherwise a seal is issued ONLY for a strict SUCCESSOR epoch (more restores than any epoch ever sealed): a rewound or rewritten history (fewer / equal restores, another manifest) is never sealed — the
       //     reader returns the newest seal it holds and the controller's verification fails on the epoch; (3) a new seal is built from the reader's own read-only view and must describe a SEALED ledger.
-      const rs = restoreHistory(cap.ledger); const prior = rs.restored ? cap.restoreSeals.get(rs.epoch) : null
-      if (prior) return { ok: true, envelope: prior, duplicate: true, inventory: cap.restoreSeals.inventory(rs.epoch) }
-      // a ledger that LOOKS unrestored (history and mirrors erased) while the reader holds a seal is answered with that seal: the controller's verification then refuses it (the reader remembers; the ledger cannot make it forget)
-      // D3.9-R A4: a new seal only for a STRICT SUCCESSOR of the highest ADMITTED restore sequence the reader ever sealed (no re-baselining by history rows; an unadmitted epoch is never sealed)
-      const latest = cap.restoreSeals.latest(); if (latest && (!rs.restored || (rs.restore_seq ?? -1) <= latest.seq)) return { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, inventory: cap.restoreSeals.inventory(latest.epoch) }
-      const built = buildSealDetails(cap.ledger, cap.clock(), { authorities: cap.restoreAuthorities ?? [], witness: cap.revocationWitness ?? null }); if (!built.ok) return refuse(built.code)
+      // D3.9-R2 (H3, M3): (1) the reader's store is read FIRST and a read / parse failure refuses (never "no seal"); (2) the INDEPENDENTLY AUTHENTICATED latest epoch — the restore authority's signed statement of
+      // the highest sequence it ever admitted for this ledger — is verified BEFORE any stored seal is reused; (3) a stored seal is returned only for exactly that latest admitted restore, and only while the history is
+      // consistent with it (its latest restore row carries its highest admission); (4) a new seal only for a strict successor of the highest sequence the reader ever sealed. An older admitted restore (a copied
+      // admission row, a re-appended history) can never regain a seal. An unavailable / stale / foreign attestation refuses.
+      let latest; try { latest = cap.restoreSeals.latest() } catch (e) { return refuse(e?.code ?? 'RESTORE.SEAL_STORE_UNREADABLE') }
+      const rs = restoreHistory(cap.ledger, { authorities: cap.restoreAuthorities ?? [] }); const id = cap.ledger.meta('ledger_id')
+      const epoch = () => { if (typeof cap.restoreEpoch !== 'function') return { ok: false, code: 'RESTORE.EPOCH_AUTHORITY_UNAVAILABLE' }; let att; try { att = cap.restoreEpoch(id) } catch { return { ok: false, code: 'RESTORE.EPOCH_AUTHORITY_UNAVAILABLE' } } return verifyRestoreEpoch(att, { authorities: cap.restoreAuthorities ?? [], ledgerIdentity: id, now: cap.clock() }) }
+      const seen = (ep) => { try { return { ok: true, envelope: cap.restoreSeals.get(ep), inventory: cap.restoreSeals.inventory(ep) } } catch (e) { return { ok: false, code: e?.code ?? 'RESTORE.SEAL_STORE_UNREADABLE' } } }
+      if (!rs.restored) {
+        // a ledger that LOOKS unrestored (history and mirrors erased) while the reader holds a seal is answered with that seal: the controller's verification then refuses it (the reader remembers; the ledger cannot make it forget)
+        if (latest) { const s = seen(latest.epoch); return s.ok ? { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, inventory: s.inventory } : refuse(s.code) }
+        if (typeof cap.restoreEpoch === 'function') { const e = epoch(); if (!e.ok) return refuse(e.code); if (e.restore_seq > 0) return refuse('RESTORE.EPOCH_HISTORY_ERASED') } // the authority admitted a restore this ledger no longer shows
+        return refuse('RESTORE.NOT_RESTORED')
+      }
+      const e = epoch(); if (!e.ok) return refuse(e.code)
+      // a ledger whose restore state is NOT exactly the authority's latest admitted restore (inconsistent / unadmitted history, an older or foreign epoch) is answered with the reader's NEWEST stored seal when it
+      // holds one — the controller's verification then refuses it on the epoch / identity (the reader remembers; asking again cannot hide the tamper) — and otherwise refused with the precise code
+      const off = !rs.consistent ? rs.code : rs.restore_seq !== e.restore_seq ? (rs.restore_seq < e.restore_seq ? 'RESTORE.EPOCH_NOT_LATEST' : 'RESTORE.EPOCH_AHEAD_OF_AUTHORITY') : latest && rs.restore_seq < latest.seq ? 'RESTORE.EPOCH_ROLLED_BACK' : null
+      if (off) { if (!latest) return refuse(off); const s = seen(latest.epoch); return s.ok ? { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, code: off, inventory: s.inventory } : refuse(s.code) }
+      const prior = seen(rs.epoch); if (!prior.ok) return refuse(prior.code)
+      if (prior.envelope) return { ok: true, envelope: prior.envelope, duplicate: true, inventory: prior.inventory } // the seal of exactly the authority's latest admitted restore
+      if (latest && rs.restore_seq <= latest.seq) return { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, code: 'RESTORE.EPOCH_ALREADY_SEALED', inventory: seen(latest.epoch).inventory ?? null } // same sequence, another manifest tag: never a second seal for one admission
+      const built = buildSealDetails(cap.ledger, cap.clock(), { authorities: cap.restoreAuthorities ?? [], witness: cap.revocationWitness ?? null, epochSeq: e.restore_seq }); if (!built.ok) return refuse(built.code)
       const o = cap.observation({ repository: contract.repository, task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(built.epoch), state: 'present', remote_version: built.epoch.slice(0, 80), details: built.details }); if (!o.ok) return o
       cap.restoreSeals.put(built.epoch, o.envelope, built.details.seal_at, built.inventory); return { ok: true, envelope: o.envelope, duplicate: false, inventory: built.inventory }
     }

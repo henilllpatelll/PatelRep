@@ -17,7 +17,7 @@ import { confirmResponse, effectSubject } from './effect-subjects.mjs'
 import { recordDiagnosis, remediationText } from './diagnostics.mjs'
 import { acquireStaging, advanceBase, branchFor, ensureDelivery, invalidateStaleMilestones, markStagingUnresolved, nextPoll, pollDue, reach, recordPr, releaseStaging, resolveStaging, schedulePoll, stagingOwner } from './state.mjs'
 import { withDeadline } from './watchdog.mjs'
-import { EffectRefused, admitEffect, ensureEffectGate } from '../effects/effect-gate.mjs'
+import { EffectRefused, admitEffect, ensureEffectGate, isPreTransportRefusal, refuseBeforeTransport } from '../effects/effect-gate.mjs'
 import { revertUnsentDispatch } from '../ledger/intents.mjs'
 import { basisOf as resultBasis, clearWithdrawal, deliveryEligibility, recordBasis, recordBasisFromPackage, supersededResult, withdrawEligibility, withdrawalOf } from './eligibility.mjs'
 import { PUBLISHER_AUTHOR } from '../issuer/delivery-issuer.mjs'
@@ -155,10 +155,11 @@ export class DeliveryController {
     const r = await reauthorize(this.ctx(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
     { const g = this.admitEffect(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } } // after the ASYNCHRONOUS reauthorization
-    let out
+    let out; let invoked = false
     try {
       const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {
-        const g = this.admitEffect(i.action); if (!g.ok) throw new EffectRefused(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
+        const g = this.admitEffect(i.action); if (!g.ok) throw refuseBeforeTransport(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
+        invoked = true // D3.9-R2 (N-5): from here on the transport MAY have run — nothing thrown after this line is ever "not sent"
         return this.publisher.call(API[i.action], apiArgs(i.action, params), { signal, credential: this.credential, ...(g.generation ? { generation: g.generation } : {}) })
       })
       // security review OPT-2 + F2: success needs the ACTION-SPECIFIC positive confirmation of the exact remote object (an empty or unrelated object is NOT proof); anything else is uncertain and is reconciled from authenticated reads
@@ -166,7 +167,7 @@ export class DeliveryController {
       if (w.timedOut && i.action === 'dispatch_staging_candidate') markStagingUnresolved(L, i.task_id) // review O3: hold shared staging as UNRESOLVED until proof
     } catch (e) {
       if (e?.code === 'SIM_CRASH') throw e
-      if (e instanceof EffectRefused) { revertUnsentDispatch(L, i.intent_id, e.code); return { status: 'refused', code: e.code, intent_id: i.intent_id } }
+      if (!invoked && isPreTransportRefusal(e)) { if (e instanceof EffectRefused) { revertUnsentDispatch(L, i.intent_id, e.code); return { status: 'refused', code: e.code, intent_id: i.intent_id } } } // D3.9-R2 (N-5): origin, not class
       out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null }
     }
     const rec = recordOutcome(L, i.intent_id, { success: out.ok, outcome: out.ok ? { simulated: true } : { code: out.code } })

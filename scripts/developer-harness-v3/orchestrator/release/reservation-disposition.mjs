@@ -9,6 +9,7 @@
 //   unknown_still_owned             `uncertain` and RETAINED (`unresolved_effect:<intent>`): production stays owned
 // Unknown NEVER releases production ownership, and no owner action can establish an absence the reader did not authenticate.
 import { digestOf } from '../../lib/canonical.mjs'
+import { journalTransition } from '../restore/seal-inventory.mjs'
 
 export const INTENT_CLASS = Object.freeze({ NEVER_DISPATCHED: 'conclusively_never_dispatched', DISPATCH_REFUSED: 'dispatch_refused_before_transport', RESPONSE_LOST: 'dispatched_response_lost',
   ABSENT: 'authenticated_absence', PRESENT: 'authenticated_presence', UNKNOWN_OWNED: 'unknown_still_owned' })
@@ -52,6 +53,7 @@ export function resolveUnresolvedReservations(L) {
     L.tx(() => {
       const u = L.db.prepare("UPDATE release_reservations SET state='held' WHERE reservation_id=? AND state='unresolved'").run(r.reservation_id); if (u.changes !== 1) return
       L.recordRecovery(rel.anchor_task_id, 'production_reservation_resolved', { reservation_id: r.reservation_id, release_id: r.release_id, basis: [...new Set(basis)], intents: retained.map((i) => i.intent_id).slice(0, 10) })
+      journalTransition(L, { table: 'release_reservations', pk: r.reservation_id, to: 'held', basis: { kind: 'intents', intent_ids: retained.map((i) => i.intent_id).slice(0, 20) } }) // D3.9-R2: re-judged from each intent's reader-signed reads by the seal
       out.push({ reservation_id: r.reservation_id, basis: [...new Set(basis)] })
     })
   }

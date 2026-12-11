@@ -38,8 +38,8 @@ test('A4: the LEGITIMATE path still works — the reader-signed reconciliation o
   const h = await sealed({ uncertain: true }); const i = one(h, "SELECT intent_id FROM action_intents WHERE status='uncertain'")
   await h.drive({ until: () => one(h, 'SELECT status FROM action_intents WHERE intent_id=?', i.intent_id).status !== 'uncertain', maxRounds: 800 })
   assert.match(one(h, 'SELECT status FROM action_intents WHERE intent_id=?', i.intent_id).status, /^reconciled_/); assert.deepEqual(await gate(h).ensure(), { ok: true }, 'an authenticated transition passes')
-  const j = one(h, "SELECT key, value FROM meta WHERE key LIKE ?", `sealed_transition:${i.intent_id}:%`); assert.ok(j, 'journaled with the signed envelope')
-  const v = JSON.parse(j.value); v.envelope.signature.value = Buffer.alloc(64, 1).toString('base64'); h.ledger.db.prepare('UPDATE meta SET value=? WHERE key=?').run(JSON.stringify(v), j.key)
+  const j = one(h, "SELECT key, value FROM meta WHERE key LIKE ? ORDER BY key DESC", `sealed_read:${i.intent_id}:%`); assert.ok(j, 'journaled with the signed envelope') // D3.9-R2: EVERY accepted read is journaled (sealed_read:)
+  for (const e of h.ledger.db.prepare('SELECT key, value FROM meta WHERE key LIKE ?').all(`sealed_read:${i.intent_id}:%`)) { const v = JSON.parse(e.value); v.envelope.signature.value = Buffer.alloc(64, 1).toString('base64'); h.ledger.db.prepare('UPDATE meta SET value=? WHERE key=?').run(JSON.stringify(v), e.key) } // every journaled read tampered
   assert.equal((await gate(h).ensure()).code, 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'); h.close()
 })
 
@@ -68,9 +68,13 @@ for (const [what, tamper, code] of TAMPER) {
     assert.equal((await gate(h).ensure()).code, code); h.close()
   })
 }
-test('A4: a CONSUMABLE kept document dropped after the seal is legitimate (it only forces a fresh reader read); its value can never be rewritten', async () => {
+test('A4 / D3.9-R2 M9: a CONSUMABLE kept document dropped or REPLACED after the seal is legitimate (a fresh reader read, re-verified at use) — a replaced value that does not verify is never used, it is dropped', async () => {
   const h = await sealed({ pre: (x) => x.ledger.setMeta('kept_doc:fixture', 'k') }); h.ledger.db.prepare("DELETE FROM meta WHERE key='kept_doc:fixture'").run(); assert.deepEqual(await gate(h).ensure(), { ok: true })
-  const g = await sealed({ pre: (x) => x.ledger.setMeta('kept_doc:fixture', 'k') }); g.ledger.setMeta('kept_doc:fixture', 'other'); assert.equal((await gate(g).ensure()).code, 'RESTORE.SEAL_STATE_ALTERED'); h.close(); g.close()
+  // D3.9-R2 (M9, intentional): before, a re-created consumable document broke the seal for good (SEAL_STATE_ALTERED). Its authority was never the meta value: readKept re-verifies the signature and evidence link
+  const { readKept } = await import('../orchestrator/release/kept-documents.mjs')
+  const g = await sealed({ pre: (x) => x.ledger.setMeta('kept_doc:release_receipt:fixture', 'k') }); g.ledger.setMeta('kept_doc:release_receipt:fixture', JSON.stringify({ evidence_id: 'ev-forged', issued: { document: { kind: 'release_receipt' } } }))
+  assert.deepEqual(await gate(g).ensure(), { ok: true }, 'a replaced consumable value does not break the seal')
+  assert.equal(readKept(g.ledger, g.delivery.policy, 'release_receipt', 'fixture'), null, 'the forged value is never used'); assert.equal(g.ledger.meta('kept_doc:release_receipt:fixture'), null, 'it is dropped'); h.close(); g.close()
 })
 
 test('A4: a TERMINAL release / released reservation sealed by the restore never changes afterwards (RESTORE.SEAL_TERMINAL_CHANGED)', async () => {

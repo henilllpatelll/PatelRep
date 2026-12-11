@@ -17,7 +17,7 @@
 // the controller says so, or a reader failed.
 import { GATES, liveExecutionAllowed } from '../../orchestrator/activation-gates.mjs'
 import { restoreHistory } from '../../orchestrator/restore/restore-seal.mjs'
-import { currentGeneration } from '../../orchestrator/exclusion/generation.mjs'
+import { readGenerationLog } from '../../orchestrator/exclusion/generation.mjs'
 import { fact, latestObservation } from './core.mjs'
 import { TRUST_KIND, TRUST_SUBJECTS, TRUST_FRESH_MS } from '../trust-observer.mjs'
 import { safeText } from '../redact.mjs'
@@ -78,7 +78,9 @@ export function containmentOf(L, now, cfg = {}) {
   const detail = { emergency: false, recorded_state: recorded ?? null, last_transition: hist ? { kind: hist.kind, at: hist.at } : null, engagements }
   const pr = obs ? parsePayload(obs, now, ['engaged', 'clear', 'unknown', 'unavailable']) : { ok: false }
   const reportedEngaged = pr.ok && pr.p.state === 'engaged'
-  const recordedEngaged = recorded === 'engaged'
+  // D3.9-R2 (OPS-4): the durable record is the APPEND-ONLY history (its latest engaged / released transition), combined RESTRICTIVELY with the mutable `containment_state` mirror — rewriting or deleting the mirror
+  // can never hide an engagement the history records (either source saying engaged is engaged)
+  const recordedEngaged = recorded === 'engaged' || hist?.kind === 'containment_engaged'
   // the durable record and the report must agree about a RELEASE: a report of "clear" while the controller's own record still says engaged is a contradiction (and the engaged side wins)
   const conflict = pr.ok && pr.p.state === 'clear' && recordedEngaged
   const valid = pr.ok && !conflict
@@ -110,7 +112,9 @@ export function restoreSealOf(L, now, cfg = {}) {
 
 export function exclusionOf(L, now, cfg = {}) {
   const obs = latestObservation(L, TRUST_KIND, TRUST_SUBJECTS.exclusion)
-  let gen = null; try { gen = currentGeneration(L) } catch { gen = null } // the generation log is append-only ledger state; an unreadable / corrupt log is never read as "no generation" (D3.9-R A2)
+  // the generation log is append-only ledger state; an unreadable / corrupt log is never read as "no generation" (D3.9-R A2). D3.9-R2 (N-4): the projection has no generation authority, so the value is the STRUCTURAL
+  // newest generation, used only RESTRICTIVELY (a newer row contradicts a "held" report) and labelled unauthenticated — never as a basis for any positive statement
+  let gen = null; try { const g = readGenerationLog(L.db); gen = g.state === 'corrupt' ? null : g.state === 'ok' ? g.generation : 0 } catch { gen = null }
   const pr = obs ? parsePayload(obs, now, ['held', 'lost', 'untrusted', 'none', 'unavailable'], (p) => ['simulated', 'os_fixture', 'os_lock', 'untrusted', 'none'].includes(p.kind) && (p.generation === null || Number.isSafeInteger(p.generation))) : { ok: false }
   // a report that says "held at generation g" while the ledger already records a NEWER generation is contradicted: another holder took over (or the report is old). A corrupt log contradicts every "held".
   const takenOver = pr.ok && pr.p.state === 'held' && (gen === null || (Number.isSafeInteger(pr.p.generation) && gen > pr.p.generation))
@@ -123,7 +127,7 @@ export function exclusionOf(L, now, cfg = {}) {
   // acceptable by a LIVE path only for an os_lock that is held AND independently verified (trustState: viewer-verified source + closed gate). Nothing here can reach that today, and a controller-reported kind alone never does.
   const liveTrusted = held && t === 'independently_verified' && pr.p.kind === 'os_lock'
   return shape('exclusion', { obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: held ? 'held' : null, restrictive: lost || untrusted, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
-    detail: { kind: pr.ok ? pr.p.kind : null, generation: pr.ok ? pr.p.generation : null, ledger_generation: gen, acceptable_for_live: liveTrusted === true, os_backed: pr.ok && pr.p.kind === 'os_lock' },
+    detail: { kind: pr.ok ? pr.p.kind : null, generation: pr.ok ? pr.p.generation : null, ledger_generation: gen, ledger_generation_authenticated: false, acceptable_for_live: liveTrusted === true, os_backed: pr.ok && pr.p.kind === 'os_lock' },
     note: takenOver ? 'the ledger records a newer controller generation than the one reported' : untrusted ? 'the exclusion object was not minted by the trusted module' : null })
 }
 

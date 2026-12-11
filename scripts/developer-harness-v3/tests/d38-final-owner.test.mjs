@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ownerHarness, opsHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision } from './d38-helpers.mjs'
+import { ownerHarness, opsHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision, restoreUnderSeal } from './d38-helpers.mjs'
 import { startOps } from '../ops/controller-start.mjs'
 import { ENFORCEMENT_KEY, installDenyAll } from '../ops/owner/decision.mjs'
 import { suspendTechnically, suspensionAllowsRun, resumeSuspended } from '../orchestrator/suspension.mjs'
@@ -151,12 +151,12 @@ async function restoredPreRevocation(extra = {}) {
   const h = await ownerHarness(); const a = api(h, 'rs'); h.block(a); const dir = tmpd('dh38-rs-'); assert.ok(createBackup(h.ledger, dir, { freeMb: () => 1e9, minFreeMb: 0 }).ok); const m = listBackups(dir).manifests[0]
   const src = revSource(h, [])
   const od1 = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationSource: src }); od1.install(); od1.revokeOwnerKey(h.ownerKeyId, 'COMPROMISED') // the revocation happens AFTER the backup
-  const restored = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), restored); const R = Ledger.open(restored, { clock: h.clock.now }); sealAfterRestore(R, { manifest: m })
+  const restored = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), restored); const R = Ledger.open(restored, { clock: h.clock.now }); const sg = await restoreUnderSeal(h, R, restored, m) // D3.9-R2 (H1 + doc 63 §5, intentional): admitted, sealed, owner path behind the verified gate
   assert.equal(R.meta(`ops:owner_key_revoked:${h.ownerKeyId}`), null, 'the restored ledger genuinely does NOT know about the revocation')
   const srcFor = typeof extra.source === 'function' ? extra.source(h, R, src) : src
-  const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, ...(srcFor ? { revocationSource: srcFor } : {}) }); const inst = od.install()
+  const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, sealGate: sg.sealGate, ...(srcFor ? { revocationSource: srcFor } : {}) }); const inst = od.install()
   const ch = issueChallenge(R, h.policy, { taskId: a, action: 'unblock', channel: 'dashboard' }); assert.ok(ch.ok, JSON.stringify(ch)); const env = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }).envelope
-  return { h, R, od, inst, env, a, src, close: () => { R.close(); h.close() } }
+  return { h, R, od, inst, env, a, src, close: () => { sg.close(); R.close(); h.close() } }
 }
 
 test('NF-3 / restore from a PRE-REVOCATION backup: with no independent revocation source the owner-decision path FAILS CLOSED (a ledger cannot know about revocations after its backup); start-up reports it', async () => {
