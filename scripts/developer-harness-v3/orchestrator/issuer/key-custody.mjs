@@ -15,7 +15,7 @@ import { IDENTITIES } from '../../authority/contract.mjs'
 import { validateTrustedKeys } from '../../authority/contract.mjs'
 import { diffPolicy } from '../../authority/policy-version.mjs'
 
-export const ISSUING_IDENTITIES = Object.freeze(['orchestrator', 'independent_reviewer', 'security_reviewer', 'delivery_verifier', 'trusted_publisher', 'merger', 'production_releaser', 'recovery', 'task_ingress', 'policy_promoter'])
+export const ISSUING_IDENTITIES = Object.freeze(['orchestrator', 'independent_reviewer', 'security_reviewer', 'delivery_verifier', 'trusted_publisher', 'merger', 'production_releaser', 'recovery', 'task_ingress', 'owner', 'policy_promoter'])
 const KEY_ID = /^[a-z][a-z0-9._-]{2,63}$/
 
 const real = (p) => { try { return realpathSync(p) } catch { return path.resolve(p) } }

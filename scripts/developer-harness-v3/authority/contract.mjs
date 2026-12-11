@@ -14,7 +14,7 @@ import { validateGlobList } from '../lib/paths.mjs'
 export const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const CONTRACT_PATH = path.resolve(HERE, '../../../docs/developer-harness-v3/authority-contract.json')
 
-export const IDENTITIES = Object.freeze(['task_ingress', 'orchestrator', 'implementer', 'independent_reviewer', 'security_reviewer', 'trusted_publisher',
+export const IDENTITIES = Object.freeze(['task_ingress', 'owner', 'orchestrator', 'implementer', 'independent_reviewer', 'security_reviewer', 'trusted_publisher',
   'delivery_verifier', 'merger', 'production_releaser', 'recovery', 'notifier', 'policy_promoter'])
 export const CLASSES = Object.freeze(['allowed', 'safeguarded', 'prohibited'])
 export const CHECKS = Object.freeze(['path_validity', 'scope', 'resource_ownership', 'evidence_validity', 'spend', 'launch_environment', 'environment_isolation',
