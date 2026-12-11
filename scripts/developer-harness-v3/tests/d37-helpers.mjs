@@ -2,11 +2,31 @@
 import { mkdtempSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createReleaseHarness } from '../orchestrator/sim/release-harness.mjs'
+import { authorityState } from '../orchestrator/sim/authority-state.mjs'
 
 export const tmp = (p = 'dh37-') => mkdtempSync(path.join(os.tmpdir(), p))
-/** A release harness on the labelled P8 test configuration with the P10 workflow mode simulated (unless overridden). */
-export const rh = (o = {}) => createReleaseHarness({ root: o.root ?? tmp(), config: o.config ?? 'p8', ...o, prod: { v3Mode: true, ...(o.prod ?? {}) } })
+/**
+ * D3.9-R2 (R4: N-7, M2, EVD-1 / EVD-2) — the AUTHORITY CONFIGURATION a suite runs under is explicit and labelled (`DH3_AUTHORITY_CONFIG`); results of the three are reported SEPARATELY:
+ *   p8 (default)  HISTORICAL reconstruction: proposal P8 on a disposable copy of the pre-integration authority (the configuration the D3.7-D3.9 suites were written for);
+ *   p8v2          ADMISSION-BOUND reconstruction: P8v2 instead of P8 on a disposable copy (a pre-integration checkout);
+ *   integrated    THIS checkout's OWN authority, which must be recognized BY DIGEST as post-integration (P8v2 -> P9 -> P11 -> R31r1, A10 pins). Nothing is applied or reconstructed: a suite run in a checkout
+ *                 that is not integrated is REFUSED (a reconstructed historical authority is never counted as integrated-authority verification). P9 is then the repository lifecycle (no reducer).
+ */
+export const AUTHORITY_CONFIG = process.env.DH3_AUTHORITY_CONFIG ?? 'p8'
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
+export function harnessConfig(o = {}) {
+  if (AUTHORITY_CONFIG === 'integrated') {
+    if (authorityState(REPO).state !== 'post_integration') throw new Error('AUTHORITY_CONFIG.INTEGRATED_REQUIRES_POST_INTEGRATION_CHECKOUT')
+    return { config: o.config === 'authoritative' ? 'authoritative' : 'authoritative_test', p9: false }
+  }
+  if (AUTHORITY_CONFIG === 'p8v2') return { config: !o.config || o.config === 'p8' ? 'p8v2' : o.config, p9: o.p9 ?? false }
+  if (AUTHORITY_CONFIG !== 'p8') throw new Error(`AUTHORITY_CONFIG.UNKNOWN:${String(AUTHORITY_CONFIG).slice(0, 20)}`)
+  return { config: o.config ?? 'p8', p9: o.p9 ?? false }
+}
+/** A release harness on the selected authority configuration (default: the labelled historical P8 one) with the P10 workflow mode simulated (unless overridden). */
+export const rh = (o = {}) => createReleaseHarness({ root: o.root ?? tmp(), ...o, ...harnessConfig(o), prod: { v3Mode: true, ...(o.prod ?? {}) } })
 export const api = (h, name = 'a', over = {}) => h.submit({ requirements: { text: `API change ${name}`, sim_path: `apps/api/${name}/x.py` }, scope: { allowed_paths: [`apps/api/${name}/**`], denied_paths: [] }, ...over })
 export const docs = (h, name = 'd', over = {}) => h.submit({ requirements: { text: `docs ${name}`, sim_path: `docs/${name}/notes.md` }, scope: { allowed_paths: [`docs/${name}/**`], denied_paths: [] }, ...over })
 export const st = (h, id) => h.ledger.getTask(id).state

@@ -69,8 +69,11 @@ export { OwnerDecisions, issueChallenge, signOwnerDecision, Ledger }
  * under the dedicated `owner` identity and the signer issuing as `owner`. The repository itself is never patched. `d38-rem-p11.test.mjs` spawns those suites with this variable set.
  */
 export const P11_MODE = process.env.DH3_P11 === '1'
-export const OWNER_IDENTITY = P11_MODE ? 'owner' : 'task_ingress'
-const cfgFor = (c) => (P11_MODE ? ({ p8: 'p8p11', authoritative_test: 'p11' })[c] ?? c : c)
+// D3.9-R2 (R4): in the INTEGRATED configuration (DH3_AUTHORITY_CONFIG=integrated, a digest-recognized post-integration checkout) P11 IS the repository authority: the owner key is registered under the dedicated `owner`
+// identity (the intended P11 transition — owner authentication is unchanged, only the identity name) and every configuration is the repository's own authority with test activation (nothing reconstructed)
+const INTEGRATED = process.env.DH3_AUTHORITY_CONFIG === 'integrated'
+export const OWNER_IDENTITY = P11_MODE || INTEGRATED ? 'owner' : 'task_ingress'
+const cfgFor = (c) => (INTEGRATED ? (c === 'authoritative' ? c : 'authoritative_test') : P11_MODE ? ({ p8: 'p8p11', authoritative_test: 'p11' })[c] ?? c : c)
 /** The repository authority + an ISOLATED TEST owner key (identity task_ingress today, `owner` in P11 mode; its own key id) pinned in a temp-only policy; the controller side gets only the key id. */
 export async function ownerHarness(o = {}) {
   const h = await opsHarness({ extraKeys: [{ name: 'owner_decision', identity: OWNER_IDENTITY }], ...o, config: cfgFor(o.config ?? 'authoritative_test') })

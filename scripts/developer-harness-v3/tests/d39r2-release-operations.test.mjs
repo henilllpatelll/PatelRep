@@ -64,6 +64,22 @@ test('dispatch-refusal timer, actual controller path: a refusal after a long gap
   assert.equal(rel().state, 'suspended'); assert.equal(h.ledger.getSuspension(a)?.cause, 'RELEASE_DISPATCH_NOT_ADMITTED'); assert.equal(h.ledger.meta(key), null); h.close()
 })
 
+test('R4 continuing invariant (P9): FORGED no-release completion evidence — a recorded no_release_required row and a forged kept document — never completes a production-required task; the decision is re-derived from the reader', async () => {
+  const h = await rh({ p9: true }); const a = api(h); const real = h.release.decide.bind(h.release); let forged = false
+  h.release.decide = async (id) => {
+    if (!forged && id === a) {
+      forged = true; const rc = h.ledger.db.prepare('SELECT merge_commit_sha FROM merge_receipts WHERE task_id=?').get(id); const ev = h.ledger.db.prepare('SELECT evidence_id FROM evidence WHERE task_id=? LIMIT 1').get(id).evidence_id
+      h.ledger.db.prepare('INSERT INTO release_decisions(task_id,merge_commit_sha,decision,classification_json,evidence_id,decided_at) VALUES (?,?,?,?,?,?)').run(id, rc.merge_commit_sha, 'no_release_required', '{}', ev, h.clock.now())
+      h.ledger.setMeta(`release_decision_signed:${id}:${rc.merge_commit_sha}`, JSON.stringify({ evidence_id: ev, issued: { document: { kind: 'release_decision', decision: 'no_release_required', merge_commit_sha: rc.merge_commit_sha, task_id: id }, document_signature: { alg: 'ed25519', key_id: 'x', value: 'AA==' }, document_digest: '0'.repeat(64) } }))
+    }
+    return real(id)
+  }
+  await h.drive({ until: () => (forged && (stopped(h, a) || st(h, a) === 'completed')), maxRounds: 3000 })
+  assert.equal(forged, true); assert.notEqual(st(h, a), 'completed', 'a production-required task is never completed on forged no-release evidence')
+  assert.equal(h.ledger.getSuspension(a)?.cause, 'RELEASE_DECISION_ROW_MISMATCH', 'the forged row disagrees with the reader-verified decision: held for the owner')
+  assert.equal(h.ledger.db.prepare("SELECT COUNT(*) n FROM outbox WHERE kind='completion' AND task_id=?").get(a).n, 0); h.close()
+})
+
 test('M1 (reviewer: clearStall() before every insert restarted the wait, it never escalated): a planner UNIQUE-conflict wait ESCALATES within its bound — recorded, owner-visible, never silent', async () => {
   const h = await rh(); const a = api(h); await h.drive({ until: () => st(h, a) === 'merge_eligible' || stopped(h, a), maxRounds: 2500 }); assert.equal(st(h, a), 'merge_eligible')
   const real = h.ledger.db.prepare; const stalled = () => !!real("SELECT 1 x FROM recovery_history WHERE kind='release_plan_stalled'").get()
