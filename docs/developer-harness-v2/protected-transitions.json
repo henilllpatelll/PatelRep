@@ -64,6 +64,27 @@
           "to": "ab3fbeaf73b775f36eed3eeb4a0981b3c4a47a5a2b2802f092596ce2e6a6f52d"
         }
       ]
+    },
+    {
+      "id": "PT-0003",
+      "pull_request": 289,
+      "head_sha": "ad8072ad04ab361a604f962da54af67843fa67f6",
+      "approved_by": "owner",
+      "approved_on": "2026-12-11",
+      "expires_on": "2026-12-18",
+      "reason": "P13r1 owner-reviewed protected V3 runtime transition. Preserve Node 22 release and V2 contracts; certify exact Node 24.24.0 for V3 with mandatory SQLite authorizer enforcement. Independent review and protected Linux verification passed on the exact reviewed implementation head.",
+      "changes": [
+        {
+          "path": "scripts/developer-harness-v2-ci-workflow.test.mjs",
+          "from": "f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0",
+          "to": "096dc1a776c7727d704a76363eb934de91bb289ca0ef2b766ecbd92edf2ae89a"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "d2a243e6a34d5c5917eca3fb36342f6b08ea3443cc11b6b07a94fe1753eecd9f",
+          "to": "f77c226dedfc43ecac39ffdedcf7612bebbddd354ff3e6be379bcf99fca17da6"
+        }
+      ]
     }
   ]
 }
