@@ -2,7 +2,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, rmSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { resolveGit, trustedGit } from '../authority/trusted-git.mjs'
+import { exportCommit, gitBlobId, listCommitFiles, materializeRepository, systemTar, verifyExtraction } from '../ops/sim/disposable-export.mjs'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
 import { acquireKernelLock } from '../orchestrator/exclusion/kernel-lock.mjs'
@@ -123,4 +126,70 @@ test('N-10 (reviewer: 70 prefix-only detections, 15 collateral failures; no dist
   assert.equal(K(['alpha test t'], ['alpha test two']), 'DETECTED', 'a prefix naming exactly one test')
   for (const n of ['beta crash', 'gamma slow', 'delta domain']) assert.equal(K([n], [n]), 'INCIDENTAL_FAILURE', `${n}: not an assertion`)
   assert.equal(K(['alpha test two plus more'], ['alpha test two']), 'UNRELATED_FAILURE', 'the former reverse match (a failing name that prefixes the signature) is gone')
+})
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------------------- D3.9-R2 closeout, C1 (doc 72 §2)
+const SIM_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../ops/sim')
+/** Source of an evidence tool without its comments (a `//` preceded by whitespace; URLs such as `file:///` are untouched). */
+const code = (s) => s.split('\n').map((l) => (/^\s*\/\//.test(l) ? '' : l.replace(/\s\/\/\s.*$/, ''))).join('\n')
+/** What the evidence tooling may NOT do (the unratified mechanism of the first R4 tool, and its relatives). @returns {string[]} problems */
+export function evidenceToolProblems(text) {
+  const c = code(text); const p = []
+  if (/['"]clone['"]/.test(c)) p.push('git clone')
+  if (/hooksPath/.test(c)) p.push('core.hooksPath override')
+  if (/protocol\.(file\.)?allow/.test(c)) p.push('protocol override')
+  if (/--no-verify|--no-gpg-sign/.test(c)) p.push('hook / signing bypass')
+  if (/(?<![.\w])(execFileSync|execSync|execFile|exec)\s*\(/.test(c) || /import\s*\{[^}]*\b(execFileSync|execSync|execFile|exec)\b[^}]*\}\s*from\s*'node:child_process'/.test(c)) p.push('child_process exec* (git must run through trustedGit)')
+  for (const m of c.matchAll(/\b(spawnSync|spawn)\(\s*([^,]+?)\s*,/g)) if (!['process.execPath', 'systemTar()', 'tar'].includes(m[2].trim())) p.push(`${m[1]}(${m[2].trim()}) — only the Node runtime and the absolute system tar may be spawned`)
+  return p
+}
+
+test('C1 (security acceptance condition): the evidence tooling NEVER clones, overrides core.hooksPath / protocol settings, bypasses hooks or runs a bare git process — Git runs only through trustedGit; the original unratified line is detected', () => {
+  const files = readdirSync(SIM_DIR).filter((f) => f.endsWith('.mjs')); assert.ok(files.includes('authority-configs.mjs') && files.includes('disposable-export.mjs') && files.includes('repro-capture.mjs'))
+  for (const f of files) assert.deepEqual(evidenceToolProblems(readFileSync(path.join(SIM_DIR, f), 'utf8')), [], `${f}: no prohibited mechanism`)
+  // the guard really detects each form (the original mechanism, verbatim, and its relatives)
+  const original = "execFileSync(g.exe, ['-c', 'core.hooksPath=', '-c', 'core.autocrlf=false', '-c', 'credential.helper=', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', ROOT, dir], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true, shell: false })"
+  const hits = evidenceToolProblems(original); assert.ok(hits.includes('git clone') && hits.includes('core.hooksPath override') && hits.some((x) => /child_process exec/.test(x)), JSON.stringify(hits))
+  assert.ok(evidenceToolProblems("spawnSync(g.exe, ['archive'])").length === 1, 'a bare git process'); assert.ok(evidenceToolProblems("spawnSync('tar', ['-xf'])").length === 1, 'a bare (PATH-resolved) tar')
+  assert.ok(evidenceToolProblems("git('-c', 'protocol.file.allow=always', 'fetch')").includes('protocol override')); assert.ok(evidenceToolProblems("git('commit', '--no-verify')").includes('hook / signing bypass'))
+  assert.deepEqual(evidenceToolProblems("// clone, hooksPath: mentioned in a comment only\nconst x = spawnSync(process.execPath, [])\nconst y = spawnSync(systemTar(), [])"), [], 'comments and the two permitted spawns are fine')
+  // and trusted-git's own hardening (hooks stay disabled, no protocol) is untouched
+  const tg = readFileSync(path.join(SIM_DIR, '../../authority/trusted-git.mjs'), 'utf8'); assert.ok(tg.includes("'core.hooksPath='") && tg.includes("'protocol.allow=never'") && tg.includes("'protocol.file.allow=never'"))
+})
+
+/** A tiny SOURCE repository built only with trustedGit plumbing (no clone, no hook). */
+function sourceRepo() {
+  const g = resolveGit({ forbiddenRoots: [] }); assert.equal(g.ok, true, g.code); const dir = tmp('dh3r2-src-'); const run = (...a) => trustedGit(g.exe, dir, a).toString()
+  mkdirSync(path.join(dir, 'sub/deep'), { recursive: true }); writeFileSync(path.join(dir, 'a.txt'), 'alpha\n'); writeFileSync(path.join(dir, 'sub/b.txt'), 'bravo\r\nwith crlf kept\r\n'); writeFileSync(path.join(dir, 'sub/deep/c.bin'), Buffer.from([0, 1, 2, 255, 254]))
+  run('init', '--quiet'); run('-c', 'core.autocrlf=false', 'add', '-A', '--force'); const tree = run('write-tree').trim()
+  const head = run('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit-tree', tree, '-m', 'source').trim(); run('update-ref', 'HEAD', head)
+  return { g, dir, head, tree }
+}
+
+test('C1 replacement: the archive export is the EXACT commit (every blob id verified), lives in an owned directory whose TEMP / HOME sit beside — never around — the repository, becomes a repository with the SAME tree id, and is removed afterwards', () => {
+  const s = sourceRepo(); const ex = exportCommit({ root: s.dir, commit: s.head, prefix: 'dh3r2-cfgtest-', git: s.g })
+  try {
+    assert.equal(ex.source.head, s.head); assert.equal(ex.source.tree, s.tree); assert.equal(ex.verification.ok, true); assert.equal(ex.verification.files, 3); assert.match(ex.archive.sha256, /^[0-9a-f]{64}$/); assert.equal(path.basename(ex.tar).toLowerCase(), process.platform === 'win32' ? 'tar.exe' : 'tar'); assert.equal(ex.tar, systemTar())
+    for (const d of [ex.dir, ex.tmp, ex.home]) assert.equal(path.dirname(d), ex.work, 'every directory the suites touch is inside the one owned directory')
+    assert.ok(!ex.dir.startsWith(`${ex.tmp}${path.sep}`) && !ex.tmp.startsWith(`${ex.dir}${path.sep}`), 'the repository is NOT inside the suites\' TEMP (the CR-7 "outside temp" assertions of d35-review-remediation / d35-lifecycle-proposal depend on this)')
+    assert.equal(readFileSync(path.join(ex.dir, 'sub/b.txt'), 'utf8'), 'bravo\r\nwith crlf kept\r\n', 'bytes exactly as committed (no eol conversion)')
+    const repo = materializeRepository(ex); assert.equal(repo.tree, s.tree, 'the disposable repository has the source tree id'); assert.notEqual(repo.head, s.head, 'and its own single commit')
+    assert.equal(trustedGit(s.g.exe, ex.dir, ['status', '--porcelain', '--untracked-files=all']).toString().trim(), '', 'clean'); assert.equal(trustedGit(s.g.exe, ex.dir, ['rev-list', '--count', 'HEAD']).toString().trim(), '1')
+    assert.equal(existsSync(path.join(ex.dir, '.git/hooks/pre-commit')), false, 'no active hook exists in the fresh repository (none was disabled)')
+  } finally { ex.dispose() }
+  assert.equal(existsSync(ex.work), false, 'the owned directory is removed')
+})
+
+test('C1 replacement: a missing, extra or altered file in the export is REFUSED (EXPORT.NOT_THE_COMMIT) — identity and completeness are verified against the commit, not assumed', () => {
+  const s = sourceRepo(); const entries = listCommitFiles(s.g, s.dir, s.head); assert.deepEqual(entries.map((e) => e.path).sort(), ['a.txt', 'sub/b.txt', 'sub/deep/c.bin'])
+  assert.equal(entries.find((e) => e.path === 'a.txt').sha, gitBlobId(Buffer.from('alpha\n')), 'the blob id is git\'s own (hash-object)')
+  const ex = exportCommit({ root: s.dir, commit: s.head, prefix: 'dh3r2-cfgtest2-', git: s.g })
+  try {
+    assert.equal(verifyExtraction(ex.dir, entries).ok, true, 'control')
+    writeFileSync(path.join(ex.dir, 'a.txt'), 'alpha!\n'); assert.deepEqual(verifyExtraction(ex.dir, entries).different, ['a.txt'])
+    writeFileSync(path.join(ex.dir, 'a.txt'), 'alpha\n'); writeFileSync(path.join(ex.dir, 'extra.txt'), 'x'); assert.deepEqual(verifyExtraction(ex.dir, entries).extra, ['extra.txt'])
+    rmSync(path.join(ex.dir, 'extra.txt')); rmSync(path.join(ex.dir, 'sub/deep/c.bin')); assert.deepEqual(verifyExtraction(ex.dir, entries).missing, ['sub/deep/c.bin'])
+    writeFileSync(path.join(ex.dir, 'sub/deep/c.bin'), Buffer.from([0, 1, 2, 255, 254])); assert.equal(verifyExtraction(ex.dir, entries).ok, true, 'restored')
+    assert.throws(() => exportCommit({ root: s.dir, commit: '0'.repeat(40), git: s.g }), /GIT\.COMMAND_FAILED/, 'an unknown commit exports nothing')
+  } finally { ex.dispose() }
 })
