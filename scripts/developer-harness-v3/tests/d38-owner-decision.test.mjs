@@ -15,6 +15,9 @@ import { suspendTechnically } from '../orchestrator/suspension.mjs'
 import { createBackup, listBackups, verifyBackup, sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { ACTIONS, checkChallengeDoc, challengeIdOf, decodeEnvelope, encodeEnvelope } from '../ops/owner/document.mjs'
 import { ENFORCEMENT_KEY } from '../ops/owner/decision.mjs'
+import { DeliveryIssuer } from '../orchestrator/issuer/delivery-issuer.mjs'
+import { RESTORE_SEAL_READER_EXTENSION } from '../orchestrator/issuer/release-reader.mjs'
+import { RestoreSealGate } from '../orchestrator/restore/restore-seal.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); const V3 = path.resolve(HERE, '..'); const src = (rel) => readFileSync(path.join(V3, rel), 'utf8')
 const MIN = 60_000
@@ -173,17 +176,27 @@ test('disaster recovery: a restored ledger can neither resurrect a consumed deci
   // restore the OLDER backup (in simulation: freshness witness not required to demonstrate the SEAL): the cancelled task, the consumed evidence and the applied challenge are "gone"
   const m = listBackups(dir).manifests[0]; assert.ok(verifyBackup(dir, m).ok); const restoredFile = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), restoredFile)
   const R = Ledger.open(restoredFile, { clock: h.clock.now }); assert.equal(R.getTask(a).cancelled, 0); assert.equal(R.db.prepare("SELECT status FROM owner_challenges WHERE challenge_id=?").get(ch.challenge.challenge_id).status, 'open', 'the restored file really does contain the OPEN challenge')
-  sealAfterRestore(R, { manifest: m }); const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence }); od.install()
+  // D3.9-R2 (H1 + doc 63 §5, intentional): the restore carries the authority's admission, the READER over the restored file seals it, and the owner path admits / consumes / enforces only behind that seal gate
+  sealAfterRestore(R, { manifest: m, admission: h.restoreAuthority.admit({ ledgerIdentity: R.meta('ledger_id'), manifestSha256: m.sha256, at: h.clock.now() }) })
+  const roR = Ledger.openReadOnly(restoredFile, { clock: h.clock.now })
+  const readerR = new DeliveryIssuer({ identity: 'delivery_verifier', keyId: h.pol.keyIds.delivery_verifier, keyDir: h.dirs.keys, ledger: roR, policy: h.policy, reader: { view: () => h.github.view(), jobLog: () => null }, facts: {}, clock: h.clock.now, storeFile: path.join(dir, 'reader-store.sqlite'), extensions: [RESTORE_SEAL_READER_EXTENSION], restoreAuthorities: [h.restoreAuthority.authority], restoreEpochWitness: (id) => h.restoreAuthority.attestEpoch({ ledgerIdentity: id, at: h.clock.now() }) })
+  const sealGate = new RestoreSealGate({ ledger: R, policy: h.policy, fetchSeal: async () => readerR.handle('observe_restore_seal', {}), now: h.clock.now })
+  const noGate = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence }); noGate.install()
+  assert.equal(noGate.submit(env).code, 'OWNER.RESTORE_SEAL_GATE_REQUIRED', 'a RESTORED ledger without the seal gate admits no owner decision')
+  assert.equal(new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], sealGate: { guard: () => ({ ok: true }) } }).submit(env).code, 'OWNER.RESTORE_SEAL_GATE_UNTRUSTED', 'a look-alike gate is refused')
+  const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, sealGate }); od.install()
+  assert.equal(od.submit(env).code, 'OWNER.RESTORE_SEAL_NOT_VERIFIED', 'the gate has not verified the seal yet'); assert.deepEqual(await sealGate.ensure(), { ok: true }, 'the reader sealed the admitted restore')
   // NF-3: a RESTORED ledger cannot know later revocations, so with no independent revocation source the owner-decision path is closed outright (the old assertion below needs the trusted source)
   assert.equal(od.submit(env).code, 'OWNER.REVOCATION_RECONCILIATION_REQUIRED', 'fail closed until revocations are reconciled')
   const trusted = { trusted: true, read: () => ({ ledger_id: R.meta('ledger_id'), revoked_key_ids: [], as_of: h.clock.now(), trusted: true }) }; od.revocationSource = trusted; assert.equal(od.reconcileRevocations().code, 'OWNER.REVOCATION_SOURCE_NOT_CONFIGURED', 'G-1: assigning a property after construction is inert — the source can only be injected at construction'); assert.equal(od.submit(env).code, 'OWNER.REVOCATION_RECONCILIATION_REQUIRED')
-  const odT = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationSource: trusted }); odT.install(); assert.equal(odT.reconcileRevocations().ok, true)
+  const odT = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationSource: trusted, sealGate }); odT.install(); assert.equal(odT.reconcileRevocations().ok, true)
   const r = odT.submit(env); assert.equal(r.ok, false); assert.equal(r.code, 'OWNER.CHALLENGE_PREDATES_RESTORE', 'the pre-restore envelope / challenge is dead'); assert.equal(R.getTask(a).cancelled, 0); assert.equal(R.meta(ENFORCEMENT_KEY), '1', 'enforcement re-asserted on controller start')
   const R2 = Ledger.openFixture(restoredFile, { clock: h.clock.now }); assert.equal(R2.ownerActionVerifier, null) /* hookless handle (fixture): the DATABASE enforces */; assert.throws(() => R2.transition(a, R2.resumeTarget(a), { owner_action_id: 'bare' }), /LEDGER.OWNER_ACTION_UNAUTHENTICATED/, 'the restored ledger enforces at the database level too'); R2.close()
   // the task's fencing token advanced with the restore, so even a challenge replayed with the old token is stale; a NEW challenge + signature after the restore works
   const ch2 = issueChallenge(R, h.policy, { taskId: a, action: 'cancel', channel: 'cli' }); assert.ok(ch2.ok); assert.notEqual(ch2.document.restore_epoch, ch.document.restore_epoch); assert.ok(ch2.document.fencing_token > ch.document.fencing_token)
-  const env2 = signOwnerDecision({ document: ch2.document, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }); assert.equal(odT.submit(env2.envelope).applied, true); assert.equal(R.getTask(a).cancelled, 1)
-  R.close(); rmSync(dir, { recursive: true, force: true }); h.close()
+  const env2 = signOwnerDecision({ document: ch2.document, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }); assert.deepEqual(await sealGate.ensure(), { ok: true }, 'the challenge issuance is a legitimate post-seal change'); assert.equal(odT.submit(env2.envelope).applied, true); assert.equal(R.getTask(a).cancelled, 1)
+  assert.deepEqual(await sealGate.ensure(), { ok: true }, 'D3.9-R2 (N-1): the authenticated owner decision (challenge consumed + applied, task cancelled) keeps the seal valid')
+  readerR.close(); roR.close(); R.close(); rmSync(dir, { recursive: true, force: true }); h.close()
 })
 
 test('the signer: no unattended signing, no generic payload, derived text, document-bound id, strict structure, deactivated key refused; the only thing it can emit is an owner_decision envelope', async () => {

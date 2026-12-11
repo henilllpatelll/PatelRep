@@ -56,7 +56,7 @@ export function holderAlive(h, { table = readProcessTableSync, alive = isPidAliv
   return p ? p.start === h.start : null
 }
 
-function runChild(root, rel, { onPid, onWorkload, workloadOf, beat, sample, intervalMs, snapMs }) {
+function runChild(root, rel, { onPid, onWorkload, workloadOf, beat, sample, intervalMs, snapMs, onSnapDiag = () => {} }) {
   return new Promise((resolve) => {
     const spawnedAt = Date.now()
     const p = spawn(process.execPath, ['--test', '--test-reporter=spec', '--test-concurrency=1', rel], { cwd: root, env: minimalEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
@@ -65,7 +65,11 @@ function runChild(root, rel, { onPid, onWorkload, workloadOf, beat, sample, inte
     // identity of the workload, recorded as soon as it can be read and REFRESHED while it runs (what descends from it, and when each process was last seen alive): an unrecorded workload can never be proven stopped
     let snapping = false; let exited = false
     // `at` is taken BEFORE the read: proof of life is never later than the moment the table was requested
-    const snap = async () => { if (snapping || exited) return; snapping = true; try { const at = Date.now(); const t = await readProcessTable(); if (t.ok && !exited) { const prev = workloadOf(); const w = prev ? refreshWorkload(prev, t, { now: at }) : captureWorkload(t, p.pid, { snapMs, now: at, expect }); if (w) onWorkload(w) } } catch { /* identity capture is best effort; its absence makes a later recovery fail closed */ } finally { snapping = false } }
+    // D3.9-R2 (R6): identity capture stays best effort (its absence makes a later recovery fail closed), but a failure is RECORDED, never swallowed: per-cause counts, the first and the last message, durable in the
+    // running unit's record (onSnapDiag) — a later timeout can then be classified from what actually failed (process table unreadable, a throw, a root not yet adoptable)
+    const diag = { attempts: 0, recorded: 0, not_adoptable: 0, table_failed: 0, threw: 0, causes: {} }
+    const note = (kind, code, msg) => { diag[kind] += 1; const c = String(code ?? 'UNKNOWN').slice(0, 60); const prev = diag.causes[c]; diag.causes[c] = { n: (prev?.n ?? 0) + 1, first: prev?.first ?? String(msg ?? '').slice(0, 160), last: String(msg ?? '').slice(0, 160) }; if (Object.keys(diag.causes).length <= 16) { try { onSnapDiag({ ...diag, causes: { ...diag.causes } }) } catch { /* the record is diagnostics only */ } } }
+    const snap = async () => { if (snapping || exited) return; snapping = true; diag.attempts += 1; try { const at = Date.now(); const t = await readProcessTable(); if (!t.ok) note('table_failed', t.code ?? 'PROCESS_TABLE_UNREADABLE', t.detail ?? t.message); else if (!exited) { const prev = workloadOf(); const w = prev ? refreshWorkload(prev, t, { now: at }) : captureWorkload(t, p.pid, { snapMs, now: at, expect }); if (w) { diag.recorded += 1; onWorkload(w) } else if (!prev) note('not_adoptable', 'ROOT_NOT_YET_ADOPTABLE', `pid ${p.pid} not in the table as the expected process`) } } catch (e) { note('threw', e?.code ?? e?.name ?? 'SNAP_THREW', e?.message) } finally { snapping = false } }
     const first = setTimeout(snap, 700); const snapTimer = setInterval(snap, snapMs); snap()
     let out = ''; const cap = 64 * 1024 * 1024
     const killOnExit = () => { try { p.kill() } catch { /* gone */ } }; process.once('exit', killOnExit) // our own child never outlives the runner (review S-7)
@@ -159,7 +163,8 @@ export async function main(argv = process.argv.slice(2), log = (s) => process.st
       const r = await runChild(root, path.join(testDir, u.unit_id), { onPid: (pid) => L.db.prepare('UPDATE test_units SET result_json=? WHERE group_id=? AND unit_id=?').run(JSON.stringify({ started_at: startedAt, pid, rerun, runner: me ? { pid: me.pid, start: me.start } : null }), groupId, u.unit_id),
         beat: () => { const cur = L.db.prepare("SELECT result_json FROM test_units WHERE group_id=? AND unit_id=? AND status='running'").get(groupId, u.unit_id); if (cur) L.db.prepare("UPDATE test_units SET result_json=? WHERE group_id=? AND unit_id=? AND status='running'").run(JSON.stringify({ ...JSON.parse(cur.result_json), heartbeat: L.now() }), groupId, u.unit_id) }, // THIS unit's own liveness proof: only the runner that is executing it writes it (an invocation that merely held or died earlier cannot widen it)
         workloadOf: () => { const cur = L.db.prepare("SELECT result_json FROM test_units WHERE group_id=? AND unit_id=? AND status='running'").get(groupId, u.unit_id); return cur ? (JSON.parse(cur.result_json).workload ?? null) : null }, snapMs: cfg.snapMs,
-        onWorkload: (workload) => { const cur = L.db.prepare("SELECT result_json FROM test_units WHERE group_id=? AND unit_id=? AND status='running'").get(groupId, u.unit_id); if (cur) L.db.prepare("UPDATE test_units SET result_json=? WHERE group_id=? AND unit_id=? AND status='running'").run(JSON.stringify({ ...JSON.parse(cur.result_json), workload }), groupId, u.unit_id) }, sample, intervalMs: cfg.sampleIntervalMs })
+        onWorkload: (workload) => { const cur = L.db.prepare("SELECT result_json FROM test_units WHERE group_id=? AND unit_id=? AND status='running'").get(groupId, u.unit_id); if (cur) L.db.prepare("UPDATE test_units SET result_json=? WHERE group_id=? AND unit_id=? AND status='running'").run(JSON.stringify({ ...JSON.parse(cur.result_json), workload }), groupId, u.unit_id) }, sample, intervalMs: cfg.sampleIntervalMs,
+        onSnapDiag: (snap_diagnostics) => { const cur = L.db.prepare("SELECT result_json FROM test_units WHERE group_id=? AND unit_id=? AND status='running'").get(groupId, u.unit_id); if (cur) L.db.prepare("UPDATE test_units SET result_json=? WHERE group_id=? AND unit_id=? AND status='running'").run(JSON.stringify({ ...JSON.parse(cur.result_json), snap_diagnostics }), groupId, u.unit_id) } }) // D3.9-R2 (R6): durable diagnostics
       sample()
       const counts = parseCounts(r.out)
       const cls = classifyUnit({ status: r.status, signal: r.signal, timedOut: r.timedOut, counts, startedAt, endedAt: L.now(), samples: recentSamples(L, null, CTX, 200), reaper: readReaper(reaperFile) }, cfg)

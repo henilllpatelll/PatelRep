@@ -9,6 +9,8 @@ import { isPidAlive } from '../runtime/launcher.mjs'
 import { recoveryDecision } from '../runtime/worker-lifecycle.mjs'
 import { markDispatchedAsUncertain, requeueClaimedOutbox } from './ledger/intents.mjs'
 import { checkNotRolledBack } from './ledger/disaster-recovery.mjs'
+import { Ledger } from './ledger/ledger.mjs'
+import { armHeldExclusion, checkExclusion } from './exclusion/trusted-exclusion.mjs'
 
 /**
  * Resolve the reasoning slot if it is held. Fail closed: on any doubt the slot stays held and NO session starts. EVIDENCE MUST BE EXPLICIT: a liveness probe that throws or reports unknown,
@@ -56,13 +58,48 @@ export async function reconcileSlot(e, { reason = 'HOST_RESTARTED', taskId = nul
   return { cleared: true, decision: d.action, new_fencing_token: r.new_fencing_token }
 }
 
+/**
+ * D3.9-R2 (R-D38-8) — the start-up TRUST CHECKS that precede every authoritative start-up mutation (uncertain marking, outbox requeue, tick meta, lease reconciliation):
+ *   (1) EXCLUSION: an exclusion minted by the trusted module that verifies NOW, and THIS ledger handle ARMED by it (Ledger.open({ authorize }) / armHeldExclusion — also how a never-fenced ledger is fenced on its first
+ *       start); (2) CONTAINMENT: the emergency switch read and not engaged; (3) RESTORE: the restore seal gate verified (an unrestored ledger passes; a restored one only with its admitted, verifying seal).
+ * `startup` = { exclusion, containment, sealGate, simulated }. Without it only a TEMPORARY ledger (Ledger.isTempLedgerPath: the historical fixtures) may start (START.TRUST_CONTROLS_REQUIRED otherwise).
+ * @returns {{ok:true}|{ok:false, code:string}}  (2) and (3) are async and run after (1): their own records are written under the armed exclusion.
+ */
+export function startupExclusionCheck(L, startup) {
+  if (!startup) return Ledger.isTempLedgerPath(L.file ?? null) ? { ok: true, unchecked: true } : { ok: false, code: 'START.TRUST_CONTROLS_REQUIRED' }
+  const x = checkExclusion(startup.exclusion, { simulated: startup.simulated === true, prefix: 'START' }); if (!x.ok) return x
+  let armed = false; try { armed = L.fenceState().state === 'armed' } catch { armed = false }
+  return armed ? { ok: true } : { ok: false, code: 'START.LEDGER_NOT_ARMED' }
+}
+/**
+ * D3.9-R2 (R-D38-8) — the SUPPORTED start-up open: the ledger (brand-new, never fenced, or fenced) is opened with an AUTHORIZED exclusion that arms the handle before any migration or authority write. `lock` = a HELD
+ * kernel lock, `issuer` = the independent generation issuer (live: not provisioned — B-INFRA — so a live start stays impossible, fail closed). @returns {{ok:true, ledger, exclusion, disarm}|{ok:false, code}}
+ */
+export function openLedgerForStart(file, { lock, issuer, holder = 'controller', clock = Date.now, generationAuthority = null }) {
+  let armed = null; let fail = null
+  const authorize = (h) => { const a = armHeldExclusion(h, lock, { holder, issuer }); if (a.ok) armed = a; else fail = a.code }
+  let L; try { L = Ledger.open(file, { clock, authorize, ...(generationAuthority ? { generationAuthority } : {}) }) } catch (e) { return { ok: false, code: fail ?? String(e?.code ?? e?.message ?? 'START.OPEN_FAILED').slice(0, 60) } }
+  if (!armed || fail) { L.close(); return { ok: false, code: fail ?? 'START.LEDGER_NOT_ARMED' } }
+  return { ok: true, ledger: L, exclusion: armed.exclusion, generation: armed.generation, disarm: armed.disarm }
+}
+async function startupTrustChecks(startup) {
+  for (const [name, g] of [['containment', startup.containment], ['sealGate', startup.sealGate]]) {
+    if (!g || typeof g.ensure !== 'function') return { ok: false, code: `START.${name === 'containment' ? 'CONTAINMENT' : 'RESTORE_SEAL'}_NOT_CONFIGURED` }
+    let r; try { r = await g.ensure() } catch { r = { ok: false, code: `START.${name === 'containment' ? 'CONTAINMENT' : 'RESTORE_SEAL'}_UNAVAILABLE` } }
+    if (r?.ok !== true) return { ok: false, code: String(r?.code ?? 'START.TRUST_CHECK_FAILED').slice(0, 60) }
+  }
+  return { ok: true }
+}
+
 /** Controller start-up: single controller (OS-level lock), uncertain effects, unacknowledged outbox, orphaned reasoning slot. */
-export async function recoverOnStart(e, { lockFile, isHolderAlive = (rec) => isPidAlive(rec.pid), witness = null }) {
+export async function recoverOnStart(e, { lockFile, isHolderAlive = (rec) => isPidAlive(rec.pid), witness = null, startup = null }) {
   const L = e.ledger
   if (witness) { const g = checkNotRolledBack(L, witness); if (!g.ok) return { ok: false, code: g.code } }
   if (L.file && L.file !== ':memory:' && existsSync(`${L.file}.restore-journal.json`)) return { ok: false, code: 'RESTORE.JOURNAL_PENDING' } // review S-4: an unsealed restore is completed by recoverLedger, never run // D3.5 (review CR-9): a ledger behind a trusted witness never runs
+  const ex = startupExclusionCheck(L, startup); if (!ex.ok) return { ok: false, code: ex.code } // D3.9-R2 (R-D38-8): nothing is written before the exclusion is proven
   const lock = acquireLock(lockFile, { execution_id: 'controller', acquired_at: new Date(L.now()).toISOString() }, { isHolderAlive })
   if (!lock.ok) return { ok: false, code: lock.code }
+  if (startup) { const t = await startupTrustChecks(startup); if (!t.ok) { releaseLock(lockFile, { execution_id: 'controller' }); return { ok: false, code: t.code } } } // containment and restore admission BEFORE any start-up mutation
   const uncertain = markDispatchedAsUncertain(L)
   const requeued = requeueClaimedOutbox(L)
   const prevTick = Number(L.meta('last_tick_at') ?? 0); const now = L.now()

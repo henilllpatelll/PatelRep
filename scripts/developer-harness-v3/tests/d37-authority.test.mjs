@@ -39,7 +39,7 @@ test('repository root of trust untouched: authority, lifecycle and contracts equ
   assert.equal(MAN.integration.post_chain_sha256['docs/developer-harness-v3/authority-contract.json'], C3_CONTRACT_SHA256, 'the manifest agrees with the literal pin')
   const by = Object.fromEntries(MAN.proposals.map((p) => [p.id, p]))
   for (const [id, d] of [['P1v2', 'd12edfdd6fc56bbaafa920870ae2be718a53dd2026e6090508fdd0ca2c20bac2'], ['P2', 'c42ca081049c5b3e8144634c866ad6a014e568795490183196add56eea6c52ec'], ['P6v3', '57679d68a39291a5a5976d8e3e30a900c195b6d7d7cd32b18f762c002cc1a1cb'], ['P7', 'c0f997a0f8c3ed2f4f0c5881629b031c6590f911c2678aec7f027ab25117a065']]) assert.equal(by[id].sha256, d, `${id} digest preserved`)
-  for (const id of ['P8', 'P9']) { const buf = readFileSync(path.join(ROOT, 'docs/developer-harness-v3/proposals', by[id].file)); assert.equal(createHash('sha256').update(buf).digest('hex'), by[id].sha256); assert.ok(!buf.includes(13), `${id} LF only`); assert.equal(by[id].status, 'proposed'); assert.ok(GATES.some((x) => x.id === by[id].activation_prerequisite)) }
+  for (const id of ['P8', 'P9']) { const buf = readFileSync(path.join(ROOT, 'docs/developer-harness-v3/proposals', by[id].file)); assert.equal(createHash('sha256').update(buf).digest('hex'), by[id].sha256); assert.ok(!buf.includes(13), `${id} LF only`); assert.equal(by[id].status, id === 'P8' ? 'superseded' : 'proposed'); assert.ok(GATES.some((x) => x.id === by[id].activation_prerequisite)) } // D3.9: P8 superseded by P8v2 (kept byte-for-byte; R-51)
   assert.ok(MAN.not_patches.some((p) => p.id === 'P10' && /DESIGN ONLY/.test(p.status)))
   assert.ok(!Object.hasOwn(loadContractFile().evidence_types, 'release_admission'), 'P8 is not applied to the repository contract')
 })

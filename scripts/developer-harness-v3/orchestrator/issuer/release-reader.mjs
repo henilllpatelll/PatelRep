@@ -4,13 +4,17 @@
 // release_decision, release_admission, release_receipt, recovery_admission, recovery_receipt and the subject_sha binding are proposal P8: under the AUTHORITATIVE contract every
 // emission below is refused (ISSUER.NOT_AN_ISSUER_OF_TYPE / ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY) — nothing here can produce merge or release authority today.
 import { digestOf } from '../../lib/canonical.mjs'
-import { isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
-import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
+import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
+import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, MERGE_ORDER_LIMITS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
+import { SEAL_REPOSITORY_TASK, SEAL_SUBJECT, buildSealDetails, restoreHistory } from '../restore/restore-seal.mjs'
+import { verifyRestoreEpoch } from '../restore/restore-admission.mjs'
+import { CHECKPOINT_SUBJECT, buildCheckpoint } from '../restore/witness.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
+const ADMISSION_KINDS = Object.freeze(['release_admission', 'recovery_admission'])
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
-export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
+export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_release_decision', 'observe_production', 'observe_merge_order', 'observe_restore_seal', 'observe_ledger_checkpoint', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt'])
 
 const prodOf = (view) => (view.production_unreachable === false && view.production ? view.production : null)
 const runtimeOf = (p) => { const a = p.runtime.api; const w = p.runtime.web; const r = p.runtime.ready
@@ -29,16 +33,90 @@ async function document(cap, kind, fields, x, subjectKey, extra = {}) {
   const doc = { schema: `patelrep.developer-harness-v3.${kind.replace(/_/g, '-')}`, version: 1, simulated: true, kind, task_id: x.t.task_id, repository: x.t.repository, policy_revision: cap.policy.revision, observed_at: cap.clock(), ...fields }
   const s = cap.signDocument(DOCUMENT_DOMAIN[kind], doc); if (!s.ok) return s
   const digest = digestOf(doc)
-  const e = cap.emit(kind, subjectKey, x.t, { ...extra, idempotency_id: `${DOCUMENT_PREFIX[kind]}-${digest.slice(0, 48)}` })
-  return e.ok ? { ...e, document: doc, document_signature: { alg: 'ed25519', key_id: cap.keyId, value: s.value }, document_digest: digest } : e
+  // D3.9 R-51: under a contract that declares admission_binding (proposal P8v2) an admission's signed evidence ALSO names the request id it admits and the admitted document's digest, which the P8v2 evaluator binds to
+  // the dispatched request. Under P8 / the authoritative contract the payload is unchanged (their evidence schema has no such fields).
+  const bind = ADMISSION_KINDS.includes(kind) && cap.policy.contract.admission_binding === 1 ? { request_id: fields.request_id, admission_digest: digest } : {}
+  // D3.9 R-50: the signed document is stored WITH its envelope (one transaction in the issuer's store). A duplicate emission (a retry after a crash between acceptance and recording) re-serves the envelope
+  // TOGETHER WITH THE DOCUMENT IT WAS ISSUED FOR — never a newer document (new observed_at, new digest) that cannot be linked to the old envelope until it expires. An entry without a stored document fails closed.
+  const bundle = { document: doc, document_signature: { alg: 'ed25519', key_id: cap.keyId, value: s.value }, document_digest: digest }
+  const e = cap.emitDocument(kind, subjectKey, x.t, { ...extra, ...bind, idempotency_id: `${DOCUMENT_PREFIX[kind]}-${digest.slice(0, 48)}` }, bundle)
+  if (!e.ok) return e
+  if (e.duplicate) return e.bundle ? { ...e, ...e.bundle } : refuse('ISSUER.DUPLICATE_WITHOUT_DOCUMENT')
+  return { ...e, ...bundle }
 }
 const releaseRow = (cap, id) => (idOf(id) ? cap.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(id) ?? null : null)
+
+/**
+ * D3.9 R-58 / historical F-1 — a release-range commit counts as a VERIFIED V3 merge only when the READER can authenticate it itself. The controller-written `merge_receipts` / `release_decisions` rows are an INDEX
+ * (which task, which candidate to look at), never the trust basis:
+ *   (A) provenance — the reader's OWN issuer store holds the merge_receipt it issued for exactly `merge_receipt:<task>:<candidate>:<merge commit>`, its envelope re-verified under the active policy key; a row the
+ *       controller inserted for a commit the reader never receipted (an external change relabelled as V3) has no such entry;
+ *   (B) fresh re-derivation from the reader's own read — the merged PR record for this merge commit, opened by the V3 publisher from that candidate into main; the merge lineage of the REMOTE commit against its first
+ *       parent and the TRUSTED candidate tree (git facts, not the row); the commit on main;
+ *   (C) the release decision is re-derived from the trusted change set (exactly as issue_release_decision derives it), never read from the row; a recorded row that disagrees fails closed. The row must still
+ *       exist (the F-2/F-3 ordering rule: a merge is admitted only after its decision was recorded and followed up).
+ * @returns {{ok:true, decision:string}|{ok:false, code:string}}
+ */
+function authenticateRangeMerge(cap, view, rc, m, contract) {
+  if (!cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${m}`)) return { ok: false, code: 'ISSUER.RANGE_RECEIPT_NOT_ISSUED_BY_READER' }
+  const pr = view.prs.find((p) => p.merged === true && p.merge_commit_sha === m)
+  if (!pr || pr.head_sha !== rc.candidate_sha || pr.base_ref !== 'main' || pr.author !== 'patelrep-v3-publisher[bot]') return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_REDERIVABLE' }
+  const c = view.commits?.[m]; const base = c?.parents?.[0]; if (!base) return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_REDERIVABLE' }
+  const t = cap.ledger.getTask(rc.task_id); if (!t) return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_REDERIVABLE' }
+  const f = cap.facts.candidate({ repository: t.repository, base_sha: base, candidate_sha: rc.candidate_sha }); if (!f?.ok || f.candidate_sha !== rc.candidate_sha || !Array.isArray(f.paths)) return { ok: false, code: 'ISSUER.RANGE_CANDIDATE_FACTS_UNAVAILABLE' }
+  if (!contract.allowed_merge_methods.some((method) => verifyMergeLineage({ method, expectedBase: base, candidate: rc.candidate_sha, candidateTree: f.tree_digest, commit: { sha: m, ...c } }).ok)) return { ok: false, code: 'ISSUER.RANGE_MERGE_LINEAGE_REFUSED' }
+  if (!isAncestor(view.commits, m, view.main)) return { ok: false, code: 'ISSUER.RANGE_MERGE_NOT_ON_MAIN' }
+  const row = cap.ledger.db.prepare('SELECT decision FROM release_decisions WHERE merge_commit_sha=?').get(m); if (!row) return { ok: false, code: 'ISSUER.INCLUDED_DECISION_MISSING' }
+  const decision = classifyChange(f.paths).decision; if (row.decision !== decision) return { ok: false, code: 'ISSUER.RANGE_DECISION_ROW_MISMATCH' }
+  return { ok: true, decision }
+}
 
 /** The reader is configured with the SAME trusted repository contract as the controllers (never from a request). */
 export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CONTRACT } = {}) => Object.freeze({
   ops: Object.freeze({ delivery_verifier: RELEASE_READER_OPS }),
+  p10WorkflowBlobs: Object.freeze([...(contract.p10?.workflow_blobs ?? [])]), // D3.9-R A9 (REL-3): the OWNER-PINNED P10 blobs the issuer's fence uses come from this contract (DeliveryIssuer checks consistency)
   async handle(op, params, cap) {
-    const x = cap.task(params.task_id, { observeOnly: op === 'observe_production' }); if (!x.ok) return x
+    // D3.9 F-1: repository-level, no task: the READER's own read-only view of the restored ledger, signed ONCE per restore epoch and kept in the reader's store
+    // D3.9 witness: a signed checkpoint of the ledger the reader reads; strictly increasing; a rolled-back ledger is never signed
+    if (op === 'observe_ledger_checkpoint') {
+      let prev; try { prev = cap.checkpoints.latest() } catch (e) { return refuse(e?.code ?? 'WITNESS.CHECKPOINT_STORE_UNREADABLE') } // D3.9-R2 (M3): an unreadable store is never "no checkpoint"
+      const b = buildCheckpoint(cap.ledger, prev, cap.clock()); if (!b.ok) return refuse(b.code)
+      const o = cap.observation({ repository: contract.repository, task_id: SEAL_REPOSITORY_TASK, subject: CHECKPOINT_SUBJECT, state: 'present', remote_version: String(b.details.checkpoint_seq), details: b.details }); if (!o.ok) return o
+      cap.checkpoints.put(b.details, o.envelope); return { ok: true, envelope: o.envelope }
+    }
+    if (op === 'observe_restore_seal') {
+      // (1) the seal of THIS epoch, if the reader already issued one, is returned UNCHANGED whatever the ledger looks like now (a tampered ledger cannot obtain a different one);
+      // (2) otherwise a seal is issued ONLY for a strict SUCCESSOR epoch (more restores than any epoch ever sealed): a rewound or rewritten history (fewer / equal restores, another manifest) is never sealed — the
+      //     reader returns the newest seal it holds and the controller's verification fails on the epoch; (3) a new seal is built from the reader's own read-only view and must describe a SEALED ledger.
+      // D3.9-R2 (H3, M3): (1) the reader's store is read FIRST and a read / parse failure refuses (never "no seal"); (2) the INDEPENDENTLY AUTHENTICATED latest epoch — the restore authority's signed statement of
+      // the highest sequence it ever admitted for this ledger — is verified BEFORE any stored seal is reused; (3) a stored seal is returned only for exactly that latest admitted restore, and only while the history is
+      // consistent with it (its latest restore row carries its highest admission); (4) a new seal only for a strict successor of the highest sequence the reader ever sealed. An older admitted restore (a copied
+      // admission row, a re-appended history) can never regain a seal. An unavailable / stale / foreign attestation refuses.
+      let latest; try { latest = cap.restoreSeals.latest() } catch (e) { return refuse(e?.code ?? 'RESTORE.SEAL_STORE_UNREADABLE') }
+      const rs = restoreHistory(cap.ledger, { authorities: cap.restoreAuthorities ?? [] }); const id = cap.ledger.meta('ledger_id')
+      // D3.9-R2 (restore limitation 1): the post-seal authority log is the seal's continuity record — a ledger whose log is BEHIND the reader's newest signed checkpoint (a deleted tail) is refused, never sealed or re-served
+      if (cap.checkpoints) { let cp; try { cp = cap.checkpoints.latest() } catch (e) { return refuse(e?.code ?? 'WITNESS.CHECKPOINT_STORE_UNREADABLE') } if (cp && cp.ledger_identity === id && cap.ledger.db.prepare('SELECT COALESCE(MAX(seq),0) s FROM authority_log').get().s < cp.authority_seq) return refuse('RESTORE.LEDGER_REWOUND') }
+      const epoch = () => { if (typeof cap.restoreEpoch !== 'function') return { ok: false, code: 'RESTORE.EPOCH_AUTHORITY_UNAVAILABLE' }; let att; try { att = cap.restoreEpoch(id) } catch { return { ok: false, code: 'RESTORE.EPOCH_AUTHORITY_UNAVAILABLE' } } return verifyRestoreEpoch(att, { authorities: cap.restoreAuthorities ?? [], ledgerIdentity: id, now: cap.clock() }) }
+      const seen = (ep) => { try { return { ok: true, envelope: cap.restoreSeals.get(ep), inventory: cap.restoreSeals.inventory(ep) } } catch (e) { return { ok: false, code: e?.code ?? 'RESTORE.SEAL_STORE_UNREADABLE' } } }
+      if (!rs.restored) {
+        // a ledger that LOOKS unrestored (history and mirrors erased) while the reader holds a seal is answered with that seal: the controller's verification then refuses it (the reader remembers; the ledger cannot make it forget)
+        if (latest) { const s = seen(latest.epoch); return s.ok ? { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, inventory: s.inventory } : refuse(s.code) }
+        if (typeof cap.restoreEpoch === 'function') { const e = epoch(); if (!e.ok) return refuse(e.code); if (e.restore_seq > 0) return refuse('RESTORE.EPOCH_HISTORY_ERASED') } // the authority admitted a restore this ledger no longer shows
+        return refuse('RESTORE.NOT_RESTORED')
+      }
+      const e = epoch(); if (!e.ok) return refuse(e.code)
+      // a ledger whose restore state is NOT exactly the authority's latest admitted restore (inconsistent / unadmitted history, an older or foreign epoch) is answered with the reader's NEWEST stored seal when it
+      // holds one — the controller's verification then refuses it on the epoch / identity (the reader remembers; asking again cannot hide the tamper) — and otherwise refused with the precise code
+      const off = !rs.consistent ? rs.code : rs.restore_seq !== e.restore_seq ? (rs.restore_seq < e.restore_seq ? 'RESTORE.EPOCH_NOT_LATEST' : 'RESTORE.EPOCH_AHEAD_OF_AUTHORITY') : latest && rs.restore_seq < latest.seq ? 'RESTORE.EPOCH_ROLLED_BACK' : null
+      if (off) { if (!latest) return refuse(off); const s = seen(latest.epoch); return s.ok ? { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, code: off, inventory: s.inventory } : refuse(s.code) }
+      const prior = seen(rs.epoch); if (!prior.ok) return refuse(prior.code)
+      if (prior.envelope) return { ok: true, envelope: prior.envelope, duplicate: true, inventory: prior.inventory } // the seal of exactly the authority's latest admitted restore
+      if (latest && rs.restore_seq <= latest.seq) return { ok: true, envelope: latest.envelope, duplicate: true, epoch_mismatch: true, code: 'RESTORE.EPOCH_ALREADY_SEALED', inventory: seen(latest.epoch).inventory ?? null } // same sequence, another manifest tag: never a second seal for one admission
+      const built = buildSealDetails(cap.ledger, cap.clock(), { authorities: cap.restoreAuthorities ?? [], witness: cap.revocationWitness ?? null, epochSeq: e.restore_seq }); if (!built.ok) return refuse(built.code)
+      const o = cap.observation({ repository: contract.repository, task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(built.epoch), state: 'present', remote_version: built.epoch.slice(0, 80), details: built.details }); if (!o.ok) return o
+      cap.restoreSeals.put(built.epoch, o.envelope, built.details.seal_at, built.inventory); return { ok: true, envelope: o.envelope, duplicate: false, inventory: built.inventory }
+    }
+    const x = cap.task(params.task_id, { observeOnly: op === 'observe_production' || op === 'observe_merge_order' }); if (!x.ok) return x
     switch (op) {
       // ---------------------------------------------------------------- merge receipt: PR merged, exact candidate, expected base, permitted form, permitted content, fresh read
       case 'issue_merge_receipt': {
@@ -57,6 +135,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
       // ---------------------------------------------------------------- release decision: from the trusted change set of the VERIFIED merge (tree(merge) == tree(candidate), parent == base)
       case 'issue_release_decision': {
         const rc = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND candidate_sha=?').get(x.t.task_id, x.t.head_sha); if (!rc) return refuse('ISSUER.NO_MERGE_RECEIPT')
+        // D3.9 R-53: the receipt ROW is the controller's record; the decision is issued only for a merge the READER itself receipted (its own store), for exactly this task and candidate
+        if (rc.task_id !== x.t.task_id || rc.candidate_sha !== x.t.head_sha || !cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${rc.merge_commit_sha}`)) return refuse('ISSUER.RECEIPT_NOT_ISSUED_BY_READER')
         const f = cap.facts.candidate({ repository: x.t.repository, base_sha: rc.base_sha, candidate_sha: rc.candidate_sha }); if (!f?.ok || !Array.isArray(f.paths) || f.tree_digest !== rc.candidate_tree) return refuse('ISSUER.CHANGE_SET_UNAVAILABLE')
         const k = classifyChange(f.paths)
         return document(cap, 'release_decision', { merge_commit_sha: rc.merge_commit_sha, decision: k.decision, deployable: k.deployable.slice(0, 50), mobile: k.mobile.slice(0, 50), unclassified: k.unclassified.slice(0, 50), non_deployable_count: k.non_deployable.length, paths_digest: digestOf(f.paths) },
@@ -76,11 +156,40 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
             incident: inc ? { id: inc.id, class: inc.class, state: inc.state, rollback_run_id: inc.rollback_run_id, quarantined: inc.quarantined === true, failed_sha: inc.failed_sha } : null,
             rollback: rbe(rb), v3_rollbacks: v3rb.map(rbe).slice(0, 5), runtime: runtimeOf(p), busy: busyOf(p), managed_release: p.releases.at(-1), deploy_health: p.deploy_health.slice(-6) } })
       }
+      // ---------------------------------------------------------------- D3.9 R-54: the order in which V3 merges LANDED ON MAIN, from the reader's own read of the remote first-parent chain — never the controller's recording order
+      case 'observe_merge_order': {
+        const r = cap.remote(x); const chain = firstParentChain(r.view.commits, r.view.main); const index = new Map(chain.map((s, i) => [s, i]))
+        // D3.9-R A9 (REL-2): only the WINDOW after the production runtime (the reader's own read) is ranked — receipts at or before it are already in production and are counted, never listed. Without a readable
+        // runtime on the chain there is no window (everything is considered, still bounded below). Every receipt row is scanned (no recording-order LIMIT: a newer merge can never fall off the end).
+        const p = prodOf(r.view); const rt = p ? runtimeOf(p) : null; const w = rt && index.has(rt.sha) ? index.get(rt.sha) : -1
+        const after = params.after_index === undefined ? w : params.after_index; if (!Number.isSafeInteger(after) || after < w) return refuse('ISSUER.MERGE_ORDER_BAD_CURSOR')
+        const order = []; const unordered = []; const inProduction = []; let before = 0
+        // D3.9-R2 (M8): a PENDING task whose merge is at or before the production runtime is not "unordered" (before: reported as nothing and then owner-blocked as RANGE_MERGE_NOT_ON_MAIN) — it is listed explicitly
+        // as already in production (bounded, loud overflow), so the controller can name it accurately; it is never silently omitted
+        const pending = new Set(cap.ledger.db.prepare("SELECT task_id FROM tasks WHERE cancelled=0 AND state IN ('merged','production_incident')").all().map((t) => t.task_id))
+        for (const rc of cap.ledger.db.prepare('SELECT task_id, candidate_sha, merge_commit_sha FROM merge_receipts ORDER BY rowid').all()) {
+          // a receipt the reader did not issue itself, or a merge commit that is not on main's first-parent chain, has NO independent position (it is reported, never ranked)
+          const i = index.get(rc.merge_commit_sha)
+          if ((i !== undefined && i <= w) || (i === undefined && rt && w >= 0 && isAncestor(r.view.commits, rc.merge_commit_sha, rt.sha))) { before += 1; if (pending.has(rc.task_id)) inProduction.push({ merge_commit_sha: rc.merge_commit_sha }); continue } // already in production
+          if (!cap.ownIssued('merge_receipt', `merge_receipt:${rc.task_id}:${rc.candidate_sha}:${rc.merge_commit_sha}`)) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_RECEIPT_NOT_ISSUED_BY_READER' })
+          else if (i === undefined) unordered.push({ merge_commit_sha: rc.merge_commit_sha, reason: 'RANGE_MERGE_NOT_ON_MAIN' })
+          else if (i > after) order.push({ merge_commit_sha: rc.merge_commit_sha, index: i })
+        }
+        if (unordered.length > MERGE_ORDER_LIMITS.unordered) return refuse('ISSUER.MERGE_ORDER_UNORDERED_OVERFLOW') // loud, never a silent truncation
+        if (inProduction.length > MERGE_ORDER_LIMITS.unordered) return refuse('ISSUER.MERGE_ORDER_IN_PRODUCTION_OVERFLOW')
+        order.sort((a, b) => a.index - b.index); const first = params.after_index === undefined
+        // the page shrinks until the signed details fit the observation cap with margin (the unordered / in-production lists ride on the first page): bounded evidence, the cursor carries the rest
+        const details = (n) => { const page = order.slice(0, n); return { main: r.view.main, chain_length: chain.length, window: { production_sha: w >= 0 ? rt.sha : null, production_index: w, released_before: before }, order: page, unordered: first ? unordered : [], in_production: first ? inProduction : [], ...(order.length > page.length ? { next_after_index: page.at(-1).index } : {}) } }
+        let n = MERGE_ORDER_LIMITS.page; while (n > 1 && JSON.stringify(details(n)).length > MERGE_ORDER_LIMITS.details_bytes) n = Math.floor(n * 0.75)
+        if (JSON.stringify(details(n)).length > MERGE_ORDER_LIMITS.details_bytes) return refuse('ISSUER.MERGE_ORDER_DETAILS_OVERFLOW')
+        return cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'merge_order:main', state: 'present', remote_version: r.view.main, details: details(n) })
+      }
       // ---------------------------------------------------------------- release admission: exact target, complete verified range, production compatible, nothing else running
       case 'issue_release_admission': {
         const rel = releaseRow(cap, params.release_id); if (!rel || rel.anchor_task_id !== x.t.task_id || rel.kind !== 'release' || rel.state !== 'planned') return refuse('ISSUER.RELEASE_NOT_PLANNED_FOR_TASK')
         const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
         const anchor = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND merge_commit_sha=?').get(x.t.task_id, rel.target_sha); if (!anchor) return refuse('ISSUER.TARGET_NOT_A_VERIFIED_MERGE')
+        if (!cap.ownIssued('merge_receipt', `merge_receipt:${anchor.task_id}:${anchor.candidate_sha}:${anchor.merge_commit_sha}`)) return refuse('ISSUER.TARGET_RECEIPT_NOT_ISSUED_BY_READER') // D3.9 R-53: the anchor's receipt row is not proof by itself
         if (!isAncestor(r.view.commits, rel.target_sha, r.view.main)) return refuse('ISSUER.TARGET_NOT_ON_MAIN')
         if (!r.view.checks.some((k) => k.name === 'CI Gate' && k.head_sha === rel.target_sha && k.conclusion === 'success')) return refuse('ISSUER.TARGET_CI_NOT_GREEN')
         if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
@@ -90,10 +199,13 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (!inc && p.releases.at(-1).sha !== rt.sha) return refuse('ISSUER.RUNTIME_NOT_THE_MANAGED_RELEASE')
         const range = releaseRange(r.view.commits, rt.sha, rel.target_sha); if (!range || !range.length) return refuse('ISSUER.TARGET_NOT_FORWARD_OF_PRODUCTION')
         const listed = cap.ledger.db.prepare('SELECT * FROM release_tasks WHERE release_id=?').all(rel.release_id)
+        // D3.9 R-53: every LISTED member pairs a task with ITS OWN merge commit, and that merge is one the reader receipted itself (a controller-written release_tasks row proves nothing)
+        for (const y of listed) { const m = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE merge_commit_sha=?').get(y.merge_commit_sha)
+          if (!m || m.task_id !== y.task_id || !cap.ownIssued('merge_receipt', `merge_receipt:${m.task_id}:${m.candidate_sha}:${m.merge_commit_sha}`)) return refuse('ISSUER.RELEASE_MEMBER_NOT_AUTHENTICATED', y.task_id.slice(0, 40)) }
         const included = []; const external = []
         for (const m of range) {
-          const rc = cap.ledger.db.prepare('SELECT task_id FROM merge_receipts WHERE merge_commit_sha=?').get(m)
-          if (rc) { const d = cap.ledger.db.prepare("SELECT decision FROM release_decisions WHERE merge_commit_sha=?").get(m); if (!d) return refuse('ISSUER.INCLUDED_DECISION_MISSING'); included.push({ task_id: rc.task_id, merge_commit_sha: m, decision: d.decision }); continue }
+          const rc = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE merge_commit_sha=?').get(m)
+          if (rc) { const v = authenticateRangeMerge(cap, r.view, rc, m, contract); if (!v.ok) return refuse(v.code, m.slice(0, 12)); included.push({ task_id: rc.task_id, merge_commit_sha: m, decision: v.decision }); continue }
           const pr = r.view.prs.find((q) => q.merged && q.merge_commit_sha === m)
           const gate = (n, sha) => r.view.checks.some((k) => k.name === n && k.head_sha === sha && k.conclusion === 'success')
           // Opus review M1: a change V3 did not merge (even a gated human PR) is never deployed on V3's authority — its paths (migrations, auth, billing) were never classified by V3. Owner decision until P10 defines it.
@@ -105,7 +217,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (needed.some((tid) => !listed.some((y) => y.task_id === tid))) return refuse('ISSUER.RELEASE_TASKS_INCOMPLETE')
         if (listed.some((y) => !range.includes(y.merge_commit_sha) && !isAncestor(r.view.commits, y.merge_commit_sha, rt.sha))) return refuse('ISSUER.RELEASE_TASK_NOT_IN_RANGE')
         const fields = { release_id: rel.release_id, request_id: currentRequestId(cap.ledger, rel), target_sha: rel.target_sha, workflow: WORKFLOWS.release, version_bump: REPOSITORY_RELEASE_CONTRACT.automated_version_bump, tasks: included, external,
-          range, production_before: { sha: rt.sha, version: rt.version }, previous_release: p.releases.at(-1), reentry_source_run_id: inc?.rollback_run_id != null ? String(inc.rollback_run_id) : null } // review O3: never the string 'null'
+          range, production_before: { sha: rt.sha, version: rt.version }, previous_release: p.releases.at(-1), reentry_source_run_id: inc?.rollback_run_id != null ? String(inc.rollback_run_id) : null,
+          ...(contract.p10?.request_expiry_input === true ? { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs } : {}) } // R-49: the P10 workflow refuses this request after valid_until // review O3: never the string 'null'
         return document(cap, 'release_admission', fields, x, `release_admission:${rel.release_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: rel.target_sha })
       }
       // ---------------------------------------------------------------- release receipt: the trusted workflow run of OUR request, released, the exact runtime, the managed record
@@ -154,7 +267,7 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (day.length >= RELEASE_DEFAULTS.maxRollbacksPerTargetPerDay) return refuse('ISSUER.ROLLBACK_CIRCUIT_OPEN') // the loop guard: one automated rollback to a target per day
         if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
         const req = JSON.parse(rec.detail_json).request_id
-        return document(cap, 'recovery_admission', { release_id: rel.release_id, recovery_id: rec.recovery_id, request_id: req, workflow: WORKFLOWS.rollback, target_version: target.tag, target_sha: target.sha, failed_sha: rel.target_sha, incident_id: inc.id }, x, `recovery_admission:${rec.recovery_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: target.sha })
+        return document(cap, 'recovery_admission', { release_id: rel.release_id, recovery_id: rec.recovery_id, request_id: req, workflow: WORKFLOWS.rollback, target_version: target.tag, target_sha: target.sha, failed_sha: rel.target_sha, incident_id: inc.id, ...(contract.p10?.request_expiry_input === true ? { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs } : {}) }, x, `recovery_admission:${rec.recovery_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: target.sha })
       }
       // ---------------------------------------------------------------- recovery receipt: a rollback (ours or the existing automation's) restored the known-good runtime
       case 'issue_recovery_receipt': {
@@ -162,7 +275,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (!rel || !rec || rel.anchor_task_id !== x.t.task_id) return refuse('ISSUER.RECOVERY_UNKNOWN')
         const r = cap.remote(x); const p = prodOf(r.view); if (!p) return refuse('READER.PRODUCTION_UNREACHABLE')
         const run = releaseRunOf(p, rel, cap); const inc = run ? incidentOf(p, run.id) : null; const req = JSON.parse(rec.detail_json).request_id ?? null
-        const rb = p.runs.find((y) => y.workflow === WORKFLOWS.rollback && (req ? y.inputs?.automation_source_run_id === req : y.id === inc?.rollback_run_id))
+        // D3.9-R A9 (REL-4): among the runs of the CURRENT request id (rotated after a proven absence), a completed one is preferred over a stale / refused one, newest first — never simply the first listed
+        const rbs = p.runs.filter((y) => y.workflow === WORKFLOWS.rollback && (req ? y.inputs?.automation_source_run_id === req : y.id === inc?.rollback_run_id)).sort((a, b) => (b.status === 'completed') - (a.status === 'completed') || b.id - a.id); const rb = rbs[0]
         if (!rb || rb.status !== 'completed') return refuse('ISSUER.ROLLBACK_NOT_COMPLETED')
         const ev = artifact(p, rb.id, 'production-rollback-evidence'); if (!ev || ev.disposition !== 'restored' || ev.after_runtime?.state !== 'verified_target') return refuse('ISSUER.ROLLBACK_NOT_RESTORED', ev?.disposition ?? 'none')
         if (rec.target_sha && ev.target.sha !== rec.target_sha) return refuse('ISSUER.ROLLBACK_NOT_THE_ADMITTED_TARGET')
@@ -174,3 +288,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
   },
 })
 export const RELEASE_READER_EXTENSION = createReleaseReaderExtension()
+/**
+ * D3.9-R A1: the restore-seal READ alone (same handler, ONE operation) for configurations without the full release reader (the D3.6 delivery harness). The mandatory effect gate always asks a reader for the seal;
+ * without one every tick is refused (RESTORE.SEAL_READER_UNAVAILABLE) — this grants nothing but that read.
+ */
+export const RESTORE_SEAL_READER_EXTENSION = Object.freeze({ ops: Object.freeze({ delivery_verifier: Object.freeze(['observe_restore_seal']) }), handle: (op, params, cap) => (op === 'observe_restore_seal' ? RELEASE_READER_EXTENSION.handle(op, params, cap) : Promise.resolve({ ok: false, code: 'ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY' })) })

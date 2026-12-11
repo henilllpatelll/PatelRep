@@ -3,7 +3,7 @@
 // Every lifecycle mutation goes through the D3.2 reducer UNCHANGED (lifecycle/lifecycle.mjs): the ledger adds durability, a database-enforced
 // compare-and-swap and an append-only event log, never different semantics. All time comes from an injected clock (fixture clocks in tests).
 // The database is controller-owned state. Nothing read back from it (including checkpoints and model summaries) is authority.
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, constants as SQL } from 'node:sqlite'
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
@@ -11,6 +11,41 @@ import path from 'node:path'
 import { canonicalize, digestOf, checkShape, isPlainObject, v } from '../../lib/canonical.mjs'
 import { applyEvent, createTask, loadLifecycle } from '../../lifecycle/lifecycle.mjs'
 import { LEDGER_APPLICATION_ID, MIGRATIONS, SCHEMA_VERSION } from './schema.mjs'
+import { GENERATION_KIND, authorityFingerprint, readGenerationLog, tokenDigest, verifyGenerationToken } from '../exclusion/generation.mjs'
+import { fencingCredentialOf } from '../exclusion/fencing-registry.mjs'
+
+// D3.9-R A2 (review SEC-03, TRU-1/2/3): THE LEDGER WRITE BOUNDARY. Every writable handle exposes `ledger.db` as a FAÇADE over the private SQLite connection, and the connection carries an SQLite AUTHORIZER that refuses to
+// COMPILE any write (INSERT / UPDATE / DELETE / DDL / ATTACH / a pragma assignment) unless the handle is inside a transaction that was VALIDATED AFTER `BEGIN IMMEDIATE` took the write lock. A standalone write
+// through the façade becomes such a transaction. Validation at the lock (no other writer can append a generation between the check and the commit):
+//   open    the ledger has never been fenced (no generation log) — writes proceed; the moment a generation appears the handle is CLOSED;
+//   armed   a minted fencing exclusion (trusted-exclusion.mjs) armed this handle: its generation row must still be the NEWEST, unchanged, and its kernel lock held;
+//   closed  sticky: released, stale, a rolled-back generation log, or a fresh handle on a fenced ledger (TRU-3). Only a NEW minted exclusion (a new signed generation) re-arms it — losing exclusion never returns
+//           a handle to unfenced writing (TRU-1).
+// Raw statements are never handed out (the façade compiles per call), so a statement compiled inside a window cannot be replayed outside it. NOT claimed: protection against another PROCESS or ACCOUNT writing the
+// file directly (a privileged writer is constrained only by the account / ACL boundary, B-INFRA), and protection against code that reaches the private connection (none exists in this module's API).
+const WRITE_CODES = new Set([SQL.SQLITE_INSERT, SQL.SQLITE_UPDATE, SQL.SQLITE_DELETE, SQL.SQLITE_CREATE_INDEX, SQL.SQLITE_CREATE_TABLE, SQL.SQLITE_CREATE_TEMP_INDEX, SQL.SQLITE_CREATE_TEMP_TABLE, SQL.SQLITE_CREATE_TEMP_TRIGGER,
+  SQL.SQLITE_CREATE_TEMP_VIEW, SQL.SQLITE_CREATE_TRIGGER, SQL.SQLITE_CREATE_VIEW, SQL.SQLITE_DROP_INDEX, SQL.SQLITE_DROP_TABLE, SQL.SQLITE_DROP_TEMP_INDEX, SQL.SQLITE_DROP_TEMP_TABLE, SQL.SQLITE_DROP_TEMP_TRIGGER,
+  SQL.SQLITE_DROP_TEMP_VIEW, SQL.SQLITE_DROP_TRIGGER, SQL.SQLITE_DROP_VIEW, SQL.SQLITE_ALTER_TABLE, SQL.SQLITE_REINDEX, SQL.SQLITE_ANALYZE, SQL.SQLITE_CREATE_VTABLE, SQL.SQLITE_DROP_VTABLE])
+const READ_PRAGMAS_WITH_ARG = new Set(['table_info', 'table_xinfo', 'table_list', 'index_list', 'index_info', 'index_xinfo', 'foreign_key_list', 'foreign_key_check', 'quick_check', 'integrity_check', 'wal_checkpoint'])
+const fenceError = (code) => Object.assign(new Error(code), { code })
+
+/**
+ * D3.9 CI compatibility: the write boundary above REQUIRES `DatabaseSync#setAuthorizer` and the SQLite authorizer constants (Node.js >= 24.10.0). There is NO fallback, emulation or skip: on a runtime without them a WRITABLE
+ * ledger is refused with a precise code BEFORE any file is created, migrated or written (a read-only handle never installs an authorizer and is unaffected). This only names the failure; it never makes an unsupported runtime pass.
+ * A missing write-class constant would silently leave that class of statement unguarded (`Set#has(undefined)`), so it is refused the same way.
+ */
+export const LEDGER_MIN_NODE = '24.10.0'
+/** EVERY `SQL.SQLITE_*` constant this module uses (a test pins this list to the source and to the CI runtime gate's own list). */
+export const LEDGER_REQUIRED_CONSTANTS = Object.freeze(['SQLITE_ALTER_TABLE', 'SQLITE_ANALYZE', 'SQLITE_ATTACH', 'SQLITE_CREATE_INDEX', 'SQLITE_CREATE_TABLE', 'SQLITE_CREATE_TEMP_INDEX', 'SQLITE_CREATE_TEMP_TABLE', 'SQLITE_CREATE_TEMP_TRIGGER',
+  'SQLITE_CREATE_TEMP_VIEW', 'SQLITE_CREATE_TRIGGER', 'SQLITE_CREATE_VIEW', 'SQLITE_CREATE_VTABLE', 'SQLITE_DELETE', 'SQLITE_DENY', 'SQLITE_DETACH', 'SQLITE_DROP_INDEX', 'SQLITE_DROP_TABLE', 'SQLITE_DROP_TEMP_INDEX', 'SQLITE_DROP_TEMP_TABLE',
+  'SQLITE_DROP_TEMP_TRIGGER', 'SQLITE_DROP_TEMP_VIEW', 'SQLITE_DROP_TRIGGER', 'SQLITE_DROP_VIEW', 'SQLITE_DROP_VTABLE', 'SQLITE_INSERT', 'SQLITE_OK', 'SQLITE_PRAGMA', 'SQLITE_REINDEX', 'SQLITE_UPDATE'])
+export function assertLedgerRuntime(proto = DatabaseSync.prototype, constants = SQL) {
+  const missing = []
+  if (typeof proto?.setAuthorizer !== 'function') missing.push('DatabaseSync#setAuthorizer')
+  for (const k of LEDGER_REQUIRED_CONSTANTS) if (!Number.isInteger(constants?.[k])) missing.push(k)
+  if (WRITE_CODES.has(undefined)) missing.push('SQLITE_write_class_constants')
+  if (missing.length) throw Object.assign(new Error(`LEDGER.RUNTIME_UNSUPPORTED: the write fence needs Node.js >= ${LEDGER_MIN_NODE}; running ${process.versions.node}; unavailable: ${missing.join(', ')}`), { code: 'LEDGER.RUNTIME_UNSUPPORTED', missing })
+}
 
 /** D3.8: the sticky meta flag that turns authenticated owner actions ON for a ledger (set by every controller start; the database itself refuses to clear it). */
 export const OWNER_ENFORCEMENT_KEY = 'ops:owner_decision_enforced'
@@ -27,13 +62,17 @@ const json = (x) => { const s = canonicalize(x); if (Buffer.byteLength(s) > MAX_
 
 export class Ledger {
   #depth = 0
+  #raw; #readOnly = false; #window = false; #denied = false; #backup = false
+  #gen = { state: 'open', cursor: 0, armed: null, closedCode: null, pinned: null }
   /**
    * `proposalReducer` (TEST CONFIGURATION ONLY — D3.5-H): a DISPOSABLE patched copy of the lifecycle reducer + contract ({label:'PROPOSAL_UNDER_TEST', applyEvent, createTask, lc}) used to
    * demonstrate a protected lifecycle proposal end to end. It is refused for any ledger that is not in-memory or under the OS temp directory, and such a ledger is marked so it can
    * never be reopened with the authoritative reducer (or vice versa). `ownerActionVerifier(taskId, ownerActionId)` (test configuration too) authenticates owner actions.
    */
-  constructor(db, { clock = Date.now, file = null, proposalReducer = null, ownerActionVerifier = null } = {}) {
-    this.db = db; this.clock = clock; this.file = file
+  constructor(db, { clock = Date.now, file = null, proposalReducer = null, ownerActionVerifier = null, readOnly = false, generationAuthority = null } = {}) {
+    this.#raw = db; this.#readOnly = readOnly === true; this.db = this.#facade(); this.clock = clock; this.file = file
+    if (generationAuthority !== null) { const fp = authorityFingerprint(generationAuthority); if (!fp) throw new Error('LEDGER.GENERATION_AUTHORITY_INVALID'); this.#gen.pinned = fp; this.#gen.authority = Object.freeze({ key_id: generationAuthority.key_id, public_key: generationAuthority.public_key }) }
+    if (!this.#readOnly) { assertLedgerRuntime(Object.getPrototypeOf(db)); db.setAuthorizer((code, a1, a2, dbName) => this.#authorize(code, a1, a2, dbName)) }
     if (proposalReducer && (proposalReducer.label !== 'PROPOSAL_UNDER_TEST' || typeof proposalReducer.applyEvent !== 'function' || typeof proposalReducer.createTask !== 'function' || !proposalReducer.lc)) throw new Error('LEDGER.PROPOSAL_REDUCER_INVALID')
     if (proposalReducer && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.PROPOSAL_REDUCER_OUTSIDE_TEMP')
     this.reducer = proposalReducer ?? { applyEvent, createTask }; this.lc = proposalReducer?.lc ?? loadLifecycle(); this.proposal = !!proposalReducer; this.ownerActionVerifier = ownerActionVerifier
@@ -50,26 +89,37 @@ export class Ledger {
    * not in-memory or under the OS temp directory (the same boundary as `proposalReducer`), it cannot be reached from a production option, and a static test confines every reference to this file and the simulation
    * harness. It never CLEARS enforcement: it only declines to establish it, and the flag is sticky in the database, so a file that was ever opened operationally stays enforced for every later handle.
    */
-  static open(file, { clock = Date.now, maxBytes = MAX_LEDGER_BYTES, migrationHook = null, proposalReducer = null, ownerActionVerifier = null, historicalFixture = false } = {}) {
+  static open(file, { clock = Date.now, maxBytes = MAX_LEDGER_BYTES, migrationHook = null, proposalReducer = null, ownerActionVerifier = null, historicalFixture = false, generationAuthority = null, authorize = null } = {}) {
     if (proposalReducer && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.PROPOSAL_REDUCER_OUTSIDE_TEMP') // refused BEFORE anything is created (review CR-7)
     if (historicalFixture === true && !Ledger.isTempLedgerPath(file)) throw new Error('LEDGER.FIXTURE_OUTSIDE_TEMP')
+    assertLedgerRuntime() // D3.9 CI compatibility: an unsupported runtime is refused BEFORE the file is created (no fallback)
     if (file !== ':memory:' && existsSync(file) && statSync(file).size > maxBytes) throw new Error('LEDGER.TOO_LARGE')
     const db = new DatabaseSync(file)
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;')
+    // D3.9-R2 (R6, d35-slots): busy_timeout FIRST — `journal_mode = WAL` itself needs the lock, and without a busy handler a concurrent opener failed at once with `database is locked`
+    try { db.exec('PRAGMA busy_timeout = 5000;'); db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;') } catch (e) { db.close(); throw Object.assign(new Error(`LEDGER.OPEN_PRAGMA_FAILED: ${String(e?.message ?? e).slice(0, 160)}`), { code: 'LEDGER.OPEN_PRAGMA_FAILED', cause: e }) }
     let ledger
-    try { ledger = new Ledger(db, { clock, file, proposalReducer, ownerActionVerifier }) } catch (e) { db.close(); throw e }
-    try { ledger.#migrate(migrationHook) } catch (e) { db.close(); throw e }
-    const mark = ledger.meta('reducer'); const tasks = db.prepare('SELECT COUNT(*) c FROM tasks').get().c
-    if (proposalReducer ? (mark !== 'PROPOSAL_UNDER_TEST' && tasks > 0) : mark === 'PROPOSAL_UNDER_TEST') { db.close(); throw new Error('LEDGER.REDUCER_MISMATCH') }
-    if (proposalReducer && !mark) ledger.setMeta('reducer', 'PROPOSAL_UNDER_TEST')
-    if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') { db.close(); throw new Error('LEDGER.CORRUPT') }
-    if (historicalFixture !== true) { try { ledger.#establishOwnerEnforcement() } catch (e) { db.close(); throw e } }
+    try { ledger = new Ledger(db, { clock, file, proposalReducer, ownerActionVerifier, generationAuthority }) } catch (e) { db.close(); throw e }
+    // D3.9-R2 (M5, R-D38-8): a FENCED ledger is closed BEFORE anything writes (migration, enforcement bootstrap); `authorize(ledger)` — an authorized maintenance path holding the exclusion (trusted-exclusion
+    // armHeldExclusion) — may arm this handle first. Without it a fenced ledger with a pending migration fails closed, exactly as before; nothing is ever written around the fence.
+    // D3.9-R2 (Low: connection leak): EVERY failure after the connection exists closes it (a malformed generation row, a fenced write, a reducer mismatch, corruption)
+    try {
+      const fresh = !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_history'").get()
+      ledger.#preMigrationFence(authorize)
+      ledger.#migrate(migrationHook)
+      if (fresh && typeof authorize === 'function' && ledger.#gen.state !== 'armed') ledger.#preMigrationFence(authorize) // D3.9-R2 (R-D38-8): a BRAND-NEW ledger is fenced right after its schema exists, before its first authority write
+      const mark = ledger.meta('reducer'); const tasks = db.prepare('SELECT COUNT(*) c FROM tasks').get().c
+      if (proposalReducer ? (mark !== 'PROPOSAL_UNDER_TEST' && tasks > 0) : mark === 'PROPOSAL_UNDER_TEST') throw new Error('LEDGER.REDUCER_MISMATCH')
+      if (proposalReducer && !mark) ledger.setMeta('reducer', 'PROPOSAL_UNDER_TEST')
+      if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw new Error('LEDGER.CORRUPT')
+      if (historicalFixture !== true) ledger.#establishOwnerEnforcement()
+      ledger.#initialFenceState()
+    } catch (e) { try { db.close() } catch { /* already closed */ } throw e }
     return ledger
   }
   /** Test / fixture convenience: `Ledger.open` without establishing owner enforcement (temp or in-memory ledgers only). See `open`. */
   static openFixture(file, opts = {}) { return Ledger.open(file, { ...opts, historicalFixture: true }) }
   #establishOwnerEnforcement() {
-    this.setMeta(OWNER_ENFORCEMENT_KEY, '1')
+    if (this.meta(OWNER_ENFORCEMENT_KEY) !== '1') this.setMeta(OWNER_ENFORCEMENT_KEY, '1') // idempotent bootstrap: no write when already established (a handle on a fenced ledger writes nothing at open)
     if (this.meta(OWNER_ENFORCEMENT_KEY) !== '1') throw new Error('LEDGER.ENFORCEMENT_NOT_ESTABLISHED')
     if (typeof this.ownerActionVerifier !== 'function') this.ownerActionVerifier = () => false // deny-all until a controller start installs the real verifier
   }
@@ -78,9 +128,9 @@ export class Ledger {
     const db = new DatabaseSync(file, { readOnly: true })
     db.exec('PRAGMA busy_timeout = 5000; PRAGMA trusted_schema = OFF;')
     if (db.prepare('PRAGMA application_id').get().application_id !== LEDGER_APPLICATION_ID || db.prepare('PRAGMA user_version').get().user_version > SCHEMA_VERSION) { db.close(); throw new Error('LEDGER.NOT_A_LEDGER') }
-    return new Ledger(db, { clock, file })
+    return new Ledger(db, { clock, file, readOnly: true })
   }
-  close() { this.db.close() }
+  close() { this.#raw.close() }
   /** In-memory, or a file whose (resolved) parent directory is the OS temp directory or inside it (path boundary respected; junctions resolved). */
   static isTempLedgerPath(file) {
     if (file === ':memory:') return true
@@ -98,22 +148,160 @@ export class Ledger {
       this.tx(() => { this.db.exec(m.sql); hook?.(m.version); this.db.exec(`PRAGMA application_id = ${LEDGER_APPLICATION_ID}; PRAGMA user_version = ${m.version}`)
         this.db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)').run(`migrated_${m.version}`, new Date(this.clock()).toISOString()) })
     }
-    this.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run('ledger_id', randomUUID())
+    if (!this.meta('ledger_id')) this.db.prepare('INSERT OR IGNORE INTO meta(key,value) VALUES (?,?)').run('ledger_id', randomUUID())
   }
 
-  /** BEGIN IMMEDIATE (takes the write lock up front, so check-then-write cannot race another writer). Nested calls become savepoints. */
+  // ---------------------------------------------------------------- the write boundary (D3.9-R A2)
+  #authorize(code, a1, a2, dbName) {
+    if (this.#window) return SQL.SQLITE_OK
+    if (code === SQL.SQLITE_ATTACH || code === SQL.SQLITE_DETACH) return this.#backup ? SQL.SQLITE_OK : (this.#denied = true, SQL.SQLITE_DENY)
+    if (this.#backup && typeof dbName === 'string' && /^vacuum_[0-9a-f]+$/.test(dbName)) return SQL.SQLITE_OK // VACUUM INTO writes only its own transient target schema, never `main`
+    if (WRITE_CODES.has(code) || (code === SQL.SQLITE_PRAGMA && a2 !== null && a2 !== undefined && !READ_PRAGMAS_WITH_ARG.has(String(a1).toLowerCase()))) { this.#denied = true; return SQL.SQLITE_DENY }
+    return SQL.SQLITE_OK
+  }
+  /** Compile `sql` outside any write window; a statement the authorizer refused is a WRITE and runs only inside a validated transaction. */
+  #run(sql, f) {
+    if (this.#readOnly || this.#window) return f(this.#raw.prepare(sql))
+    this.#denied = false; let s = null
+    try { s = this.#raw.prepare(sql) } catch (e) { if (!this.#denied) throw e }
+    if (s) return f(s)
+    return this.tx(() => f(this.#raw.prepare(sql)))
+  }
+  #execSql(sql) {
+    if (this.#readOnly || this.#window) return this.#raw.exec(sql)
+    // D3.9-R2 (N-3): NO backup exception on the façade any more (a closed handle wrote the ledger through `VACUUM INTO …; ATTACH '<ledger>' AS vacuum_x; INSERT …`). Backups use backupInto() only.
+    this.#denied = false
+    try { return this.#raw.exec(sql) } catch (e) { if (!this.#denied) throw e }
+    return this.tx(() => this.#raw.exec(sql))
+  }
+  #facade() {
+    const L = this
+    const stmt = (sql) => Object.freeze({ run: (...a) => L.#run(sql, (s) => s.run(...a)), get: (...a) => L.#run(sql, (s) => s.get(...a)), all: (...a) => L.#run(sql, (s) => s.all(...a)),
+      iterate: (...a) => L.#run(sql, (s) => s.all(...a))[Symbol.iterator](), columns: () => L.#raw.prepare(sql).columns() })
+    // NOT frozen on purpose: in-process fault-injection tests replace `prepare`; whatever they do still compiles on the private connection, whose authorizer decides every write
+    return { prepare: (sql) => stmt(String(sql)), exec: (sql) => L.#execSql(String(sql)), close: () => L.#raw.close(), get isTransaction() { return L.#raw.isTransaction }, get isOpen() { return L.#raw.isOpen } }
+  }
+  /**
+   * D3.9-R2 (N-3) — the ONLY backup operation. A FILE ledger is copied through a SEPARATE read-only connection, which can write nothing to the ledger whatever the target is; an in-memory ledger (tests) through exactly ONE
+   * statement this method constructs (the authorizer admits only its internal `vacuum_*` target schema while it runs). The façade itself refuses VACUUM INTO / ATTACH like any other write outside a validated window.
+   */
+  backupInto(target) {
+    if (typeof target !== 'string' || !target || target.includes('\0')) throw fenceError('BACKUP.BAD_TARGET')
+    const q = `VACUUM INTO '${target.replace(/'/g, "''")}'`
+    if (this.file && this.file !== ':memory:') { const ro = new DatabaseSync(this.file, { readOnly: true }); try { ro.exec('PRAGMA busy_timeout = 5000;'); ro.exec(q) } finally { ro.close() } return }
+    if (this.#readOnly || this.#depth > 0) throw fenceError('BACKUP.NOT_ALLOWED_HERE')
+    this.#backup = true; try { this.#raw.exec(q) } finally { this.#backup = false }
+  }
+  #close(code) { this.#gen.state = 'closed'; this.#gen.armed = null; this.#gen.closedCode = code; return fenceError(code) }
+  /** At the end of open(): a fresh handle on a FENCED ledger (any generation record, or an unreadable log) starts CLOSED (TRU-3) — unless an authorized path armed it during open (#preMigrationFence). */
+  #initialFenceState() { if (this.#readOnly || this.#gen.state === 'armed') return; const g = readGenerationLog(this.#raw); if (g.state !== 'uninitialized') this.#close(g.state === 'corrupt' ? g.code : 'LEDGER.WRITE_FENCE_CLOSED') }
+  #preMigrationFence(authorize) {
+    if (this.#readOnly || !this.#raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_history'").get()) return // a new database: no log can exist yet
+    const g = readGenerationLog(this.#raw); if (g.state === 'uninitialized') { if (typeof authorize === 'function') authorize(this); return } // an unfenced ledger: an authorized path may fence it now
+    this.#close(g.state === 'corrupt' ? g.code : 'LEDGER.WRITE_FENCE_CLOSED')
+    if (typeof authorize === 'function') authorize(this) // must arm through a minted exclusion (armFence); anything else leaves the handle closed
+  }
+  /** Runs INSIDE `BEGIN IMMEDIATE`: nobody else can append a generation until this transaction ends. Throws (the caller rolls back) when this handle may not write. */
+  #validateAtLock() {
+    const g = this.#gen
+    if (g.state === 'closed') throw fenceError(g.closedCode ?? 'LEDGER.WRITE_FENCE_CLOSED')
+    if (g.state === 'open' && !g.logTable) { if (!this.#raw.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_history'").get()) return; g.logTable = true } // a new database being migrated: no log can exist yet
+    const max = this.#raw.prepare('SELECT COALESCE(MAX(recovery_id),0) m FROM recovery_history').get().m
+    if (max < g.cursor) throw this.#close('LEDGER.GENERATION_LOG_ROLLED_BACK') // D3.9-R2 (Low): the append-only log went backwards under this handle (a restored / replaced / rewritten file) — fatal for EVERY handle, armed or not
+    const from = g.state === 'armed' ? Math.max(g.cursor, g.armed.rowId) : g.cursor
+    // an unarmed handle closes on ANY newer generation row (conservative); an armed holder is displaced only by a newer generation its configured authority SIGNED (D3.9-R2 N-4: a forged row fences nobody out)
+    const newer = g.state === 'armed' ? this.#newerAuthenticated(from, g.armed.authority) : this.#raw.prepare('SELECT recovery_id FROM recovery_history WHERE recovery_id > ? AND kind=? AND task_id IS NULL ORDER BY recovery_id LIMIT 1').get(from, GENERATION_KIND)
+    if (g.state === 'armed') {
+      const mine = this.#raw.prepare('SELECT detail_json FROM recovery_history WHERE recovery_id=? AND kind=? AND task_id IS NULL').get(g.armed.rowId, GENERATION_KIND)
+      let same = false; try { same = !!mine && tokenDigest(JSON.parse(mine.detail_json).token) === g.armed.digest } catch { same = false }
+      let held = false; try { held = g.armed.held() === true } catch { held = false }
+      if (!same || newer || !held) throw this.#close('LEDGER.STALE_GENERATION')
+    } else if (newer) throw this.#close('LEDGER.WRITE_FENCE_CLOSED') // the ledger became fenced while this unarmed handle was open
+    g.cursor = max
+  }
+
+  /** Is there a generation row after `from` whose token `authority` signed for THIS ledger? (bounded scan; unsigned / foreign rows are ignored) */
+  #newerAuthenticated(from, authority) {
+    if (!authority) return this.#raw.prepare('SELECT recovery_id FROM recovery_history WHERE recovery_id > ? AND kind=? AND task_id IS NULL ORDER BY recovery_id LIMIT 1').get(from, GENERATION_KIND) // no authority known: any row displaces (fail closed)
+    const id = this.#raw.prepare("SELECT value FROM meta WHERE key='ledger_id'").get()?.value
+    const rows = this.#raw.prepare('SELECT recovery_id, detail_json FROM recovery_history WHERE recovery_id > ? AND kind=? AND task_id IS NULL ORDER BY recovery_id LIMIT 65').all(from, GENERATION_KIND)
+    if (rows.length > 64) return rows[0] // more forged rows than any legitimate history explains: fail closed
+    for (const r of rows) { let t = null; try { t = JSON.parse(r.detail_json).token } catch { t = null } if (verifyGenerationToken(t, authority, { ledgerIdentity: id }).ok) return r }
+    return null
+  }
+  /** D3.9-R2 (N-4): the generation authority this handle trusts — configured at open, or pinned by the trusted exclusion module's FIRST append through this handle (its issuer's configuration), never by a ledger row. */
+  generationAuthority() { return this.#gen.authority ?? null }
+
+  /** BEGIN IMMEDIATE (takes the write lock up front, so check-then-write cannot race another writer). Nested calls become savepoints. The generation is validated AFTER the lock is taken (A2). */
   tx(fn) {
     if (this.#depth > 0) {
       const sp = `sp${this.#depth}`
-      this.db.exec(`SAVEPOINT ${sp}`); this.#depth += 1
-      try { const r = fn(); this.db.exec(`RELEASE ${sp}`); return r } catch (e) { this.db.exec(`ROLLBACK TO ${sp}; RELEASE ${sp}`); throw e } finally { this.#depth -= 1 }
+      this.#raw.exec(`SAVEPOINT ${sp}`); this.#depth += 1
+      try { const r = fn(); this.#raw.exec(`RELEASE ${sp}`); return r } catch (e) { this.#raw.exec(`ROLLBACK TO ${sp}; RELEASE ${sp}`); throw e } finally { this.#depth -= 1 }
     }
-    this.db.exec('BEGIN IMMEDIATE'); this.#depth = 1
-    try { const r = fn(); this.db.exec('COMMIT'); return r } catch (e) { try { this.db.exec('ROLLBACK') } catch { /* already rolled back */ } throw e } finally { this.#depth = 0 }
+    if (!this.#readOnly && this.#gen.state === 'closed') throw fenceError(this.#gen.closedCode ?? 'LEDGER.WRITE_FENCE_CLOSED') // before taking the lock: a closed handle never even contends for it
+    this.#raw.exec('BEGIN IMMEDIATE'); this.#depth = 1
+    try {
+      if (!this.#readOnly) { this.#validateAtLock(); this.#window = true }
+      const r = fn(); this.#raw.exec('COMMIT'); return r
+    } catch (e) { this.#abort(); throw e } finally { this.#depth = 0; this.#window = false }
   }
+  /** Roll back; a transaction that cannot be rolled back WEDGES the handle — it is closed for good with a precise code instead of failing every later BEGIN obscurely (D3.9-R2 Low). */
+  #abort() { try { if (this.#raw.isTransaction) this.#raw.exec('ROLLBACK') } catch { /* checked below */ } try { if (this.#raw.isTransaction && !this.#readOnly) this.#close('LEDGER.TRANSACTION_WEDGED') } catch { /* closed */ } }
+  /**
+   * PRIVILEGED: append an issuer-signed generation token (an acquisition or a takeover). The authority is the TOKEN: verified at the write lock against the issuer pinned by the ledger's FIRST generation record (or the
+   * issuer configured at open), bound to this ledger's identity, strictly newer than every recorded generation. Any handle may call it; nothing else in the ledger can create a generation.
+   * @returns {{ok:true, generation:number, digest:string, row_id:number}|{ok:false, code:string}}
+   */
+  appendGeneration(token, authority) {
+    if (this.#readOnly) return { ok: false, code: 'LEDGER.READ_ONLY' }
+    if (this.#depth > 0) return { ok: false, code: 'GENERATION.APPEND_INSIDE_TRANSACTION' }
+    const fp = authorityFingerprint(authority); if (!fp) return { ok: false, code: 'GENERATION.AUTHORITY_NOT_CONFIGURED' }
+    if (this.#gen.pinned && this.#gen.pinned !== fp) return { ok: false, code: 'GENERATION.AUTHORITY_MISMATCH' } // D3.9-R2 (N-4): the CONFIGURED authority decides, never the first ledger row
+    try { this.#raw.exec('BEGIN IMMEDIATE'); this.#depth = 1 } catch (e) { return { ok: false, code: `GENERATION.LOCK_FAILED:${String(e?.code ?? e?.errcode ?? 'ERROR')}`.slice(0, 60) } } // D3.9-R2 (Low): acquisition failure is a result, not a throw
+    try {
+      const id = this.#raw.prepare("SELECT value FROM meta WHERE key='ledger_id'").get()?.value
+      const log = readGenerationLog(this.#raw, { authority, ledgerIdentity: id }); if (log.state === 'corrupt') throw fenceError(log.code) // only rows THIS authority signed count; unsigned / foreign rows are ignored
+      // a handle WITHOUT a configured authority may append only when EVERY existing generation row verifies under the supplied one: it cannot tell a forged row from another issuer's, so it never takes over (fail closed)
+      if (!this.#gen.pinned && (log.ignored ?? 0) > 0) throw fenceError('GENERATION.AUTHORITY_MISMATCH')
+      const v = verifyGenerationToken(token, authority, { ledgerIdentity: id }); if (!v.ok) throw fenceError(v.code)
+      if (log.state === 'ok' && v.generation <= log.generation) throw fenceError('GENERATION.NOT_NEWER')
+      this.#window = true
+      const r = this.#raw.prepare('INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (NULL,?,?,?)').run(GENERATION_KIND, json({ generation: v.generation, holder: v.holder, token, authority: fp }), this.now())
+      // D3.9-R2 (M10): a SUCCESSOR generation announces that the previous holder lost the exclusion IN THE SAME TRANSACTION as the append (the stale holder can write nothing; a separate later write could be lost)
+      if (log.state === 'ok') this.#raw.prepare("INSERT OR IGNORE INTO outbox(task_id,kind,dedupe_key,payload_json,status,next_attempt_at,created_at) VALUES (NULL,'delivery_status',?,?,'pending',?,?)").run(`exclusion_lost:${log.generation}`, JSON.stringify({ milestone: 'exclusion_lost', previous_generation: log.generation, generation: v.generation, simulated: true }), this.now(), this.now())
+      this.#raw.exec('COMMIT')
+      if (!this.#gen.pinned) { this.#gen.pinned = fp; this.#gen.authority = Object.freeze({ key_id: authority.key_id, public_key: authority.public_key }) } // the trusted caller's configured issuer, pinned on THIS handle
+      return { ok: true, generation: v.generation, digest: v.digest, row_id: Number(r.lastInsertRowid) }
+    } catch (e) { this.#abort(); return { ok: false, code: String(e?.code ?? 'GENERATION.APPEND_FAILED').slice(0, 60) } } finally { this.#depth = 0; this.#window = false }
+  }
+  /** Arm this handle with a MINTED fencing exclusion (its credential is read from the trusted module, never from the caller). Validated at the write lock. @returns {{ok:true}|{ok:false, code:string}} */
+  armFence(exclusion) {
+    if (this.#readOnly) return { ok: false, code: 'LEDGER.READ_ONLY' }
+    const c = fencingCredentialOf(exclusion); if (!c) return { ok: false, code: 'LEDGER.FENCE_CREDENTIAL_INVALID' }
+    if (this.#depth > 0) return { ok: false, code: 'LEDGER.ARM_INSIDE_TRANSACTION' }
+    if (c.authority && this.#gen.pinned && authorityFingerprint(c.authority) !== this.#gen.pinned) return { ok: false, code: 'GENERATION.AUTHORITY_MISMATCH' }
+    try { this.#raw.exec('BEGIN IMMEDIATE') } catch (e) { return { ok: false, code: `LEDGER.ARM_LOCK_FAILED:${String(e?.code ?? e?.errcode ?? 'ERROR')}`.slice(0, 60) } } // D3.9-R2 (Low)
+    try {
+      if (this.#raw.prepare("SELECT value FROM meta WHERE key='ledger_id'").get()?.value !== c.ledgerIdentity) return { ok: false, code: 'LEDGER.FENCE_WRONG_LEDGER' }
+      const mine = this.#raw.prepare('SELECT detail_json FROM recovery_history WHERE recovery_id=? AND kind=? AND task_id IS NULL').get(c.rowId, GENERATION_KIND)
+      let same = false; try { same = !!mine && tokenDigest(JSON.parse(mine.detail_json).token) === c.digest } catch { same = false }
+      const newer = this.#newerAuthenticated(c.rowId, c.authority ?? null)
+      if (!same || newer || c.held() !== true) return { ok: false, code: 'LEDGER.STALE_GENERATION' }
+      const max = this.#raw.prepare('SELECT COALESCE(MAX(recovery_id),0) m FROM recovery_history').get().m
+      const authority = c.authority ? Object.freeze({ key_id: c.authority.key_id, public_key: c.authority.public_key }) : null
+      this.#gen = { ...this.#gen, state: 'armed', armed: { rowId: c.rowId, digest: c.digest, held: c.held, exclusion, authority }, closedCode: null, cursor: Math.max(this.#gen.cursor, max),
+        ...(authority && !this.#gen.pinned ? { pinned: authorityFingerprint(authority), authority } : {}) }
+      return { ok: true }
+    } finally { try { this.#raw.exec('ROLLBACK') } catch { /* nothing to roll back */ } }
+  }
+  /** Losing (releasing) the exclusion CLOSES the handle — it never returns to unfenced writing (TRU-1). Only the exclusion that armed it can disarm it. */
+  disarmFence(exclusion) { if (this.#gen.state === 'armed' && this.#gen.armed.exclusion === exclusion) this.#close('LEDGER.WRITE_FENCE_RELEASED') }
+  /** Read-only description for diagnostics and the health projection. */
+  fenceState() { const g = this.#gen; return Object.freeze({ state: this.#readOnly ? 'read_only' : g.state, code: g.closedCode, armed_row: g.armed?.rowId ?? null }) }
   now() { return this.clock() }
   meta(key) { return this.db.prepare('SELECT value FROM meta WHERE key=?').get(key)?.value ?? null }
-  setMeta(key, value) { this.db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)').run(key, String(value)) }
+  setMeta(key, value) { this.db.prepare('INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)').run(key, String(value)) } // D3.9-R A2: a write like any other — inside a transaction validated at the write lock
 
   // ---------------------------------------------------------------- tasks
   /** Idempotent: the same requirements/scope/acceptance on the same base is the same task (submit_key = their digest). */
@@ -410,7 +598,8 @@ export class Ledger {
       return { ok: true, extra, task_id: l.task_id, new_fencing_token: t.fencing_token + 1, superseded_lease: l.lease_id }
     })
   }
-  recordRecovery(taskId, kind, detail) { this.db.prepare('INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (?,?,?,?)').run(taskId, kind, json(detail), this.now()) }
+  recordRecovery(taskId, kind, detail) { if (kind === GENERATION_KIND) throw fenceError('GENERATION.APPEND_ONLY_THROUGH_ISSUER'); this.db.prepare( // D3.9-R2 (N-4): a generation row is written ONLY by appendGeneration (a verified, signed token)
+'INSERT INTO recovery_history(task_id,kind,detail_json,at) VALUES (?,?,?,?)').run(taskId, kind, json(detail), this.now()) }
   recoveryHistory(taskId) { return this.db.prepare('SELECT kind, detail_json, at FROM recovery_history WHERE task_id IS ? ORDER BY recovery_id').all(taskId).map((r) => ({ kind: r.kind, at: r.at, detail: JSON.parse(r.detail_json) })) }
 
   // ---------------------------------------------------------------- plans, checkpoints, resources, waits

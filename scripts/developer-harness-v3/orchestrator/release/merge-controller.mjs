@@ -10,8 +10,11 @@ import { packageOf } from '../delivery/eligibility.mjs'
 import { suspendTechnically, suspensionAllowsRun } from '../suspension.mjs'
 import { advanceBase, ensureDelivery, pollDue, schedulePoll } from '../delivery/state.mjs'
 import { verifyDocument } from './documents.mjs'
+import { acceptKept, dropKept } from './kept-documents.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from './release-contract.mjs'
+import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { ensureEffectGate } from '../effects/effect-gate.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
@@ -19,11 +22,12 @@ export const MERGE_DEFAULTS = Object.freeze({ pollBaseMs: 60_000, pollMaxMs: 15 
 
 export class MergeController {
   /** @param {{delivery:import('../delivery/controller.mjs').DeliveryController, merger:{call:Function}, credential:object, cfg?:object, contract?:object}} o  `credential` = the merge-scoped credential (merger only). */
-  constructor({ delivery, merger, credential, cfg = {}, contract = REPOSITORY_RELEASE_CONTRACT }) {
-    this.d = delivery; this.cfg = { ...MERGE_DEFAULTS, ...cfg }; this.contract = contract; this.busy = false
+  constructor({ delivery, merger, credential, exclusion = null, cfg = {}, contract = REPOSITORY_RELEASE_CONTRACT, effectGate = null }) {
+    this.effectGate = effectGate // D3.9-R A1: MANDATORY (createEffectGate bound to THIS controller's exclusion); absent = the tick is blocked and every dispatch refused
+    this.d = delivery; this.cfg = { ...MERGE_DEFAULTS, ...cfg }; this.contract = contract; this.busy = false; this.exclusion = exclusion // D3.9 R-61: the merge path requires the same verified single-controller exclusion
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => this.ctx(), observe: (op, p, e) => delivery.observe(op, p, e), adapter: merger, credentials: Object.freeze({ merge_pull_request: credential }),
       api: Object.freeze({ merge_pull_request: Object.freeze({ op: 'merge_pull', args: (p) => ({ number: p.pr_number, sha: p.head_sha, merge_method: p.merge_method }) }) }),
-      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg })
+      validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generationToken, guard: () => this.d.sealGate?.guard?.() ?? { ok: true }, gate: () => this.effectGate })
   }
   get L() { return this.d.L }
   get policy() { return this.d.policy }
@@ -36,8 +40,11 @@ export class MergeController {
   }
 
   /** Exact target checks against the CURRENT trusted facts, at intent creation AND at the dispatch boundary (a merge intent is re-validated against live eligibility right before the call). */
+  /** D3.9 R-61 / F-5: no merge work (and no merge dispatch) without a verified, TRUSTED single-controller exclusion (orchestrator/exclusion/trusted-exclusion.mjs); a simulated one only in simulation. */
+  requireExclusion() { const x = checkExclusion(this.exclusion, { simulated: this.cfg.simulated === true, prefix: 'MERGE' }); if (!x.ok) throw Object.assign(new Error(x.code), { code: x.code }) }
   validator() {
     return async (p, t) => {
+      if (!checkExclusion(this.exclusion, { simulated: this.cfg.simulated === true, prefix: 'MERGE' }).ok) return { ok: false, code: 'MERGE.CONTROLLER_EXCLUSION_LOST' }
       const L = this.L; const d = L.delivery(t.task_id); const c = L.currentCandidate(t.task_id)
       if (t.cancelled) return { ok: false, code: 'TASK.CANCELLED' }
       if (t.state !== 'merge_eligible') return { ok: false, code: `MERGE.STATE_NOT_MERGE_ELIGIBLE:${t.state}` }
@@ -77,7 +84,7 @@ export class MergeController {
   async tick() {
     if (this.busy) return { progressed: false, busy: true }
     this.busy = true
-    try { this.d.start(); return await this.#tick() } finally { this.busy = false }
+    try { this.requireExclusion(); this.d.start(); const e = await ensureEffectGate(this.effectGate); if (!e.ok) return { progressed: false, steps: [], blocked: e.code }; const g = this.d.sealGate ? await this.d.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; return await this.#tick() } finally { this.busy = false } // D3.9 F-1: the SAME gate as the delivery controller
   }
   async #tick() {
     const L = this.L; const out = []
@@ -131,7 +138,7 @@ export class MergeController {
   async toMerged(taskId) {
     const L = this.L; const t = L.getTask(taskId)
     if (t.state === 'merged') return NONE
-    const a = await this.d.accept(this.d.verifier, 'issue_merge_receipt', { task_id: taskId })
+    const a = await acceptKept(this.d, 'merge_receipt', 'issue_merge_receipt', { task_id: taskId }, `${taskId}:${t.head_sha}`) // D3.9 R-50: kept atomically with the evidence acceptance, re-verified on every use
     if (!a.ok) {
       if (['ISSUER.MERGE_LINEAGE_REFUSED', 'ISSUER.MERGED_PR_NOT_THE_CANDIDATE', 'ISSUER.MERGE_COMMIT_NOT_ON_MAIN'].includes(a.code)) return this.ownerBlock(taskId, `MERGE_NOT_VERIFIABLE:${a.code}`) // something merged that V3 cannot prove is its verified candidate
       if (/NOT_AN_ISSUER_OF_TYPE|EVIDENCE_TYPE_NOT_IN_POLICY/.test(a.code)) return this.suspend(taskId, 'MERGE_RECEIPT_AUTHORITY_MISSING', [a.code], { terminal: true, howToResume: 'The active policy has no reader-issued merge_receipt (proposal P8). A merge that happened cannot be recorded as a verified milestone without it.' })
@@ -146,6 +153,9 @@ export class MergeController {
         .run(taskId, doc.pr_number, doc.candidate_sha, doc.candidate_tree, doc.base_sha, doc.merge_commit_sha, doc.method, JSON.stringify(doc.parents), doc.merged_by, doc.independent_actor ? 1 : 0, a.evidence_id, v.digest, doc.observed_at, L.now())
       L.db.prepare("INSERT INTO delivery_milestones(task_id,milestone,candidate_sha,tree_digest,base_sha,evidence_ref,reached_at) VALUES (?, 'merged', ?, ?, ?, ?, ?)").run(taskId, doc.candidate_sha, doc.candidate_tree, doc.base_sha, a.evidence_id, L.now())
       const r = L.transition(taskId, 'merged'); if (!r.ok) throw new Error(`MERGE.TRANSITION_REFUSED:${r.problems[0]}`)
+      dropKept(L, 'merge_receipt', `${taskId}:${t.head_sha}`)
+      // D3.9-R A9 (SEC-14): the reader-SIGNED receipt document stays with the row (same transaction), so every later linkage check binds the row's merge_commit_sha to what the reader signed
+      L.setMeta(`merge_receipt_document:${taskId}:${doc.merge_commit_sha}`, JSON.stringify({ document: a.issued.document, document_signature: a.issued.document_signature, document_digest: a.issued.document_digest }))
       L.recordRecovery(taskId, 'merged', { merge_commit: doc.merge_commit_sha, method: doc.method, independent_actor: doc.independent_actor })
       this.alignMergedDependents(taskId, doc)
       return r

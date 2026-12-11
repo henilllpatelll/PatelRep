@@ -1,0 +1,128 @@
+{
+  "schema": "patelrep.developer-harness-v3.design-proposal",
+  "version": 1,
+  "id": "P13r1-ci-node-24.24.0",
+  "status": "inert_proposal_not_applied",
+  "supersedes_for_selection_only": {
+    "id": "P13-ci-node24",
+    "files": ["P13-d39-ci-node24-v3-runtime-transition.patch (sha256 3e5c16f82304b7915d5dcd35a052877edf451464aaae09119d6391cac16e70ea)", "P13-d39-ci-node24-v3-runtime-transition.proposal.json"],
+    "note": "KEPT BYTE-FOR-BYTE as historical evidence. It proposed a floating node-version \"24\", which the architect rejected for initial V3 certification. It is not withdrawn from the record and is not to be applied."
+  },
+  "requires_independent_review": true,
+  "requires_owner_authorization": true,
+  "title": "D3.9 CI compatibility r1: EXACT Node 24.24.0 for the V3 regression step only, with a digest-bound capability gate",
+  "decision_applied": {
+    "node_22": "unchanged for the 67 release contracts, application tooling, provenance preparation and V2 verification (steps 1-5 byte-identical)",
+    "v3_ci_runtime": "exactly Node v24.24.0 (official release notes: 2026-12-09, Krypton LTS, security release; the release index lists the date as 2026-12-07 - a discrepancy recorded, not resolved)",
+    "floating_24": "rejected for initial V3 certification (an explicit mutation proves it is refused)",
+    "local_runtime": "the authorized system Node v24.19.0 is kept for local synthetic testing; nothing installs or runs another runtime. The v24.24.0 gate result can therefore NOT be produced locally: the gate refuses 24.19.0 under --exact 24.24.0 (verified), and the first success is the protected Linux run"
+  },
+  "base": { "main_sha": "83b263db7b58b5f6030ea2d86a8f9ee78e386a92", "note": "prepared against current main (pristine git-archive export), not against the D3.9 branch" },
+  "patch": {
+    "file": "P13r1-d39-ci-exact-node-24-24-0-v3-runtime-transition.patch",
+    "sha256": "f24478e7677db0c0162c00f3a05f2824379d83489c8f68f43353a87cb7553dfd",
+    "bytes": 19531,
+    "applies_with": "git apply --check on a pristine archive export of origin/main 83b263db: CLEAN; on the D3.9 worktree: CLEAN (the three files are byte-identical on both). The ORIGINAL P13 patch also applies cleanly to main."
+  },
+  "digest_convention": "sha256 of LF-normalized content (as the V2 trusted-provenance verifier and the workflow test compute it); git blob ids are of the LF content",
+  "three_runtime_requirements_kept_distinct": {
+    "1_general_supported_runtime_capability": "Node >= 24.10.0 with a functioning SQLite authorizer. Enforced by the ledger itself (LEDGER.RUNTIME_UNSUPPORTED, before any writable file exists) and by the gate with no argument. Compatible with the authorized local v24.19.0. Never optional.",
+    "2_exact_protected_ci_certification": "The gate run with `--exact 24.24.0`: the RESOLVED process.versions.node must equal it. The value is supplied by the pinned workflow step (and equals the setup-node input, both pinned by the workflow test), never by the gate file.",
+    "3_future_live_runtime_identity_and_execution_closure": "NOT provided and NOT claimed: a pinned binary identity or execution closure for a live controller. This gate attests the CI runtime only. It remains a separate, later requirement."
+  },
+  "gate": {
+    "path": "scripts/developer-harness-v3/ci/assert-runtime.mjs",
+    "git_blob": "632b70576bd3da68ef772c57d6634e9b92d62554",
+    "sha256": "aa0ce3d8f9feebef8a4b5e1e8ae2eec7b01d9da8e6090c1a7cfd49bc2a23d92e",
+    "checks": [
+      "Node >= 24.10.0; with --exact, the exact resolved version (an invalid or sub-floor exact value is refused)",
+      "node:sqlite loadable (named RUNTIME.SQLITE_UNAVAILABLE otherwise, never a crash without a code)",
+      "all 29 SQLITE_* constants the ledger's authorizer references exist",
+      "FUNCTIONAL, per write class: for each of 27 classes (25 always + the 2 virtual-table classes where the build has fts5) a real authorizer denying exactly that class refuses a statement of that class, and the same statement runs once the authorizer is cleared",
+      "the callback receives (code, arg1, arg2, database name) with the pragma-assignment vs read distinction the ledger's pragma rule relies on"
+    ],
+    "limits": "Virtual-table classes are probed functionally only where the SQLite build includes fts5; otherwise their constants are required but only existence-checked and the record says `virtual_tables: constant_only`.",
+    "self_contained": "imports only node: built-ins, so the SAME BYTES are valid on main and on the D3.9 branch"
+  },
+  "protection_of_the_gate_cannot_change_without_protected_review": {
+    "mechanism_chosen": "A. The gate file's LF sha256 is a literal inside scripts/developer-harness-v2-ci-workflow.test.mjs (V3_GATE_SHA256), checked by checkWorkflow on every run; the same pinned test pins the setup-node step (exact version), the gate step (command, `--exact 24.24.0`, timeout) and their order. That test IS a member of the V2 enforcement set (PINS in enforcement-set.mjs), so any change to the gate, the step or the version requires a protected-transition entry.",
+    "why_not_B": "B (adding the gate to the enforcement set) was evaluated and demonstrated: the trusted verifier computes the candidate set with MAIN's definition. A member the candidate adds to PINS/FIXED is not in main's definition, so in the same PR it is not observed at all (verified: observed changes stay the same 2 paths), and under the candidate's own definition it would appear as a third path that authenticates nothing. B would only start protecting the file after merge. It can be added in a LATER, separately reviewed transition if the owner wants defence in depth; it is not needed to bind the gate now and would widen this entry (and any DH-01 pin dependency).",
+    "residual": "Digest-pinning is a tripwire plus the protected-change requirement on the guard; it is not a signature. A PR that edits the gate, the guard and the PINS together is exactly a protected change and is refused without a register entry that names the exact digests."
+  },
+  "changes_protected_transition": [
+    {
+      "path": ".github/workflows/ci.yml",
+      "class": "control-plane workflow (human-only automation category); pinned in full by the workflow test; NOT in the V2 enforcement set, so NOT in the register entry",
+      "from_sha256": "d137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd",
+      "to_sha256": "15a26663b9e07a0431b4dd11f4889d9c1029aa770b552f2497115b538307a243",
+      "from_blob": "3dd3cbeeb97ed5e6d38f602760e3e23b4a19356e",
+      "to_blob": "faa8e09869e47f44aea843e38352e8c45cf964f8",
+      "edit": "ONE hunk after the V2 suites step: comment + `actions/setup-node@v7` with the single input node-version \"24.24.0\" + the gate step `node scripts/developer-harness-v3/ci/assert-runtime.mjs --exact 24.24.0` (timeout 2). The V3 suites step, CI Gate and everything else byte-identical."
+    },
+    {
+      "path": "scripts/developer-harness-v2-ci-workflow.test.mjs",
+      "class": "V2 enforcement set member - IN the register entry",
+      "from_sha256": "f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0",
+      "to_sha256": "096dc1a776c7727d704a76363eb934de91bb289ca0ef2b766ecbd92edf2ae89a",
+      "from_blob": "42b6ff85044dcfaa1a0086b5fed397415b767e6f",
+      "to_blob": "770b8d5e3d07278904c45c5d0de907b23465e22d",
+      "edit": "step count 6 -> 8; exact-step rules for the Node step (exact version) and the gate step; gate digest literal; uniqueness rules; 19 new mutations (9 for the Node step including floating "24" and the older 24.19.0, 10 for the gate step including a missing or different --exact); a dedicated gate-digest test; order and 'moved after the V3 suites' assertions; the two re-pinned digests below."
+    },
+    {
+      "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+      "class": "V2 enforcement ROOT file (holds PINS) - IN the register entry; its edit is the separate RE-PIN commit",
+      "from_sha256": "d2a243e6a34d5c5917eca3fb36342f6b08ea3443cc11b6b07a94fe1753eecd9f",
+      "to_sha256": "f77c226dedfc43ecac39ffdedcf7612bebbddd354ff3e6be379bcf99fca17da6",
+      "from_blob": "f63a6ae66bbecc8a2834329b55c6ca63c383f033",
+      "to_blob": "e33999fef0c71bf957011995903c30dabc0aef12",
+      "edit": "ONE value: the PINS entry of the workflow test (f0d04e23... -> 096dc1a7...)."
+    }
+  ],
+  "pins_inside_the_workflow_test": {
+    "BASELINE_RELEASE_BLOCK_SHA256": { "from": "59024bf6f65c7cf9c753beb80407ad61150d660a90780c5abf5afc96aceec8e2", "to": "2cc079f8b6944827fde848c21ffae1e566f65e41665a0456be2d59006f977250" },
+    "BASELINE_WORKFLOW_SHA256": { "from": "d137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd", "to": "15a26663b9e07a0431b4dd11f4889d9c1029aa770b552f2497115b538307a243" },
+    "V3_GATE_SHA256": { "from": null, "to": "aa0ce3d8f9feebef8a4b5e1e8ae2eec7b01d9da8e6090c1a7cfd49bc2a23d92e" },
+    "unchanged": "BASELINE_GATE_BLOCK_SHA256 (CI Gate), BASELINE_RELEASE_SHA256 (the 67-file contract list), PREP_STEP, HARNESS_STEP, V3_STEP, permissions and secrets counts"
+  },
+  "observed_protected_change_inventory": {
+    "method": "computed with MAIN's enforcement-set definition (digestSet + rootDigests from the trusted copy) over a pristine archive export of main and over the patched tree - the same two views the trusted verifier compares",
+    "result": "exactly 2 changed members out of 84: scripts/developer-harness-v2-ci-workflow.test.mjs and scripts/developer-harness-v2/context/enforcement-set.mjs",
+    "not_in_the_inventory": ["the gate (not a member of main's set)", ".github/workflows/ci.yml (not a member)", "the d34-ci-runner test (not a member)"],
+    "register_entry_must_equal_this_list_exactly": "not the list of all changed files (5 files change; 2 are observed)"
+  },
+  "transition_pr_inventory_PR_T": {
+    "built_from": "current origin/main; contains ONLY the following",
+    "implementation_commit": [
+      { "path": ".github/workflows/ci.yml", "source": "this proposal's patch" },
+      { "path": "scripts/developer-harness-v2-ci-workflow.test.mjs", "source": "this proposal's patch" },
+      { "path": "scripts/developer-harness-v3/ci/assert-runtime.mjs", "source": "NEW file, git blob 632b70576bd3da68ef772c57d6634e9b92d62554 (identical bytes to the D3.9 branch)" },
+      { "path": "scripts/developer-harness-v3/tests/d34-ci-runner.test.mjs", "source": "the D3.9 branch's version, git blob 5eacea6d6f858529635147ff64cbee0b7b50dbd9 (main's blob efaecaf6fde556917277d21fdaac5ac299ba052f); the delta is purely the gate's tests, appended" }
+    ],
+    "separate_repin_commit": [{ "path": "scripts/developer-harness-v2/context/enforcement-set.mjs", "source": "this proposal's patch (one PINS value)" }],
+    "excluded_on_purpose": ["ledger.mjs diagnostics and constants list", "d39r-generation-fencing / d39r2-restore-authority test edits (the gate-vs-ledger cross-check lives in d39r-generation-fencing and exists only on the D3.9 branch)", "docs 73/74, P13 and P13r1 files, manifest.json", "every other D3.9 file (ledger architecture, fixtures, proposals)"],
+    "no_new_test_file": "run-v3-suites.mjs EXPECTED_FILES is untouched; the gate's tests live in the existing d34-ci-runner test file",
+    "no_divergent_gate": "The gate is the SAME 112-line file on both sides; on main it is added by PR-T, on D3.9 it already exists with identical bytes, so merging main into #288 is an identical add (no conflict, no second implementation). The d34-ci-runner test: the D3.9 branch's version equals main's plus the same appended tests; PR-T carries that exact version. A byte comparison of both before the merge is a required step. The gate-vs-ledger constant cross-check test exists only on D3.9 and guards drift in that direction."
+  },
+  "register_entry_template": {
+    "note": "INERT TEMPLATE. PT-0003 is NOT created or populated. PT-0001 (PR 273, expired 2026-12-09) and PT-0002 (PR 276, expired 2026-12-10) exist; the register must carry trusted main's register unchanged in PR-T itself.",
+    "id": "PT-0003",
+    "pull_request": "<number of PR-T, opened BEFORE the register-only PR>",
+    "head_sha": "<X: the exact reviewed PR-T head>",
+    "approved_by": "owner",
+    "approved_on": "<owner-chosen UTC date>",
+    "expires_on": "<approved_on + at most 31 days>",
+    "reason": "D3.9 CI compatibility r1: exact Node 24.24.0 for the V3 regression step with a digest-bound runtime capability gate",
+    "changes": [
+      { "path": "scripts/developer-harness-v2-ci-workflow.test.mjs", "from": "f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0", "to": "096dc1a776c7727d704a76363eb934de91bb289ca0ef2b766ecbd92edf2ae89a" },
+      { "path": "scripts/developer-harness-v2/context/enforcement-set.mjs", "from": "d2a243e6a34d5c5917eca3fb36342f6b08ea3443cc11b6b07a94fe1753eecd9f", "to": "f77c226dedfc43ecac39ffdedcf7612bebbddd354ff3e6be379bcf99fca17da6" }
+    ],
+    "caveat": "`from` is main's digest when the entry is written: if either file changes on main first (including by another consumed transition), recompute `from`, re-review and renew. A change list that is a subset, superset or other content never matches."
+  },
+  "owner_pin_dependencies": {
+    "dh01_launch_guard": "UNVERIFIED. The launch guard references enforcement-set.mjs, but inspecting launch-guard resources is denied to this session (DH01.SELF_PROTECTION) and was not attempted by another route. The OWNER must check, before the merge and after it, whether the DH-01 pins cover enforcement-set.mjs or the workflow test, and re-pin by hand if they do.",
+    "checked_and_not_dependent": "bypass-scopes.json, bypass-pins.mjs, bypass-authorization.mjs, policy-engine.mjs and the local policy hook do not reference enforcement-set.mjs by path; `bypass-pins.mjs --print` was not run (owner-only)."
+  },
+  "first_linux_24_24_0_run": "UNVERIFIED and a separate required verification: no local run can use v24.24.0. The V3 registry has been run only on v24.19.0 / Windows. The first Linux v24.24.0 execution (PR-T's protected CI, which runs main's existing registry; later #288's) is where Linux-specific and 24.24.0-specific behaviour is first tested.",
+  "recommended_sequence": "see doc 74 section 7 (reconciled with docs/developer-harness-v2/13-phase-8-ci-integration.md section 9 and protected-transitions.json)",
+  "not_done": ["no protected file modified in the worktree", "no branch, PR, register entry or push", "no workflow dispatched", "no runtime installed or executed besides C:\\Program Files\\nodejs\\node.exe v24.19.0"]
+}

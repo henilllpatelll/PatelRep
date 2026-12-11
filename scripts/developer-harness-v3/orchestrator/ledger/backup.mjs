@@ -29,7 +29,7 @@ export function backupLedger(ledger, destFile) {
   if (existsSync(destFile)) return { ok: false, code: 'BACKUP.DESTINATION_EXISTS' }
   const tmp = `${destFile}.${randomBytes(6).toString('hex')}.partial`
   try {
-    ledger.db.exec(`VACUUM INTO ${sqlQuote(tmp)}`)
+    ledger.backupInto(tmp) // D3.9-R2 (N-3): a separate read-only connection, never the writable façade
     const v = verifyLedgerFile(tmp)
     if (!v.ok) { rmSync(tmp, { force: true }); return v }
     const digest = sha256File(tmp)

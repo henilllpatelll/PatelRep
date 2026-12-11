@@ -1,0 +1,466 @@
+diff --git a/docs/developer-harness-v3/authority-contract.json b/docs/developer-harness-v3/authority-contract.json
+index 144dcfe..1fbe378 100644
+--- a/docs/developer-harness-v3/authority-contract.json
++++ b/docs/developer-harness-v3/authority-contract.json
+@@ -39,10 +39,10 @@
+     "launch_claude_session": { "class": "allowed", "identities": ["orchestrator"], "checks": ["spend", "launch_environment", "credentials_env"] },
+ 
+     "start_bypass_permissions_session": { "class": "safeguarded", "identities": ["orchestrator"], "required_evidence": ["isolation_attestation"], "checks": ["spend", "launch_environment", "credentials_env", "environment_isolation"], "requires_activation": true },
+-    "publish_candidate_branch": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["task_authority", "test_results"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change", "credentials_env"], "requires_activation": true },
++    "publish_candidate_branch": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["task_authority", "test_results", "independent_review"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change", "credentials_env", "delivery_target"], "requires_activation": true },
+     "open_draft_pull_request": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["task_authority", "test_results", "independent_review", "publication_receipt"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change", "delivery_target"], "requires_activation": true },
+     "update_pull_request_metadata": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["task_authority", "publication_receipt"], "checks": ["candidate_binding", "delivery_target"], "requires_activation": true },
+-    "mark_pull_request_ready": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["task_authority", "test_results", "independent_review", "publication_receipt", "ci_gate"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change"], "requires_activation": true },
++    "mark_pull_request_ready": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["task_authority", "test_results", "independent_review", "publication_receipt", "ci_gate"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change", "delivery_target"], "requires_activation": true },
+     "rerun_ci_jobs": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["publication_receipt", "ci_failure_diagnosis"], "checks": ["candidate_binding", "delivery_target"], "requires_activation": true },
+     "dispatch_staging_candidate": { "class": "safeguarded", "identities": ["trusted_publisher"], "required_evidence": ["publication_receipt", "ci_gate", "staging_admission"], "checks": ["candidate_binding", "migrations", "customer_agent", "delivery_target"], "requires_activation": true },
+     "verify_delivery_eligibility": { "class": "safeguarded", "identities": ["delivery_verifier"], "required_evidence": ["task_authority", "test_results", "independent_review", "publication_receipt", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "path_validity", "scope", "protected_paths", "migrations", "customer_agent", "control_plane_self_change"], "requires_activation": true },
+diff --git a/scripts/developer-harness-v3/authority/evaluator.mjs b/scripts/developer-harness-v3/authority/evaluator.mjs
+index cad39f8..2f5fa0a 100644
+--- a/scripts/developer-harness-v3/authority/evaluator.mjs
++++ b/scripts/developer-harness-v3/authority/evaluator.mjs
+@@ -54,7 +54,8 @@ function admissionMatches(p, s) {
+ }
+ // D3.6 integration (R-25, exact delivery bindings): the target fields each delivery effect MUST name at the authorization boundary. An omitted field is a refusal, never a
+ // wildcard — in particular a staging dispatch is always bound to the exact candidate head and PR it intends (the workflow re-checks that head before any staging work).
+-const DELIVERY_TARGET_REQUIRES = Object.freeze({ open_draft_pull_request: Object.freeze(['base', 'head_sha']), update_pull_request_metadata: Object.freeze(['pr_number']),
++const DELIVERY_TARGET_REQUIRES = Object.freeze({ publish_candidate_branch: Object.freeze(['head_sha']), open_draft_pull_request: Object.freeze(['base', 'head_sha']), update_pull_request_metadata: Object.freeze(['pr_number']),
++  mark_pull_request_ready: Object.freeze(['pr_number', 'head_sha']),
+   rerun_ci_jobs: Object.freeze(['run_id', 'attempt', 'head_sha']), dispatch_staging_candidate: Object.freeze(['pr_number', 'head_sha']),
+   // P8 (D3.7, R-31 precedent): a merge names its PR, the EXACT head, the expected base and the merge form AT THE AUTHORITY BOUNDARY, never only in the controller
+   merge_pull_request: Object.freeze(['pr_number', 'head_sha', 'expected_base_sha', 'merge_method']) })
+diff --git a/scripts/developer-harness-v3/ci/run-v3-suites.mjs b/scripts/developer-harness-v3/ci/run-v3-suites.mjs
+index 03d10e5..5e841a3 100644
+--- a/scripts/developer-harness-v3/ci/run-v3-suites.mjs
++++ b/scripts/developer-harness-v3/ci/run-v3-suites.mjs
+@@ -37,7 +37,7 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
+   // D3.8 protected-CI repair (deliberate registry additions: CI-1 awaited-deadline liveness, CI-2 nested runner strictness, CI-3 F-2 reminders, CI-4 mutation-checker selection)
+   'd38-ci-liveness', 'd38-ci-mutation-check', 'd38-ci-nested', 'd38-ci-reminders',
+   // D3.9 bounded engineering (deliberate registry additions)
+-  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-health-trust-projection', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-owner-revocation-chain', 'd39-p8v2-admission-binding', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
++  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-health-trust-projection', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-owner-revocation-chain', 'd39-p8v2-admission-binding', 'd39-r31-delivery-target', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
+   'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
+ 
+ export const discover = (root = ROOT) => readdirSync(path.join(root, TEST_DIR)).filter((f) => f.endsWith('.test.mjs')).sort()
+diff --git a/scripts/developer-harness-v3/orchestrator/delivery/controller.mjs b/scripts/developer-harness-v3/orchestrator/delivery/controller.mjs
+index d81a17a..7221f4f 100644
+--- a/scripts/developer-harness-v3/orchestrator/delivery/controller.mjs
++++ b/scripts/developer-harness-v3/orchestrator/delivery/controller.mjs
+@@ -98,6 +98,7 @@ export class DeliveryController {
+       }
+       if (action === 'open_draft_pull_request' && (p.head !== d.branch || p.base !== 'main' || p.head_sha !== t.head_sha || d.pr_number !== null || p.author !== PUBLISHER_AUTHOR)) return { ok: false, code: 'DELIVERY.PR_TARGET_INVALID' }
+       if (['update_pull_request_metadata', 'mark_pull_request_ready'].includes(action) && (p.number !== d.pr_number || d.pr_number === null)) return { ok: false, code: 'DELIVERY.PR_NOT_OWNED' }
++      if (action === 'mark_pull_request_ready' && p.head_sha !== t.head_sha) return { ok: false, code: 'DELIVERY.HEAD_NOT_CANDIDATE' } // R-31: marking ready names the exact candidate head it intends (the contract's delivery_target requires it)
+       if (['rerun_ci_jobs', 'dispatch_staging_candidate'].includes(action)) { const f = await this.observeDelivery(t.task_id); if (!f.ok) return { ok: false, code: f.code } } // review M3: remote-state preconditions from a FRESH read, at creation and again right before dispatch
+       if (action === 'rerun_ci_jobs') { const o = this.obsCache?.get(t.task_id); const ours = o?.details?.ci?.checks?.some((c) => c.run_id === p.run_id && c.attempt === p.attempt); if (!ours || p.head_sha !== t.head_sha) return { ok: false, code: 'DELIVERY.RUN_NOT_OWNED' } }
+       // R-25: a V3 staging dispatch ALWAYS names the exact full candidate head it intends (the workflow refuses a different PR head before any staging work)
+@@ -396,7 +397,7 @@ export class DeliveryController {
+     return P('merge_eligible')
+   }
+   holdPackage(t, a) { this.L.db.prepare("UPDATE evidence SET invalidated_at=? WHERE task_id=? AND evidence_type='delivery_verification' AND evidence_id<>? AND invalidated_at IS NULL").run(this.L.now(), t.task_id, a.evidence_id); this.L.setMeta(`delivery_package:${t.task_id}:${t.head_sha}`, JSON.stringify({ package: a.issued.package, package_digest: a.issued.package_digest, signature: a.issued.package_signature })) }
+-  async ensureReady(t) { const L = this.L; const dl = L.delivery(t.task_id); return this.effect(t.task_id, 'mark_pull_request_ready', `ready:${t.task_id}:${t.head_sha}`, { repository: t.repository, branch: dl.branch, number: dl.pr_number }) }
++  async ensureReady(t) { const L = this.L; const dl = L.delivery(t.task_id); return this.effect(t.task_id, 'mark_pull_request_ready', `ready:${t.task_id}:${t.head_sha}`, { repository: t.repository, branch: dl.branch, number: dl.pr_number, head_sha: t.head_sha }) }
+   /** An action with no remote effect (it authorizes ISSUING a delivery verification): the evaluator alone, nothing consumed (`verify_delivery_eligibility` requires no single-use evidence). */
+   async evaluateOnly(taskId, action) {
+     const tf = await trustedFacts(this.L, taskId, ACTION_IDENTITY[action], this.evalFacts()); if (!tf.ok) return tf
+diff --git a/scripts/developer-harness-v3/tests/d34-evidence.test.mjs b/scripts/developer-harness-v3/tests/d34-evidence.test.mjs
+index 1b390b2..aa86330 100644
+--- a/scripts/developer-harness-v3/tests/d34-evidence.test.mjs
++++ b/scripts/developer-harness-v3/tests/d34-evidence.test.mjs
+@@ -95,8 +95,14 @@ test('concurrent consumption through two SQLite connections: exactly one consume
+ 
+ const intent = (L, pol, ids, over = {}) => beginIntent(L, { taskId: 'task-1', action: 'publish_candidate_branch', idempotencyKey: 'pub-1', params: { branch: 'feature/x' }, evidenceIds: ids, policy: pol.policy, candidateSha: HEAD, ...over })
+ const obs = (L, iid, over = {}) => { const i = getIntent(L, iid); return { state: 'absent', authoritative: true, observed_at: NOW, params_digest: i.params_digest, candidate_sha: i.candidate_sha, source: 'github.list_branches', ...over } }
+-/** the evidence kinds publish_candidate_branch REQUIRES (contract): task_authority + test_results */
+-const authz = (S) => ['task_authority', 'test_results'].map((t) => { const e = S.ev(t); assert.ok(acceptEvidence(S.L, e, { policy: S.pol.policy }).ok); return e.payload.evidence_id })
++/** the evidence kinds publish_candidate_branch REQUIRES (contract): task_authority + test_results (+ independent_review since R-31; appended LAST so ids[0] / ids[1] keep their meaning) */
++// the store accepts a review only against an opened review record whose context differs from the author's (same recipe as d34-rem-f3b-verdicts); opened once per ledger
++const openReview = (S) => { if (S.reviewOpened) return; S.reviewOpened = true
++  { const im = S.L.acquireLease({ taskId: 'task-1', role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'high', contextId: 'ctx-impl' }).lease; S.L.closeLease(im, { terminationVerified: true, endReason: 'done' }) }
++  const lease = S.L.acquireLease({ taskId: 'task-1', role: 'independent_reviewer', stage: 'independent_review', model: 'sonnet', effort: 'high', contextId: 'ctx-independent_review' }).lease
++  S.L.openReview('task-1', { kind: 'independent_review', execution: { execution_id: lease.execution_id, context_id: lease.context_id }, candidate: { candidate_sha: HEAD, tree_digest: TREE }, policy_revision: S.pol.policy.revision, environment_id: ENV_ID })
++  S.L.closeLease(lease, { terminationVerified: true, endReason: 'done' }) }
++const authz = (S) => ['task_authority', 'test_results', 'independent_review'].map((t) => { if (t === 'independent_review') openReview(S); const e = S.ev(t); assert.ok(acceptEvidence(S.L, e, { policy: S.pol.policy }).ok); return e.payload.evidence_id })
+ const ACTIVE = { activate: ['publish_candidate_branch'] }
+ 
+ test('action intents: idempotency, stale policy/candidate, evidence consumption in the SAME transaction, uncertain outcomes reconcile (explicit validated observation) before any retry', () => {
+@@ -124,7 +130,7 @@ test('action intents: idempotency, stale policy/candidate, evidence consumption
+ })
+ 
+ test('intents refuse stale leases, cancelled tasks and unknown tasks', () => {
+-  const S = setup(ACTIVE); const { L, pol } = S
++  const S = setup(ACTIVE); const { L, pol } = S; openReview(S) // R-31: the review record (and its closed lease) exists BEFORE this test takes its own lease
+   const lease = L.acquireLease({ taskId: 'task-1', role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'high', ttlMs: 1000 }).lease
+   assert.equal(intent(L, pol, authz(S), { lease: { ...lease, fencing_token: 9 }, idempotencyKey: 'a' }).code, 'LEASE.STALE_FENCING_TOKEN')
+   assert.ok(intent(L, pol, authz(S), { lease, idempotencyKey: 'b' }).ok)
+diff --git a/scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs b/scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs
+index c104677..c6f33f5 100644
+--- a/scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs
++++ b/scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs
+@@ -10,7 +10,7 @@ import { acceptEvidence } from '../orchestrator/ledger/evidence-store.mjs'
+ import { beginIntent, getIntent, markDispatched, markUncertain, reconcileIntent, recordOutcome, retryIntent } from '../orchestrator/ledger/intents.mjs'
+ import { BASE, ENV_ID, HEAD, PATCH, REPO, TREE, buildPolicy, evidence, NOW, proveAbsent, signedObservation } from './helpers.mjs'
+ 
+-const ACTION = 'publish_candidate_branch' // safeguarded; required evidence: task_authority + test_results (contract); requires_activation
++const ACTION = 'publish_candidate_branch' // safeguarded; required evidence: task_authority + test_results + independent_review (contract, R-31); requires_activation
+ const AUTH = { allowed_paths: ['apps/mobile/**', 'supabase/migrations/**'], denied_paths: [] }
+ const HEAD2 = 'b'.repeat(40); const TREE2 = 'c'.repeat(40); const PATCH2 = 'd'.repeat(64)
+ 
+@@ -21,7 +21,14 @@ function setup({ activate = [ACTION] } = {}) {
+   assert.ok(r.ok); for (const s of ['queued', 'planning', 'implementing']) assert.ok(L.transition('task-1', s).ok)
+   assert.ok(L.submitCandidate('task-1', { base_sha: BASE, candidate_sha: HEAD, tree_digest: TREE, patch_digest: PATCH }).ok)
+   const ev = (type, over = {}, o = {}) => evidence(type, { policy: pol.policy, keys: pol.keys, over: { fencing_token: 1, issued_at: new Date(clock.t - 60_000).toISOString(), expires_at: new Date(clock.t + 3_000_000).toISOString(), ...over }, ...o })
+-  const fresh = () => { const out = []; for (const t of ['task_authority', 'test_results']) { const e = ev(t); assert.ok(acceptEvidence(L, e, { policy: pol.policy }).ok, t); out.push(e.payload.evidence_id) } return out }
++  // R-31: publish now requires independent_review as contract evidence; the store accepts a review only against an opened review record whose context differs from the author's (same recipe as d34-rem-f3b-verdicts)
++  let reviewOpened = false
++  const openReview = () => { if (reviewOpened) return; reviewOpened = true
++    { const im = L.acquireLease({ taskId: 'task-1', role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'high', contextId: 'ctx-impl' }).lease; L.closeLease(im, { terminationVerified: true, endReason: 'done' }) }
++    const lease = L.acquireLease({ taskId: 'task-1', role: 'independent_reviewer', stage: 'independent_review', model: 'sonnet', effort: 'high', contextId: 'ctx-independent_review' }).lease
++    L.openReview('task-1', { kind: 'independent_review', execution: { execution_id: lease.execution_id, context_id: lease.context_id }, candidate: { candidate_sha: HEAD, tree_digest: TREE }, policy_revision: pol.policy.revision, environment_id: ENV_ID })
++    L.closeLease(lease, { terminationVerified: true, endReason: 'done' }) }
++  const fresh = () => { const out = []; for (const t of ['task_authority', 'test_results', 'independent_review']) { if (t === 'independent_review') openReview(); const e = ev(t); assert.ok(acceptEvidence(L, e, { policy: pol.policy }).ok, t); out.push(e.payload.evidence_id) } return out }
+   return { L, pol, clock, ev, fresh, policy: pol.policy }
+ }
+ const begin = (S, ids, over = {}) => beginIntent(S.L, { taskId: 'task-1', action: ACTION, idempotencyKey: 'pub-1', params: { branch: 'feature/x' }, evidenceIds: ids, policy: S.policy, candidateSha: HEAD, ...over })
+@@ -58,8 +65,8 @@ test('F3: expired evidence blocks dispatch (checked at dispatch time, not only a
+ })
+ 
+ test('F3: a stale or foreign lease cannot dispatch; the intent is bound to the lease that created it', () => {
+-  const S = setup(); const lease = S.L.acquireLease({ taskId: 'task-1', role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'high', ttlMs: 600_000 }).lease
+-  const i = begin(S, S.fresh(), { lease }); assert.ok(i.ok); const iid = i.intent.intent_id
++  const S = setup(); const ids = S.fresh() /* R-31: the review record is opened (and its lease closed) BEFORE this test takes its own lease */; const lease = S.L.acquireLease({ taskId: 'task-1', role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'high', ttlMs: 600_000 }).lease
++  const i = begin(S, ids, { lease }); assert.ok(i.ok); const iid = i.intent.intent_id
+   assert.equal(dispatch(S, iid).code, 'INTENT.LEASE_REQUIRED', 'no lease presented'); assert.equal(dispatch(S, iid, { lease: { ...lease, fencing_token: 9 } }).code, 'LEASE.STALE_FENCING_TOKEN')
+   S.L.closeLease(lease, { terminationVerified: true, endReason: 'x' }); assert.equal(dispatch(S, iid, { lease }).code, 'LEASE.NOT_ACTIVE'); S.L.close()
+ })
+@@ -127,7 +134,7 @@ test('F3/F5/F6/F4 schema: a V1 ledger migrates to V2 in place (data kept, constr
+ })
+ 
+ test('F3: duplicate evidence ids in one intent are ONE authorization, not a consumption race', () => {
+-  const S = setup(); const ids = S.fresh(); const i = begin(S, [...ids, ...ids]); assert.ok(i.ok, JSON.stringify(i)); assert.equal(JSON.parse(i.intent.evidence_ids_json).length, 2); assert.ok(dispatch(S, i.intent.intent_id).ok); S.L.close()
++  const S = setup(); const ids = S.fresh(); const i = begin(S, [...ids, ...ids]); assert.ok(i.ok, JSON.stringify(i)); assert.equal(JSON.parse(i.intent.evidence_ids_json).length, 3, 'doubled ids collapse to the 3 distinct required evidence (R-31: was 2)'); assert.ok(dispatch(S, i.intent.intent_id).ok); S.L.close()
+ })
+ 
+ test('R3-5: the EFFECT is unique, not only its authorization: two intents of one effect cannot both be in flight, a failed sibling must be superseded explicitly, and a succeeded effect is never fired again via a retry', () => {
+diff --git a/scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs b/scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs
+index 84fdc48..f72584a 100644
+--- a/scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs
++++ b/scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs
+@@ -14,7 +14,7 @@ import { isSatisfying } from '../authority/evidence.mjs'
+ import { BASE, ENV_ID, HEAD, PATCH, REPO, TREE, buildPolicy, evidence, NOW, proveAbsent } from './helpers.mjs'
+ 
+ const AUTH = { allowed_paths: ['apps/mobile/**', 'supabase/migrations/**'], denied_paths: [] }
+-const PUBLISH = 'publish_candidate_branch' // requires task_authority + test_results
++const PUBLISH = 'publish_candidate_branch' // requires task_authority + test_results + independent_review (R-31)
+ const READY = 'mark_pull_request_ready' // requires task_authority + test_results + independent_review + publication_receipt + ci_gate
+ const OPEN_HIGH = { id: 'f-1', severity: 'high', resolved: false }
+ const RESOLVED_HIGH = { id: 'f-1', severity: 'high', resolved: true }
+@@ -36,7 +36,7 @@ function setup({ activate = [PUBLISH, READY], mutate = null } = {}) {
+   const accept = (type, over = {}) => { const e = ev(type, over); const r = acceptEvidence(L, e, { policy: pol.policy }); assert.ok(r.ok, `${type}: ${JSON.stringify(r)}`); return { id: e.payload.evidence_id, satisfying: r.satisfying } }
+   return { L, pol, clock, policy: pol.policy, ev, accept, reviewRecord }
+ }
+-const publishIds = (S, over = {}) => ({ ids: [S.accept('task_authority').id, S.accept('test_results', over).id] })
++const publishIds = (S, over = {}) => { const ids = [S.accept('task_authority').id, S.accept('test_results', over).id]; S.reviewRecord('independent_review'); ids.push(S.accept('independent_review').id); return { ids } } // R-31: independent_review appended LAST (ids[0] / ids[1] keep their meaning)
+ const begin = (S, ids, over = {}) => beginIntent(S.L, { taskId: 'task-1', action: PUBLISH, idempotencyKey: 'pub-1', params: { branch: 'feature/x' }, evidenceIds: ids, policy: S.policy, candidateSha: HEAD, ...over })
+ const consumedCount = (S) => S.L.db.prepare('SELECT COUNT(*) c FROM evidence WHERE consumed_at IS NOT NULL').get().c
+ const intentCount = (S) => S.L.db.prepare('SELECT COUNT(*) c FROM action_intents').get().c
+diff --git a/scripts/developer-harness-v3/tests/d39-r31-delivery-target.test.mjs b/scripts/developer-harness-v3/tests/d39-r31-delivery-target.test.mjs
+new file mode 100644
+index 0000000..ae263ff
+--- /dev/null
++++ b/scripts/developer-harness-v3/tests/d39-r31-delivery-target.test.mjs
+@@ -0,0 +1,169 @@
++// Developer Harness V3 (D3.9, proposal R31) — the authority contract itself binds the remote target of `publish_candidate_branch` and `mark_pull_request_ready`.
++//
++// Before R31 these two actions carried NO `delivery_target` check in the authoritative contract: their remote-target binding lived only in the delivery layer. These tests prove that the
++// contract + evaluator now refuse, with the EXISTING codes, a publish or mark-ready that names no target, a missing exact-head / PR field, a head that is not the candidate, a branch the
++// task does not own, a repository that is not the candidate's, or a PR the task does not own — and that the exactly-bound request that was accepted before is still accepted.
++import assert from 'node:assert/strict'
++import test from 'node:test'
++import { loadContractFile } from '../authority/contract.mjs'
++import { EvidenceLedger } from '../authority/evidence.mjs'
++import { evaluate } from '../authority/evaluator.mjs'
++import { DELIVERY_BRANCH, DELIVERY_PR, HEAD, NOW, REPO, buildPolicy, evidence, makeKeys, trustedFor } from './helpers.mjs'
++
++const KEYS = makeKeys()
++const ACTIVE = buildPolicy({ keys: KEYS, activate: ['publish_candidate_branch', 'mark_pull_request_ready', 'open_draft_pull_request', 'update_pull_request_metadata'] })
++const ev = (type, o = {}) => evidence(type, { policy: ACTIVE.policy, keys: KEYS, ...o })
++const run = (req, trusted, evd = []) => evaluate({ policy: ACTIVE.policy, request: req, trusted, evidence: evd, now: NOW, ledger: new EvidenceLedger() })
++const codes = (d) => d.reason_codes
++
++// The requests below are built WITHOUT the shared helper so that each one names exactly the delivery target the test wants to prove about.
++const PUBLISH = 'publish_candidate_branch'
++const READY = 'mark_pull_request_ready'
++const exactPublish = () => ({ repository: REPO, branch: DELIVERY_BRANCH, head_sha: HEAD })
++const exactReady = () => ({ repository: REPO, branch: DELIVERY_BRANCH, pr_number: DELIVERY_PR, head_sha: HEAD })
++const asked = (action, delivery) => ({ action, task_id: 'task-1', ...(delivery === undefined ? {} : { params: { delivery } }) })
++const trusted = (over = {}) => trustedFor('trusted_publisher', over)
++const publishEvidence = () => [ev('task_authority'), ev('test_results'), ev('independent_review')]
++const readyEvidence = () => [...publishEvidence(), ev('publication_receipt'), ev('ci_gate')]
++const publish = (delivery, t = trusted(), evd = publishEvidence()) => run(asked(PUBLISH, delivery), t, evd)
++const ready = (delivery, t = trusted(), evd = readyEvidence()) => run(asked(READY, delivery), t, evd)
++const without = (o, k) => { const x = { ...o }; delete x[k]; return x }
++
++test('R31 contract: both actions now carry the delivery_target check, publish requires an independent review, and nothing that was required before was removed', () => {
++  const a = loadContractFile().actions
++  // exactly what each action required BEFORE R31 (hard-coded: this is the "nothing may become weaker" pin)
++  const publishBefore = { evidence: ['task_authority', 'test_results'], checks: ['candidate_binding', 'path_validity', 'scope', 'protected_paths', 'migrations', 'customer_agent', 'control_plane_self_change', 'credentials_env'] }
++  const readyBefore = { evidence: ['task_authority', 'test_results', 'independent_review', 'publication_receipt', 'ci_gate'], checks: ['candidate_binding', 'path_validity', 'scope', 'protected_paths', 'migrations', 'customer_agent', 'control_plane_self_change'] }
++  for (const [name, before] of [[PUBLISH, publishBefore], [READY, readyBefore]]) {
++    assert.ok(a[name].checks.includes('delivery_target'), `${name} carries delivery_target`)
++    for (const c of before.checks) assert.ok(a[name].checks.includes(c), `${name} keeps check ${c}`)
++    for (const e of before.evidence) assert.ok(a[name].required_evidence.includes(e), `${name} keeps evidence ${e}`)
++    assert.equal(a[name].class, 'safeguarded'); assert.deepEqual(a[name].identities, ['trusted_publisher']); assert.equal(a[name].requires_activation, true)
++  }
++  assert.deepEqual(a[PUBLISH].checks, [...publishBefore.checks, 'delivery_target'], 'exactly one check was added to publish')
++  assert.deepEqual(a[READY].checks, [...readyBefore.checks, 'delivery_target'], 'exactly one check was added to mark-ready')
++  assert.deepEqual(a[PUBLISH].required_evidence, [...publishBefore.evidence, 'independent_review'], 'publish gained only independent_review')
++  assert.deepEqual(a[READY].required_evidence, readyBefore.evidence, 'mark-ready requires exactly the evidence it required before')
++  // the delivery layer already required that review before publishing (DELIVERY_EXTRA) — the contract now says the same, so the two layers agree
++  assert.ok(ACTIVE.policy.contract.actions[PUBLISH].checks.includes('delivery_target'))
++})
++
++test('R31 differential: the exactly-bound publish and mark-ready requests that were accepted before are still authorized', () => {
++  const p = publish(exactPublish())
++  assert.equal(p.decision, 'allow', JSON.stringify(p))
++  assert.deepEqual(codes(p), ['SAFEGUARDED_VERIFIED'])
++  assert.equal(p.accepted_evidence.length, 3)
++  const r = ready(exactReady())
++  assert.equal(r.decision, 'allow', JSON.stringify(r))
++  assert.deepEqual(codes(r), ['SAFEGUARDED_VERIFIED'])
++  assert.equal(r.accepted_evidence.length, 5)
++  // an optional extra the delivery shape allows (a base) that is correct does not change the outcome; a wrong one is refused with its existing code
++  assert.equal(publish({ ...exactPublish(), base: 'main' }).decision, 'allow')
++  assert.deepEqual(codes(publish({ ...exactPublish(), base: 'develop' })), ['DELIVERY.BASE_NOT_MAIN'])
++})
++
++test('R31 publish: no delivery target at all is refused (DELIVERY.TARGET_FACTS_MISSING), whether the request or the controller side is missing', () => {
++  const none = publish(undefined)
++  assert.equal(none.decision, 'deny')
++  assert.deepEqual(codes(none), ['DELIVERY.TARGET_FACTS_MISSING'])
++  const noTrusted = trusted(); delete noTrusted.delivery
++  const d = publish(exactPublish(), noTrusted)
++  assert.equal(d.decision, 'deny')
++  assert.deepEqual(codes(d), ['DELIVERY.TARGET_FACTS_MISSING'], 'the controller side (trusted delivery record) is just as mandatory')
++  const both = run(asked(PUBLISH, undefined), noTrusted, publishEvidence())
++  assert.deepEqual(codes(both), ['DELIVERY.TARGET_FACTS_MISSING'])
++})
++
++test('R31 publish: the exact candidate head is mandatory and must be the candidate (DELIVERY.TARGET_FIELD_MISSING:head_sha, DELIVERY.HEAD_NOT_CANDIDATE)', () => {
++  const missing = publish(without(exactPublish(), 'head_sha'))
++  assert.equal(missing.decision, 'deny')
++  assert.deepEqual(codes(missing), ['DELIVERY.TARGET_FIELD_MISSING:head_sha'])
++  for (const wrong of ['a'.repeat(40), 'b'.repeat(40), '0'.repeat(40)]) {
++    const d = publish({ ...exactPublish(), head_sha: wrong })
++    assert.equal(d.decision, 'deny', wrong)
++    assert.deepEqual(codes(d), ['DELIVERY.HEAD_NOT_CANDIDATE'], wrong)
++  }
++  // a non-40-hex head is not even a well-formed target
++  const malformed = publish({ ...exactPublish(), head_sha: 'HEAD' })
++  assert.equal(malformed.decision, 'deny')
++  assert.ok(codes(malformed).some((c) => c.startsWith('INPUT.MALFORMED')), codes(malformed).join())
++})
++
++test('R31 publish: only the task-owned branch of the candidate repository is a target (DELIVERY.BRANCH_NOT_TASK_OWNED, DELIVERY.WRONG_REPOSITORY)', () => {
++  for (const branch of ['main', 'dh3/other-task', 'dh3/task-1/extra', 'feature/ai-x', 'dh3/Task-1', 'refs/heads/dh3/task-1']) {
++    const d = publish({ ...exactPublish(), branch })
++    assert.equal(d.decision, 'deny', branch)
++    assert.deepEqual(codes(d), ['DELIVERY.BRANCH_NOT_TASK_OWNED'], branch)
++  }
++  // a branch that LOOKS task-owned but is not the one the controller recorded for this task
++  const other = trusted({ delivery: { repository: REPO, task_branch: 'dh3/task-2', owned_pr_number: null } })
++  assert.deepEqual(codes(publish(exactPublish(), other)), ['DELIVERY.BRANCH_NOT_TASK_OWNED'])
++  const repo = publish({ ...exactPublish(), repository: 'someone/else' })
++  assert.equal(repo.decision, 'deny')
++  assert.deepEqual(codes(repo), ['DELIVERY.WRONG_REPOSITORY'])
++  // an unowned protected branch name is refused even if the (untrusted) request and the trusted record agree on it
++  const forged = trusted({ delivery: { repository: REPO, task_branch: 'main', owned_pr_number: null } })
++  assert.deepEqual(codes(publish({ ...exactPublish(), branch: 'main' }, forged)), ['DELIVERY.BRANCH_NOT_TASK_OWNED'])
++})
++
++test('R31 publish: the independent review is contract evidence — a valid target does not replace it, and the author cannot review themselves', () => {
++  const noReview = publish(exactPublish(), trusted(), [ev('task_authority'), ev('test_results')])
++  assert.equal(noReview.decision, 'deny')
++  assert.deepEqual(codes(noReview), ['EVIDENCE.MISSING:independent_review'])
++  const self = publish(exactPublish(), trusted(), [ev('task_authority'), ev('test_results'), ev('independent_review', { over: { context_id: 'ctx-author' } })])
++  assert.equal(self.decision, 'deny')
++  assert.ok(self.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.NOT_INDEPENDENT')))
++  // both gates are independent: a missing review AND a wrong target are each reported
++  const bad = publish({ ...exactPublish(), head_sha: 'a'.repeat(40) }, trusted(), [ev('task_authority'), ev('test_results')])
++  assert.deepEqual(codes(bad).sort(), ['DELIVERY.HEAD_NOT_CANDIDATE', 'EVIDENCE.MISSING:independent_review'])
++})
++
++test('R31 mark-ready: the PR and the exact head are mandatory; a PR the task does not own is refused (DELIVERY.TARGET_FIELD_MISSING:*, DELIVERY.PR_NOT_OWNED)', () => {
++  const noPr = ready(without(exactReady(), 'pr_number'))
++  assert.equal(noPr.decision, 'deny')
++  assert.deepEqual(codes(noPr), ['DELIVERY.TARGET_FIELD_MISSING:pr_number'])
++  const noHead = ready(without(exactReady(), 'head_sha'))
++  assert.equal(noHead.decision, 'deny')
++  assert.deepEqual(codes(noHead), ['DELIVERY.TARGET_FIELD_MISSING:head_sha'])
++  const neither = ready(without(without(exactReady(), 'head_sha'), 'pr_number'))
++  assert.deepEqual(codes(neither).sort(), ['DELIVERY.TARGET_FIELD_MISSING:head_sha', 'DELIVERY.TARGET_FIELD_MISSING:pr_number'])
++  for (const pr of [DELIVERY_PR + 1, 1, 999999]) {
++    const d = ready({ ...exactReady(), pr_number: pr })
++    assert.equal(d.decision, 'deny', String(pr))
++    assert.deepEqual(codes(d), ['DELIVERY.PR_NOT_OWNED'], String(pr))
++  }
++  // the task owns no PR at all (null): no PR number can be named
++  const noOwned = trusted({ delivery: { repository: REPO, task_branch: DELIVERY_BRANCH, owned_pr_number: null } })
++  assert.deepEqual(codes(ready(exactReady(), noOwned)), ['DELIVERY.PR_NOT_OWNED'])
++  const wrongHead = ready({ ...exactReady(), head_sha: 'a'.repeat(40) })
++  assert.deepEqual(codes(wrongHead), ['DELIVERY.HEAD_NOT_CANDIDATE'])
++  assert.deepEqual(codes(ready({ ...exactReady(), branch: 'main' })), ['DELIVERY.BRANCH_NOT_TASK_OWNED'])
++  assert.deepEqual(codes(ready(undefined)), ['DELIVERY.TARGET_FACTS_MISSING'])
++})
++
++test('R31 mark-ready: every piece of evidence it required before is still required', () => {
++  for (const missing of ['task_authority', 'test_results', 'independent_review', 'publication_receipt', 'ci_gate']) {
++    const evd = readyEvidence().filter((e) => e.payload.evidence_type !== missing)
++    const d = ready(exactReady(), trusted(), evd)
++    assert.equal(d.decision, 'deny', missing)
++    assert.deepEqual(codes(d), [`EVIDENCE.MISSING:${missing}`], missing)
++  }
++})
++
++test('R31 nothing else moved: the other delivery actions keep their own required target fields', () => {
++  const draft = run(asked('open_draft_pull_request', without(without({ ...exactReady(), base: 'main' }, 'base'), 'pr_number')), trusted(), [])
++  assert.ok(codes(draft).includes('DELIVERY.TARGET_FIELD_MISSING:base'))
++  const meta = run(asked('update_pull_request_metadata', { repository: REPO, branch: DELIVERY_BRANCH }), trusted(), [])
++  assert.ok(codes(meta).includes('DELIVERY.TARGET_FIELD_MISSING:pr_number'))
++  // an action that never had a target is not suddenly given one
++  assert.ok(!codes(run({ action: 'read_repository', task_id: 'task-1' }, trustedFor('implementer'), [])).some((c) => c.startsWith('DELIVERY.')))
++})
++
++test('R31 the shipped (inactive) policy still refuses both actions as dry runs — activation is unchanged', () => {
++  const SHIPPED = buildPolicy({ keys: KEYS })
++  for (const [action, delivery, evd] of [[PUBLISH, exactPublish(), publishEvidence()], [READY, exactReady(), readyEvidence()]]) {
++    const d = evaluate({ policy: SHIPPED.policy, request: asked(action, delivery), trusted: trusted(), evidence: evd.map((e) => evidence(e.payload.evidence_type, { policy: SHIPPED.policy, keys: KEYS })), now: NOW, ledger: new EvidenceLedger() })
++    assert.equal(d.decision, 'deny', action)
++    assert.deepEqual(codes(d), [`ACTIVATION.NOT_ACTIVE:${action}`], action)
++  }
++})
+diff --git a/scripts/developer-harness-v3/tests/evaluator.test.mjs b/scripts/developer-harness-v3/tests/evaluator.test.mjs
+index 9e617bd..2fab87b 100644
+--- a/scripts/developer-harness-v3/tests/evaluator.test.mjs
++++ b/scripts/developer-harness-v3/tests/evaluator.test.mjs
+@@ -23,32 +23,33 @@ const codes = (d) => d.reason_codes
+ const publishEvidenceFor = (t, p = ACTIVE) => [ev('task_authority', { over: { authority_digest: digestOf(t.task.authority) } }, p), ev('test_results', {}, p)]
+ 
+ test('a fully evidenced publication is allowed only once the policy ACTIVATES it; under the shipped policy it is dry-run only', () => {
+-  const ok = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), publishEvidence())
++  // R-31: publish_candidate_branch now requires independent_review as contract evidence (the delivery layer already did), so "fully evidenced" includes it
++  const ok = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [...publishEvidence(), ev('independent_review')])
+   assert.equal(ok.decision, 'allow', JSON.stringify(ok))
+   assert.equal(ok.verified, true)
+   assert.deepEqual(codes(ok), ['SAFEGUARDED_VERIFIED'])
+   assert.equal(ok.policy_revision, ACTIVE.revision)
+-  assert.equal(ok.accepted_evidence.length, 2)
++  assert.equal(ok.accepted_evidence.length, 3)
+ 
+-  const dry = run(SHIPPED, request('publish_candidate_branch'), publishTrusted(), publishEvidence(SHIPPED))
++  const dry = run(SHIPPED, request('publish_candidate_branch'), publishTrusted(), [...publishEvidence(SHIPPED), ev('independent_review', {}, SHIPPED)])
+   assert.equal(dry.decision, 'deny')
+   assert.deepEqual(codes(dry), ['ACTIVATION.NOT_ACTIVE:publish_candidate_branch'])
+   assert.equal(dry.dry_run.requirements_met, true)
+ })
+ 
+ test('the evaluator is deterministic: same inputs, byte-identical decision', () => {
+-  const evd = publishEvidence()
++  const evd = [...publishEvidence(), ev('independent_review')] // R-31: a complete publish evidence set now includes independent_review (keeps the ALLOW path under test)
+   const a = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), evd)
+   const b = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), evd)
+   assert.equal(JSON.stringify(a), JSON.stringify(b))
+ })
+ 
+ test('missing required evidence denies and names what is missing', () => {
+-  const d = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [ev('task_authority')])
++  const d = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [ev('task_authority'), ev('independent_review')]) // R-31: independent_review is now required too
+   assert.equal(d.decision, 'deny')
+   assert.deepEqual(codes(d), ['EVIDENCE.MISSING:test_results'])
+   assert.deepEqual(d.missing_evidence, ['test_results'])
+-  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [])).sort(), ['EVIDENCE.MISSING:task_authority', 'EVIDENCE.MISSING:test_results'])
++  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [])).sort(), ['EVIDENCE.MISSING:independent_review', 'EVIDENCE.MISSING:task_authority', 'EVIDENCE.MISSING:test_results'])
+ })
+ 
+ test('implementation identity cannot self-approve, merge, publish or review', () => {
+@@ -192,11 +193,11 @@ test('replay: nonce reuse with different content and re-presented single-use evi
+ 
+ test('failing or open-finding verdicts do not satisfy a requirement', () => {
+   const t = publishTrusted()
+-  const failing = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { verdict: 'fail' } })])
++  const failing = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { verdict: 'fail' } })])
+   assert.deepEqual(codes(failing), ['EVIDENCE.NOT_PASSING:test_results'])
+-  const open = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: false }] } })])
++  const open = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: false }] } })])
+   assert.deepEqual(codes(open), ['EVIDENCE.NOT_PASSING:test_results'])
+-  const resolved = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: true }] } })])
++  const resolved = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: true }] } })])
+   assert.equal(resolved.decision, 'allow')
+ })
+ 
+@@ -245,7 +246,7 @@ test('customer-agent activation is prohibited as an action, as a declared effect
+   assert.ok(codes(d).includes('CUSTOMER_AGENT.ACTIVATION_TRIPWIRE'))
+   const benign = publishTrusted({ candidate: candidate({ changes: [{ status: 'M', path: 'apps/api/agent_runtime/notes.md' }], added_lines: { 'apps/api/agent_runtime/notes.md': ['document the worker'] } }) })
+   benign.task.authority.allowed_paths = ['apps/**']
+-  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), benign, publishEvidenceFor(benign))), ['EVIDENCE.MISSING:security_review'], 'customer-agent paths add a security review but are not denied outright')
++  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), benign, [...publishEvidenceFor(benign), ev('independent_review')])), ['EVIDENCE.MISSING:security_review'], 'customer-agent paths add a security review but are not denied outright')
+ })
+ 
+ test('unauthorized spending and paid authentication are refused; subscription-only launch is the only way in', () => {
+@@ -389,7 +390,7 @@ test('every prohibited action is denied for every identity with every kind of ev
+ })
+ 
+ test('evaluation never mutates its inputs (pure)', () => {
+-  const t = publishTrusted(); const e = publishEvidence(); const r = request('publish_candidate_branch')
++  const t = publishTrusted(); const e = [...publishEvidence(), ev('independent_review')]; const r = request('publish_candidate_branch') // R-31: complete evidence set (ALLOW path)
+   const before = JSON.stringify([t, e, r])
+   run(ACTIVE, r, t, e)
+   assert.equal(JSON.stringify([t, e, r]), before)
+@@ -409,7 +410,7 @@ test('task scope is bound to the signed task_authority: widening the scope witho
+   assert.equal(d.decision, 'deny')
+   assert.ok(d.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.WRONG_AUTHORITY_DIGEST')))
+   assert.ok(codes(d).includes('EVIDENCE.MISSING:task_authority'))
+-  assert.equal(run(ACTIVE, request('publish_candidate_branch'), widened, publishEvidenceFor(widened)).decision, 'allow', 'fresh ingress evidence over the new scope is a new owner decision')
++  assert.equal(run(ACTIVE, request('publish_candidate_branch'), widened, [...publishEvidenceFor(widened), ev('independent_review')]).decision, 'allow', 'fresh ingress evidence over the new scope is a new owner decision')
+ })
+ 
+ test('single-use evidence needs a replay ledger: no ledger means no decision', () => {
+diff --git a/scripts/developer-harness-v3/tests/helpers.mjs b/scripts/developer-harness-v3/tests/helpers.mjs
+index ddcf263..985b217 100644
+--- a/scripts/developer-harness-v3/tests/helpers.mjs
++++ b/scripts/developer-harness-v3/tests/helpers.mjs
+@@ -51,11 +51,20 @@ export const ISOLATED_ENV = Object.freeze({ id: ENV_ID, kind: 'isolated_vm', wor
+ export const AUTHORITY = Object.freeze({ repository: REPO, base_sha: BASE, allowed_paths: Object.freeze(['apps/mobile/**', 'supabase/migrations/**']), denied_paths: Object.freeze([]) })
+ export const authorityDigest = (a = AUTHORITY) => digestOf(a)
+ 
++// R-31: publish_candidate_branch and mark_pull_request_ready now carry the delivery_target check. The shared fixtures therefore describe ONE exact, task-owned remote target
++// (trusted side: what the controller's delivery record says the task owns; requested side: what a request names), so every existing assertion keeps the meaning it had.
++export const DELIVERY_BRANCH = 'dh3/task-1'
++export const DELIVERY_PR = 17
++export const TRUSTED_DELIVERY = Object.freeze({ repository: REPO, task_branch: DELIVERY_BRANCH, owned_pr_number: DELIVERY_PR })
++export const DELIVERY_REQUESTED = Object.freeze({
++  publish_candidate_branch: Object.freeze({ repository: REPO, branch: DELIVERY_BRANCH, head_sha: HEAD }),
++  mark_pull_request_ready: Object.freeze({ repository: REPO, branch: DELIVERY_BRANCH, pr_number: DELIVERY_PR, head_sha: HEAD }) })
++
+ export function trustedFor(identity, over = {}) {
+   // P8 (R-40): an ABSENT security_review_required now means REQUIRED; these fixtures are not about risk, so they say `false` explicitly (a dedicated test covers the default)
+   return { identity, task: { task_id: 'task-1', fencing_token: 7, state_revision: 3, author_context_id: 'ctx-author', security_review_required: false,
+     authority: structuredClone(AUTHORITY) },
+-  environment: structuredClone(ISOLATED_ENV), candidate: candidate(), target_tip_sha: BASE,
++  environment: structuredClone(ISOLATED_ENV), candidate: candidate(), target_tip_sha: BASE, delivery: structuredClone(TRUSTED_DELIVERY),
+   resources: { 'res-own-stale': { owner_task_id: 'task-1', kind: 'container', lifecycle: 'stale' }, 'res-other': { owner_task_id: 'task-2', kind: 'container', lifecycle: 'stale' },
+     'res-own-running': { owner_task_id: 'task-1', kind: 'process', lifecycle: 'running' }, 'res-own-migration': { owner_task_id: 'task-1', kind: 'migration', lifecycle: 'idle' } },
+   ...over }
+@@ -81,7 +90,11 @@ export function evidence(type, { policy, keys, over = {}, keyId = null, signWith
+   return { schema: 'patelrep.developer-harness-v3.evidence', version: 1, payload, signature: { alg: 'ed25519', key_id, value } }
+ }
+ 
+-export const request = (action, over = {}) => ({ action, task_id: 'task-1', ...over })
++/** R-31: the two actions that gained delivery_target get their exact, valid delivery target by default (explicit `over.params` entries are merged over it, never replaced). */
++export const request = (action, over = {}) => {
++  const d = Object.hasOwn(DELIVERY_REQUESTED, action) ? DELIVERY_REQUESTED[action] : null
++  return { action, task_id: 'task-1', ...over, ...(d ? { params: { delivery: { ...d }, ...(over.params ?? {}) } } : {}) }
++}
+ 
+ // D3.6: reconciliation accepts ONLY verified observations signed by the policy-pinned reader (delivery_verifier). Test-only signing of such observations:
+ import { OBSERVATION_DOMAIN, OBSERVATION_SCHEMA, verifyRemoteObservation } from '../orchestrator/delivery/observation.mjs'

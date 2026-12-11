@@ -12,6 +12,7 @@ import { procedureFor } from '../maintenance-procedures.mjs'
 import { transportOf, undeliveredOf } from './delivery.mjs'
 import { readInbound } from '../telegram/inbound-health.mjs'
 import { DISPOSITION } from '../notify/summary.mjs'
+import { trustControlsOf } from './trust.mjs'
 
 const parse = (s, d = null) => { try { return JSON.parse(s) } catch { return d } }
 const count = (L, sql, ...a) => L.db.prepare(sql).get(...a).c
@@ -117,8 +118,12 @@ export function controllerHealth(L, now, cfg = {}) {
 export function healthOf(L, now, cfg = {}) {
   const bk = latestObservation(L, 'ledger_backup'); const tr = latestObservation(L, 'notification_transport', 'telegram')
   const oldest = L.db.prepare("SELECT MIN(created_at) m FROM outbox WHERE status<>'sent'").get().m
+  // D3.9-R2 (M10): component reports alone never make the controller "healthy" while a trust control RESTRICTS it (containment engaged, restore seal refused / not shown verified, exclusion lost / untrusted):
+  // the controller state is then `restricted`, naming the restrictions — the overview and the Telegram summaries read this same value. Read-only; nothing is cleared or requested here.
+  const trust = trustControlsOf(L, now, cfg); const ch = controllerHealth(L, now, cfg)
+  const controller = trust.overall.restrictive.length && ch.value?.state !== 'engine_unknown' ? { ...ch, value: { ...ch.value, state: 'restricted', restrictions: trust.overall.restrictive, component_state: ch.value.state, note: `progress is blocked by ${trust.overall.restrictive.join(', ')} (components report ${ch.value.state})` } } : ch
   return {
-    controller: controllerHealth(L, now, cfg),
+    controller,
     ledger: { schema_version: L.db.prepare('PRAGMA user_version').get().user_version, expected_schema_version: SCHEMA_VERSION, ledger_id: L.meta('ledger_id'), authority_seq: count(L, 'SELECT COALESCE(MAX(seq),0) c FROM authority_log'), tasks: count(L, 'SELECT COUNT(*) c FROM tasks') },
     backup: bk ? fact({ ok: bk.payload?.ok === true, authority_seq: bk.payload?.authority_seq ?? null, code: safeText(bk.payload?.code, 60) }, { asOf: bk.observed_at, freshUntil: bk.observed_at + (cfg.backupFreshMs ?? DEFAULTS.backupFreshMs), now, basis: 'last verified ledger backup (verification, not the file)' }) : fact(null, { now, basis: 'no ledger backup verification recorded' }),
     outbox: { pending: count(L, "SELECT COUNT(*) c FROM outbox WHERE status='pending'"), claimed: count(L, "SELECT COUNT(*) c FROM outbox WHERE status='claimed'"), oldest_unsent_age_ms: oldest == null ? null : Math.max(0, now - oldest) },
@@ -127,6 +132,8 @@ export function healthOf(L, now, cfg = {}) {
     inbound: readInbound(L, now),
     transport: tr ? fact({ transport: 'telegram', ok: tr.payload?.ok === true, code: safeText(tr.payload?.code, 60), configured: tr.payload?.configured === true }, { asOf: tr.observed_at, freshUntil: tr.observed_at + 10 * 60_000, now, basis: 'last transport poll / send outcome' }) : fact(null, { now, basis: 'Telegram is not configured or has not been polled' }),
     leases: { live: L.liveLeases().length, termination_unverified: count(L, "SELECT COUNT(*) c FROM leases WHERE state='termination_unverified'") },
+    // D3.9-E: emergency containment, restore seal and controller exclusion, each with its trust state, freshness, provenance and limitations (never "healthy" from a fixture, a self-report or an absent field)
+    trust_controls: trust,
     maintenance: L.db.prepare('SELECT job, last_outcome, last_code, consecutive_failures, circuit, next_due_at, circuit_opens, circuit_opened_at, recovery_class, probes, incident_started_at, incident_reopens FROM maintenance_jobs ORDER BY job').all().map((j) => ({ incident_started_at: j.incident_started_at, incident_reopens: j.incident_reopens, job: j.job, last_outcome: j.last_outcome, last_code: safeText(j.last_code, 60), consecutive_failures: j.consecutive_failures, circuit: j.circuit, next_due_at: j.next_due_at, circuit_opens: j.circuit_opens, recovery_class: j.recovery_class, probes: j.probes,
       ...(j.circuit === 'open' ? { circuit_opened_at: j.circuit_opened_at, procedure: procedureFor(j.last_code, j.recovery_class === 'owner').procedure, note: 'an open circuit is probed again after its capped cool-down and closes by itself; there is no reset command' } : {}) })),
   }

@@ -17,6 +17,9 @@ import { confirmResponse, effectSubject } from './effect-subjects.mjs'
 import { recordDiagnosis, remediationText } from './diagnostics.mjs'
 import { acquireStaging, advanceBase, branchFor, ensureDelivery, invalidateStaleMilestones, markStagingUnresolved, nextPoll, pollDue, reach, recordPr, releaseStaging, resolveStaging, schedulePoll, stagingOwner } from './state.mjs'
 import { withDeadline } from './watchdog.mjs'
+import { EffectRefused, admitEffect, ensureEffectGate, isPreTransportRefusal, refuseBeforeTransport } from '../effects/effect-gate.mjs'
+import { revertUnsentDispatch } from '../ledger/intents.mjs'
+import { journalTransition } from '../restore/seal-inventory.mjs'
 import { basisOf as resultBasis, clearWithdrawal, deliveryEligibility, recordBasis, recordBasisFromPackage, supersededResult, withdrawEligibility, withdrawalOf } from './eligibility.mjs'
 import { PUBLISHER_AUTHOR } from '../issuer/delivery-issuer.mjs'
 
@@ -33,8 +36,10 @@ export class DeliveryController {
    * @param {{engine:object, verifier:object, publisherIssuer:object, ingress:object, publisher:{call:Function}, credential:object, facts:object, evaluateFn?:Function, cfg?:object}} o
    *   `publisher` + `credential`: the trusted publisher's write adapter and its credential. Neither is ever given to the implementer or to a worker.
    */
-  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {}, validateEvidence = undefined }) {
+  constructor({ engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View = DurableEvidenceView, cfg = {}, validateEvidence = undefined, sealGate = null, effectGate = null, exclusion = null }) {
+    this.effectGate = effectGate; this.exclusion = exclusion // D3.9-R A1: the MANDATORY effect gate (bound to `exclusion`); absent = the tick is blocked and every dispatch refused
     Object.assign(this, { e: engine, verifier, publisherIssuer, ingress, publisher, credential, facts, evaluateFn, View, validateEvidence, cfg: { ...DELIVERY_DEFAULTS, ...cfg } })
+    this.sealGate = sealGate // D3.9 F-1: when set, a RESTORED ledger without a verifying reader-signed seal makes NOTHING progress (restore/restore-seal.mjs)
     this.busy = false; this.started = false
   }
   get L() { return this.e.ledger }
@@ -46,7 +51,7 @@ export class DeliveryController {
     let r; try { r = await this.verifier.handle(op, params) } catch { r = { ok: false, code: 'VERIFIER.UNAVAILABLE' } }
     if (!r?.ok) return { ok: false, code: r?.code ?? 'VERIFIER.UNAVAILABLE', reset_at: r?.more?.[1] ?? null }
     const v = verifyRemoteObservation(r.envelope, { policy: this.policy, now: this.L.now(), expect })
-    return v.ok ? { ok: true, observation: v.observation } : { ok: false, code: v.problems[0] }
+    return v.ok ? { ok: true, observation: v.observation, envelope: r.envelope } : { ok: false, code: v.problems[0] } // the envelope is returned so a transition of a sealed row can journal its authenticated basis (closeout C4)
   }
   evalFacts() {
     const self = this
@@ -62,10 +67,15 @@ export class DeliveryController {
     if (o.ok) (this.obsCache ??= new Map()).set(taskId, o.observation)
     return o
   }
-  async accept(issuer, op, params) {
+  /** `keep` (D3.9 R-50): a `meta` key under which the reader-signed document bundle is written IN THE SAME TRANSACTION as the evidence acceptance, so a crash never leaves accepted evidence without its document. */
+  async accept(issuer, op, params, { keep = null } = {}) {
     let r; try { r = await issuer.handle(op, params) } catch { r = { ok: false, code: 'ISSUER.UNAVAILABLE' } }
     if (!r?.ok) return { ok: false, code: r?.code ?? 'ISSUER.UNAVAILABLE', more: r?.more, reset_at: r?.more?.[1] ?? null }
-    const a = acceptEvidence(this.L, r.envelope, { policy: this.policy, ...(this.validateEvidence ? { validate: this.validateEvidence } : {}) }) // D3.7: a labelled proposal configuration verifies with ITS verifier
+    const a = this.L.tx(() => {
+      const x = acceptEvidence(this.L, r.envelope, { policy: this.policy, ...(this.validateEvidence ? { validate: this.validateEvidence } : {}) }) // D3.7: a labelled proposal configuration verifies with ITS verifier
+      if (x.ok && keep && r.document && r.document_signature && r.document_digest) this.L.setMeta(keep, JSON.stringify({ evidence_id: x.evidence_id, issued: { document: r.document, document_signature: r.document_signature, document_digest: r.document_digest } }))
+      return x
+    })
     if (!a.ok) return { ok: false, code: a.problems[0] }
     // an issuer may return the SAME unexpired envelope; if the ledger already invalidated it, it is not usable and is never revived — say so instead of looping on "ok"
     const row = this.L.db.prepare('SELECT invalidated_at, consumed_at FROM evidence WHERE evidence_id=?').get(a.evidence_id)
@@ -138,17 +148,29 @@ export class DeliveryController {
     const a = await authorizeIntent(this.ctx(), { taskId: i.task_id, action: i.action, idempotencyKey: key, params, evaluatorParams: this.evaluatorParams(i.action, params), validateParams: this.validator(i.action), supersedes: i.intent_id })
     return a.ok ? this.dispatch(a.intent, 'dispatch') : { status: 'refused', code: a.code, decision: a.decision }
   }
+  /** D3.9-R A1 (SEC-01): the mandatory gate plus the legacy extra boundary guard (`sealGate.guard`, when present) — before reauthorization, after it, and at the transport. */
+  admitEffect(action) { const a = admitEffect(this.effectGate, action); if (!a.ok) return a; const g = this.sealGate?.guard?.() ?? { ok: true }; return g.ok ? a : { ok: false, code: g.code } }
   async dispatch(i, mode) {
     const L = this.L; const params = JSON.parse(i.params_json)
+    { const e = await ensureEffectGate(this.effectGate); const g = e.ok ? this.admitEffect(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate (seal re-verified with the reader) BEFORE anything is marked dispatched
     const r = await reauthorize(this.ctx(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
-    let out
+    { const g = this.admitEffect(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } } // after the ASYNCHRONOUS reauthorization
+    let out; let invoked = false
     try {
-      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => this.publisher.call(API[i.action], apiArgs(i.action, params), { signal, credential: this.credential }))
+      const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {
+        const g = this.admitEffect(i.action); if (!g.ok) throw refuseBeforeTransport(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
+        invoked = true // D3.9-R2 (N-5): from here on the transport MAY have run — nothing thrown after this line is ever "not sent"
+        return this.publisher.call(API[i.action], apiArgs(i.action, params), { signal, credential: this.credential, ...(g.generation ? { generation: g.generation } : {}) })
+      })
       // security review OPT-2 + F2: success needs the ACTION-SPECIFIC positive confirmation of the exact remote object (an empty or unrelated object is NOT proof); anything else is uncertain and is reconciled from authenticated reads
       out = w.timedOut ? { ok: false, code: 'WATCHDOG.NETWORK_TIMEOUT' } : confirmResponse(i.action, params, w.value)
       if (w.timedOut && i.action === 'dispatch_staging_candidate') markStagingUnresolved(L, i.task_id) // review O3: hold shared staging as UNRESOLVED until proof
-    } catch (e) { if (e?.code === 'SIM_CRASH') throw e; out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null } }
+    } catch (e) {
+      if (e?.code === 'SIM_CRASH') throw e
+      if (!invoked && isPreTransportRefusal(e)) { if (e instanceof EffectRefused) { revertUnsentDispatch(L, i.intent_id, e.code); return { status: 'refused', code: e.code, intent_id: i.intent_id } } } // D3.9-R2 (N-5): origin, not class
+      out = { ok: false, code: codeOf(e), reset_at: e?.reset_at ?? null }
+    }
     const rec = recordOutcome(L, i.intent_id, { success: out.ok, outcome: out.ok ? { simulated: true } : { code: out.code } })
     if (!out.ok && out.reset_at) schedulePoll(L, i.task_id, 'delivery', { baseMs: this.cfg.pollBaseMs, maxMs: this.cfg.pollMaxMs, at: out.reset_at, code: 'GITHUB.RATE_LIMITED' })
     return { status: rec.status ?? 'uncertain', intent_id: i.intent_id, code: out.code ?? null }
@@ -174,7 +196,7 @@ export class DeliveryController {
   async tick() {
     if (this.busy) return { progressed: false, busy: true }
     this.busy = true
-    try { this.start(); this.obsCache = new Map(); return await this.#tick() } finally { this.busy = false }
+    try { this.start(); const e = await ensureEffectGate(this.effectGate); if (!e.ok) return { progressed: false, steps: [], blocked: e.code }; const g = this.sealGate ? await this.sealGate.ensure() : { ok: true }; if (!g.ok) return { progressed: false, steps: [], blocked: g.code }; this.obsCache = new Map(); return await this.#tick() } finally { this.busy = false }
   }
   async #tick() {
     const L = this.L; const out = []
@@ -482,7 +504,8 @@ export class DeliveryController {
     const own = (v.observation.details.staging_runs ?? []).filter((r) => ['pending', 'in_progress'].includes(r.status) && !r.ineligible)
     const unresolvedIntent = this.L.db.prepare("SELECT 1 FROM action_intents WHERE task_id=? AND action='dispatch_staging_candidate' AND status IN ('intended','dispatched','uncertain')").get(taskId)
     if (o.state === 'unresolved' && !unresolvedIntent && own.length === 0) resolveStaging(this.L, taskId, { observedIdle: true }) // review O3: an unresolved hold becomes releasable only with proof
-    releaseStaging(this.L, taskId, { observedIdle: own.length === 0, basis })
+    // D3.9-R2 closeout (C4): on a RESTORED ledger the reader-signed idle observation this release rests on is journaled IN THE SAME TRANSACTION (the seal re-verifies it: a staging reservation is never freed without it)
+    this.L.tx(() => { const x = releaseStaging(this.L, taskId, { observedIdle: own.length === 0, basis }); if (x.ok && !x.duplicate) journalTransition(this.L, { table: 'staging_reservations', pk: o.reservation_id, to: 'released', basis: { kind: 'observation', envelope: v.envelope } }) })
   }
   suspend(taskId, cause, codes = [], extra = {}) { this.clearHolds(this.L.getTask(taskId)); suspendTechnically(this.e, taskId, { cause, stage: this.L.getTask(taskId).state, codes, ...extra }); return P('technically_suspended') }
   ownerBlock(taskId, code) { this.e.applyWait(taskId, { kind: 'blocked', reason: 'OWNER_DECISION_REQUIRED', codes: [`OWNER_DECISION_REQUIRED:${code}`] }); return P('owner_blocked') }

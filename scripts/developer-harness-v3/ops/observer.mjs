@@ -6,6 +6,7 @@
 import { digestOf } from '../lib/canonical.mjs'
 import { D33_THRESHOLDS, pressureState } from '../runtime/resource-governor.mjs'
 import { safeValue } from './redact.mjs'
+import { observeTrustControls } from './trust-observer.mjs'
 
 const num = (x) => (Number.isFinite(x) ? x : null)
 
@@ -64,7 +65,7 @@ export const observeTransport = (L, { ok, code = null, configured = false, now =
 /** One observation pass (called by the maintenance scheduler). Never throws: an observer failure must not stop the controller. Records the observers' OWN health (which observer failed), nothing about the engine. */
 export async function observeAll(L, adapters, o = {}) {
   const out = {}
-  for (const [k, f] of [['subscription', observeSubscription], ['resources', observeResources]]) { try { out[k] = await f(L, adapters, o) } catch (e) { out[k] = { ok: false, code: e?.code ? String(e.code).slice(0, 40) : 'OBSERVER.THREW' } } }
+  for (const [k, f] of [['subscription', observeSubscription], ['resources', observeResources], ['trust', (l, a, o2) => observeTrustControls(l, a?.trustControls, o2)]]) { try { out[k] = await f(L, adapters, o) } catch (e) { out[k] = { ok: false, code: e?.code ? String(e.code).slice(0, 40) : 'OBSERVER.THREW' } } }
   const failed = Object.entries(out).filter(([, v]) => v?.ok === false).map(([k]) => k)
   try { observeComponent(L, { component: 'observers', ok: failed.length === 0, code: failed.length ? 'OBSERVER_FAILED' : null, now: o.now ?? L.now(), detail: { failed } }) } catch { /* observation must never stop the controller */ }
   return out

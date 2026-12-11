@@ -27,8 +27,8 @@ test('parseSelection accepts null (everything) and well-formed, known, unique id
 test('parseSelection REFUSES an empty selection, a blank entry, malformed ids, unknown ids and duplicates — and a valid id beside an invalid one does not make the selection acceptable', () => {
   const bad = (sel, re) => { const r = parseSelection(sel); assert.equal(r.ok, false, JSON.stringify(sel)); assert.ok(r.problems.some((p) => re.test(p)), `${JSON.stringify(sel)} -> ${r.problems}`) }
   bad('', /SELECTION_EMPTY/); bad(' ', /SELECTION_EMPTY/); bad(',', /SELECTION_EMPTY/); bad([], /SELECTION_EMPTY/); bad('M20,', /BLANK_ENTRY/); bad('M20,,M21', /BLANK_ENTRY/)
-  bad('banana', /INVALID_ID:banana/); bad('m20', /INVALID_ID/); bad('M2', /INVALID_ID/); bad('M20x', /INVALID_ID/); bad('20', /INVALID_ID/); bad('M99', /UNKNOWN_ID:M99/); bad('M999', /UNKNOWN_ID:M999/); bad('M20,M20', /DUPLICATE_ID:M20/)
-  bad('M20,M99', /UNKNOWN_ID:M99/); bad('M20,banana', /INVALID_ID/)
+  bad('banana', /INVALID_ID:banana/); bad('m20', /INVALID_ID/); bad('M2', /INVALID_ID/); bad('M20x', /INVALID_ID/); bad('20', /INVALID_ID/); bad('M998', /UNKNOWN_ID:M998/); bad('M999', /UNKNOWN_ID:M999/); bad('M20,M20', /DUPLICATE_ID:M20/)
+  bad('M20,M998', /UNKNOWN_ID:M998/); bad('M20,banana', /INVALID_ID/)
 })
 
 test('allDetected is false for an empty result set, a count that differs from the selection, and any SURVIVED / NOT_APPLIED / AMBIGUOUS_MATCH outcome — true only when every selected mutation was DETECTED', () => {
@@ -39,11 +39,11 @@ test('allDetected is false for an empty result set, a count that differs from th
 })
 
 test('run() throws on an invalid selection before copying or running anything', () => {
-  for (const sel of [[], [''], ['M99'], ['M20', 'M20'], ['banana']]) assert.throws(() => run(sel), /MUTATION\.SELECTION_INVALID/, JSON.stringify(sel))
+  for (const sel of [[], [''], ['M998'], ['M20', 'M20'], ['banana']]) assert.throws(() => run(sel), /MUTATION\.SELECTION_INVALID/, JSON.stringify(sel))
 })
 
 test('CLI: an empty, unknown, malformed or duplicate selection exits 2 with NOTHING run (no results on stdout) — the empty string no longer falls through to a full run', () => {
-  for (const sel of ['', 'M99', 'banana', 'M20,M20', 'M20,M99', ',']) {
+  for (const sel of ['', 'M998', 'banana', 'M20,M20', 'M20,M998', ',']) {
     const t0 = Date.now(); const r = cli('', sel); assert.equal(r.status, 2, `selection ${JSON.stringify(sel)} -> exit ${r.status}\n${r.stdout.slice(0, 200)}${r.stderr.slice(0, 300)}`); assert.equal(r.stdout, '', 'no result artifact was produced'); assert.match(r.stderr, /"ok":false/); assert.ok(Date.now() - t0 < 60_000, 'refused up front, not after a run')
   }
 })

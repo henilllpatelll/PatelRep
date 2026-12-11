@@ -9,9 +9,12 @@ import { recoverOnStart } from '../orchestrator/recovery.mjs'
 import { OWNER_ENFORCEMENT_KEY } from '../orchestrator/ledger/ledger.mjs'
 import { installDenyAll } from './owner/decision.mjs'
 
-/** @param {{engine:object, lockFile:string, decisions?:object, delivery?:object, bot?:object, maintenance?:object, witness?:object|null, isHolderAlive?:Function}} o */
-export async function startOps({ engine, lockFile, decisions = null, delivery = null, bot = null, maintenance = null, witness = null, isHolderAlive }) {
-  const rec = await recoverOnStart(engine, { lockFile, witness, ...(isHolderAlive ? { isHolderAlive } : {}) })
+/**
+ * @param {{engine:object, lockFile:string, decisions?:object, delivery?:object, bot?:object, maintenance?:object, witness?:object|null, isHolderAlive?:Function, startup?:{exclusion:object, containment:object, sealGate:object, simulated:boolean}}} o
+ * D3.9-R2 (R-D38-8): `startup` = the trust controls checked BEFORE any start-up mutation (recovery.mjs startupExclusionCheck); required for every non-temporary ledger.
+ */
+export async function startOps({ engine, lockFile, decisions = null, delivery = null, bot = null, maintenance = null, witness = null, isHolderAlive, startup = null }) {
+  const rec = await recoverOnStart(engine, { lockFile, witness, startup, ...(isHolderAlive ? { isHolderAlive } : {}) })
   if (!rec.ok) return { ok: false, code: rec.code } // another controller, a pending restore journal, or a ledger behind its witness: nothing of D3.8 starts
   const L = engine.ledger
   let owner

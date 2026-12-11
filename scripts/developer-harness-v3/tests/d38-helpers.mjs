@@ -4,6 +4,24 @@ import { createProjection } from '../ops/projection/index.mjs'
 import { observeAll } from '../ops/observer.mjs'
 export * from './d37-helpers.mjs'
 import { rh, api, st, tmp, toMergeEligible } from './d37-helpers.mjs'
+import path from 'node:path'
+import { sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
+import { DeliveryIssuer } from '../orchestrator/issuer/delivery-issuer.mjs'
+import { RESTORE_SEAL_READER_EXTENSION } from '../orchestrator/issuer/release-reader.mjs'
+import { RestoreSealGate } from '../orchestrator/restore/restore-seal.mjs'
+
+/**
+ * D3.9-R2 (H1 + doc 63 §5): restore the copied backup `file` (opened as `R`) the SUPPORTED way — the fixture authority's admission, the safety seal, the READER over the restored file sealing it — and return the
+ * verified RestoreSealGate the owner path needs on a restored ledger (`OwnerDecisions({ sealGate })`). Test configuration: the gate's re-verification window is unbounded (production gates re-verify every tick).
+ */
+export async function restoreUnderSeal(h, R, file, m) {
+  sealAfterRestore(R, { manifest: m, admission: h.restoreAuthority.admit({ ledgerIdentity: R.meta('ledger_id'), manifestSha256: m.sha256, at: h.clock.now() }) })
+  const ro = Ledger.openReadOnly(file, { clock: h.clock.now })
+  const reader = new DeliveryIssuer({ identity: 'delivery_verifier', keyId: h.pol.keyIds.delivery_verifier, keyDir: h.dirs.keys, ledger: ro, policy: h.policy, reader: { view: () => h.github.view(), jobLog: () => null }, facts: {}, clock: h.clock.now, storeFile: path.join(path.dirname(file), `reader-${path.basename(file)}.sqlite`), extensions: [RESTORE_SEAL_READER_EXTENSION], restoreAuthorities: [h.restoreAuthority.authority], restoreEpochWitness: (id) => h.restoreAuthority.attestEpoch({ ledgerIdentity: id, at: h.clock.now() }) })
+  const sealGate = new RestoreSealGate({ ledger: R, policy: h.policy, fetchSeal: async () => reader.handle('observe_restore_seal', {}), now: h.clock.now, reverifyMs: Number.MAX_SAFE_INTEGER })
+  const v = await sealGate.ensure(); if (!v.ok) throw new Error(`restoreUnderSeal: ${v.code}`)
+  return { sealGate, close: () => { reader.close(); ro.close() } }
+}
 
 /** A release harness + a READ-ONLY ledger handle + the shared projection over it (what the dashboard and the Telegram router consume). */
 export async function opsHarness(o = {}) {
@@ -51,8 +69,11 @@ export { OwnerDecisions, issueChallenge, signOwnerDecision, Ledger }
  * under the dedicated `owner` identity and the signer issuing as `owner`. The repository itself is never patched. `d38-rem-p11.test.mjs` spawns those suites with this variable set.
  */
 export const P11_MODE = process.env.DH3_P11 === '1'
-export const OWNER_IDENTITY = P11_MODE ? 'owner' : 'task_ingress'
-const cfgFor = (c) => (P11_MODE ? ({ p8: 'p8p11', authoritative_test: 'p11' })[c] ?? c : c)
+// D3.9-R2 (R4): in the INTEGRATED configuration (DH3_AUTHORITY_CONFIG=integrated, a digest-recognized post-integration checkout) P11 IS the repository authority: the owner key is registered under the dedicated `owner`
+// identity (the intended P11 transition — owner authentication is unchanged, only the identity name) and every configuration is the repository's own authority with test activation (nothing reconstructed)
+const INTEGRATED = process.env.DH3_AUTHORITY_CONFIG === 'integrated'
+export const OWNER_IDENTITY = P11_MODE || INTEGRATED ? 'owner' : 'task_ingress'
+const cfgFor = (c) => (INTEGRATED ? (c === 'authoritative' ? c : 'authoritative_test') : P11_MODE ? ({ p8: 'p8p11', authoritative_test: 'p11' })[c] ?? c : c)
 /** The repository authority + an ISOLATED TEST owner key (identity task_ingress today, `owner` in P11 mode; its own key id) pinned in a temp-only policy; the controller side gets only the key id. */
 export async function ownerHarness(o = {}) {
   const h = await opsHarness({ extraKeys: [{ name: 'owner_decision', identity: OWNER_IDENTITY }], ...o, config: cfgFor(o.config ?? 'authoritative_test') })

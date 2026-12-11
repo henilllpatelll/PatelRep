@@ -8,6 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { createBackup, fileWitness, recoverLedger } from '../orchestrator/ledger/disaster-recovery.mjs'
+import { RestoreAdmissionAuthority } from '../orchestrator/issuer/restore-admission-authority.mjs'
 import { Scheduler } from '../orchestrator/scheduler.mjs'
 import { SUPERVISOR_DEFAULTS, attempt } from '../orchestrator/recovery-supervisor.mjs'
 import { H, drive } from './d34-rem-helpers.mjs'
@@ -44,7 +45,8 @@ test('CR-3: a restore interrupted BETWEEN the renames of the live ledger and its
   const witness = fileWitness(dirs.w, { simulationTrusted: true }); createBackup(h.ledger, dirs.b, { freeMb: () => 1e6 }); witness.publish(h.ledger)
   const live = h.dirs.ledger; h.close()
   writeFileSync(live, 'corrupt main file'); writeFileSync(`${live}-wal`, 'a stale write-ahead log of the OLD live ledger')
-  const args = { liveFile: live, backupDir: dirs.b, candidateDir: dirs.c, quarantineDir: dirs.q, lockFile: dirs.lock, witness, isHolderAlive: () => false }
+  const ra = RestoreAdmissionAuthority.create({ file: path.join(h.dirs.root, 'restore-authority.json') }) // D3.9-R2 (H1, intentional): the recovery path requires the authority's admission
+  const args = { liveFile: live, backupDir: dirs.b, candidateDir: dirs.c, quarantineDir: dirs.q, lockFile: dirs.lock, witness, isHolderAlive: () => false, restoreAuthority: { admit: (x) => ra.admit(x), authorities: [ra.authority] } }
   assert.throws(() => recoverLedger({ ...args, hook: (n) => { if (n === 'after_move_main') throw new Error('CRASH_BETWEEN_RENAMES') } }), /CRASH_BETWEEN_RENAMES/)
   assert.ok(!existsSync(live) && existsSync(`${live}-wal`), 'the crash left the stale WAL behind')
   assert.ok(recoverLedger(args).ok)

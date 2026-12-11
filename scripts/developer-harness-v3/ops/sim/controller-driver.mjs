@@ -38,8 +38,8 @@ export class SimulatedController {
    *   telegramDelivery?:object, bot?:object, maintenance?:object, witness?:object|null, isHolderAlive?:Function, cfg?:object}} o
    * `delivery` / `merge` / `release` are the D3.6 / D3.7 controllers (the engineering chain); `telegramDelivery` is the D3.8 Telegram worker.
    */
-  constructor({ engine, ledger, clock, lockFile, decisions = null, delivery = null, merge = null, release = null, telegramDelivery = null, bot = null, maintenance = null, witness = null, isHolderAlive = undefined, cfg = {} }) {
-    Object.assign(this, { engine, L: ledger, clock, lockFile, decisions, delivery, merge, release, telegramDelivery, bot, maintenance, witness, isHolderAlive, cfg: { ...DRIVER_DEFAULTS, ...cfg } })
+  constructor({ engine, ledger, clock, lockFile, decisions = null, delivery = null, merge = null, release = null, telegramDelivery = null, bot = null, maintenance = null, witness = null, isHolderAlive = undefined, cfg = {}, startup = null }) {
+    Object.assign(this, { engine, L: ledger, clock, lockFile, decisions, delivery, merge, release, telegramDelivery, bot, maintenance, witness, isHolderAlive, startup, cfg: { ...DRIVER_DEFAULTS, ...cfg } }) // D3.9-R2 (R-D38-8): `startup` trust controls
     this.maintenance?.onSettled?.(() => this.#settleRetained()) // G-2: re-check release eligibility when an underlying maintenance job really returns
     this.stats = Object.fromEntries(CHAINS.map((c) => [c, { runs: 0, stalled_skips: 0, deadline_exceeded: 0, errors: 0, last_ok_at: null, max_concurrent: 0, late_completions: 0, discarded_stale: 0 }]))
   }
@@ -48,7 +48,7 @@ export class SimulatedController {
   async start() {
     this.#settleRetained(); if (this.#retained) return { ok: false, code: 'DRIVER.EXCLUSION_RETAINED' } // an earlier generation still has a call that may complete: no replacement while it can still write
     if (this.#started) throw new Error('DRIVER.ALREADY_STARTED')
-    const s = await startOps({ engine: this.engine, lockFile: this.lockFile, decisions: this.decisions, delivery: this.telegramDelivery, bot: this.bot, maintenance: this.maintenance, witness: this.witness, ...(this.isHolderAlive ? { isHolderAlive: this.isHolderAlive } : {}) })
+    const s = await startOps({ engine: this.engine, lockFile: this.lockFile, decisions: this.decisions, delivery: this.telegramDelivery, bot: this.bot, maintenance: this.maintenance, witness: this.witness, startup: this.startup, ...(this.isHolderAlive ? { isHolderAlive: this.isHolderAlive } : {}) })
     if (!s.ok) return s
     this.#started = s; this.#stopped = false; this.#generation += 1; return s
   }

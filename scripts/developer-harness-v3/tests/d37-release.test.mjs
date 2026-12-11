@@ -83,5 +83,7 @@ test('an uncertain production dispatch is NEVER concluded absent by time: it is 
   h.clock.advance(RELEASE_DEFAULTS.unresolvedEffectAfterMs + 3600_000); await h.drive({ maxRounds: 40 })
   const i = intentsOf(h, 'production_release'); assert.equal(i.length, 1); assert.equal(i[0].status, 'uncertain', 'still uncertain after 7 h: no conclusive non-execution signal exists')
   assert.equal(prodDispatches(h).length, 0, 'and nothing was dispatched again'); assert.ok(h.ledger.meta(`unresolved_effect:${i[0].intent_id}`), 'retained as an unresolved server-side effect')
-  assert.equal(h.ledger.db.prepare("SELECT state FROM release_reservations").get().state, 'unresolved', 'production stays owned — never released by a timeout'); assert.equal(st(h, a), 'merged'); h.close()
+  assert.equal(h.ledger.db.prepare("SELECT state FROM release_reservations").get().state, 'unresolved', 'production stays owned — never released by a timeout')
+  // D3.9 R-49 (intentional, stronger): the stall is no longer SILENT — the task is owner-blocked PRODUCTION_EFFECT_UNRESOLVED (once); it was previously left `merged` with no signal at all. Everything above is unchanged.
+  assert.equal(st(h, a), 'blocked'); assert.match(JSON.stringify(h.ledger.db.prepare("SELECT payload_json FROM outbox WHERE kind='genuine_blocker'").all()), /PRODUCTION_EFFECT_UNRESOLVED/); h.close()
 })

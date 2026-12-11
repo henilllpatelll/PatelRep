@@ -30,9 +30,17 @@ const NOTE = Object.freeze({
   degraded: 'Command polling is failing intermittently; it is retried with a capped back-off.',
   recovering: 'Command polling works again; the incident closes after a quiet period without failures (a failure meanwhile reopens the same incident).',
 })
-const blank = () => ({ state: 'healthy', since: null, last_ok_at: null, last_failure_at: null, last_code: null, consecutive_failures: 0, first_failure_at: null, incident: null, alerted_at: null, alerted_state: null, alerted_classes: [], alerts: 0, quiet_since: null, reopens: 0 }) // alerted_at = when the LAST alert was ENQUEUED; alerts = how many were enqueued in this incident (monotonic); alerted_classes = classes already reported in it (<= 3)
+const blank = () => ({ state: 'healthy', since: null, last_ok_at: null, last_failure_at: null, last_code: null, consecutive_failures: 0, first_failure_at: null, incident: null, alerted_at: null, alerted_state: null, alerted_classes: [], alerts: 0, quiet_since: null, reopens: 0, key_ns: null }) // alerted_at = when the LAST alert was ENQUEUED; alerts = how many were enqueued in this incident (monotonic); alerted_classes = classes already reported in it (<= 3); key_ns = alert-key namespace (D3.9 H3)
 
-const parse = (s) => { try { const v = JSON.parse(s); if (!v || typeof v !== 'object') return blank(); const r = { ...blank(), ...v }; r.alerted_classes = Array.isArray(v.alerted_classes) ? v.alerted_classes.filter((c) => PROBLEM.includes(c)).slice(0, PROBLEM.length) : (PROBLEM.includes(r.alerted_state) ? [r.alerted_state] : []); return r } catch { return blank() } }
+// D3.9 H3 — LEGACY RECORD UPGRADE. A record written before 17ea801e has no `alerted_classes` array; its incident's alerts were keyed `<incident>:<state>:0` on a class change and `<incident>:<state>:<alerts+1>` for reminders,
+// so the current monotonic sequence (`alerts + 1`) can land on a key the OLD code already put in the outbox. The outbox then (correctly) dedupes the new alert, but the bookkeeping advances with it and one reminder is lost
+// for a whole `reminderMs`. An OPEN incident read from a legacy record (an upgrade in place, or a ledger restored from a pre-upgrade backup — both are the same bytes) is therefore moved, deterministically and once, into
+// the dedicated key namespace UPGRADE_NS: every later key of THAT incident is `<incident>:u1:<state>:<seq>`, which no legacy key can equal (`u1` is not a state). The reminder clock (`alerted_at`) and the class the owner
+// was demonstrably told about (`alerted_state`) are kept; classes the legacy record did not list may be announced once more (a possible duplicate notice, never a missing one). No outbox read is needed, so the
+// decision-only mode behaves identically, and the enqueue + bookkeeping transaction is unchanged. A record written by the current code keeps `key_ns: null` and its keys are byte-identical to before.
+const UPGRADE_NS = 'u1'
+const parse = (s) => { try { const v = JSON.parse(s); if (!v || typeof v !== 'object') return blank(); const r = { ...blank(), ...v }; const legacy = !Array.isArray(v.alerted_classes); r.alerted_classes = !legacy ? v.alerted_classes.filter((c) => PROBLEM.includes(c)).slice(0, PROBLEM.length) : (PROBLEM.includes(r.alerted_state) ? [r.alerted_state] : []); r.key_ns = v.key_ns === UPGRADE_NS || (legacy && r.incident !== null) ? UPGRADE_NS : null; return r } catch { return blank() } }
+const nsPart = (r) => (r.key_ns ? `${r.key_ns}:` : '')
 /** Read-only (safe on a read-only handle). `backoff_until` is the PERSISTED poll back-off (what the loop will really wait), not a recomputed value. */
 export function readInbound(L, now) {
   const r = parse(L.meta(KEY)); let bo = null; try { bo = JSON.parse(L.meta('tg:poll_backoff') ?? 'null') } catch { bo = null }
@@ -79,7 +87,7 @@ export function noteInboundFailure(L, f, now, cfg = INBOUND_DEFAULTS, { raise } 
   if (PROBLEM.includes(state)) {
     const newClass = !r.alerted_classes.includes(state); const due = r.alerted_at === null || newClass || now - r.alerted_at >= cfg.reminderMs
     if (due) { const seq = r.alerts + 1 // monotonic per incident: the key is unique to THIS alert and is reused only by a retry of the same one
-      alert = { key: `telegram_inbound:${next.incident}:${state}:${seq}`, payload: { job: 'telegram_inbound', code: `INBOUND_${state.toUpperCase()}`, state, bucket: `i${next.incident}${state[0]}${seq}`, last_code: code, ...(next.reopens > 0 ? { reopens: next.reopens } : {}) } }
+      alert = { key: `telegram_inbound:${next.incident}:${nsPart(next)}${state}:${seq}`, payload: { job: 'telegram_inbound', code: `INBOUND_${state.toUpperCase()}`, state, bucket: `i${next.incident}${next.key_ns ? 'u' : ''}${state[0]}${seq}`, last_code: code, ...(next.reopens > 0 ? { reopens: next.reopens } : {}) } }
       advance = { alerted_at: now, alerted_state: state, alerted_classes: newClass ? [...r.alerted_classes, state] : r.alerted_classes, alerts: seq } }
   }
   const c = commit(L, next, advance, alert, raise)

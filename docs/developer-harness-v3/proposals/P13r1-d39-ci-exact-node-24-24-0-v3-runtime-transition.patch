@@ -1,0 +1,179 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 3dd3cbe..faa8e09 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -408,6 +408,14 @@ jobs:
+       - name: Run Developer Harness V2 contract and security regression suites
+         timeout-minutes: 30
+         run: node scripts/developer-harness-v2/ci/run-ci-suites.mjs
++      # Developer Harness V3 is certified on EXACTLY Node.js 24.24.0: its ledger write fence is DatabaseSync#setAuthorizer (Node >= 24.10.0), which Node 22 does not have, and no fallback exists. Node 22 above stays for every release contract,
++      # the provenance preparation and the V2 suites. The gate verifies the exact RESOLVED version and every authorizer capability the fence uses before any suite runs. The step, its argument and the gate file's digest are pinned by scripts/developer-harness-v2-ci-workflow.test.mjs.
++      - uses: actions/setup-node@v7
++        with:
++          node-version: "24.24.0"
++      - name: Verify the Developer Harness V3 runtime (exact Node 24.24.0, enforcing SQLite authorizer)
++        timeout-minutes: 2
++        run: node scripts/developer-harness-v3/ci/assert-runtime.mjs --exact 24.24.0
+       # Developer Harness V3: every V3 test file, one process each, sequential, bounded heap, no skips allowed. Pinned by scripts/developer-harness-v2-ci-workflow.test.mjs.
+       - name: Run Developer Harness V3 regression suites
+         timeout-minutes: 45
+diff --git a/scripts/developer-harness-v2-ci-workflow.test.mjs b/scripts/developer-harness-v2-ci-workflow.test.mjs
+index 42b6ff8..770b8d5 100644
+--- a/scripts/developer-harness-v2-ci-workflow.test.mjs
++++ b/scripts/developer-harness-v2-ci-workflow.test.mjs
+@@ -34,6 +34,16 @@ const GUARD = 'scripts/developer-harness-v2-ci-workflow.test.mjs'
+ const RUNNER = 'scripts/developer-harness-v2/ci/run-ci-suites.mjs'
+ const PREP_STEP = { name: 'Fetch pinned provenance commits', 'timeout-minutes': '5', run: 'node scripts/developer-harness-v2/ci/fetch-pinned-provenance.mjs' }
+ const V3_STEP = { name: 'Run Developer Harness V3 regression suites', 'timeout-minutes': '45', run: 'node scripts/developer-harness-v3/ci/run-v3-suites.mjs' }
++// D3.9 CI compatibility: the V3 suites are certified on EXACTLY Node 24.24.0 (their ledger's write fence needs DatabaseSync#setAuthorizer, Node >= 24.10.0; floating "24" is rejected for certification). Node 22 stays for every step above them in
++// this job. The V3 Node step is `actions/setup-node@v7` with the single input `node-version: "24.24.0"`. The gate step passes the SAME version as `--exact`, so the version the gate certifies is supplied by this pinned step, never by the gate. The gate
++// FILE is bound here by digest (it is not in the V2 enforcement set; this guard is, so changing the gate needs a protected change to this guard): editing either the step or the gate cannot be done without re-pinning this file.
++const V3_NODE_VERSION = '24.24.0'
++const V3_NODE_STEP = { uses: 'actions/setup-node@v7', with: '' }
++const V3_GATE_STEP = { name: `Verify the Developer Harness V3 runtime (exact Node ${V3_NODE_VERSION}, enforcing SQLite authorizer)`, 'timeout-minutes': '2', run: `node scripts/developer-harness-v3/ci/assert-runtime.mjs --exact ${V3_NODE_VERSION}` }
++const V3_GATE_PATH = 'scripts/developer-harness-v3/ci/assert-runtime.mjs'
++/** sha256 (LF-normalized) of the runtime gate file. A literal, never derived from the checkout. */
++const V3_GATE_SHA256 = 'aa0ce3d8f9feebef8a4b5e1e8ae2eec7b01d9da8e6090c1a7cfd49bc2a23d92e'
++const V3_GATE_TEXT = existsSync(V3_GATE_PATH) ? normalize(readFileSync(V3_GATE_PATH, 'utf8')) : null
+ const HARNESS_STEP = { name: 'Run Developer Harness V2 contract and security regression suites', 'timeout-minutes': '30', run: `node ${RUNNER}` }
+ 
+ // ── Baselines from main eb597d55 (literal on purpose) ─────────────────────────────────────────────────────────────────────────
+@@ -50,8 +60,10 @@ const BASELINE_GATE_BLOCK_SHA256 = '49333cd7de5dbf7d6bce9a43437d4acbf46c1e9c9158
+  * Re-pinned by the DH-03 Phase C follow-up, whose ONLY edit to this block is the corrected comment above the `Fetch pinned provenance
+  * commits` step (it now names the historical-provenance fetch and the enforcing Staging Candidate copy; no command, step, key or
+  * permission changed). Previous pin: f235c68e82a359483c990be04cdd880a5c8be9b1a5f8ea0791d9bd95474703fe.
++ * Re-pinned by the D3.9 CI compatibility transition, whose ONLY edit to this block is the exact Node 24.24.0 setup, the V3 runtime gate and their comment, inserted immediately before the V3 suites step (Node 22 and every other step unchanged).
++ * Previous pin: 59024bf6f65c7cf9c753beb80407ad61150d660a90780c5abf5afc96aceec8e2.
+  */
+-const BASELINE_RELEASE_BLOCK_SHA256 = '59024bf6f65c7cf9c753beb80407ad61150d660a90780c5abf5afc96aceec8e2'
++const BASELINE_RELEASE_BLOCK_SHA256 = '2cc079f8b6944827fde848c21ffae1e566f65e41665a0456be2d59006f977250'
+ /**
+  * sha256 of the ENTIRE approved ci.yml (LF line endings), literal on purpose (never derived from the checkout). Reviewed at 3f9e9667
+  * (Phase 8, pin ad829248…); re-pinned by the CI/Staging least-privilege control-plane change, whose ONLY ci.yml edits are the
+@@ -61,11 +73,11 @@ const BASELINE_RELEASE_BLOCK_SHA256 = '59024bf6f65c7cf9c753beb80407ad61150d660a9
+  * credential-scan steps plus their comment added before any dependency install (no job, permission, secret or gate change; the
+  * previous pin was 77bbf066adaab952084709e86ec3d5224087480716a92734c91eb71ab73bdc27). Re-pinned by the DH-03 Phase C follow-up, whose ONLY
+  * ci.yml edit is that same Release Workflow Contract comment (previous pin f0336028efb577e939a031db8e554f7d8f42881de15ea7ea85eca8bd815ce182). Any legitimate future
+- * change to ci.yml must come with a separately reviewed update of this pin. Like the block pins it
++ * change to ci.yml must come with a separately reviewed update of this pin. Re-pinned by the D3.9 CI compatibility transition (previous pin d137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd), whose ONLY ci.yml edit is that same block change. Like the block pins it
+  * is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the structural
+  * checks below stay in force independently of it.
+  */
+-const BASELINE_WORKFLOW_SHA256 = 'd137a7fcd51e2bf08304b7b90f764e82b666633f7b75451451e6cb1027ee55cd'
++const BASELINE_WORKFLOW_SHA256 = '15a26663b9e07a0431b4dd11f4889d9c1029aa770b552f2497115b538307a243'
+ /** The ONLY workflow-wide permissions ci.yml may declare: a read-only default, between `concurrency:` and `jobs:`. */
+ const TOP_LEVEL_PERMISSIONS = 'permissions:\n  contents: read\n'
+ /** Baseline counts of words that grant or identify authority (any case, any YAML spelling): `permissions`, and `CI Gate` / `ci-gate`. */
+@@ -170,7 +182,7 @@ function runGate(script, env) {
+ const sha256 = (s) => createHash('sha256').update(s).digest('hex')
+ 
+ /** Every violated rule (stable codes). An empty list means the workflow keeps the baseline and runs the harness step as approved. */
+-function checkWorkflow(raw) {
++function checkWorkflow(raw, gateText = V3_GATE_TEXT) {
+   const p = []
+   const text = normalize(raw)
+   // Fail closed when the line-oriented readers below cannot be trusted to see what a YAML parser sees (review MEDIUM).
+@@ -242,7 +254,7 @@ function checkWorkflow(raw) {
+   if ((text.match(/c\s*i[\s_-]*gate/gi) ?? []).length !== BASELINE_CI_GATE_WORDS || (text.match(/\bname\b["']?\s*:\s*["']?\s*CI\s*Gate/gi) ?? []).length !== 1) p.push('DUPLICATE_JOB_NAME')
+   for (const rule of ROOM_BOARD_RULES) if (!text.includes(rule)) p.push('DEPENDABOT_RULE_CHANGED')
+ 
+-  // Release Workflow Contract: exactly checkout, Node 22, the existing contract step, then the harness step.
++  // Release Workflow Contract: exactly checkout, Node 22, the existing contract step, the provenance preparation, the V2 suites, then (D3.9 CI compatibility) the exact Node 24 setup, the V3 runtime gate and the V3 suites.
+   const rel = all['release-workflow-contract'] ?? ''
+   // The whole approved block, byte-for-byte, found exactly once (the id also appears only in CI Gate's pinned `needs` and env).
+   if ((text.match(/^ {2}release-workflow-contract:$/gm) ?? []).length !== 1 || (text.match(/release-workflow-contract/g) ?? []).length !== 3) p.push('RELEASE_BLOCK_NOT_UNIQUE')
+@@ -251,7 +263,7 @@ function checkWorkflow(raw) {
+   // Exit-status masking, plus backgrounding (`& wait`, a lone `&`), `wait` and line continuations that could hide the runner's status.
+   if (/\|\||set \+e|;\s*true\b|\bexit 0\b|2>\s*\/dev\/null|(?<!&)&(?!&)|\bwait\b|\\$/m.test(uncomment(rel))) p.push('RELEASE_JOB_MASKING')
+   const st = steps(rel)
+-  if (st.length !== 6) p.push('RELEASE_STEP_COUNT')
++  if (st.length !== 8) p.push('RELEASE_STEP_COUNT')
+   if (st[0]?.keys.uses !== 'actions/checkout@v7' || Object.keys(st[0]?.keys ?? {}).join() !== 'uses') p.push('RELEASE_CHECKOUT')
+   if (st[1]?.keys.uses !== 'actions/setup-node@v7' || !/^ {10}node-version: "22"$/m.test(st[1]?.text ?? '')) p.push('RELEASE_NODE_VERSION')
+   const verify = st[2]
+@@ -266,7 +278,14 @@ function checkWorkflow(raw) {
+   if ((text.match(/fetch-pinned-provenance\.mjs/g) ?? []).length !== 1) p.push('PREP_STEP_NOT_UNIQUE')
+   const h = st[4]
+   if (!h || JSON.stringify(Object.entries(h.keys).sort()) !== JSON.stringify(Object.entries(HARNESS_STEP).sort())) p.push('HARNESS_STEP_NOT_EXACT')
+-  const v3 = st[5]
++  const v3node = st[5]
++  if (!v3node || JSON.stringify(Object.entries(v3node.keys).sort()) !== JSON.stringify(Object.entries(V3_NODE_STEP).sort()) || !new RegExp(`^ {10}node-version: "${V3_NODE_VERSION.replaceAll('.', '\\.')}"$`, 'm').test(v3node.text) || (v3node.text.match(/^ {10}[a-z-]+:/gm) ?? []).length !== 1) p.push('V3_NODE_STEP_NOT_EXACT')
++  if ((text.match(/node-version: "24/g) ?? []).length !== 1) p.push('V3_NODE_STEP_NOT_UNIQUE')
++  const v3gate = st[6]
++  if (!v3gate || JSON.stringify(Object.entries(v3gate.keys).sort()) !== JSON.stringify(Object.entries(V3_GATE_STEP).sort())) p.push('V3_GATE_STEP_NOT_EXACT')
++  if ((text.match(/assert-runtime\.mjs/g) ?? []).length !== 1) p.push('V3_GATE_STEP_NOT_UNIQUE')
++  if (gateText === null || sha256(gateText) !== V3_GATE_SHA256) p.push('V3_GATE_CHANGED')
++  const v3 = st[7]
+   if (!v3 || JSON.stringify(Object.entries(v3.keys).sort()) !== JSON.stringify(Object.entries(V3_STEP).sort())) p.push('V3_STEP_NOT_EXACT')
+   if ((text.match(/run-v3-suites\.mjs/g) ?? []).length !== 1) p.push('V3_STEP_NOT_UNIQUE')
+   if (st.filter((s) => (s.keys.run ?? '').includes('run-ci-suites')).length !== 1 || (text.match(/run-ci-suites\.mjs/g) ?? []).length !== 1) p.push('HARNESS_STEP_NOT_UNIQUE')
+@@ -390,6 +409,8 @@ test('every weakening of the harness step, the existing contract step or CI Gate
+ // D3.6 integration (P2 applied): the two NEW steps of Release Workflow Contract — the trusted provenance preparation and the V3 suites — are guarded like the V2 harness step.
+ // Every weakening is a disposable in-memory mutation that must be rejected by its structural rule AND by the release-block pin (the pin is a tripwire, never the only rule).
+ const V3S = `      - name: ${V3_STEP.name}\n        timeout-minutes: 45\n        run: ${V3_STEP.run}\n`
++const V3N = `      - uses: actions/setup-node@v7\n        with:\n          node-version: "${V3_NODE_VERSION}"\n`
++const V3G = `      - name: ${V3_GATE_STEP.name}\n        timeout-minutes: 2\n        run: ${V3_GATE_STEP.run}\n`
+ const PREPS = `      - name: ${PREP_STEP.name}\n        timeout-minutes: 5\n        run: ${PREP_STEP.run}\n`
+ const NEW_STEP_MUTATIONS = {
+   'V3 step removed': [V3S, '', 'V3_STEP_NOT_EXACT'],
+@@ -402,6 +423,26 @@ const NEW_STEP_MUTATIONS = {
+   'V3 step timeout removed': ['        timeout-minutes: 45\n', '', 'V3_STEP_NOT_EXACT'],
+   'V3 step given an env override': [V3S, V3S.replace('        run:', '        env:\n          NODE_OPTIONS: --max-old-space-size=64\n        run:'), 'V3_STEP_NOT_EXACT'],
+   'V3 step duplicated': [V3S, `${V3S}${V3S}`, 'V3_STEP_NOT_UNIQUE'],
++  // D3.9 CI compatibility: the exact Node 24.24.0 setup and the runtime gate that guard the V3 suites. Each weakening must trip its structural rule AND the release-block pin.
++  'V3 Node setup removed': [V3N, '', 'RELEASE_STEP_COUNT'],
++  'V3 Node lowered to 22 (no authorizer)': [V3N, V3N.replace(V3_NODE_VERSION, '22'), 'V3_NODE_STEP_NOT_EXACT'],
++  'V3 Node floated to the major (rejected for certification)': [V3N, V3N.replace(V3_NODE_VERSION, '24'), 'V3_NODE_STEP_NOT_EXACT'],
++  'V3 Node moved to the previously verified older patch': [V3N, V3N.replace(V3_NODE_VERSION, '24.19.0'), 'V3_NODE_STEP_NOT_EXACT'],
++  'V3 Node floating to the LTS alias': [V3N, V3N.replace(V3_NODE_VERSION, 'lts/*'), 'V3_NODE_STEP_NOT_EXACT'],
++  'V3 Node setup given a second input': [V3N, `${V3N}          check-latest: true\n`, 'V3_NODE_STEP_NOT_EXACT'],
++  'V3 Node setup given an if: false': [V3N, V3N.replace('        with:', '        if: false\n        with:'), 'V3_NODE_STEP_NOT_EXACT'],
++  'V3 Node setup duplicated': [V3N, `${V3N}${V3N}`, 'V3_NODE_STEP_NOT_UNIQUE'],
++  'exact V3 version applied to the first (Node 22) setup instead': ['          node-version: "22"\n      - name: Verify release workflow contracts', `          node-version: "${V3_NODE_VERSION}"\n      - name: Verify release workflow contracts`, 'RELEASE_NODE_VERSION'],
++  'V3 runtime gate removed': [V3G, '', 'RELEASE_STEP_COUNT'],
++  'V3 runtime gate skipped with if: false': [V3G, V3G.replace('        timeout-minutes', '        if: false\n        timeout-minutes'), 'V3_GATE_STEP_NOT_EXACT'],
++  'V3 runtime gate made non-fatal': [V3G, V3G.replace('        timeout-minutes', '        continue-on-error: true\n        timeout-minutes'), 'CONTINUE_ON_ERROR_CHANGED'],
++  'V3 runtime gate masked with || true': [`run: ${V3_GATE_STEP.run}\n`, `run: ${V3_GATE_STEP.run} || true\n`, 'RELEASE_JOB_MASKING'],
++  'V3 runtime gate swapped for a no-op': [`run: ${V3_GATE_STEP.run}\n`, 'run: node -e 0\n', 'V3_GATE_STEP_NOT_EXACT'],
++  'V3 runtime gate run WITHOUT the exact-version argument': [`run: ${V3_GATE_STEP.run}\n`, 'run: node scripts/developer-harness-v3/ci/assert-runtime.mjs\n', 'V3_GATE_STEP_NOT_EXACT'],
++  'V3 runtime gate given a different exact version': [`run: ${V3_GATE_STEP.run}\n`, 'run: node scripts/developer-harness-v3/ci/assert-runtime.mjs --exact 24.19.0\n', 'V3_GATE_STEP_NOT_EXACT'],
++  'V3 runtime gate given an extra argument': [`run: ${V3_GATE_STEP.run}\n`, `run: ${V3_GATE_STEP.run} --skip\n`, 'V3_GATE_STEP_NOT_EXACT'],
++  'V3 runtime gate timeout removed': [V3G.slice(0, V3G.indexOf('        run:')), V3G.slice(0, V3G.indexOf('        timeout-minutes')), 'V3_GATE_STEP_NOT_EXACT'],
++  'V3 runtime gate duplicated': [V3G, `${V3G}${V3G}`, 'V3_GATE_STEP_NOT_UNIQUE'],
+   'provenance preparation removed': [PREPS, '', 'PREP_STEP_NOT_EXACT'],
+   'provenance preparation made non-fatal': [PREPS, PREPS.replace('        timeout-minutes', '        continue-on-error: true\n        timeout-minutes'), 'CONTINUE_ON_ERROR_CHANGED'],
+   'provenance preparation masked with || true': [`run: ${PREP_STEP.run}\n`, `run: ${PREP_STEP.run} || true\n`, 'RELEASE_JOB_MASKING'],
+@@ -412,9 +453,20 @@ test('D3.6 integration: every weakening of the provenance preparation or the V3
+     assert.ok(problems.includes(code), `${label}: expected ${code}, got [${problems.join(', ')}]`); assert.ok(problems.includes('RELEASE_BLOCK_CHANGED'), `${label}: the release-block pin trips too`)
+   }
+   const at = (s) => CI_TEXT.indexOf(s); assert.ok(at(PREPS) > 0 && at(PREPS) < at(STEP) && at(STEP) < at(V3S), 'prep -> V2 suites -> V3 suites, all in Release Workflow Contract')
++  assert.ok(at(STEP) < at(V3N) && at(V3N) < at(V3G) && at(V3G) < at(V3S), 'V2 suites -> exact Node 24.24.0 -> V3 runtime gate -> V3 suites; Node 22 stays for everything before')
++  const late = CI_TEXT.replace(`${V3N}${V3G}`, '').replace(V3S, `${V3S}${V3N}${V3G}`); assert.ok(checkWorkflow(late).some((c) => c === 'V3_NODE_STEP_NOT_EXACT' || c === 'V3_STEP_NOT_EXACT'), 'the Node setup and the gate moved AFTER the V3 suites is rejected')
+   const swapped = CI_TEXT.replace(V3S, '').replace(STEP, `${V3S}${STEP}`); assert.ok(checkWorkflow(swapped).some((c) => c === 'V3_STEP_NOT_EXACT' || c === 'HARNESS_STEP_NOT_EXACT'), 'reordering the suites is rejected')
+ })
+ 
++// D3.9 CI compatibility: the runtime gate FILE is bound to this pinned guard. Changing it, or removing it, is rejected here, so no change to the gate can merge without a protected change to this guard (and to its pin in enforcement-set.mjs).
++test('the V3 runtime gate file is bound by digest: any edit, truncation or absence is rejected; the shipped file matches the pin', () => {
++  assert.ok(V3_GATE_TEXT !== null, 'the gate file exists'); assert.equal(sha256(V3_GATE_TEXT), V3_GATE_SHA256); assert.deepEqual(checkWorkflow(CI_TEXT), [])
++  for (const [label, edited] of Object.entries({ 'appended comment': `${V3_GATE_TEXT}// x\n`, 'floor lowered': V3_GATE_TEXT.replace("MIN_NODE = '24.10.0'", "MIN_NODE = '22.0.0'"), 'a class probe dropped': V3_GATE_TEXT.replace("['SQLITE_PRAGMA', 'PRAGMA user_version = 7']", ''), 'exit status forced': V3_GATE_TEXT.replace('process.exit(r.ok ? 0 : 1)', 'process.exit(0)'), truncated: V3_GATE_TEXT.slice(0, 200), empty: '' })) {
++    assert.notEqual(edited, V3_GATE_TEXT, `${label}: the edit applied`); assert.ok(checkWorkflow(CI_TEXT, edited).includes('V3_GATE_CHANGED'), label)
++  }
++  assert.ok(checkWorkflow(CI_TEXT, null).includes('V3_GATE_CHANGED'), 'an absent gate file')
++})
++
+ // Final review MEDIUM + both LOWs: alternate YAML spellings, backgrounding, JSON-style flow pairs. [label, mutated text, codes, oldBypass]
+ // `oldBypass` marks the reproduced original bypasses: with only the pre-hardening rules they produced no problem at all.
+ const NEW_CODES = new Set(['RELEASE_BLOCK_CHANGED', 'RELEASE_BLOCK_NOT_UNIQUE', 'YAML_NONCANONICAL_KEY', 'STRUCTURE_UNINTERPRETABLE', 'WORKFLOW_CHANGED'])
+diff --git a/scripts/developer-harness-v2/context/enforcement-set.mjs b/scripts/developer-harness-v2/context/enforcement-set.mjs
+index f63a6ae..e33999f 100644
+--- a/scripts/developer-harness-v2/context/enforcement-set.mjs
++++ b/scripts/developer-harness-v2/context/enforcement-set.mjs
+@@ -170,7 +170,7 @@ export const PINS = Object.freeze({
+   'docs/developer-harness-v2/historical-provenance.json': 'f89abf65953044c1f2849300d06aed77564892168798a09b9802336db7988c0d',
+   'docs/developer-harness-v2/phase-3-archive-manifest.json': '401df6c4d836d05b45e625da572d3cff98f9d377289107371eff911540f52c44',
+   'graphify-out/auto_update.py': '8aebd40073c28d13758fc485b6a5adc552fadab55e701a1b22b084572cf10bf8',
+-  'scripts/developer-harness-v2-ci-workflow.test.mjs': 'f0d04e234639194612894d233bddc87e1bd8f6805c8508c15f0ae7f42d9d69f0',
++  'scripts/developer-harness-v2-ci-workflow.test.mjs': '096dc1a776c7727d704a76363eb934de91bb289ca0ef2b766ecbd92edf2ae89a',
+   'scripts/developer-harness-v2/bypass-authorization.mjs': '53148bb3ec461039034c6d2a6e3566620f007f8c059b148b1351862b15e05ff3',
+   'scripts/developer-harness-v2/bypass-authorization.test.mjs': '97f82fc1ee6c06c54f4331eadb1e4138c10aac545b8a5827f17168d2106d81fd',
+   'scripts/developer-harness-v2/bypass-digest.mjs': '79fc4296a5368df224e92e9e059f23acbde92f605f861c179829a0d224fb091a',

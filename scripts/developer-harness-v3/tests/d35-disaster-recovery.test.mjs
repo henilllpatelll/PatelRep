@@ -11,6 +11,7 @@ import { acceptEvidence, satisfyingEvidence } from '../orchestrator/ledger/evide
 import { markDispatched } from '../orchestrator/ledger/intents.mjs'
 import { applyRetention, authoritySeq, checkNotRolledBack, createBackup, fileWitness, freshnessDecision, listBackups, recoverLedger, verifyBackup } from '../orchestrator/ledger/disaster-recovery.mjs'
 import { H, drive, tmp } from './d34-rem-helpers.mjs'
+import { RestoreAdmissionAuthority } from '../orchestrator/issuer/restore-admission-authority.mjs'
 
 const BIG = () => 1_000_000
 async function world() {
@@ -104,7 +105,9 @@ for (const crashAt of ['after_live_preserved', 'after_swapped', 'after_sealed'])
     createBackup(L, dirs.backups, { freeMb: BIG }); witness.publish(L) // fresh: the witness equals the backup
     const policy = h.policy; const live = h.dirs.ledger; h.close()
     writeFileSync(live, 'corrupted by a power loss')
-    const args = { liveFile: live, backupDir: dirs.backups, candidateDir: dirs.cand, quarantineDir: dirs.q, lockFile: dirs.lock, witness, isHolderAlive: notAlive }
+    // D3.9-R2 (H1, intentional): the supported recovery path obtains the independent restore authority's admission BEFORE the swap (fixture authority, explicitly simulated)
+    const ra = RestoreAdmissionAuthority.create({ file: path.join(tmp(), 'restore-authority.json') })
+    const args = { liveFile: live, backupDir: dirs.backups, candidateDir: dirs.cand, quarantineDir: dirs.q, lockFile: dirs.lock, witness, isHolderAlive: notAlive, restoreAuthority: { admit: (x) => ra.admit(x), authorities: [ra.authority] } }
     assert.throws(() => recoverLedger({ ...args, hook: (n) => { if (n === crashAt) throw new Error('CRASH') } }), /CRASH/)
     const r = recoverLedger(args)
     assert.ok(r.ok, JSON.stringify(r))
@@ -112,6 +115,8 @@ for (const crashAt of ['after_live_preserved', 'after_swapped', 'after_sealed'])
     const R = Ledger.open(live)
     try {
       assert.ok(R.recoveryHistory(null).some((x) => x.kind === 'ledger_restored'))
+      assert.equal(R.recoveryHistory(null).find((x) => x.kind === 'ledger_restored').detail.admission?.doc?.restore_seq, 1, 'the restore carries the authority admission obtained before the swap')
+      assert.equal(ra.sequence(R.meta('ledger_id')), 1, 'exactly one admission across the interruption (the journal carries it)')
       assert.equal(R.recoveryHistory(null).filter((x) => x.kind === 'ledger_restored').length, 1, 'sealed exactly once despite the interruption')
       assert.equal(R.db.prepare("SELECT status FROM action_intents WHERE idempotency_key='effect-key-1'").get().status, 'uncertain', 'an unfinished effect can only be settled by an authenticated reconciliation')
       assert.equal(markDispatched(R, 'int-effect-key-1', { policy }).ok, false, 'the restored intent can NOT be dispatched again')

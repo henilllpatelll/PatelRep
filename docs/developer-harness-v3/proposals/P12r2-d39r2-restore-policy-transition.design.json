@@ -1,0 +1,55 @@
+{
+ "schema": "patelrep.developer-harness-v3.design-proposal",
+ "version": 1,
+ "id": "P12r2-design",
+ "supersedes_item": {
+  "design": "P12r1-design (file P12r1-d39r2-authority-identities-pins-and-transitions.design.json, kept byte-for-byte)",
+  "item": "P12.8-restore-policy-transition",
+  "all_other_items": "P12.1 - P12.7 of P12r1 are UNCHANGED and remain the design of record"
+ },
+ "status": "design_only_inert_not_a_patch",
+ "requires_independent_review": true,
+ "applies_after": ["P8v2", "P9", "P11", "R31r1"],
+ "defect_corrected": {
+  "found_by": "independent security acceptance review of e47d6fc2 (D3.9 closeout, condition C4)",
+  "what": "P12.8 of P12r1 verified, under the pinned PREDECESSOR reader key, every basis 'whose signed time precedes the continuation'. A signed timestamp is a CLAIM of its signer: once the outgoing key is compromised the holder can sign a NEW basis with a back-dated `observed_at` / `accepted_at` / `seal_at` and have it accepted as a pre-continuation basis. Ordering by signed time is therefore not an authority boundary.",
+  "rule_adopted": "Authority is carried across a policy revision by MEMBERSHIP IN AN ENUMERATED, COMMITTED SET of historical bases — never by a signed time, and never by the mere validity of a predecessor signature."
+ },
+ "why_no_patch_is_cut": [
+  "NOT dependency-ready: the field edits the PROTECTED authority contract / loader on top of the integrated chain P8v2 -> P9 -> P11 -> R31r1, whose integration is separately authorized and has not happened (the A10 harness refuses unknown / partial states).",
+  "Every value is owner key material or an owner ceremony outcome that does not exist: no key is created, enrolled or rotated here, and no rotation is executed.",
+  "The decision of WHO may commit a predecessor set, and the choice between a routine and a compromise-driven ceremony, is an owner root-of-trust decision."
+ ],
+ "item": {
+  "id": "P12.8r2-restore-policy-transition",
+  "finding": "restore limitation 2 (doc 71 §4B) and the closeout correction of the P12.8 timestamp rule (doc 72 §6)",
+  "contract_change": "restore_policy_transition { mode: 'routine' | 'compromise', from_revision, from_policy_sha256, ledger_identity, restore_seq, continuation { enumeration_digest, entry_count, merkle_root, authority_log_seq, witness_head { count, head_digest } }, predecessor_reader_key { key_id, spki } (VERIFICATION of enumerated documents only), valid_until } inside the NEW policy, signed by the owner root of trust. Without this field every rotation fails closed (RESTORE.SEAL_POLICY_ROTATED), exactly as today.",
+  "continuation_commitment": [
+   "The continuation COMMITS to an ENUMERATION: the sorted list of sha256 digests of every historical basis the new policy is asked to keep honouring — each stored seal envelope, each sealed inventory, each `sealed_transition:` / `sealed_read:` journal entry (key AND value), each evidence row relied on (id + payload digest), and each reader document kept in meta — together with the ledger identity, the restore epoch, the authority-log position and the external witness head at the moment of the ceremony. `enumeration_digest` is the digest of that sorted list; `merkle_root` allows a bounded membership proof; the full enumeration is retained next to the policy (never only inside the restorable ledger).",
+   "A predecessor-signed basis is accepted under the new policy ONLY IF its digest is a MEMBER of the committed enumeration. Any basis not enumerated is refused whatever its signature, whatever its claimed time, and even if the predecessor key signs it later. A basis signed with a back-dated time after the ceremony is not in the set and therefore cannot be accepted.",
+   "Ordering is anchored in things the signer of a basis cannot move: the append-only authority-log position and the external monotonic witness head recorded in the continuation. A claimed `observed_at` / `accepted_at` is never compared with the continuation."
+  ],
+  "modes": {
+   "routine": "The outgoing reader key is NOT suspected. The reader issues the continuation under the OUTGOING policy BEFORE the rotation takes effect (a signed statement of the enumeration digest and positions); the owner's root-of-trust signature in the new policy commits to the same enumeration_digest. Both must agree, or the field is refused. Predecessor signatures on enumerated documents then stay verifiable under predecessor_reader_key.",
+   "compromise": "The outgoing reader key is SUSPECTED. Predecessor signatures are NEVER accepted as proof of continuing authority: no enumerated document is honoured merely because the predecessor key signed it, and the predecessor reader cannot sign the continuation. Instead the ceremony produces the enumeration from the ledger and the external witness (owner-held), the NEW reader re-derives each enumerated fact from independent sources and RE-ISSUES the seal and inventory under the new policy as a new epoch (a new restore admission, a new seal); bases that cannot be re-derived are dropped (restrictive). Anything the old key signed outside that re-issue is refused. The enumeration commitment is only the list of what may be RE-EXAMINED, never a list of things accepted on the old key's word."
+  },
+  "fail_closed": [
+   "no restore_policy_transition field, a field whose owner signature does not verify, a mismatched from_revision / from_policy_sha256 / ledger_identity / restore_seq, or an expired valid_until -> RESTORE.SEAL_POLICY_ROTATED",
+   "enumeration unavailable, truncated, over its size bound, or its digest / merkle_root not equal to the committed value -> RESTORE.SEAL_POLICY_ROTATED",
+   "a presented basis whose digest is not a member -> refused (RESTORE.SEAL_TRANSITION_UNAUTHENTICATED); no fallback to a timestamp comparison exists",
+   "in compromise mode any basis that verifies only under the predecessor key -> refused; the witness head behind the continuation's recorded head -> refused (the witness only moves forward)",
+   "an unavailable witness or an unavailable owner root of trust -> refused (never a pass)"
+  ],
+  "ordinary_code_today": "restore/restore-seal.mjs refuses a rotation with the precise, owner-visible RESTORE.SEAL_POLICY_ROTATED. No continuation verifier is implemented, and none is added here: it would accept old authority without the protected pin.",
+  "live_dependency": "owner root-of-trust ceremony; independent custody of the external witness (B-INFRA); a reviewed enumeration tool (not written)",
+  "tests_when_implemented": [
+   "a basis signed by the predecessor key with a back-dated claimed time AFTER the continuation is refused (not a member)",
+   "an enumerated basis verifies; the same basis with one byte changed does not",
+   "compromise mode: a predecessor-signed document that IS enumerated is still not honoured unless re-issued under the new policy",
+   "a truncated / reordered / padded enumeration changes enumeration_digest and is refused",
+   "an older witness head than the committed one is refused",
+   "every path above fails closed and records RESTORE.SEAL_POLICY_ROTATED, never an acceptance"
+  ]
+ },
+ "not_claimed": "Nothing here is implemented in protected files or in ordinary code. No key, identity or pin exists; no rotation is executed; no root-of-trust replacement is performed or proposed as a patch. P10 stays unimplemented and separately authorized; F-1 stays OPEN and activation-blocking. Activation remains NO-GO; all 43 gates remain unclosed."
+}

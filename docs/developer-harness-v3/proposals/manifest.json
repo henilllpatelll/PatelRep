@@ -168,6 +168,31 @@
       "applies_to": "integrated main 62298d1677de48c034f66bc39b71c97bddd65921 (git apply -p1, after P1v2/P6v3/P7/P2/C1/C2)",
       "verified": "disposable copy (P8, and P8+P9): evaluator 28/28, foundation 11/11, promotion 8/8, hardening 20/20, final-review 7/7, d36-authority 11/11, lifecycle 13/13, git-facts 8/8, subscription 12/12, security 16/17 (sec #2 lists the real tracked agent files with git and runs only in place; owner step). D3.7 suites exercise P8 end to end in the labelled P8_PROPOSAL_TEST_ACTIVATION configuration.",
       "supersedes": null,
+      "superseded_by": "P8v2",
+      "superseded_note": "D3.9 (R-51 / F-7): kept byte-for-byte as reviewed in D3.7 (digest unchanged). P8v2 = P8 PLUS the admission binding: the evaluator matches the PRESENTED reader-signed admission evidence against the request's target sha, request id and admitted-document digest (and the document link), instead of comparing two controller-supplied values. Apply P8v2 INSTEAD of P8, never both (same hunks).",
+      "status": "superseded",
+      "mandatory_for_d34_completion": false
+    },
+    {
+      "id": "P8v2",
+      "file": "P8v2-d39-merge-release-recovery-authority-admission-binding.patch",
+      "sha256": "33ef7d99a1e952b5042de1d539466c499da184a5392c83e2230f98010c0c1477",
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/contract.mjs",
+        "scripts/developer-harness-v3/authority/evaluator.mjs",
+        "scripts/developer-harness-v3/authority/evidence.mjs",
+        "scripts/developer-harness-v3/tests/helpers.mjs",
+        "scripts/developer-harness-v3/tests/evaluator.test.mjs",
+        "scripts/developer-harness-v3/tests/security.test.mjs"
+      ],
+      "protected_class": "V3 authority code and contract (owner-only; root of trust)",
+      "purpose": "P8 unchanged in substance PLUS the R-51 admission binding: (1) contract marker admission_binding = 1 (validated by contract.mjs); (2) evidence payload fields request_id and admission_digest (the reader names them in release / recovery admission evidence only under this marker); (3) the evaluator's release_target subject now carries the REQUEST's request_id and admission_digest, and an admission evidence satisfies production_release / production_recovery only when its signed subject_sha, request_id, admission_digest and document link (idempotency_id rad-/cad-<48 hex>) all match. A retry or crash re-issue that leaves two unconsumed admissions for one sha can no longer authorize the wrong request; equality between controller-supplied values is no longer sufficient. Activates NOTHING.",
+      "activation_prerequisite": "G-MERGE-RELEASE-AUTHORITY",
+      "applies_to": "the same base as P8 (integrated main after P1v2/P6v3/P7/P2/C1/C2/C3); generated as P8 + the R-51 delta in a scratch repository and re-checked to apply to the current tree by tests/d39-p8v2-admission-binding.test.mjs (disposable copy)",
+      "chain": "P8v2 -> P9 -> P11 (P10 separate); never together with P8",
+      "verified": "D3.9, disposable copies only: tests/d39-p8v2-admission-binding.test.mjs (artifact pins; the modelled compromised-controller substitution is authorized under P8 and refused under P8v2; golden release and retry under P8v2 complete with one admission per request id). The P8 test-expectation updates are carried unchanged. The full D3.2 authority suites against P8v2 and the P8v2 -> P9 -> P11 chain are listed in doc 64 with their results.",
+      "supersedes": "P8",
       "status": "proposed",
       "mandatory_for_d34_completion": false
     },
@@ -217,6 +242,67 @@
       "supersedes": null,
       "status": "proposed",
       "mandatory_for_d34_completion": false
+    },
+    {
+      "id": "R31",
+      "file": "R31-d39-publish-ready-delivery-target-after-chain.patch",
+      "sha256": "b5b75796e1ce939e2f2c66cb017d6006309eed48bdc020c5c969b809168ce58f",
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/evaluator.mjs",
+        "scripts/developer-harness-v3/orchestrator/delivery/controller.mjs",
+        "scripts/developer-harness-v3/ci/run-v3-suites.mjs",
+        "scripts/developer-harness-v3/tests/helpers.mjs",
+        "scripts/developer-harness-v3/tests/evaluator.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-evidence.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs",
+        "scripts/developer-harness-v3/tests/d39-r31-delivery-target.test.mjs (new)"
+      ],
+      "protected_class": "V3 authority contract and evaluator (owner-only; root of trust) + three unprotected delivery / test hunks that keep the delivery layer consistent (separable with git apply --include / --exclude)",
+      "purpose": "R-31 (doc 40 §135): publish_candidate_branch and mark_pull_request_ready gain the delivery_target check (required fields: publish head_sha; mark-ready pr_number + head_sha; repository and branch from the delivery params shape) and publish_candidate_branch gains independent_review (the delivery layer and the lifecycle already require it). Append-only: no check, evidence or requirement is removed; every existing code is kept. The delivery controller now passes head_sha for mark-ready.",
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11"
+      ],
+      "mandatory_for_d34_completion": false,
+      "activation_prerequisite": "G-DELIVERY-AUTHORITY",
+      "verified": "D3.9 pass 2 (disposable copies of the HEAD archive, Node 24.19.0, Windows): applies clean after P8v2 -> P9 -> P11; control vs patched on 22 suites (9 D3.2 + d34 intent suites + d36/d37 subset): identical 25 environmental failures, ZERO patched-only; the 10 new tests (d39-r31-delivery-target) pass and 7 of 10 fail on an unpatched control; an evaluate() differential over 652 decisions found 618 identical and 34 differing only by the added EVIDENCE.MISSING:independent_review on publish, zero flipped. NOT verified: live behaviour, Linux Node 22, the full registry on a patched tree.",
+      "effects": "changes the policy revision and the dh3 closure digests; existing signed evidence is bound to the old revision; re-pin after integration. Applying it to the CURRENT tree (without the chain) is NOT offered: it would invalidate the digest-pinned proposal-replay tests (58 patched-only failures measured) — apply only after the chain.",
+      "status": "superseded",
+      "superseded_by": "R31r1"
+    },
+    {
+      "id": "R31r1",
+      "file": "R31r1-d39-publish-ready-delivery-target-after-chain-rebased.patch",
+      "sha256": "f20e4278f0ca723f35a0db8f78d787aa299da19c66c031e0649d58b0a4d931f8",
+      "size_bytes": 46510,
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/evaluator.mjs",
+        "scripts/developer-harness-v3/orchestrator/delivery/controller.mjs",
+        "scripts/developer-harness-v3/ci/run-v3-suites.mjs",
+        "scripts/developer-harness-v3/tests/helpers.mjs",
+        "scripts/developer-harness-v3/tests/evaluator.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-evidence.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-rem-f3-intents.test.mjs",
+        "scripts/developer-harness-v3/tests/d34-rem-f3b-verdicts.test.mjs",
+        "scripts/developer-harness-v3/tests/d39-r31-delivery-target.test.mjs (new)"
+      ],
+      "protected_class": "V3 authority contract and evaluator (owner-only; root of trust) + three unprotected delivery / test hunks that keep the delivery layer consistent (separable with git apply --include / --exclude)",
+      "purpose": "R31 RE-BASED onto the D3.9-R candidate (no semantic change): the protected hunks (authority-contract.json, evaluator.mjs) and every other hunk are byte-identical to R31 except the run-v3-suites registry hunk, whose CONTEXT line now includes the D3.9-R suites (the added registry entry itself is unchanged). Generated by applying P8v2 -> P9 -> P11 and then R31 with git apply --3way on a disposable clone of the candidate, resolving only the registry context.",
+      "rebases": "R31",
+      "supersedes": "R31",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11"
+      ],
+      "activation_prerequisite": "G-DELIVERY-AUTHORITY",
+      "verified": "D3.9-R checkpoint 3 (2026-12-10, disposable copies only): per-file comparison with R31 ignoring index lines and hunk offsets: 9 files IDENTICAL, run-v3-suites.mjs SAME_CHANGES_CONTEXT_DIFFERS; the chain P8v2 -> P9 -> P11 -> R31r1 applied to the candidate reproduces the pinned post-integration authority digests (orchestrator/sim/authority-state.mjs) and reverses to the pinned pre-integration digests (d39r-post-integration-harness). NOT applied to the repository."
     }
   ],
   "not_patches": [
@@ -310,5 +396,38 @@
     }
   },
   "d37_note": "D3.7 (2026-11-27, offline, credential containment NO-GO): P8 and P9 proposed (digest-pinned, tested on disposable copies only, NOT applied); P10 design only. Predecessor entries and digests unchanged.",
-  "d38_note": "D3.8 (2026-12-08): P11 proposed (owner identity), digest-pinned, tested on a disposable copy only, NOT applied. Predecessor entries and digests unchanged."
+  "d38_note": "D3.8 (2026-12-08): P11 proposed (owner identity), digest-pinned, tested on a disposable copy only, NOT applied. Predecessor entries and digests unchanged.",
+  "d39_note": "D3.9 (2026-12-09): P8v2 proposed (R-51 admission binding), supersedes P8, which is kept byte-for-byte with its digest a87f9802...; digest-pinned, tested on disposable copies only, NOT applied. P10 remains design only (doc 64). No other entry or digest changed.",
+  "d39r_chain": {
+    "$comment": "D3.9-R (SEC-13): the AUTHORITATIVE, machine-enforced order of the protected D3.9 chain (orchestrator/sim/proposal-chain.mjs verifyD39Chain). It supersedes the historical ordering TEXT of earlier entries (P11 applies_after [\"P8\",\"P9\"], \"CHAIN ORDER: P8 -> P9 -> P11\"), which is kept byte-for-byte as provenance. A superseded proposal is never accepted as a substitute.",
+    "order": [
+      "P8v2",
+      "P9",
+      "P11",
+      "R31r1"
+    ],
+    "requires": {
+      "P9": [
+        "P8v2"
+      ],
+      "P11": [
+        "P8v2",
+        "P9"
+      ],
+      "R31r1": [
+        "P8v2",
+        "P9",
+        "P11"
+      ]
+    },
+    "never_substitute": {
+      "P8v2": [
+        "P8"
+      ],
+      "R31r1": [
+        "R31"
+      ]
+    }
+  },
+  "d39r_note": "D3.9-R (2026-12-10): R31r1 added (pure re-base of R31; R31 kept byte-for-byte with its digest b5b75796...). d39r_chain added (SEC-13). Historical entries, their text and digests are unchanged. All proposals remain inert and unapplied. Design-level authority proposals (revocation authority, generation / restore / exclusion authority, issuer and runtime pins, owner reservation action P12) and the updated P10 design are in doc 70 (no patch cut). Failure-cause wording correction (EVD-1): the 220 / 49-file differential failures are caused by the chain invalidating proposal-replay and pinned-digest tests, not by the environment."
 }

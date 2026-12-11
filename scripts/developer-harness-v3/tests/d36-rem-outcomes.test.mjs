@@ -142,7 +142,8 @@ test('review O3/O4 (Opus): actions the remote does NOT protect against a late du
   assert.equal(absenceProven(rows(61_000, 92_000), 0).proven, true, 'the ordinary rule')
   assert.equal(absenceProven(rows(61_000, 92_000), 0, ABSENCE_RULE_NO_CAS).proven, false, 'two reads after one minute never conclude absence for a no-CAS action')
   assert.equal(absenceProven(rows(601_000, 632_000), 0, ABSENCE_RULE_NO_CAS).proven, true)
-  const src = (await import('node:fs')).readFileSync(new URL('../orchestrator/ledger/intents.mjs', import.meta.url), 'utf8'); assert.ok(/NO_CAS_ACTIONS\.includes\(i\.action\) \? ABSENCE_RULE_NO_CAS/.test(src), 'reconcileIntent selects the rule by action')
+  const src = (await import('node:fs')).readFileSync(new URL('../orchestrator/ledger/intents.mjs', import.meta.url), 'utf8'); assert.ok(/NO_CAS_ACTIONS\.includes\(action\) \? ABSENCE_RULE_NO_CAS/.test(src), 'the shared reconciliation rule selects the absence rule by action') // D3.9-R2 (H4, intentional): the rule lives in reconciliationDecision()
+  assert.ok(/const d = reconciliationDecision\(\{ action: i\.action,/.test(src), 'reconcileIntent applies the shared rule to the intent\'s own action')
   const h = await harness(); const id = h.submit(); const { i, base, D } = await uncertainPush(h, id); h.clock.t = D + 200_000
   const future = signed(h, base, 'future', 'absent', h.clock.t + 30_000); const r = reconcile(h, i, future); assert.equal(r.ok, false); assert.ok(r.problems.includes('OBSERVATION.TIME_INVALID'), 'an absent read dated after the ledger clock is refused (no skew allowance for absence)'); h.close()
 })

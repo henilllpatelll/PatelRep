@@ -19,6 +19,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { acquireLock, atomicWriteJson, readJsonState, releaseLock } from '../../lib/atomic.mjs'
 import { verifyLedgerFile } from './backup.mjs'
 import { Ledger } from './ledger.mjs'
+import { verifyRestoreAdmission } from '../restore/restore-admission.mjs'
+import { armHeldExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { SCHEMA_VERSION } from './schema.mjs'
 
 export const MANIFEST_SCHEMA = 'patelrep.developer-harness-v3.ledger-backup'
@@ -55,7 +57,7 @@ export function createBackup(L, dir, { retain = DR_DEFAULTS.retain, minFreeMb = 
   const base = `ledger-${String(seq).padStart(12, '0')}-${String(L.now()).padStart(13, '0')}-${randomBytes(4).toString('hex')}`
   const data = path.join(dir, `${base}.sqlite`); const tmp = `${data}.${randomBytes(6).toString('hex')}.partial`
   try {
-    L.db.exec(`VACUUM INTO ${sqlQuote(tmp)}`)
+    L.backupInto(tmp) // D3.9-R2 (N-3): a separate read-only connection, never the writable façade
     const v = verifyLedgerFile(tmp); if (!v.ok) { rmSync(tmp, { force: true }); return v }
     const f = fileFacts(tmp)
     if (f.authority_seq !== seq || f.ledger_id !== L.meta('ledger_id')) { rmSync(tmp, { force: true }); return { ok: false, code: 'BACKUP.INCONSISTENT_COPY' } }
@@ -139,14 +141,27 @@ const journalFile = (liveFile) => `${liveFile}.restore-journal.json`
 const moveDb = (from, to, hook = null) => { for (const sfx of ['', '-wal', '-shm']) { if (existsSync(from + sfx)) renameSync(from + sfx, to + sfx); if (sfx === '') hook?.('after_move_main') } }
 
 /**
- * Restore the live ledger from the newest backup that verifies, if — and only if — freshness is proven. Otherwise the candidate is left QUARANTINED in `candidateDir`.
- * @param {{liveFile:string, backupDir:string, candidateDir:string, quarantineDir:string, lockFile:string, witness:object|null, isHolderAlive:(rec)=>boolean|null, now?:()=>number, hook?:Function}} o
+ * D3.9-R2 (H1): obtain and VERIFY the independent restore authority's admission of restoring `manifest` into this ledger identity BEFORE anything is swapped. No authority, a refusal, a signature that does not verify
+ * against the pinned keys, another ledger / backup, or (live) a simulated fixture admission -> no restore authority: the candidate stays quarantined. @returns {{ok:true, admission:object, simulated:boolean}|{ok:false, code:string}}
  */
-export function recoverLedger({ liveFile, backupDir, candidateDir, quarantineDir, lockFile, witness, isHolderAlive, now = Date.now, hook = null, force = false }) {
+function admitRestore(restoreAuthority, manifest, { now, requireLive }) {
+  if (!restoreAuthority || typeof restoreAuthority.admit !== 'function' || !Array.isArray(restoreAuthority.authorities) || !restoreAuthority.authorities.length) return { ok: false, code: 'RESTORE.ADMISSION_AUTHORITY_UNAVAILABLE' }
+  let admission; try { admission = restoreAuthority.admit({ ledgerIdentity: manifest.ledger_id, manifestSha256: manifest.sha256, at: now() }) } catch (e) { return { ok: false, code: /^RESTORE\.[A-Z_]+$/.test(String(e?.code)) ? e.code : 'RESTORE.ADMISSION_REFUSED' } }
+  const v = verifyRestoreAdmission(admission, { authorities: restoreAuthority.authorities, ledgerIdentity: manifest.ledger_id, manifestSha256: manifest.sha256, requireLive }); if (!v.ok) return v
+  return { ok: true, admission, simulated: v.simulated }
+}
+/**
+ * Restore the live ledger from the newest backup that verifies, if — and only if — freshness is proven AND the independent restore authority admitted it (D3.9-R2 H1). Otherwise the candidate is left QUARANTINED.
+ * `restoreAuthority` = { admit({ledgerIdentity, manifestSha256, at}) -> signed admission, authorities: [pinned public keys] } (live: the owner-authorized service, not provisioned; simulation: the labelled fixture).
+ * `fence` = { lock: a HELD kernel lock, issuer: the independent generation issuer } — the authorized exclusion under which a FENCED restored ledger is opened (migrated) and sealed (D3.9-R2 M5); without it a fenced
+ * ledger is never written: the journal stays at `swapped` (RESTORE.EXCLUSION_REQUIRED) and the swap is resumable.
+ * @param {{liveFile:string, backupDir:string, candidateDir:string, quarantineDir:string, lockFile:string, witness:object|null, isHolderAlive:(rec)=>boolean|null, now?:()=>number, hook?:Function, restoreAuthority?:object, fence?:object, requireLive?:boolean}} o
+ */
+export function recoverLedger({ liveFile, backupDir, candidateDir, quarantineDir, lockFile, witness, isHolderAlive, now = Date.now, hook = null, force = false, restoreAuthority = null, fence = null, requireLive = false }) {
   const lock = acquireLock(lockFile, { execution_id: 'ledger-recovery', acquired_at: new Date(now()).toISOString() }, { isHolderAlive })
   if (!lock.ok) return { ok: false, code: lock.code === 'LOCK.HELD' ? 'RESTORE.CONTROLLER_ACTIVE' : lock.code } // never restore under a running controller
   try {
-    if (existsSync(journalFile(liveFile))) return resumeRecovery({ liveFile, hook, now })
+    if (existsSync(journalFile(liveFile))) return resumeRecovery({ liveFile, hook, now, fence })
     const live = verifyLedgerFile(liveFile)
     if (live.ok && !force) return { ok: false, code: 'RESTORE.LIVE_LEDGER_HEALTHY' }
     const { manifests } = listBackups(backupDir); const rejected = []
@@ -164,15 +179,20 @@ export function recoverLedger({ liveFile, backupDir, candidateDir, quarantineDir
         owner_step: 'The candidate is verified but its freshness is NOT proven by an independent high-water witness (gate G-LEDGER-FRESHNESS-WITNESS). Replacing the live ledger with it could roll back consumed evidence, fencing, intents, cancellations, owner decisions, policy or ownership. Decide deliberately.' })
       return { ok: false, code: fresh.code, disposition: 'quarantined', candidate, rejected }
     }
+    const adm = admitRestore(restoreAuthority, chosen, { now, requireLive })
+    if (!adm.ok) {
+      atomicWriteJson(`${candidate}.QUARANTINED.json`, { reason: adm.code, manifest: chosen, live: live.ok ? 'healthy' : live.code, rejected, at: now(), owner_step: 'The candidate is verified and fresh, but the independent restore authority did not admit this restore (unavailable, refused or not verifiable). Without its admission the restored ledger could never be sealed; nothing was swapped.' })
+      return { ok: false, code: adm.code, disposition: 'quarantined', candidate, rejected }
+    }
     mkdirSync(quarantineDir, { recursive: true })
     const preserved = path.join(quarantineDir, `live-${now()}-${live.ok ? 'healthy' : live.code}.sqlite`)
-    atomicWriteJson(journalFile(liveFile), { step: 'begin', live: liveFile, candidate, preserved, manifest: chosen })
-    return resumeRecovery({ liveFile, hook, now })
+    atomicWriteJson(journalFile(liveFile), { step: 'begin', live: liveFile, candidate, preserved, manifest: chosen, admission: adm.admission })
+    return { ...resumeRecovery({ liveFile, hook, now, fence }), admission_simulated: adm.simulated }
   } finally { releaseLock(lockFile, { execution_id: 'ledger-recovery' }) }
 }
 
 /** Crash-safe, idempotent completion of a journaled swap. Each step is re-derived from the files that exist, never assumed. */
-export function resumeRecovery({ liveFile, hook = null, now = Date.now }) {
+export function resumeRecovery({ liveFile, hook = null, now = Date.now, fence = null }) {
   const jf = journalFile(liveFile); const j = readJsonState(jf, (v) => v && typeof v.step === 'string' && typeof v.candidate === 'string')
   if (!j.ok) return { ok: false, code: 'RESTORE.JOURNAL_UNREADABLE' }
   const J = j.value
@@ -191,8 +211,16 @@ export function resumeRecovery({ liveFile, hook = null, now = Date.now }) {
     atomicWriteJson(jf, { ...J, step: 'swapped' }); J.step = 'swapped'; hook?.('after_swapped')
   }
   if (J.step === 'swapped') {
-    const L = Ledger.open(liveFile, { clock: now })
-    try { sealAfterRestore(L, { manifest: J.manifest }) } finally { L.close() }
+    // D3.9-R2 (M5): the restored ledger is opened (and migrated) and sealed under the AUTHORIZED exclusion: with `fence`, a new signed generation arms the handle before anything writes (also for a backup that was
+    // never fenced, which this makes fenced); without it a fenced ledger is not written at all — fencing is never disabled to make a restore possible.
+    let armed = null; let armFail = null
+    const authorize = fence ? (L) => { const a = armHeldExclusion(L, fence.lock, { holder: 'ledger-recovery', issuer: fence.issuer }); if (a.ok) armed = a; else armFail = a.code } : null
+    let L; try { L = Ledger.open(liveFile, { clock: now, authorize }) } catch (e) { return { ok: false, code: armFail ? `RESTORE.EXCLUSION_FAILED:${armFail}`.slice(0, 90) : /WRITE_FENCE_CLOSED|STALE_GENERATION/.test(String(e?.code ?? e?.message)) ? 'RESTORE.EXCLUSION_REQUIRED' : 'RESTORE.OPEN_FAILED', step: 'swapped', detail: String(e?.code ?? e?.message).slice(0, 80) } }
+    try {
+      if (armFail) return { ok: false, code: `RESTORE.EXCLUSION_FAILED:${armFail}`.slice(0, 80), step: 'swapped' }
+      if (L.fenceState().state === 'closed') return { ok: false, code: 'RESTORE.EXCLUSION_REQUIRED', step: 'swapped' }
+      sealAfterRestore(L, { manifest: J.manifest, admission: J.admission ?? null }) // H1: the admission obtained BEFORE the swap (a pre-D3.9-R2 journal has none: made safe, never sealed — fail closed)
+    } finally { armed?.disarm(); L.close() }
     hook?.('after_sealed')
     rmSync(jf, { force: true })
   }
@@ -202,7 +230,7 @@ export function resumeRecovery({ liveFile, hook = null, now = Date.now }) {
 /**
  * Make a restored ledger SAFE to resume (idempotent): nothing it contains may authorize a repeat external effect or a stale session. One transaction.
  */
-export function sealAfterRestore(L, { manifest }) {
+export function sealAfterRestore(L, { manifest, admission = null }) { // D3.9-R A4: `admission` = the independent restore authority's signed admission of THIS restore; without one the ledger is still made safe but is never sealed (no epoch)
   return L.tx(() => {
     if (L.meta('restored_from') === manifest.sha256) return { duplicate: true }
     const now = L.now()
@@ -218,7 +246,7 @@ export function sealAfterRestore(L, { manifest }) {
       if (r.ok) advanced.push(t.task_id)
     }
     L.setMeta('restored_from', manifest.sha256); L.setMeta('restored_at', now)
-    L.recordRecovery(null, 'ledger_restored', { from: manifest.file, sha256: manifest.sha256, authority_seq: manifest.authority_seq, intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced.length })
+    L.recordRecovery(null, 'ledger_restored', { from: manifest.file, sha256: manifest.sha256, authority_seq: manifest.authority_seq, intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced.length, ...(admission ? { admission } : {}) })
     return { intents_uncertain: intents.length, evidence_withdrawn: ev, leases_unverified: leases + works, fencing_advanced: advanced }
   })
 }

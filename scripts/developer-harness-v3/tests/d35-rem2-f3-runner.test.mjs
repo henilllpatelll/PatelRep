@@ -28,7 +28,8 @@ const RUNNER_SRC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..',
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
 const kill = (pid) => { try { process.kill(pid) } catch { /* gone */ } }
-async function waitFor(fn, ms = 60_000) { const t = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t > ms) throw new Error('timeout'); await sleep(50) } }
+// D3.9-R2 (R6): a timeout says WHAT was being waited for and what the runner recorded (its snapshot diagnostics, its output tail) — the cause is classified, never an anonymous "timeout"; the bound itself is unchanged
+async function waitFor(fn, ms = 60_000, why = null) { const t = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t > ms) { let d = ''; try { d = why ? `: ${why()}` : '' } catch (e) { d = `: (diagnostics unreadable: ${String(e?.message).slice(0, 80)})` } throw new Error(`timeout after ${ms} ms${d}`.slice(0, 4000)) } await sleep(50) } }
 
 function fixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'dh35-f3-')); const tests = path.join(root, 'tests'); mkdirSync(tests)
@@ -70,7 +71,8 @@ const cleanup = (f, pids = []) => { for (const p of pids) kill(p); try { rmSync(
 /** R1 runs unit b (holding, with a grandchild); wait until the workload identity is recorded; return the pids of the whole tree. */
 async function interrupted(f) {
   const r1 = startRunner(f, 'a,b')
-  const rec = await waitFor(() => { const u = unit(f, 'b.test.mjs'); const g = existsSync(f.gc) ? Number(readFileSync(f.gc, 'utf8')) : null; return u?.status === 'running' && (process.env.DH3_RUNNER_UNDER_TEST || (g && u.result.workload?.descendants?.some((d) => d.pid === g))) && g && runs(f).length === 1 ? u : null }, 90_000) // the recorded identity includes the detached grandchild
+  const rec = await waitFor(() => { const u = unit(f, 'b.test.mjs'); const g = existsSync(f.gc) ? Number(readFileSync(f.gc, 'utf8')) : null; return u?.status === 'running' && (process.env.DH3_RUNNER_UNDER_TEST || (g && u.result.workload?.descendants?.some((d) => d.pid === g))) && g && runs(f).length === 1 ? u : null }, 90_000, // the recorded identity includes the detached grandchild
+    () => { const u = unit(f, 'b.test.mjs'); const g = existsSync(f.gc) ? Number(readFileSync(f.gc, 'utf8')) : null; return JSON.stringify({ waiting_for: 'unit b running + its recorded workload containing the grandchild + exactly one run', unit_status: u?.status ?? null, grandchild: g, workload_root: u?.result?.workload?.root?.pid ?? null, workload_descendants: (u?.result?.workload?.descendants ?? []).map((d) => d.pid).slice(0, 20), snap_diagnostics: u?.result?.snap_diagnostics ?? null, runs: runs(f).length, runner_out_tail: r1.out().slice(-600) }) })
   const tree = { root: rec.result.pid, test: runs(f)[0].pid, grandchild: Number(readFileSync(f.gc, 'utf8')), runner: r1.p.pid }
   return { r1, tree, rec }
 }
@@ -87,7 +89,8 @@ function failClosedScenario() {
     try {
       const facts = { async: await readProcessTable(), sync: readProcessTableSync(), self: FACTS.selfIdentity() }
       const r1 = startRunner(f, 'a,b')
-      const u1 = await waitFor(() => { const u = unit(f, 'b.test.mjs'); const g = existsSync(f.gc) ? Number(readFileSync(f.gc, 'utf8')) : null; return u?.status === 'running' && g && runs(f).length === 1 ? u : null }, 90_000)
+      const u1 = await waitFor(() => { const u = unit(f, 'b.test.mjs'); const g = existsSync(f.gc) ? Number(readFileSync(f.gc, 'utf8')) : null; return u?.status === 'running' && g && runs(f).length === 1 ? u : null }, 90_000,
+        () => { const u = unit(f, 'b.test.mjs'); return JSON.stringify({ waiting_for: 'unit b running + grandchild pid + exactly one run', unit_status: u?.status ?? null, workload_recorded: !!u?.result?.workload, snap_diagnostics: u?.result?.snap_diagnostics ?? null, grandchild_file: existsSync(f.gc), runs: runs(f).length, runner_out_tail: r1.out().slice(-600) }) })
       tree = { root: u1.result.pid, grandchild: Number(readFileSync(f.gc, 'utf8')), runner: r1.p.pid, test: runs(f)[0].pid }
       await sleep(2000) // several snapshot intervals (--snap-ms 500): without facts none can record an identity
       const whileRunning = unit(f, 'b.test.mjs').result

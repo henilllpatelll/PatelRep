@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ownerHarness, opsHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision } from './d38-helpers.mjs'
+import { ownerHarness, opsHarness, api, Ledger, OwnerDecisions, issueChallenge, signOwnerDecision, restoreUnderSeal } from './d38-helpers.mjs'
 import { startOps } from '../ops/controller-start.mjs'
 import { ENFORCEMENT_KEY, installDenyAll } from '../ops/owner/decision.mjs'
 import { suspendTechnically, suspensionAllowsRun, resumeSuspended } from '../orchestrator/suspension.mjs'
@@ -77,7 +77,8 @@ test('NF-4 / historical-fixture compatibility is ISOLATED: refused outside the O
   const f = path.join(tmpd(), 'x.sqlite'); let L = Ledger.open(f, { clock: () => 1 }); L.close(); L = Ledger.openFixture(f, { clock: () => 1 }); assert.equal(L.meta(ENFORCEMENT_KEY), '1', 'opening as a fixture AFTER an operational open does not undo enforcement'); L.close()
   // static boundary: only the ledger itself and the simulation harness may mention the opt-out; nothing a controller, CLI, runner or recovery path imports does
   const hits = []; const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) { if (!['tests', 'node_modules'].includes(e.name)) walk(p) } else if (/\.mjs$/.test(e.name) && /historicalFixture|openFixture/.test(readFileSync(p, 'utf8'))) hits.push(path.relative(V3, p).replace(/\\/g, '/')) } }; walk(V3)
-  assert.deepEqual(hits.sort(), ['ops/sim/mutations-final.mjs', 'orchestrator/ledger/ledger.mjs', 'orchestrator/sim/harness.mjs'], 'the opt-out exists only in the ledger and the simulation fixture harness (plus the evidence-only mutation registry, which MENTIONS it as a mutation target and is imported by no controller)')
+  assert.deepEqual(hits.sort(), ['ops/sim/mutation-amendments-d39r2.mjs', 'ops/sim/mutations-final.mjs', 'orchestrator/ledger/ledger.mjs', 'orchestrator/sim/harness.mjs'], // D3.9-R2 (intentional): the recorded M45 amendment quotes the same mutation target (evidence-only, imported by no controller)
+'the opt-out exists only in the ledger and the simulation fixture harness (plus the evidence-only mutation registry, which MENTIONS it as a mutation target and is imported by no controller)')
   for (const prod of ['ops/controller-start.mjs', 'ops/sim/controller-driver.mjs', 'orchestrator/ledger/disaster-recovery.mjs', 'ci/resumable-runner.mjs']) assert.ok(!/historicalFixture|openFixture/.test(readFileSync(path.join(V3, prod), 'utf8')), `${prod}: no enforcement opt-out`)
 })
 
@@ -151,12 +152,12 @@ async function restoredPreRevocation(extra = {}) {
   const h = await ownerHarness(); const a = api(h, 'rs'); h.block(a); const dir = tmpd('dh38-rs-'); assert.ok(createBackup(h.ledger, dir, { freeMb: () => 1e9, minFreeMb: 0 }).ok); const m = listBackups(dir).manifests[0]
   const src = revSource(h, [])
   const od1 = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, revocationSource: src }); od1.install(); od1.revokeOwnerKey(h.ownerKeyId, 'COMPROMISED') // the revocation happens AFTER the backup
-  const restored = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), restored); const R = Ledger.open(restored, { clock: h.clock.now }); sealAfterRestore(R, { manifest: m })
+  const restored = path.join(dir, 'restored.sqlite'); copyFileSync(path.join(dir, m.file), restored); const R = Ledger.open(restored, { clock: h.clock.now }); const sg = await restoreUnderSeal(h, R, restored, m) // D3.9-R2 (H1 + doc 63 §5, intentional): admitted, sealed, owner path behind the verified gate
   assert.equal(R.meta(`ops:owner_key_revoked:${h.ownerKeyId}`), null, 'the restored ledger genuinely does NOT know about the revocation')
   const srcFor = typeof extra.source === 'function' ? extra.source(h, R, src) : src
-  const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, ...(srcFor ? { revocationSource: srcFor } : {}) }); const inst = od.install()
+  const od = new OwnerDecisions({ ledger: R, engine: null, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence, sealGate: sg.sealGate, ...(srcFor ? { revocationSource: srcFor } : {}) }); const inst = od.install()
   const ch = issueChallenge(R, h.policy, { taskId: a, action: 'unblock', channel: 'dashboard' }); assert.ok(ch.ok, JSON.stringify(ch)); const env = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: h.ownerIdentity }).envelope
-  return { h, R, od, inst, env, a, src, close: () => { R.close(); h.close() } }
+  return { h, R, od, inst, env, a, src, close: () => { sg.close(); R.close(); h.close() } }
 }
 
 test('NF-3 / restore from a PRE-REVOCATION backup: with no independent revocation source the owner-decision path FAILS CLOSED (a ledger cannot know about revocations after its backup); start-up reports it', async () => {

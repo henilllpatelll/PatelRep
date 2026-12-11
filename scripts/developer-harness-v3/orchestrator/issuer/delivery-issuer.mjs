@@ -32,6 +32,26 @@ const TTL_MS = { publication_receipt: 6 * 3600_000, ci_gate: 6 * 3600_000, stagi
 const refuse = (code, ...more) => ({ ok: false, code, more })
 /** D3.7: the ONLY signing domains an extension may use (signed release documents). Never the observation, evidence or delivery-package domains: those stay with this class's own ops. */
 export const EXTENSION_DOMAINS = Object.freeze(['merge-receipt', 'release-decision', 'release-admission', 'release-receipt', 'production-verification', 'recovery-admission', 'recovery-receipt'].map((d) => `patelrep-developer-harness-v3-${d}\n`))
+/**
+ * D3.9 R-52 — the PER-OPERATION signing allowlist for extension operations, owned by the issuer (an extension declares which ops it handles but can never widen what an op may sign). Each op may emit
+ * only the evidence types listed, sign only the document domains listed, and produce a signed observation only when `observation` is true. An extension op without an entry is refused before it runs.
+ * The CONCENTRATION of all these types in the one reader key (doc 47 R-52 / F-8) is an owner decision at P8 review and an issuer-account question (G-ISSUER-ACCOUNTS); this table bounds a buggy or
+ * confused op, not a compromised in-process extension (which sits inside the signer's process until the reader runs as its own account).
+ */
+const DOC = (k) => `patelrep-developer-harness-v3-${k}\n`
+export const EXTENSION_GRANTS = Object.freeze({
+  issue_merge_receipt: Object.freeze({ evidence: Object.freeze(['merge_receipt']), domains: Object.freeze([DOC('merge-receipt')]), observation: false }),
+  observe_merge_order: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
+  observe_restore_seal: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, restoreSeals: true, checkpoints: true }), // D3.9-R2: checkpoints are READ (rewind check), never written here
+  observe_ledger_checkpoint: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, checkpoints: true }),
+  issue_release_decision: Object.freeze({ evidence: Object.freeze(['release_decision']), domains: Object.freeze([DOC('release-decision')]), observation: false }),
+  observe_production: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
+  issue_release_admission: Object.freeze({ evidence: Object.freeze(['release_admission']), domains: Object.freeze([DOC('release-admission')]), observation: false }),
+  issue_release_receipt: Object.freeze({ evidence: Object.freeze(['release_receipt']), domains: Object.freeze([DOC('release-receipt')]), observation: false }),
+  issue_production_verification: Object.freeze({ evidence: Object.freeze(['production_verification']), domains: Object.freeze([DOC('production-verification')]), observation: false }),
+  issue_recovery_admission: Object.freeze({ evidence: Object.freeze(['recovery_admission']), domains: Object.freeze([DOC('recovery-admission')]), observation: false }),
+  issue_recovery_receipt: Object.freeze({ evidence: Object.freeze(['recovery_receipt']), domains: Object.freeze([DOC('recovery-receipt')]), observation: false }),
+})
 const idOf = (x) => typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(x)
 const h = (s) => createHash('sha256').update(s).digest('hex')
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
@@ -39,11 +59,28 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 export class DeliveryIssuer {
   /** @param {{identity:string, keyId:string, keyDir:string, ledger:object, policy:object, reader:{view:Function, jobLog:Function}, facts:{candidate:Function}, clock?:Function, storeFile:string}} o  `ledger` MUST be read-only. */
   /** `extensions` (D3.7): [{ops:{identity:[op]}, handle(op, params, capability)}] — further READER operations built on the SAME derivation, signing and emission rules (no sign-this operation). */
-  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [] }) {
+  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [], p10WorkflowBlobs = null, restoreAuthorities = [], revocationWitness = null, restoreEpochWitness = null }) {
+    // D3.9-R A4: `restoreAuthorities` = the PINNED public keys of the independent restore admission authority (none = no restore is ever sealed: fail closed); `revocationWitness(ledgerIdentity)` = a read of the external witness
+    // D3.9-R2 (H3): `restoreEpochWitness(ledgerIdentity)` = the restore authority's SIGNED statement of the highest sequence it ever admitted (verified by the reader against the same pinned keys); none = no restored ledger is ever sealed
+    this.restoreAuthorities = Object.freeze([...restoreAuthorities].map((a) => Object.freeze({ key_id: a.key_id, public_key: a.public_key }))); this.revocationWitness = typeof revocationWitness === 'function' ? revocationWitness : null
+    this.restoreEpochWitness = typeof restoreEpochWitness === 'function' ? restoreEpochWitness : null
     if (!DELIVERY_OPS[identity]) throw new Error('ISSUER.IDENTITY_HAS_NO_OPERATIONS')
-    Object.assign(this, { identity, keyId, keyDir, ledger, policy, reader, facts, clock, extensions: Object.freeze([...extensions]) })
+    // D3.9-R A9 (REL-3): the fence pin is DERIVED from the release contract the reader extension was built with; an explicit pin that disagrees with it (or two extensions that disagree) refuses construction
+    const pins = extensions.map((e) => e?.p10WorkflowBlobs).filter(Array.isArray).map((a) => [...a].sort().join(','))
+    if (p10WorkflowBlobs !== null) pins.push([...p10WorkflowBlobs].sort().join(','))
+    if (new Set(pins).size > 1) throw Object.assign(new Error('ISSUER.P10_PIN_INCONSISTENT'), { code: 'ISSUER.P10_PIN_INCONSISTENT' })
+    const pin = p10WorkflowBlobs ?? extensions.map((e) => e?.p10WorkflowBlobs).find(Array.isArray) ?? []
+    Object.assign(this, { identity, keyId, keyDir, ledger, policy, reader, facts, clock, extensions: Object.freeze([...extensions]), p10WorkflowBlobs: Object.freeze([...pin]) })
     this.store = new DatabaseSync(storeFile)
     this.store.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS issued (subject_key TEXT PRIMARY KEY, evidence_id TEXT NOT NULL, envelope_json TEXT NOT NULL, issued_at INTEGER NOT NULL) STRICT')
+    // D3.9 R-50: the signed DOCUMENT an envelope was issued for is stored with it (same transaction), so a duplicate emission re-serves the envelope TOGETHER WITH ITS OWN document (never a newer document that cannot be linked to it)
+    this.store.exec('CREATE TABLE IF NOT EXISTS issued_documents (evidence_id TEXT PRIMARY KEY, document_json TEXT NOT NULL) STRICT')
+    // D3.9 F-1: the signed restore seals (ONE per restore epoch; the first request for an epoch IS the seal — the controller can never obtain a "fresher" one)
+    this.store.exec('CREATE TABLE IF NOT EXISTS restore_seals (epoch TEXT PRIMARY KEY, envelope_json TEXT NOT NULL, sealed_at INTEGER NOT NULL) STRICT')
+    // D3.9-R A4: the reader's inventory of the complete authority state for each sealed epoch (committed to by the signed seal's inventory_digest)
+    this.store.exec('CREATE TABLE IF NOT EXISTS restore_seal_inventories (epoch TEXT PRIMARY KEY, inventory_json TEXT NOT NULL) STRICT')
+    // D3.9: the reader's freshness-witness checkpoints (strictly increasing checkpoint_seq; the reader never signs a ledger whose authority position went backwards)
+    this.store.exec('CREATE TABLE IF NOT EXISTS ledger_checkpoints (checkpoint_seq INTEGER PRIMARY KEY, authority_seq INTEGER NOT NULL, ledger_identity TEXT NOT NULL, envelope_json TEXT NOT NULL) STRICT')
   }
   close() { this.store.close() }
 
@@ -51,16 +88,42 @@ export class DeliveryIssuer {
     const ext = this.extensions.find((e) => e.ops?.[this.identity]?.includes(op))
     if (!DELIVERY_OPS[this.identity].includes(op) && !ext) return refuse('ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
     try {
-      if (ext) return await ext.handle(op, params, this.#capability())
+      if (ext) { const grant = EXTENSION_GRANTS[op]; if (!grant) return refuse('ISSUER.EXTENSION_OP_NOT_GRANTED'); return await ext.handle(op, params, this.#capability(op, grant)) }
       const fn = this[`op_${op}`]; return fn ? await fn.call(this, params) : refuse('ISSUER.UNKNOWN_OPERATION')
     } catch (e) { return refuse(e?.rate_limited ? 'GITHUB.RATE_LIMITED' : 'ISSUER.INTERNAL_ERROR', String(e?.code ?? e?.message ?? '').slice(0, 60), e?.reset_at ?? null) }
   }
   /** What an extension may use: the issuer's own derivations, signing (domain-separated) and the single-emission rule. No raw key, no write handle on the controller's ledger. */
-  #capability() {
-    return Object.freeze({ identity: this.identity, keyId: this.keyId, policy: this.policy, ledger: this.ledger, reader: this.reader, facts: this.facts, clock: this.clock,
+  /** D3.9 R-52: the capability is bound to ONE operation's grant (EXTENSION_GRANTS): emit only its evidence types, sign only its document domains, observe only if granted. Reading is not restricted. */
+  #capability(op, grant) {
+    const no = (code) => () => refuse(code)
+    return Object.freeze({ identity: this.identity, keyId: this.keyId, policy: this.policy, ledger: this.ledger, reader: this.reader, facts: this.facts, clock: this.clock, op,
       task: (id, o) => this.#task(id, o), remote: (x) => this.#remote(x), ownedPr: (x, r) => this.#ownedPr(x, r), binds: (x) => this.#binds(x), candidateAgrees: (t, c, b) => this.#candidateAgrees(t, c, b),
-      observation: (f) => this.#observation(f), emit: (type, key, t, fields) => this.#emit(type, key, t, fields),
-      signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
+      observation: grant.observation === true ? (f) => this.#observation(f) : no('ISSUER.OBSERVATION_NOT_GRANTED_FOR_OP'),
+      emit: (type, key, t, fields) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
+      emitDocument: (type, key, t, fields, bundle) => (grant.evidence.includes(type) ? this.#emit(type, key, t, fields, bundle) : refuse('ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP')),
+      ownIssued: (type, key) => this.#ownIssued(type, key),
+      checkpoints: grant.checkpoints === true ? Object.freeze({ latest: () => this.#cpLatest(), put: (details, env) => this.#cpPut(details, env) }) : null,
+      restoreSeals: grant.restoreSeals === true ? Object.freeze({ get: (epoch) => this.#sealGet(epoch), latest: () => this.#sealLatest(), put: (epoch, env, at, inv) => this.#sealPut(epoch, env, at, inv), inventory: (epoch) => this.#sealInventory(epoch) }) : null,
+      restoreAuthorities: grant.restoreSeals === true ? this.restoreAuthorities : Object.freeze([]), revocationWitness: grant.restoreSeals === true ? this.revocationWitness : null, restoreEpoch: grant.restoreSeals === true ? this.restoreEpochWitness : null,
+      signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
+  }
+  /**
+   * D3.9 R-58 — the issuer's OWN durable record that IT issued evidence of `type` for `subjectKey` (or one of its bounded successors `#rN`), read from the issuer's own store — never from the controller's ledger.
+   * The stored envelope is re-verified (type, identity and Ed25519 signature under the ACTIVE policy key of this identity), so a row the store did not get from #emit is worthless. @returns {object|null} the payload.
+   * Residual (G-ISSUER-ACCOUNTS): until the issuer runs as its own OS account, its store file is protected only by the same account boundary as the controller's ledger; the signature check bounds what a
+   * writer without the key can achieve (no forged entry verifies), not what the key holder can.
+   */
+  #ownIssued(type, subjectKey) {
+    if (typeof subjectKey !== 'string' || subjectKey.length > 400 || !Object.hasOwn(this.policy.contract.evidence_types, type)) return null
+    const rows = this.store.prepare("SELECT envelope_json FROM issued WHERE subject_key=? OR (subject_key LIKE ? ESCAPE '\\' AND length(subject_key) <= ?)").all(subjectKey, `${subjectKey.replace(/[\\%_]/g, (c) => `\\${c}`)}#r%`, subjectKey.length + 4)
+    for (const r of rows) {
+      try {
+        const env = JSON.parse(r.envelope_json); const p = env?.payload; const k = this.policy.trusted_keys[env?.signature?.key_id]
+        if (!p || p.evidence_type !== type || p.issuer_identity !== this.identity || !k || k.identity !== this.identity || env.signature.alg !== 'ed25519') continue
+        if (edVerify(null, signingMessage(p), createPublicKey({ key: Buffer.from(k.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(env.signature.value, 'base64'))) return p
+      } catch { /* an unreadable entry proves nothing */ }
+    }
+    return null
   }
 
   // ------------------------------------------------------------------ shared derivations
@@ -93,7 +156,7 @@ export class DeliveryIssuer {
     return { ok: true, envelope: { schema: OBSERVATION_SCHEMA, version: 1, payload, signature: { alg: 'ed25519', key_id: this.keyId, value: s.value } } }
   }
   /** Evidence, at most once per subject while live (an expired one is re-issued under a successor subject; the controller accepts each nonce once). */
-  #emit(type, subjectKey, t, fields) {
+  #emit(type, subjectKey, t, fields, bundle = null) {
     if (!Object.hasOwn(this.policy.contract.evidence_types, type)) return refuse('ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY')
     if (!this.policy.contract.evidence_types[type].issuers.includes(this.identity)) return refuse('ISSUER.NOT_AN_ISSUER_OF_TYPE')
     let key = subjectKey
@@ -104,15 +167,48 @@ export class DeliveryIssuer {
       const env = JSON.parse(prior.envelope_json)
       // F1 remediation (review M1): an unexpired envelope the controller's ledger has INVALIDATED (a withdrawn result) is never served again — recovery issues a SUCCESSOR subject from THIS read; an envelope the ledger has not seen, or still holds, is the same duplicate as before
       const inv = this.ledger.db.prepare('SELECT invalidated_at FROM evidence WHERE evidence_id=?').get(env.payload.evidence_id)
-      if (Date.parse(env.payload.expires_at) > this.clock() && (!inv || inv.invalidated_at === null)) return { ok: true, duplicate: true, envelope: env }
+      if (Date.parse(env.payload.expires_at) > this.clock() && (!inv || inv.invalidated_at === null)) return { ok: true, duplicate: true, envelope: env, bundle: this.#keptBundle(env.payload.evidence_id) }
     }
     const now = this.clock(); const ttl = Math.min(TTL_MS[type] ?? 3600_000, this.policy.contract.evidence_types[type].max_ttl_seconds * 1000); const stamp = h(key)
     const payload = { evidence_id: `ev-${type}-${stamp.slice(0, 24)}`, evidence_type: type, issuer_identity: this.identity, task_id: t.task_id, repository: t.repository, policy_revision: this.policy.revision,
       issued_at: iso(now), expires_at: iso(now + ttl), nonce: `n-${randomBytes(16).toString('hex')}`, idempotency_id: fields.idempotency_id ?? `i-${stamp.slice(0, 32)}`, fencing_token: t.fencing_token, verdict: 'pass', ...fields }
     const s = this.#sign(signingMessage(payload)); if (!s.ok) return s
     const envelope = { schema: 'patelrep.developer-harness-v3.evidence', version: 1, payload, signature: { alg: 'ed25519', key_id: this.keyId, value: s.value } }
-    this.store.prepare('INSERT INTO issued(subject_key,evidence_id,envelope_json,issued_at) VALUES (?,?,?,?)').run(key, payload.evidence_id, JSON.stringify(envelope), now)
-    return { ok: true, duplicate: false, envelope }
+    // the envelope and the document it was issued for commit TOGETHER (a crash leaves both or neither)
+    this.store.exec('BEGIN IMMEDIATE')
+    try {
+      this.store.prepare('INSERT INTO issued(subject_key,evidence_id,envelope_json,issued_at) VALUES (?,?,?,?)').run(key, payload.evidence_id, JSON.stringify(envelope), now)
+      if (bundle) this.store.prepare('INSERT INTO issued_documents(evidence_id,document_json) VALUES (?,?)').run(payload.evidence_id, JSON.stringify(bundle))
+      this.store.exec('COMMIT')
+    } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* already rolled back */ } throw e }
+    return { ok: true, duplicate: false, envelope, bundle }
+  }
+  // D3.9-R2 (M3): the reader's stores distinguish CONFIRMED ABSENCE (null) from a read / parse failure or corrupt state, which THROWS `RESTORE.SEAL_STORE_UNREADABLE` / `WITNESS.CHECKPOINT_STORE_UNREADABLE` — the caller
+  // refuses. Before, every failure returned null ("no seal / no checkpoint"), which skipped the latest-epoch guard and the rollback check (fail open).
+  #storeRead(code, fn) { try { return fn() } catch { throw Object.assign(new Error(code), { code }) } }
+  #cpLatest() { return this.#storeRead('WITNESS.CHECKPOINT_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT checkpoint_seq, authority_seq, ledger_identity FROM ledger_checkpoints ORDER BY checkpoint_seq DESC LIMIT 1').get(); if (r && (!Number.isSafeInteger(r.checkpoint_seq) || !Number.isSafeInteger(r.authority_seq) || typeof r.ledger_identity !== 'string')) throw new Error('corrupt'); return r ? { checkpoint_seq: r.checkpoint_seq, authority_seq: r.authority_seq, ledger_identity: r.ledger_identity } : null }) }
+  #cpPut(d, env) { this.store.prepare('INSERT INTO ledger_checkpoints(checkpoint_seq,authority_seq,ledger_identity,envelope_json) VALUES (?,?,?,?)').run(d.checkpoint_seq, d.authority_seq, d.ledger_identity, JSON.stringify(env)) }
+  #sealGet(epoch) { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT envelope_json FROM restore_seals WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.envelope_json) : null }) }
+  /** The newest sealed epoch (by the ADMITTED restore sequence encoded in it, `a<seq>:<manifest>` — D3.9-R A4): the reader's monotone memory of what it has sealed. A row whose epoch it cannot parse, or an unreadable store, refuses. */
+  #sealLatest() { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => { const m = /^a(\d+):/.exec(r.epoch); if (!m || !Number.isSafeInteger(Number(m[1]))) throw new Error('corrupt'); return { epoch: r.epoch, seq: Number(m[1]), envelope: JSON.parse(r.envelope_json) } }); return rows.sort((a, b) => b.seq - a.seq)[0] ?? null }) }
+  #sealPut(epoch, envelope, at, inventory) {
+    this.store.exec('BEGIN IMMEDIATE')
+    try { this.store.prepare('INSERT OR IGNORE INTO restore_seals(epoch,envelope_json,sealed_at) VALUES (?,?,?)').run(String(epoch), JSON.stringify(envelope), at); if (inventory) this.store.prepare('INSERT OR IGNORE INTO restore_seal_inventories(epoch,inventory_json) VALUES (?,?)').run(String(epoch), JSON.stringify(inventory)); this.store.exec('COMMIT') } catch (e) { try { this.store.exec('ROLLBACK') } catch { /* rolled back */ } throw e }
+  }
+  #sealInventory(epoch) { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT inventory_json FROM restore_seal_inventories WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.inventory_json) : null }) }
+  /** The document bundle stored with an issued envelope (null for a pre-R-50 entry or an envelope issued without one). */
+  #keptBundle(evidenceId) { try { const r = this.store.prepare('SELECT document_json FROM issued_documents WHERE evidence_id=?').get(evidenceId); return r ? JSON.parse(r.document_json) : null } catch { return null } }
+  /** REL-9: does the reader's OWN store hold the admission document it issued for this request (same digest, request id, valid_until), under an envelope that re-verifies as its own? */
+  #ownAdmissionAgrees(action, params) {
+    const kind = action === 'production_release' ? 'release_admission' : action === 'production_recovery' ? 'recovery_admission' : null; if (!kind || typeof params?.admission_digest !== 'string') return false
+    try {
+      for (const r of this.store.prepare("SELECT d.evidence_id, d.document_json, i.subject_key FROM issued_documents d JOIN issued i ON i.evidence_id=d.evidence_id WHERE json_extract(d.document_json,'$.document_digest')=?").all(params.admission_digest)) {
+        const b = JSON.parse(r.document_json); const doc = b?.document
+        if (!doc || doc.kind !== kind || digestOf(doc) !== params.admission_digest || doc.request_id !== params.request_id || doc.valid_until !== params.valid_until) continue
+        if (this.#ownIssued(kind, r.subject_key)) return true
+      }
+    } catch { /* an unreadable store proves nothing */ }
+    return false
   }
   #binds(x) { return { base_sha: x.base, candidate_sha: x.c.candidate_sha, tree_digest: x.c.tree_digest, patch_digest: x.c.patch_digest } }
   /** The remote facts of the task's delivery, from ONE read. */
@@ -133,7 +229,10 @@ export class DeliveryIssuer {
     if (pd !== i.params_digest) return refuse('ISSUER.INTENT_PARAMS_INCONSISTENT') // security review OPT-6: the reader never signs a digest it did not recompute
     const t = this.ledger.getTask(i.task_id); const view = this.reader.view()
     if (['production_release', 'production_recovery'].includes(i.action) && view.production_unreachable !== false) return refuse('READER.PRODUCTION_UNREACHABLE') // never sign an 'absent' we could not see
-    const o = observeEffect(i.action, JSON.parse(i.params_json), view, { dispatchedAt: i.dispatched_at })
+    // D3.9-R A9 (REL-9): the fence's `valid_until` must be the one the READER ITSELF admitted for this request (its own issued admission document, found by the admitted digest), never only the controller's
+    // params — a request whose params disagree with the reader's own admission gets no fence (absence stays unprovable: fail closed)
+    const params = JSON.parse(i.params_json); const admitted = params.valid_until === undefined || this.#ownAdmissionAgrees(i.action, params)
+    const o = observeEffect(i.action, params, view, { dispatchedAt: i.dispatched_at, p10WorkflowBlobs: admitted ? this.p10WorkflowBlobs : [] })
     return this.#observation({ repository: t.repository, task_id: i.task_id, intent_id, params_digest: i.params_digest, candidate_sha: i.candidate_sha, ...o })
   }
   op_observe_delivery({ task_id }) {

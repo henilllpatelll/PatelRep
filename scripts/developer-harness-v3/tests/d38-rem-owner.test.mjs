@@ -28,13 +28,18 @@ const snapshot = (h, id) => JSON.stringify({ s: h.ledger.getSuspension(id), gen:
 test('S-M1 engine boundary: a direct engine.resumeSuspended — no argument, a bare id, a made-up id, another task\'s challenge — is REFUSED and changes nothing; budgets are untouched', async () => {
   const h = await ownerHarness(); const id = terminal(h, 'sus1'); const other = terminal(h, 'sus2'); const before = snapshot(h, id)
   assert.equal(h.ledger.meta(ENFORCEMENT_KEY), '1')
-  assert.deepEqual(h.engine.resumeSuspended(id), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
-  assert.deepEqual(h.engine.resumeSuspended(id, { ownerActionId: 'owner-1' }), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
-  assert.deepEqual(h.engine.resumeSuspended(id, { ownerActionId: `oa-${'0'.repeat(40)}` }), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
+  // D3.9-R2 closeout (M22, doc 72): the ENGINE check must refuse by RETURNING OWNER.ACTION_UNAUTHENTICATED — never by letting the call reach the database, whose sticky trigger is the independent backstop (asserted separately below)
+  const resume = (...a) => { try { return h.engine.resumeSuspended(...a) } catch (e) { return assert.fail(`the engine boundary did not refuse (the database trigger did: ${String(e?.message).slice(0, 80)})`) } }
+  assert.deepEqual(resume(id), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
+  assert.deepEqual(resume(id, { ownerActionId: 'owner-1' }), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
+  assert.deepEqual(resume(id, { ownerActionId: `oa-${'0'.repeat(40)}` }), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
   const c = h.ask(other, 'resume_suspended'); assert.ok(c.ok) // an OPEN challenge of another task authorizes nothing, and neither does its id for this task
-  assert.deepEqual(h.engine.resumeSuspended(id, { ownerActionId: c.challenge.challenge_id }), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
+  assert.deepEqual(resume(id, { ownerActionId: c.challenge.challenge_id }), { ok: false, problems: ['OWNER.ACTION_UNAUTHENTICATED'] })
   assert.equal(h.ledger.ownerActionVerifier(id, c.challenge.challenge_id), false, 'the verifier answers only for the decision being applied RIGHT NOW, for its own task')
   assert.equal(snapshot(h, id), before); assert.equal(h.ledger.getSuspension(id).disposition, 'terminal')
+  // the sticky DATABASE trigger refuses the very same operation made AROUND the engine (a second hookless handle): a second, independent boundary — neither is disabled to show the other
+  const L2 = second(h); assert.throws(() => L2.clearSuspension(id), /LEDGER\.OWNER_RESUME_UNAUTHENTICATED/, 'the database refusal')
+  assert.throws(() => L2.db.prepare("UPDATE suspensions SET disposition='cooling_down', retry_at=1 WHERE task_id=?").run(id), /LEDGER\.OWNER_RESUME_UNAUTHENTICATED/); assert.equal(snapshot(h, id), before, 'still nothing changed'); L2.close()
   h.close()
 })
 

@@ -13,6 +13,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { captureProvenance, sealArtifact } from './provenance.mjs'
 import { resolveGit, trustedGit } from '../../authority/trusted-git.mjs'
+import { systemTar } from './disposable-export.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
 const sha256 = (b) => createHash('sha256').update(b).digest('hex')
@@ -22,9 +23,9 @@ export function reproduce({ commit, probes, root = ROOT, rootLiteral = null }) {
   const head = trustedGit(g.exe, root, ['rev-parse', `${commit}^{commit}`]).toString().trim(); const tree = trustedGit(g.exe, root, ['rev-parse', `${commit}^{tree}`]).toString().trim()
   const work = mkdtempSync(path.join(os.tmpdir(), 'dh38-repro-')); const tarFile = path.join(work, 'export.tar'); const exportDir = path.join(work, 'export'); mkdirSync(exportDir)
   try {
-    const tar = spawnSync(g.exe, ['-C', root, 'archive', '--format=tar', '-o', tarFile, head, 'scripts/developer-harness-v3', 'docs/developer-harness-v3'], { encoding: 'utf8' }); if (tar.status !== 0) throw new Error('REPRO.ARCHIVE_FAILED')
+    try { trustedGit(g.exe, root, ['archive', '--format=tar', '-o', tarFile, head, 'scripts/developer-harness-v3', 'docs/developer-harness-v3']) } catch { throw new Error('REPRO.ARCHIVE_FAILED') } // D3.9-R2 closeout: hardened (trustedGit), never a bare git process
     // relative paths from the work directory: a drive-letter colon in an absolute path is read as a remote host by some tar builds
-    const x = spawnSync('tar', ['-xf', 'export.tar', '-C', 'export'], { cwd: work, encoding: 'utf8' }); if (x.status !== 0) throw new Error(`REPRO.EXTRACT_FAILED:${String(x.stderr ?? '').slice(0, 120)}`)
+    const x = spawnSync(systemTar(), ['-xf', 'export.tar', '-C', 'export'], { cwd: work, encoding: 'utf8' }); if (x.status !== 0) throw new Error(`REPRO.EXTRACT_FAILED:${String(x.stderr ?? '').slice(0, 120)}`)
     const exportUrl = `${pathToFileURL(exportDir).href}/scripts/developer-harness-v3/`; const results = []
     for (const probe of probes) {
       const src = readFileSync(probe, 'utf8'); const lit = rootLiteral ?? /file:\/\/\/[^'"`\s]*?scripts\/developer-harness-v3\//.exec(src)?.[0]

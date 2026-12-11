@@ -30,9 +30,16 @@ export function isAncestor(commits, ancestor, sha, max = 5000) {
   return false
 }
 
-/** Commits reachable from `to` but not from `from` (the release range), oldest first by first-parent walk; null if the range is not a linear first-parent extension of `from`. */
+/** D3.9 R-54: the first-parent chain of `tip`, OLDEST FIRST (the order in which merges landed on main), as far as the reader's view knows it (bounded). */
+export function firstParentChain(commits, tip, max = 5000) {
+  const out = []; let x = tip; const seen = new Set()
+  for (let i = 0; i < max && SHA(x) && !seen.has(x); i += 1) { seen.add(x); out.push(x); const c = commits?.[x]; if (!c?.parents?.length) break; x = c.parents[0] }
+  return out.reverse()
+}
+
+/** Commits reachable from `to` but not from `from` (the release range), oldest first by first-parent walk; null if the range is not a linear first-parent extension of `from`, or longer than `max` commits
+ *  (D3.9-R A9, REL-7: a range of EXACTLY `max` commits is returned — `from` is tested after the last permitted step too). */
 export function releaseRange(commits, from, to, max = 500) {
   const out = []; let x = to
-  for (let i = 0; i < max; i += 1) { if (x === from) return out.reverse(); const c = commits?.[x]; if (!c?.parents?.length) return null; out.push(x); x = c.parents[0] }
-  return null
+  for (let i = 0; ; i += 1) { if (x === from) return out.reverse(); if (i >= max) return null; const c = commits?.[x]; if (!c?.parents?.length) return null; out.push(x); x = c.parents[0] }
 }

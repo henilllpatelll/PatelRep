@@ -13,10 +13,12 @@ import { writeFileSync } from 'node:fs'
 import { Ledger } from '../ledger/ledger.mjs'
 import { createReleaseReaderExtension } from '../issuer/release-reader.mjs'
 import { MergeController } from '../release/merge-controller.mjs'
+import { mintSimulatedExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { ReleaseController } from '../release/release-controller.mjs'
 import { RELEASE_ACTIONS } from '../release/release-contract.mjs'
 import { DELIVERY_ACTIONS, createDeliveryHarness, disposableCopy, proposalReducer, testActivationAuthority } from './delivery-harness.mjs'
-import { SimProduction } from './sim-production.mjs'
+import { SIM_P10_BLOB, SimProduction } from './sim-production.mjs'
+import { REPOSITORY_RELEASE_CONTRACT } from '../release/release-contract.mjs'
 import { FixtureClock } from './harness.mjs'
 
 export const P8 = 'P8-d37-merge-release-recovery-authority.patch'
@@ -52,6 +54,9 @@ async function copyAuthority(patches, label, prefix) {
 }
 /** The repository's authority + P11 (owner identity) on a disposable copy. */
 export const p11Authority = () => copyAuthority([P11], 'P11_PROPOSAL_TEST_ACTIVATION', 'dh38-p11-authority-')
+/** D3.9 R-51: the revised merge / release / recovery authority P8v2 (applied INSTEAD of P8) on a disposable copy. */
+export const P8V2 = 'P8v2-d39-merge-release-recovery-authority-admission-binding.patch'
+export const p8v2Authority = () => copyAuthority([P8V2], 'P8v2_PROPOSAL_TEST_ACTIVATION', 'dh39-p8v2-authority-')
 /** The chain P8 -> P11 (merge / release / recovery authority, then the dedicated owner identity) on a disposable copy. */
 export const p8p11Authority = () => copyAuthority([P8, P11], 'P8+P11_PROPOSAL_TEST_ACTIVATION', 'dh38-p8p11-authority-')
 
@@ -59,25 +64,28 @@ let P9_RED = null
 export const p9Reducer = async () => (P9_RED ??= await proposalReducer([P9]))
 
 /** R-32: a SIMULATED single-controller exclusion. It is NOT OS-enforced and is accepted only by a controller configured `simulated: true`. */
-export const simulatedExclusion = () => Object.freeze({ kind: 'simulated', label: 'SIMULATED single-controller exclusion (NOT OS-enforced, R-32 / R-44 remain)', verify: () => true })
+export const simulatedExclusion = () => mintSimulatedExclusion() // D3.9 R-56: minted by the trusted exclusion module (a look-alike object is refused even in simulation)
 
 /**
  * @param {{root:string, config?:'p8'|'authoritative_test'|'authoritative', p9?:boolean, prod?:object, gh?:object, scenario?:object, facts?:object, dcfg?:object, mcfg?:object, rcfg?:object,
  *   clock?:FixtureClock, forwardFix?:object, exclusion?:object, allowedMergeMethods?:string[]}} o
  */
-export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract = undefined, extraKeys = [], ledgerOptions = {} }) {
+export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract: contractIn = undefined, p10 = false, extraKeys = [], ledgerOptions = {} }) {
+  // D3.9 R-49: `p10` = the SIMULATED P10 request-expiry mode: the contract declares the input and pins the simulated workflow blob (the repository contract declares neither)
+  const contract = p10 ? Object.freeze({ ...(contractIn ?? REPOSITORY_RELEASE_CONTRACT), p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([SIM_P10_BLOB]) }) }) : contractIn
   if (config !== 'authoritative' && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('RELEASE_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
-  const authority = config === 'p8' ? await p8Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
+  const authority = config === 'p8' ? await p8Authority() : config === 'p8v2' ? await p8v2Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
   const activate = config === 'authoritative' ? [] : [...DELIVERY_ACTIONS, ...RELEASE_ACTIONS]
   let L = null
   const ancestry = (sha) => { const r = L?.db.prepare('SELECT base_sha, tree_digest FROM candidates WHERE candidate_sha=? ORDER BY candidate_id DESC LIMIT 1').get(sha); return r ? { base: r.base_sha, tree: r.tree_digest } : null }
-  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})],
+  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})], p10WorkflowBlobs: contract?.p10?.workflow_blobs ?? [],
     ...(p9 ? { proposalLifecycle: await p9Reducer() } : {}), ledgerOptions })
   L = h.ledger
   const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: prod }); h.github.attachProduction(production)
   const credentials = Object.freeze({ merge: Object.freeze({ scope: 'merge', simulated: true }), production_release: Object.freeze({ scope: 'production_release', simulated: true }), production_recovery: Object.freeze({ scope: 'production_recovery', simulated: true }) })
-  const merge = new MergeController({ delivery: h.delivery, merger: h.github, credential: credentials.merge, cfg: mcfg, ...(contract ? { contract } : {}) })
-  const release = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials, exclusion, cfg: { simulated: true, ...rcfg }, forwardFix, ...(contract ? { contract } : {}) })
+  const merge = new MergeController({ delivery: h.delivery, merger: h.github, credential: credentials.merge, exclusion, cfg: { simulated: true, ...mcfg }, ...(contract ? { contract } : {}), effectGate: h.trust.gateFor(() => merge.exclusion) })
+  const release = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials, exclusion, cfg: { simulated: true, ...rcfg }, forwardFix, ...(contract ? { contract } : {}), effectGate: h.trust.gateFor(() => release.exclusion) })
+  h.delivery.exclusion = exclusion // one controller process, one exclusion (D3.9-R A1: the delivery gate is bound to it)
   /** engine -> delivery -> merge -> release, deterministically; the fixture clock jumps to the next persisted wake-up when nothing is runnable. */
   async function drive({ until = () => false, maxRounds = 600, stepMs = 60_000, onRound = null } = {}) {
     const log = []

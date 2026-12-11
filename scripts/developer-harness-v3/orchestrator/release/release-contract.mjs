@@ -20,6 +20,9 @@ export const REPOSITORY_RELEASE_CONTRACT = Object.freeze({
   repository: 'henilllpatelll/PatelRep',
   allowed_merge_methods: Object.freeze(['merge']),
   strict_up_to_date: true,
+  // D3.9 R-49 / F-4 + R-62: the production workflows' V3 request-expiry mode (proposal P10). `request_expiry_input:false` = TODAY's workflows (no such input exists; the dispatch inputs are unchanged and an unresolved dispatch can never be
+  // proven absent). `workflow_blobs` = the OWNER-PINNED git blob ids of the P10 workflow definitions; only a workflow the reader sees at a pinned blob counts as an enforced fence. Both stay empty / false until the owner integrates P10.
+  p10: Object.freeze({ request_expiry_input: false, workflow_blobs: Object.freeze([]) }),
   automated_version_bump: 'patch', // the only bump any automation dispatches today; minor/major is an owner decision
   // Paths whose change requires a production release (API + web are deployed by production-release.yml; migrations are applied by it).
   deployable_globs: Object.freeze(['apps/api/**', 'apps/web/**', 'supabase/migrations/**', 'railway.toml', 'vercel.json', 'package.json', 'package-lock.json']),
@@ -37,6 +40,8 @@ export const EXPECTED_API_URL = 'https://noble-cooperation-production.up.railway
 export const DOCUMENT_PREFIX = Object.freeze({ merge_receipt: 'mrc', release_decision: 'rdc', release_admission: 'rad', release_receipt: 'rrc', production_verification: 'pvf', recovery_admission: 'cad', recovery_receipt: 'crc' })
 export const DOCUMENT_DOMAIN = Object.freeze(Object.fromEntries(Object.keys(DOCUMENT_PREFIX).map((k) => [k, `patelrep-developer-harness-v3-${k.replace(/_/g, '-')}\n`])))
 
+/** D3.9 R-49: a request admitted under the P10 expiry fence is valid for `requestValidityMs`; a late run is refused by the WORKFLOW itself (first step) after `valid_until`, so absence is provable `graceMs` later from `minReads` spaced reads. */
+export const FENCE_DEFAULTS = Object.freeze({ requestValidityMs: 30 * 60_000, graceMs: 5 * 60_000, minReads: 2, gapMs: 60_000 })
 export const RELEASE_DEFAULTS = Object.freeze({
   pollBaseMs: 60_000, pollMaxMs: 15 * 60_000,
   stabilizationWindowMs: 15 * 60_000, // after the release receipt: the existing stabilization workflow (≈2.5 min) plus at least one Deploy Health cycle (15 min cron)
@@ -44,4 +49,24 @@ export const RELEASE_DEFAULTS = Object.freeze({
   maxReleaseRequestsPerTarget: 2, maxRecoveryAttemptsPerRelease: 2, maxRollbacksPerTargetPerDay: 1, maxForwardFixesPerIncident: 1,
   releaseRunMaxMs: 3 * 3600_000, unresolvedEffectAfterMs: 6 * 3600_000, providerWaitMaxMs: 6 * 3600_000,
   releaseStallEscalationMs: 24 * 3600_000, maxPlanAmendments: 2, maxFollowUpFailures: 5, // F-2/F-3: a planner wait longer than a day, a plan that stays incomplete after 2 amendments, a decision follow-up that fails 5 times in a row -> an OBSERVABLE owner block / suspension
+  // D3.9 R-47: a successful release run whose evidence artifact is still missing after this bound is escalated ONCE (owner block RELEASE_EVIDENCE_MISSING) while the release keeps waiting and keeps PRODUCTION OWNED.
+  // D3.9 R-46: consecutive exceptions of one release step / reconcile / sweep / forward-fix / ownership check before that item becomes an observable technical suspension (ownership is never released by it).
+  releaseEvidenceMaxMs: 6 * 3600_000, maxStepFailures: 5,
+  // D3.9 R-55: derivation depth at which an automatic forward fix stops (1 = a corrective task never spawns another one automatically). Derived-task AUTHORITY itself stays an owner policy (G-DERIVED-TASK-AUTHORITY).
+  maxDerivedTaskDepth: 1,
+  // D3.9-R A9: a release whose dispatch keeps being refused before the transport is suspended after this bound (REL-1); the reader's merge order is read in at most this many signed pages (REL-2)
+  dispatchRefusedMaxMs: 6 * 3600_000, maxMergeOrderPages: 8,
 })
+/** D3.9-R2: two refused dispatch attempts further apart than this are NOT consecutive (the release was not trying to dispatch in between): a new refusal streak starts. */
+export const DISPATCH_REFUSED_GAP_MS = 3600_000
+/**
+ * D3.9-R2 (REL-1 timer): the CONSECUTIVE refusal streak after one more refused attempt at `now`. `stored` = the meta value (JSON {since,last,count}; a legacy bare number is a streak of one). Pure.
+ * @returns {{since:number, last:number, count:number}}
+ */
+export function refusalStreak(stored, now, gapMs = DISPATCH_REFUSED_GAP_MS) {
+  let s = null; try { const v = JSON.parse(String(stored ?? 'null')); s = typeof v === 'number' ? { since: v, last: v, count: 1 } : v } catch { s = null }
+  if (!s || !Number.isSafeInteger(s.since) || !Number.isSafeInteger(s.last) || !Number.isSafeInteger(s.count) || s.last > now || s.since > s.last || now - s.last > gapMs) return { since: now, last: now, count: 1 }
+  return { since: s.since, last: now, count: s.count + 1 }
+}
+/** D3.9-R A9 (REL-2): a merge-order page holds at most this many ranked receipts (≈76 canonical bytes each, well inside the 32 KB observation-details cap); more unordered entries than the cap is a loud refusal. */
+export const MERGE_ORDER_LIMITS = Object.freeze({ page: 250, unordered: 100, details_bytes: 30_000 }) // D3.9-R2 (M8): details_bytes = the reader's own margin below the 32 KB observation cap
