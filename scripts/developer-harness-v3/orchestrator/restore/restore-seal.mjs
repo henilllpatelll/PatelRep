@@ -78,7 +78,9 @@ export function verifyRestoreSeal(L, policy, envelope, { now = L.now(), inventor
   const rs = restoreHistory(L); if (!rs.restored) return { ok: true, epoch: 'none', seal_at: 0, unrestored: true }
   if (!envelope) return { ok: false, code: 'RESTORE.SEAL_MISSING' }
   const v = verifyRemoteObservation(envelope, { policy, now, expect: { task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(rs.epoch) }, maxAgeMs: Number.MAX_SAFE_INTEGER })
-  if (!v.ok) return { ok: false, code: /WRONG_SUBJECT/.test(v.problems.join()) ? 'RESTORE.SEAL_WRONG_EPOCH' : 'RESTORE.SEAL_INVALID', problems: v.problems.slice(0, 3) }
+  // D3.9-R2 (restore limitation 2): a seal (and every basis) signed under an EARLIER policy revision is refused with a precise code — old authority is never accepted under a new policy. A legitimate continuation needs
+  // the authenticated predecessor pin of the NEW policy (protected root of trust, P12 `restore_policy_transition`, inert); until then a rotation after a restore fails closed (owner-visible), never open.
+  if (!v.ok) return { ok: false, code: /WRONG_SUBJECT/.test(v.problems.join()) ? 'RESTORE.SEAL_WRONG_EPOCH' : v.problems.includes('OBSERVATION.WRONG_POLICY_REVISION') ? 'RESTORE.SEAL_POLICY_ROTATED' : 'RESTORE.SEAL_INVALID', problems: v.problems.slice(0, 3) }
   const d = v.observation.details
   if (d.ledger_identity !== L.meta('ledger_id')) return { ok: false, code: 'RESTORE.SEAL_WRONG_LEDGER' }
   if (d.restore_epoch !== rs.epoch || d.manifest_sha256 !== rs.manifest_sha256) return { ok: false, code: 'RESTORE.SEAL_WRONG_EPOCH' }
@@ -91,7 +93,7 @@ export function verifyRestoreSeal(L, policy, envelope, { now = L.now(), inventor
   // D3.9-R2 (H3): the history must still be consistent (its latest restore row carries its highest admission): an appended copy of an older admission is refused here too
   if (!rs.consistent || !Number.isSafeInteger(d.restore_seq) || d.restore_seq !== rs.restore_seq || d.admission_digest !== digestOf(rs.admission)) return { ok: false, code: 'RESTORE.SEAL_WRONG_EPOCH' }
   if (!inventory || digestOf(inventory) !== d.inventory_digest) return { ok: false, code: 'RESTORE.SEAL_INVENTORY_MISMATCH' }
-  const c = checkInventory(L, policy, inventory, { sealAt: d.seal_at }); if (!c.ok) return { ok: false, code: c.code, table: c.table }
+  const c = checkInventory(L, policy, inventory, { sealAt: d.seal_at, sealAuthoritySeq: d.authority_seq }); if (!c.ok) return { ok: false, code: c.code, table: c.table } // D3.9-R2: the post-seal authority log is part of the check
   // the external monotonic revocation witness (outside the restorable ledger) may only have moved FORWARD since the seal; it is required whenever the seal recorded it
   if (d.revocation_witness) { const w = typeof witness === 'function' ? witness(d.ledger_identity) : null; if (!w?.ok) return { ok: false, code: 'RESTORE.WITNESS_UNAVAILABLE' }; if ((w.head?.count ?? 0) < d.revocation_witness.count) return { ok: false, code: 'RESTORE.WITNESS_BEHIND_SEAL' } }
   return { ok: true, epoch: rs.epoch, seal_at: d.seal_at }

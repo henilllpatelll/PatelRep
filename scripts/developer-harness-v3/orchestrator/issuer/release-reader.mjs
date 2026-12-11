@@ -94,6 +94,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
       // admission row, a re-appended history) can never regain a seal. An unavailable / stale / foreign attestation refuses.
       let latest; try { latest = cap.restoreSeals.latest() } catch (e) { return refuse(e?.code ?? 'RESTORE.SEAL_STORE_UNREADABLE') }
       const rs = restoreHistory(cap.ledger, { authorities: cap.restoreAuthorities ?? [] }); const id = cap.ledger.meta('ledger_id')
+      // D3.9-R2 (restore limitation 1): the post-seal authority log is the seal's continuity record — a ledger whose log is BEHIND the reader's newest signed checkpoint (a deleted tail) is refused, never sealed or re-served
+      if (cap.checkpoints) { let cp; try { cp = cap.checkpoints.latest() } catch (e) { return refuse(e?.code ?? 'WITNESS.CHECKPOINT_STORE_UNREADABLE') } if (cp && cp.ledger_identity === id && cap.ledger.db.prepare('SELECT COALESCE(MAX(seq),0) s FROM authority_log').get().s < cp.authority_seq) return refuse('RESTORE.LEDGER_REWOUND') }
       const epoch = () => { if (typeof cap.restoreEpoch !== 'function') return { ok: false, code: 'RESTORE.EPOCH_AUTHORITY_UNAVAILABLE' }; let att; try { att = cap.restoreEpoch(id) } catch { return { ok: false, code: 'RESTORE.EPOCH_AUTHORITY_UNAVAILABLE' } } return verifyRestoreEpoch(att, { authorities: cap.restoreAuthorities ?? [], ledgerIdentity: id, now: cap.clock() }) }
       const seen = (ep) => { try { return { ok: true, envelope: cap.restoreSeals.get(ep), inventory: cap.restoreSeals.inventory(ep) } } catch (e) { return { ok: false, code: e?.code ?? 'RESTORE.SEAL_STORE_UNREADABLE' } } }
       if (!rs.restored) {

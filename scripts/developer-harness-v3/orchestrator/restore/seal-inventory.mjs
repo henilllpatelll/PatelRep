@@ -217,10 +217,11 @@ function taskRule(c, s, r) {
   if (r.state_revision < a.state_revision || r.fencing_token < a.fencing_token || (a.cancelled === 1 && r.cancelled !== 1)) return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
   let lc = null; try { lc = JSON.parse(r.lifecycle_json) } catch { lc = null }
   if (!lc || lc.state !== r.state || lc.state_revision !== r.state_revision || lc.fencing_token !== r.fencing_token) return 'RESTORE.SEAL_TASK_INCONSISTENT'
-  if (r.state === a.state && r.state_revision === a.state_revision) return null
-  // a later lifecycle state is the result of a NEWER appended event (task_events is frozen: sealed events cannot be rewritten)
-  const e = c.L.db.prepare('SELECT seq, to_state, resulting_revision FROM task_events WHERE task_id=? ORDER BY seq DESC LIMIT 1').get(r.task_id)
-  return e && e.seq > (c.inv.events?.[r.task_id] ?? 0) && e.to_state === r.state && e.resulting_revision === r.state_revision ? null : 'RESTORE.SEAL_TASK_INCONSISTENT'
+  // a later lifecycle state is the result of a NEWER appended event (task_events is frozen: sealed events cannot be rewritten); D3.9-R2: when a newer event EXISTS, the row must reflect it even if it equals
+  // its sealed values (a row written back over a post-seal event — e.g. a reversed cancellation or suspension — is not the sealed state, it is a write around the event log)
+  const e = c.L.db.prepare('SELECT seq, to_state, resulting_revision FROM task_events WHERE task_id=? ORDER BY seq DESC LIMIT 1').get(r.task_id); const newer = !!e && e.seq > (c.inv.events?.[r.task_id] ?? 0)
+  if (!newer) return r.state === a.state && r.state_revision === a.state_revision ? null : 'RESTORE.SEAL_TASK_INCONSISTENT'
+  return e.to_state === r.state && e.resulting_revision === r.state_revision ? null : 'RESTORE.SEAL_TASK_INCONSISTENT'
 }
 function milestoneRule(c, s, r) {
   const a = s.aux; if (a.invalidated_at === null || r.invalidated_at !== null) return a.invalidated_at !== null && r.invalidated_at !== a.invalidated_at ? 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED' : null
@@ -256,16 +257,68 @@ const metaRule = (k, sealedDigest, sealedValue, now) => {
   return 'RESTORE.SEAL_STATE_ALTERED'
 }
 
+// ------------------------------------------------------------------ D3.9-R2 (restore limitation 1): POST-SEAL HISTORY CONTINUITY
+// Equality with the sealed baseline is NOT continuity: a sealed row restricted after the seal (release suspended, production reservation unresolved, task cancelled, evidence / milestone invalidated, delivery
+// generation advanced) and later written back to exactly its sealed values would otherwise pass. The DATABASE-MAINTAINED append-only `authority_log` (triggers, not controller code) records every such change; its
+// post-seal part must be gapless, every state-logged row must currently be in its LAST logged state (a write around the triggers is refused), and the row's rule is judged along EVERY logged step (sealed -> s1 ->
+// ... -> current), not only sealed -> current. A rewound log tail is refused by the reader against its signed checkpoints (release-reader observe_restore_seal). Bounded: MAX_HISTORY rows, overflow refuses.
+const MAX_HISTORY = 100_000
+const STATE_LOG = Object.freeze({ releases: { prefix: 'release_state_', col: 'state' }, release_reservations: { prefix: 'production_', col: 'state' }, staging_reservations: { prefix: 'staging_', col: 'state' } })
+function postSealHistory(L, sealSeq) {
+  if (!Number.isSafeInteger(sealSeq) || sealSeq < 0) return { ok: false, code: 'RESTORE.SEAL_INVENTORY_MISSING' }
+  const g = L.db.prepare('SELECT COUNT(*) n, COALESCE(MAX(seq), ?) m FROM authority_log WHERE seq > ?').get(sealSeq, sealSeq)
+  if (g.n !== g.m - sealSeq) return { ok: false, code: 'RESTORE.SEAL_HISTORY_GAP' } // a post-seal authority record was deleted
+  const rows = L.db.prepare("SELECT seq, kind, ref FROM authority_log WHERE seq > ? AND (kind LIKE 'release\\_state\\_%' ESCAPE '\\' OR kind LIKE 'production\\_%' ESCAPE '\\' OR kind LIKE 'staging\\_%' ESCAPE '\\' OR kind IN ('owner_challenge_consumed','owner_challenge_applied','evidence_invalidated','milestone_invalidated','cancellation','fencing_advanced','delivery_base')) ORDER BY seq LIMIT ?").all(sealSeq, MAX_HISTORY + 1)
+  if (rows.length > MAX_HISTORY) return { ok: false, code: 'RESTORE.SEAL_HISTORY_UNBOUNDED' }
+  const h = { states: { releases: new Map(), release_reservations: new Map(), staging_reservations: new Map(), owner_challenges: new Map() }, evidence: new Set(), milestones: new Set(), cancelled: new Set(), fencing: new Map(), generation: new Map() }
+  const push = (m, k, v) => { const a = m.get(k) ?? []; a.push(v); m.set(k, a) }
+  const tail = (ref) => { const i = ref.lastIndexOf(':'); return i < 0 ? [ref, null] : [ref.slice(0, i), ref.slice(i + 1)] }
+  for (const { kind, ref } of rows) {
+    if (kind.startsWith('release_state_')) push(h.states.releases, ref, kind.slice(14))
+    else if (kind.startsWith('production_')) push(h.states.release_reservations, ref, kind.slice(11))
+    else if (kind.startsWith('staging_')) push(h.states.staging_reservations, ref, kind.slice(8))
+    else if (kind === 'owner_challenge_consumed' || kind === 'owner_challenge_applied') push(h.states.owner_challenges, ref, kind.slice(16))
+    else if (kind === 'evidence_invalidated') h.evidence.add(ref)
+    else if (kind === 'milestone_invalidated') h.milestones.add(ref)
+    else if (kind === 'cancellation') { const [t, v] = tail(ref); if (v === '1') h.cancelled.add(t) }
+    else { const [t, v] = tail(ref); const n = Number(v); const m = kind === 'fencing_advanced' ? h.fencing : h.generation; if (Number.isSafeInteger(n)) m.set(t, Math.max(m.get(t) ?? n, n)) }
+  }
+  return { ok: true, h }
+}
+/** The table rule along every logged step of a state-logged sealed row. @returns {string|null} a refusal code or null */
+function alongHistory(c, t, s, aux, r, pk, logged) {
+  const col = t === 'owner_challenges' ? 'status' : 'state'
+  if (STATE_LOG[t] && logged.at(-1) !== r[col]) return 'RESTORE.SEAL_HISTORY_INCONSISTENT' // the row was written around the database-maintained log
+  const steps = [aux[col], ...logged, r[col]].filter((x, i, a) => i === 0 || x !== a[i - 1])
+  for (let i = 1; i < steps.length; i += 1) { const why = s.rule(c, { aux: { ...aux, [col]: steps[i - 1] }, state: steps[i - 1] }, { ...r, [col]: steps[i] }, pk); if (why) return why }
+  return null
+}
+/** Monotone post-seal facts of a sealed row that no rule may undo (restrictions recorded by the database). @returns {string|null} */
+function monotoneFacts(c, t, s, aux, r, h) {
+  if (t === 'evidence' && h.evidence.has(String(r.evidence_id)) && r.invalidated_at === null) return 'RESTORE.SEAL_EVIDENCE_REVIVED'
+  if (t === 'tasks') {
+    if (h.cancelled.has(String(r.task_id)) && r.cancelled !== 1) return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED' // a recorded cancellation is never reversed
+    if (r.fencing_token < (h.fencing.get(String(r.task_id)) ?? -Infinity)) return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+  }
+  if (t === 'deliveries' && r.generation < (h.generation.get(String(r.task_id)) ?? -Infinity)) return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+  if (t === 'delivery_milestones' && r.invalidated_at === null && h.milestones.has(`${r.task_id}:${r.milestone}`)) return milestoneRule(c, { aux: { ...aux, invalidated_at: aux.invalidated_at ?? c.sealAt } }, r) // a post-seal invalidation is undone only like a sealed one: new signed evidence
+  return null
+}
+const hasHistory = (t, r, h, newerEvent) => (STATE_LOG[t] || t === 'owner_challenges' ? (h.states[t].get(String(r[TRANSITION[t].pk])) ?? []).length > 0 : t === 'tasks' ? newerEvent || h.cancelled.has(String(r.task_id)) || h.fencing.has(String(r.task_id)) : t === 'evidence' ? h.evidence.has(String(r.evidence_id)) : t === 'deliveries' ? h.generation.has(String(r.task_id)) : t === 'delivery_milestones' ? h.milestones.has(`${r.task_id}:${r.milestone}`) : false)
+
 /**
  * The CURRENT ledger against the sealed inventory. @returns {{ok:true}|{ok:false, code:string, table?:string, key?:string}}
+ * `sealAuthoritySeq` = the authority-log position the reader signed in the seal (the start of the post-seal history).
  */
-export function checkInventory(L, policy, inv, { sealAt }) {
+export function checkInventory(L, policy, inv, { sealAt, sealAuthoritySeq }) {
   if (inv?.schema !== INVENTORY_SCHEMA || inv.version !== INVENTORY_VERSION || inv.classification !== classificationDigest()) return { ok: false, code: 'RESTORE.SEAL_INVENTORY_MISSING' }
   const have = new Set(tablesOf(L)); const unknown = [...have].filter((t) => !CLASSIFIED_TABLES.includes(t)); if (unknown.length) return { ok: false, code: 'RESTORE.SEAL_TABLE_UNCLASSIFIED', table: unknown.sort()[0] }
   for (const t of FROZEN) {
     const count = new Map(); for (const r of rowsOf(L, t, have)) { const d = digestOf(r); count.set(d, (count.get(d) ?? 0) + 1) }
     for (const d of inv.frozen[t] ?? []) { const n = count.get(d) ?? 0; if (n < 1) return { ok: false, code: 'RESTORE.SEAL_STATE_ALTERED', table: t }; count.set(d, n - 1) }
   }
+  const ph = postSealHistory(L, sealAuthoritySeq); if (!ph.ok) return { ok: false, code: ph.code, table: 'authority_log' }
+  const newest = have.has('task_events') ? new Map(L.db.prepare('SELECT task_id, MAX(seq) s FROM task_events GROUP BY task_id').all().map((x) => [x.task_id, x.s])) : new Map()
   const sealedKeys = Object.fromEntries(Object.entries(inv.transition).map(([t, rows]) => [t, new Set(rows.map((x) => x[0]))]))
   const c = { L, policy, inv, sealAt, sealedKeys }
   for (const [t, s] of Object.entries(TRANSITION)) {
@@ -273,9 +326,12 @@ export function checkInventory(L, policy, inv, { sealAt }) {
     for (const [pk, identity, full, aux] of inv.transition[t] ?? []) {
       const r = cur.get(pk)
       if (!r) { if (s.removable) { const why = s.rule(c, { aux }, null, pk); if (why) return { ok: false, code: why, table: t, key: pk }; continue } return { ok: false, code: 'RESTORE.SEAL_STATE_REMOVED', table: t, key: pk } }
-      if (digestOf(r) === full) continue
+      const newerEvent = t === 'tasks' && (newest.get(r.task_id) ?? 0) > (inv.events?.[r.task_id] ?? 0)
+      if (digestOf(r) === full && !hasHistory(t, r, ph.h, newerEvent)) continue // equal to the sealed row AND nothing was recorded for it after the seal
       if (digestOf(pick(r, s.mutable, false)) !== identity) return { ok: false, code: 'RESTORE.SEAL_STATE_ALTERED', table: t, key: pk }
-      const why = s.rule(c, { aux, state: aux.state ?? aux.status ?? null }, r, pk); if (why) return { ok: false, code: why, table: t, key: pk }
+      const mono = monotoneFacts(c, t, s, aux, r, ph.h); if (mono) return { ok: false, code: mono, table: t, key: pk }
+      const logged = STATE_LOG[t] || t === 'owner_challenges' ? ph.h.states[t].get(String(r[s.pk])) ?? [] : []
+      const why = logged.length ? alongHistory(c, t, s, aux, r, pk, logged) : s.rule(c, { aux, state: aux.state ?? aux.status ?? null }, r, pk); if (why) return { ok: false, code: why, table: t, key: pk }
     }
   }
   const metaNow = new Map(L.db.prepare('SELECT key, value FROM meta').all().filter((r) => isAuthorityMeta(r.key)).map((r) => [r.key, r.value]))

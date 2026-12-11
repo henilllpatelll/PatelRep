@@ -42,7 +42,7 @@ const DOC = (k) => `patelrep-developer-harness-v3-${k}\n`
 export const EXTENSION_GRANTS = Object.freeze({
   issue_merge_receipt: Object.freeze({ evidence: Object.freeze(['merge_receipt']), domains: Object.freeze([DOC('merge-receipt')]), observation: false }),
   observe_merge_order: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),
-  observe_restore_seal: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, restoreSeals: true }),
+  observe_restore_seal: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, restoreSeals: true, checkpoints: true }), // D3.9-R2: checkpoints are READ (rewind check), never written here
   observe_ledger_checkpoint: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true, checkpoints: true }),
   issue_release_decision: Object.freeze({ evidence: Object.freeze(['release_decision']), domains: Object.freeze([DOC('release-decision')]), observation: false }),
   observe_production: Object.freeze({ evidence: Object.freeze([]), domains: Object.freeze([]), observation: true }),

@@ -148,6 +148,41 @@ test('R1 legitimate operation after the seal: a restored ledger with a HELD prod
   const j = h.ledger.db.prepare("SELECT key FROM meta WHERE key LIKE 'sealed_transition:%'").all().map((r) => r.key.split(':').slice(1, 2)[0]); assert.ok(j.includes('releases') && j.includes('release_reservations'), JSON.stringify(j)); h.close()
 })
 
+test('restore limitation 1 (reproduced on 04d300e7: every reversal kept the gate ok): a post-seal RESTRICTION written back to exactly its sealed values is refused — continuity is the database-maintained post-seal log, not equality', async () => {
+  const h = await rh(); const a = api(h); await h.drive({ until: () => one(h, "SELECT COUNT(*) n FROM releases WHERE state='planned'").n > 0 && one(h, "SELECT COUNT(*) n FROM release_reservations WHERE state='held'").n > 0 && one(h, 'SELECT COUNT(*) n FROM evidence WHERE consumed_at IS NOT NULL').n > 0, maxRounds: 2500 })
+  const rel = one(h, "SELECT release_id FROM releases WHERE state='planned'"); const res = one(h, "SELECT reservation_id FROM release_reservations WHERE state='held'"); await sealNow(h)
+  const ok = async (why) => assert.deepEqual(await gate(h).ensure(), { ok: true }, why); const refused = async (code, why) => assert.equal((await gate(h).ensure()).code, code, why)
+  const set = (sql, ...x) => h.ledger.db.prepare(sql).run(...x)
+  set("UPDATE release_reservations SET state='unresolved' WHERE reservation_id=?", res.reservation_id); await ok('the restriction itself is accepted (logged by the database)')
+  drop(h, 'release_reservations'); set("UPDATE release_reservations SET state='held' WHERE reservation_id=?", res.reservation_id); await refused('RESTORE.SEAL_HISTORY_INCONSISTENT', 'a reversal written around the database log')
+  set("UPDATE release_reservations SET state='unresolved' WHERE reservation_id=?", res.reservation_id); await ok('back to its last logged state')
+  const ev = one(h, 'SELECT evidence_id FROM evidence WHERE consumed_at IS NOT NULL AND invalidated_at IS NULL'); set('UPDATE evidence SET invalidated_at=? WHERE evidence_id=?', h.clock.now(), ev.evidence_id); await ok('M9: restrictive')
+  drop(h, 'evidence'); set('UPDATE evidence SET invalidated_at=NULL WHERE evidence_id=?', ev.evidence_id); await refused('RESTORE.SEAL_EVIDENCE_REVIVED', 'a post-seal invalidation is never undone'); set('UPDATE evidence SET invalidated_at=? WHERE evidence_id=?', h.clock.now(), ev.evidence_id); await ok('restored')
+  const t = one(h, 'SELECT * FROM tasks WHERE task_id=?', a); h.ledger.db.exec('DROP TRIGGER IF EXISTS tasks_cancel_needs_authority'); set('UPDATE tasks SET cancelled=1, updated_at=? WHERE task_id=?', h.clock.now(), a) // an AUTHORIZED cancellation (al_cancel logs it)
+  drop(h, 'tasks'); set('UPDATE tasks SET cancelled=?, updated_at=? WHERE task_id=?', t.cancelled, t.updated_at, a); assert.equal(one(h, 'SELECT cancelled FROM tasks WHERE task_id=?', a).cancelled, 0)
+  await refused('RESTORE.SEAL_TRANSITION_UNAUTHENTICATED', 'a recorded cancellation is never reversed (the row equals its sealed values)'); set('UPDATE tasks SET cancelled=1 WHERE task_id=?', a); await ok('restored')
+  const cand = one(h, 'SELECT candidate_id FROM candidates WHERE superseded=0 ORDER BY candidate_id LIMIT 1'); if (cand) { set('UPDATE candidates SET superseded=1 WHERE candidate_id=?', cand.candidate_id); set('UPDATE candidates SET superseded=0 WHERE candidate_id=?', cand.candidate_id); await ok('HARMLESS equivalence (doc 71 §4B): the issuer only uses the newest non-superseded candidate equal to the event-derived task head and re-derives its facts') }
+  set("UPDATE releases SET state='suspended' WHERE release_id=?", rel.release_id); await ok('restrictive')
+  set("UPDATE releases SET state='planned' WHERE release_id=?", rel.release_id); await refused('RESTORE.SEAL_TERMINAL_CHANGED', 'a TERMINAL post-seal state is never left, even back to the sealed one (the reversal is logged too: irreversible)')
+  for (const r of h.ledger.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='authority_log'").all()) h.ledger.db.exec(`DROP TRIGGER ${r.name}`)
+  const mid = one(h, "SELECT seq FROM authority_log WHERE kind='cancellation' ORDER BY seq DESC LIMIT 1").seq; set('DELETE FROM authority_log WHERE seq=?', mid); await refused('RESTORE.SEAL_HISTORY_GAP', 'a deleted post-seal authority record'); h.close()
+  const k = await rh(); api(k); await k.drive({ until: () => one(k, "SELECT COUNT(*) n FROM release_reservations WHERE state='held'").n > 0, maxRounds: 2500 }); const kr = one(k, "SELECT reservation_id FROM release_reservations WHERE state='held'"); await sealNow(k)
+  k.ledger.db.prepare("UPDATE release_reservations SET state='unresolved' WHERE reservation_id=?").run(kr.reservation_id); k.ledger.db.prepare("UPDATE release_reservations SET state='held' WHERE reservation_id=?").run(kr.reservation_id)
+  assert.equal((await gate(k).ensure()).code, 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED', 'unresolved -> held needs the REL-6 basis even when held is the sealed state'); k.close()
+  const g = await rh(); api(g); await g.drive({ maxRounds: 30 }); await sealNow(g); g.ledger.setMeta('probe_after_seal', '1'); g.ledger.db.prepare("INSERT INTO authority_log(kind,ref,at) VALUES ('probe','x',1)").run()
+  assert.equal((await g.delivery.verifier.handle('observe_ledger_checkpoint', {})).ok, true, 'the reader signs a checkpoint after the seal')
+  for (const r of g.ledger.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='authority_log'").all()) g.ledger.db.exec(`DROP TRIGGER ${r.name}`)
+  g.ledger.db.prepare("DELETE FROM authority_log WHERE kind='probe'").run(); assert.equal((await raw(g)).code, 'RESTORE.LEDGER_REWOUND', 'a deleted log TAIL (no gap) is refused against the reader\'s signed checkpoint'); assert.equal((await gate(g).ensure()).ok, false); g.close()
+})
+
+test('restore limitation 2: a policy rotation after the seal FAILS CLOSED with a precise owner-visible code — the old seal and its bases are never accepted under the new policy (no authenticated continuation exists before P12)', async () => {
+  const h = await rh(); api(h); await h.drive({ maxRounds: 30 }); await sealNow(h)
+  const rotated = { ...h.delivery.policy, revision: 'e'.repeat(64) }
+  const r = await new RestoreSealGate({ ledger: h.ledger, policy: rotated, fetchSeal: async () => raw(h), now: h.clock.now, reverifyMs: 0 }).ensure()
+  assert.equal(r.code, 'RESTORE.SEAL_POLICY_ROTATED'); assert.ok(h.ledger.db.prepare("SELECT COUNT(*) n FROM recovery_history WHERE kind='restore_seal_refused'").get().n >= 1, 'recorded, owner-visible')
+  assert.deepEqual(await gate(h).ensure(), { ok: true }, 'control: the unrotated policy still verifies'); h.close()
+})
+
 test('inventory completeness: EVERY ledger table is classified (frozen / transition / excluded-with-reason); an unclassified table refuses the seal', async () => {
   const d = tmp('dh3r2-inv-'); const L = Ledger.openFixture(path.join(d, 'l.sqlite'))
   try {
