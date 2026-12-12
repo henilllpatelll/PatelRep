@@ -10,6 +10,7 @@ import { loadContractFile } from '../authority/contract.mjs'
 import { validateEvidence as realValidate, signingMessage } from '../authority/evidence.mjs'
 import { loadLifecycle } from '../lifecycle/lifecycle.mjs'
 import { GATES, liveExecutionAllowed } from '../orchestrator/activation-gates.mjs'
+import { D36_CLOSED, closedIds } from './d36-closure-fixture.mjs'
 import { EXPECTED_FILES, checkRegistry } from '../ci/run-v3-suites.mjs'
 import { disposableCopy, reverseD39Chain } from '../orchestrator/sim/delivery-harness.mjs'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
@@ -93,7 +94,8 @@ test('boundaries: no merge or release authority anywhere in delivery; no new ter
   assert.ok(!/['"](merge|merge_pull|deploy|release)['"]/.test(ctl.split('const API =')[1].split('\n')[0]), 'the publisher API map has no merge/release operation')
   for (const f of ['orchestrator/delivery/controller.mjs', 'orchestrator/delivery/watchdog.mjs', 'orchestrator/delivery/state.mjs', 'orchestrator/scheduler.mjs', 'orchestrator/issuer/delivery-issuer.mjs']) assert.ok(!/\.kill\(|taskkill|process\.kill|Stop-Process/.test(src(f)), `${f}: no termination`)
   for (const f of ['orchestrator/sim/sim-adapters.mjs', 'orchestrator/session-runner.mjs', 'runtime/launcher.mjs', 'orchestrator/stages.mjs']) assert.ok(!/scope: ['"]publisher['"]|PATELREP_APP_PRIVATE_KEY|credential: this.credential|publisher.call/.test(src(f)), `${f} never sees the publisher credential`)
-  assert.deepEqual(loadContractFile().activation.active_actions, []); assert.equal(liveExecutionAllowed().allowed, false); assert.equal(GATES.filter((g) => g.status === 'closed').length, 0)
+  // D3.6 formal closure (doc 77): before, `0 closed`. Now exactly the reviewed five; the delivery-authority gate stays prepared (its owner step is not performed), and nothing is active
+  assert.deepEqual(loadContractFile().activation.active_actions, []); assert.equal(liveExecutionAllowed().allowed, false); assert.deepEqual(closedIds(GATES), [...D36_CLOSED]); assert.equal(GATES.find((g) => g.id === 'G-DELIVERY-AUTHORITY').status, 'prepared', 'P7 + R31r1 integrated, but G-DELIVERY-AUTHORITY keeps its owner step (doc 77 §4.6)')
   assert.deepEqual(checkRegistry(), []); for (const f of ['d36-authority', 'd36-ci-staging', 'd36-e2e', 'd36-lifecycle', 'd36-proposals', 'd36-reconcile', 'd36-rem-latest-run', 'd36-rem-outcomes', 'd36-rem-stale-eligibility', 'd36-watchdog']) assert.ok(EXPECTED_FILES.includes(`${f}.test.mjs`))
 })
 
