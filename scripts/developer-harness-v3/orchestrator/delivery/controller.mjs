@@ -102,6 +102,7 @@ export class DeliveryController {
       }
       if (action === 'open_draft_pull_request' && (p.head !== d.branch || p.base !== 'main' || p.head_sha !== t.head_sha || d.pr_number !== null || p.author !== PUBLISHER_AUTHOR)) return { ok: false, code: 'DELIVERY.PR_TARGET_INVALID' }
       if (['update_pull_request_metadata', 'mark_pull_request_ready'].includes(action) && (p.number !== d.pr_number || d.pr_number === null)) return { ok: false, code: 'DELIVERY.PR_NOT_OWNED' }
+      if (action === 'mark_pull_request_ready' && p.head_sha !== t.head_sha) return { ok: false, code: 'DELIVERY.HEAD_NOT_CANDIDATE' } // R-31: marking ready names the exact candidate head it intends (the contract's delivery_target requires it)
       if (['rerun_ci_jobs', 'dispatch_staging_candidate'].includes(action)) { const f = await this.observeDelivery(t.task_id); if (!f.ok) return { ok: false, code: f.code } } // review M3: remote-state preconditions from a FRESH read, at creation and again right before dispatch
       if (action === 'rerun_ci_jobs') { const o = this.obsCache?.get(t.task_id); const ours = o?.details?.ci?.checks?.some((c) => c.run_id === p.run_id && c.attempt === p.attempt); if (!ours || p.head_sha !== t.head_sha) return { ok: false, code: 'DELIVERY.RUN_NOT_OWNED' } }
       // R-25: a V3 staging dispatch ALWAYS names the exact full candidate head it intends (the workflow refuses a different PR head before any staging work)
@@ -412,7 +413,7 @@ export class DeliveryController {
     return P('merge_eligible')
   }
   holdPackage(t, a) { this.L.db.prepare("UPDATE evidence SET invalidated_at=? WHERE task_id=? AND evidence_type='delivery_verification' AND evidence_id<>? AND invalidated_at IS NULL").run(this.L.now(), t.task_id, a.evidence_id); this.L.setMeta(`delivery_package:${t.task_id}:${t.head_sha}`, JSON.stringify({ package: a.issued.package, package_digest: a.issued.package_digest, signature: a.issued.package_signature })) }
-  async ensureReady(t) { const L = this.L; const dl = L.delivery(t.task_id); return this.effect(t.task_id, 'mark_pull_request_ready', `ready:${t.task_id}:${t.head_sha}`, { repository: t.repository, branch: dl.branch, number: dl.pr_number }) }
+  async ensureReady(t) { const L = this.L; const dl = L.delivery(t.task_id); return this.effect(t.task_id, 'mark_pull_request_ready', `ready:${t.task_id}:${t.head_sha}`, { repository: t.repository, branch: dl.branch, number: dl.pr_number, head_sha: t.head_sha }) }
   /** An action with no remote effect (it authorizes ISSUING a delivery verification): the evaluator alone, nothing consumed (`verify_delivery_eligibility` requires no single-use evidence). */
   async evaluateOnly(taskId, action) {
     const tf = await trustedFacts(this.L, taskId, ACTION_IDENTITY[action], this.evalFacts()); if (!tf.ok) return tf

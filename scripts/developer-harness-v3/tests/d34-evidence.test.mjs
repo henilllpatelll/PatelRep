@@ -95,8 +95,14 @@ test('concurrent consumption through two SQLite connections: exactly one consume
 
 const intent = (L, pol, ids, over = {}) => beginIntent(L, { taskId: 'task-1', action: 'publish_candidate_branch', idempotencyKey: 'pub-1', params: { branch: 'feature/x' }, evidenceIds: ids, policy: pol.policy, candidateSha: HEAD, ...over })
 const obs = (L, iid, over = {}) => { const i = getIntent(L, iid); return { state: 'absent', authoritative: true, observed_at: NOW, params_digest: i.params_digest, candidate_sha: i.candidate_sha, source: 'github.list_branches', ...over } }
-/** the evidence kinds publish_candidate_branch REQUIRES (contract): task_authority + test_results */
-const authz = (S) => ['task_authority', 'test_results'].map((t) => { const e = S.ev(t); assert.ok(acceptEvidence(S.L, e, { policy: S.pol.policy }).ok); return e.payload.evidence_id })
+/** the evidence kinds publish_candidate_branch REQUIRES (contract): task_authority + test_results (+ independent_review since R-31; appended LAST so ids[0] / ids[1] keep their meaning) */
+// the store accepts a review only against an opened review record whose context differs from the author's (same recipe as d34-rem-f3b-verdicts); opened once per ledger
+const openReview = (S) => { if (S.reviewOpened) return; S.reviewOpened = true
+  { const im = S.L.acquireLease({ taskId: 'task-1', role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'high', contextId: 'ctx-impl' }).lease; S.L.closeLease(im, { terminationVerified: true, endReason: 'done' }) }
+  const lease = S.L.acquireLease({ taskId: 'task-1', role: 'independent_reviewer', stage: 'independent_review', model: 'sonnet', effort: 'high', contextId: 'ctx-independent_review' }).lease
+  S.L.openReview('task-1', { kind: 'independent_review', execution: { execution_id: lease.execution_id, context_id: lease.context_id }, candidate: { candidate_sha: HEAD, tree_digest: TREE }, policy_revision: S.pol.policy.revision, environment_id: ENV_ID })
+  S.L.closeLease(lease, { terminationVerified: true, endReason: 'done' }) }
+const authz = (S) => ['task_authority', 'test_results', 'independent_review'].map((t) => { if (t === 'independent_review') openReview(S); const e = S.ev(t); assert.ok(acceptEvidence(S.L, e, { policy: S.pol.policy }).ok); return e.payload.evidence_id })
 const ACTIVE = { activate: ['publish_candidate_branch'] }
 
 test('action intents: idempotency, stale policy/candidate, evidence consumption in the SAME transaction, uncertain outcomes reconcile (explicit validated observation) before any retry', () => {
@@ -124,7 +130,7 @@ test('action intents: idempotency, stale policy/candidate, evidence consumption 
 })
 
 test('intents refuse stale leases, cancelled tasks and unknown tasks', () => {
-  const S = setup(ACTIVE); const { L, pol } = S
+  const S = setup(ACTIVE); const { L, pol } = S; openReview(S) // R-31: the review record (and its closed lease) exists BEFORE this test takes its own lease
   const lease = L.acquireLease({ taskId: 'task-1', role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'high', ttlMs: 1000 }).lease
   assert.equal(intent(L, pol, authz(S), { lease: { ...lease, fencing_token: 9 }, idempotencyKey: 'a' }).code, 'LEASE.STALE_FENCING_TOKEN')
   assert.ok(intent(L, pol, authz(S), { lease, idempotencyKey: 'b' }).ok)

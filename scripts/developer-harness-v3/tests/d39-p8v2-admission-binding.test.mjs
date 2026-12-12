@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url'
 import { rh, api, st, AUTHORITY_CONFIG } from './d37-helpers.mjs'
 import { pathToFileURL } from 'node:url'
 import { P8V2, P9, P11 } from '../orchestrator/sim/release-harness.mjs'
-import { disposableCopy } from '../orchestrator/sim/delivery-harness.mjs'
+import { disposableCopy, reverseD39Chain } from '../orchestrator/sim/delivery-harness.mjs'
+import { authorityState } from '../orchestrator/sim/authority-state.mjs'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'); const PROP = path.join(REPO, 'docs/developer-harness-v3/proposals')
 const sha = (f) => createHash('sha256').update(readFileSync(path.join(PROP, f))).digest('hex')
@@ -26,14 +27,21 @@ function compromise(h) {
   h.release.validator = () => async () => ({ ok: true })
 }
 
-test('R-51 artifact: P8v2 is digest-pinned, LF-only, recorded in the manifest as superseding P8 (kept byte-for-byte with its digest), touches only P8\'s files, and is NOT applied to the repository', () => {
+// D3.9-F1 (doc 76 §4): the repository IS now the integrated authority, so "NOT applied to the repository" (a pre-integration fact) became its exact inverse. Both halves are kept: the pre-integration base (the D3.9 chain
+// reversed on a copy, digest-verified) has neither P8 nor P8v2 — that is the HISTORICAL coverage — and the repository's own evaluator and contract carry P8v2's admission binding.
+test('R-51 artifact: P8v2 is digest-pinned, LF-only, recorded in the manifest as superseding P8 (kept byte-for-byte with its digest), touches only P8\'s files, is ABSENT from the reconstructed pre-integration base and PRESENT in the integrated repository', () => {
   assert.equal(sha(P8V2), '33ef7d99a1e952b5042de1d539466c499da184a5392c83e2230f98010c0c1477'); assert.ok(!readFileSync(path.join(PROP, P8V2), 'utf8').includes('\r'))
   assert.equal(sha('P8-d37-merge-release-recovery-authority.patch'), 'a87f9802d9fe40d860a35bf9da9f7ec8ffe9a2cd58ebf4b652bf87f817830e49', 'the original P8 identity is preserved')
   const m = manifest(); const p8 = m.proposals.find((p) => p.id === 'P8'); const v2 = m.proposals.find((p) => p.id === 'P8v2')
   assert.equal(v2.sha256, sha(P8V2)); assert.equal(v2.file, P8V2); assert.equal(v2.status, 'proposed'); assert.equal(p8.sha256, 'a87f9802d9fe40d860a35bf9da9f7ec8ffe9a2cd58ebf4b652bf87f817830e49'); assert.equal(p8.superseded_by, 'P8v2'); assert.equal(p8.status, 'superseded')
   assert.deepEqual([...v2.touches].sort(), [...p8.touches].sort(), 'the same protected files as P8')
-  const live = readFileSync(path.join(REPO, 'scripts/developer-harness-v3/authority/evaluator.mjs'), 'utf8'); assert.ok(!live.includes('admissionMatches') && !live.includes('release_target'), 'neither P8 nor P8v2 is applied to the authoritative evaluator')
-  assert.ok(!JSON.parse(readFileSync(path.join(REPO, 'docs/developer-harness-v3/authority-contract.json'), 'utf8')).admission_binding)
+  const EV = 'scripts/developer-harness-v3/authority/evaluator.mjs'; const CT = 'docs/developer-harness-v3/authority-contract.json'
+  const base = disposableCopy([], [EV, CT], 'dh39-p8v2-base-'); reverseD39Chain(base) // digest-verified back to the pinned pre-integration bytes
+  const old = readFileSync(path.join(base, EV), 'utf8'); assert.ok(!old.includes('admissionMatches') && !old.includes('release_target'), 'historical: neither P8 nor P8v2 is in the pre-integration evaluator')
+  assert.ok(!JSON.parse(readFileSync(path.join(base, CT), 'utf8')).admission_binding, 'historical: the pre-integration contract has no admission binding')
+  const live = readFileSync(path.join(REPO, EV), 'utf8'); assert.ok(live.includes('admissionMatches') && live.includes('release_target'), 'integrated: the authoritative evaluator carries P8v2\'s admission binding')
+  assert.equal(JSON.parse(readFileSync(path.join(REPO, CT), 'utf8')).admission_binding, 1, 'integrated: the authoritative contract declares admission_binding 1')
+  assert.equal(authorityState(REPO).state, 'post_integration', 'and the checkout is recognized BY DIGEST as the integrated authority — the artifact above is the one that produced it')
 })
 
 test('R-51 chain reconciliation: P8v2 -> P9 -> P11 apply in order on a disposable copy and the resulting contract is valid (owner identity + admission binding); P8v2 and P8 are mutually exclusive (same hunks)', async () => {

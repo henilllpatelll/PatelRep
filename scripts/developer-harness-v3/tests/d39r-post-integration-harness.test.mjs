@@ -17,8 +17,11 @@ const manifest = () => JSON.parse(readFileSync(path.join(PROPOSALS, 'manifest.js
 const CHAIN_FILES = [...new Set([...AUTHORITY_STATE_FILES, ...D39_CHAIN.flatMap((c) => [...readFileSync(path.join(PROPOSALS, c.file), 'utf8').matchAll(/^diff --git a\/(\S+) b\//gm)].map((m) => m[1]))])]
 const post = () => disposableCopy(D39_CHAIN.map((c) => c.file), CHAIN_FILES, 'dh39r-post-') // pre-integration checkout: the chain applied ONCE, in order, on a copy
 
-test('A10: this checkout is recognized EXACTLY as the pinned pre-integration authority state', () => {
-  assert.deepEqual(authorityState(ROOT), { state: 'pre_integration' }); assert.equal(requireKnownAuthorityState(ROOT), 'pre_integration')
+// D3.9-F1 (doc 76 §4): this checkout IS the integrated authority now. The previous assertion (recognized as pre_integration) described the state BEFORE the owner-authorized integration; it is replaced by its exact successor,
+// and the pre-integration recognition is kept on the digest-verified reconstruction (the chain reversed on a copy), so both pinned states stay covered. The pins themselves are unchanged.
+test('A10: this checkout is recognized EXACTLY as the pinned post-integration authority state; the authority files reconstructed from it (chain reversed on a copy) are recognized EXACTLY as the pinned pre-integration state', () => {
+  assert.deepEqual(authorityState(ROOT), { state: 'post_integration' }); assert.equal(requireKnownAuthorityState(ROOT), 'post_integration')
+  const pre = disposableCopy([], AUTHORITY_STATE_FILES, 'dh39r-recon-pre-'); reverseD39Chain(pre); assert.deepEqual(authorityState(pre), { state: 'pre_integration' }, 'historical: the reconstruction is the pinned pre-integration state, byte for byte'); assert.equal(requireKnownAuthorityState(pre), 'pre_integration')
   assert.equal(AUTHORITY_STATE_FILES.length, 7); for (const f of AUTHORITY_STATE_FILES) assert.notEqual(AUTHORITY_STATE_PINS.pre_integration[f], AUTHORITY_STATE_PINS.post_integration[f], `${f} is changed by the chain`)
 })
 
@@ -28,7 +31,9 @@ test('A10: the chain P8v2 -> P9 -> P11 -> R31r1 applied to a disposable copy yie
 })
 
 test('A10: unknown and PARTIALLY applied authority states are refused (fail closed) — never a guessed configuration', () => {
-  const partial = post(); const lf = 'scripts/developer-harness-v3/lifecycle/lifecycle.mjs'; writeFileSync(path.join(partial, lf), readFileSync(path.join(ROOT, lf))) // one file back at its pre bytes, the rest integrated
+  const partial = post(); const lf = 'scripts/developer-harness-v3/lifecycle/lifecycle.mjs'
+  const preLf = disposableCopy([], [lf], 'dh39r-prelf-'); reverseD39Chain(preLf) // D3.9-F1: the repository's lifecycle is now INTEGRATED, so the pre bytes come from the digest-verified reconstruction
+  writeFileSync(path.join(partial, lf), readFileSync(path.join(preLf, lf))) // one file back at its pre bytes, the rest integrated
   const s = authorityState(partial); assert.equal(s.state, 'partial'); assert.throws(() => requireKnownAuthorityState(partial), /AUTHORITY_STATE\.PARTIALLY_INTEGRATED/)
   const half = disposableCopy([D39_CHAIN[0].file], CHAIN_FILES, 'dh39r-half-'); assert.equal(authorityState(half).state, 'unknown', 'P8v2 alone leaves files in a state nobody pinned'); assert.throws(() => requireKnownAuthorityState(half), /AUTHORITY_STATE\.UNKNOWN/)
   const edited = disposableCopy([], AUTHORITY_STATE_FILES, 'dh39r-edited-'); const f = path.join(edited, 'scripts/developer-harness-v3/authority/evaluator.mjs'); writeFileSync(f, `${readFileSync(f, 'utf8')}\n// edited\n`)

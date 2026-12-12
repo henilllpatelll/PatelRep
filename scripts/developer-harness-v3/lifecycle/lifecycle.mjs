@@ -117,7 +117,10 @@ export function applyEvent(lc, task, event) {
     if (!lc.forward[task.state].includes(to)) return fail('TRANSITION.ILLEGAL')
     if (task.state === 'independent_review' && to === 'publishing' && task.security_review_required) return fail('TRANSITION.SECURITY_REVIEW_REQUIRED')
     if (task.state === 'independent_review' && to === 'security_review' && !task.security_review_required) return fail('TRANSITION.SECURITY_REVIEW_NOT_REQUIRED')
-    if (to === 'completed' && task.state === 'merged' && task.production_required) return fail('TRANSITION.PRODUCTION_REQUIRED')
+    // P9: a production-required merged task completes without a release ONLY through the declared no-release edge (its evidence is enforced by the controller and the ledger trigger)
+    const noRelease = lc.no_release_completion && lc.no_release_completion.from.includes(task.state) && to === lc.no_release_completion.to && event.reason_code === lc.no_release_completion.reason
+    if (to === 'completed' && task.state === 'merged' && task.production_required && !noRelease) return fail('TRANSITION.PRODUCTION_REQUIRED')
+    if (event.reason_code === 'NO_RELEASE_REQUIRED' && !noRelease) return fail('TRANSITION.REASON_NOT_ALLOWED_FOR_STATE')
     if (to === 'production_release' && !task.production_required) return fail('TRANSITION.PRODUCTION_NOT_REQUIRED')
     return next({ state: to })
   } catch { return fail('EVENT.ERROR') }

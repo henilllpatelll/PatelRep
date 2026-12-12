@@ -5,10 +5,17 @@
 // Every test file runs in its OWN `node --test` process, sequentially (`--test-concurrency=1`), with a bounded heap and a REBUILT minimal environment (no inherited secrets,
 // proxies or tokens). Exit status is non-zero when ANY file fails, runs zero tests, skips anything (no skip is allowed), is missing from the pinned list, or is unlisted.
 // Network independence: V3 tests are hermetic by construction (temp dirs, loopback-free IPC over named pipes / unix sockets, injected clocks). They must not fetch.
+//
+// D3.9-F1 (doc 76 §7) AUTHORITY CONFIGURATION BINDING. The suites that build a release harness run on an AUTHORITY CONFIGURATION (tests/d37-helpers.mjs). The rebuilt child environment used to carry none, so a green run on an
+// INTEGRATED checkout silently exercised the historical P8 reconstruction. The runner now selects the configuration from the DIGEST-RECOGNIZED authority state (orchestrator/sim/authority-state.mjs; never from an inherited
+// variable): a post-integration checkout runs EVERY file on `integrated` (this checkout's own authority, nothing reconstructed) and then, as a SEPARATELY LABELLED pass that is never counted as integrated verification, the
+// historical-reconstruction files on `p8`; a pre-integration checkout runs the single historical pass exactly as before. A partially integrated or unknown authority is REFUSED (exit 1, no test is run). The only variable the
+// children receive is the validated value; the rebuilt minimal environment is otherwise unchanged. No workflow edit is needed: the protected step already runs this file.
 import { spawnSync } from 'node:child_process'
 import { readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AUTHORITY_CONFIGS, resolveAuthorityConfig } from '../orchestrator/sim/authority-state.mjs'
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
 export const TEST_DIR = 'scripts/developer-harness-v3/tests'
@@ -39,7 +46,7 @@ export const EXPECTED_FILES = Object.freeze(['d33-acceptance-review', 'd33-accep
   // D3.8 protected-CI repair (deliberate registry additions: CI-1 awaited-deadline liveness, CI-2 nested runner strictness, CI-3 F-2 reminders, CI-4 mutation-checker selection)
   'd38-ci-liveness', 'd38-ci-mutation-check', 'd38-ci-nested', 'd38-ci-reminders',
   // D3.9 bounded engineering (deliberate registry additions)
-  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-health-trust-projection', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-owner-revocation-chain', 'd39-p8v2-admission-binding', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
+  'd39-evidence', 'd39-exclusion-and-derivation', 'd39-f1-restore-seal', 'd39-h3-legacy-incident', 'd39-health-trust-projection', 'd39-kernel-exclusion', 'd39-live-adapter-ports', 'd39-owner-revocation-chain', 'd39-p8v2-admission-binding', 'd39-r31-delivery-target', 'd39-r31-proposal', 'd39-r49-effect-resolution', 'd39-r50-kept-documents', 'd39-r53-receipt-integrity', 'd39-r54-merge-order', 'd39-r58-range-authentication', 'd39-release-residuals', 'd39-trusted-controls',
   // D3.9-R consolidated independent-review remediation (deliberate registry additions; doc 69)
   'd39r-effect-gate', 'd39r-generation-fencing', 'd39r-health-operations', 'd39r-mutation-classification', 'd39r-post-integration-harness', 'd39r-process-supervision', 'd39r-release-liveness', 'd39r-restore-integrity', 'd39r-revocation-authority', 'd39r-trusted-runtime',
   'evaluator', 'final-review', 'foundation', 'git-facts', 'hardening', 'lifecycle', 'promotion', 'security', 'subscription'].map((n) => `${n}.test.mjs`))
@@ -68,26 +75,73 @@ export const judge = (counts, status) => {
   return p
 }
 
-export function minimalEnv() {
+/**
+ * The rebuilt minimal child environment (no inherited secrets, proxies or tokens). D3.9-F1: `authorityConfig`, when given, is the ONE variable added — `DH3_AUTHORITY_CONFIG` — and only after validation against the pinned
+ * list; an inherited DH3_AUTHORITY_CONFIG is never forwarded (it is not in the keep list), so the configuration of a child is always the runner's explicit, digest-derived choice or (when none is given) the suites' own
+ * digest-derived default (tests/d37-helpers.mjs), never a stale parent value.
+ */
+export function minimalEnv(authorityConfig = undefined) {
   const keep = ['PATH', 'SYSTEMROOT', 'SystemRoot', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'LANG']
-  return { ...Object.fromEntries(keep.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])), CI: 'true', NODE_NO_WARNINGS: '1', NODE_OPTIONS: `--max-old-space-size=${HEAP_MB}` }
+  const env = { ...Object.fromEntries(keep.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])), CI: 'true', NODE_NO_WARNINGS: '1', NODE_OPTIONS: `--max-old-space-size=${HEAP_MB}` }
+  if (authorityConfig !== undefined) { if (!AUTHORITY_CONFIGS.includes(authorityConfig)) throw new Error(`AUTHORITY_CONFIG.UNKNOWN:${String(authorityConfig).slice(0, 20)}`); env.DH3_AUTHORITY_CONFIG = authorityConfig }
+  return env
 }
 
-export function runAll({ root = ROOT, files = discover(root), spawn = spawnSync } = {}) {
-  const problems = checkRegistry(files); const results = []
+/**
+ * The files whose historical-reconstruction coverage a post-integration run keeps as a SEPARATELY LABELLED pass on `p8`: exactly the suites whose TESTS DIFFER between the integrated and the historical configuration (they
+ * register tests conditionally on the configuration, tests/d37-helpers.mjs AUTHORITY_CONFIG). Every other release-harness suite asserts the same invariants under either configuration, and the protected run exercises them on the
+ * stricter INTEGRATED authority; their full historical-reconstruction result is recorded as separate evidence (doc 76 §9), not added to the protected step's time budget (the workflow pins `timeout-minutes: 45`). The list is
+ * pinned here (deliberate edits only; a registry test requires every configuration-conditional suite to be in it), is a subset of EXPECTED_FILES, and is never counted as integrated-authority verification.
+ */
+export const HISTORICAL_PASS_FILES = Object.freeze(['d37-release', 'd37-rem-f3-decision-atomicity', 'd39-p8v2-admission-binding'].map((n) => `${n}.test.mjs`))
+export const HISTORICAL_PASS_CONFIG = 'p8'
+
+/**
+ * Which authority-configuration passes a run performs, from the DIGEST-RECOGNIZED state of `root` (never from the environment): { ok, state, passes:[{label, config, source, files|null (= every file), integrated}] } or
+ * { ok:false, problems } when the authority is partially integrated or unknown (fail closed: nothing is run).
+ */
+export function planAuthorityRuns({ root = ROOT } = {}) {
+  const r = resolveAuthorityConfig({ root }); if (!r.ok) return { ok: false, problems: [`AUTHORITY.${r.code}`] }
+  if (r.state === 'post_integration') return { ok: true, state: r.state, selected_config: r.config, source: r.source, passes: [
+    { label: 'INTEGRATED authority (this checkout\'s own authority and lifecycle; nothing reconstructed)', config: r.config, source: r.source, files: null, integrated: true },
+    { label: `HISTORICAL reconstruction (${HISTORICAL_PASS_CONFIG}; labelled, NOT integrated-authority verification)`, config: HISTORICAL_PASS_CONFIG, source: 'historical_pass', files: HISTORICAL_PASS_FILES, integrated: false }] }
+  return { ok: true, state: r.state, selected_config: r.config, source: r.source, passes: [{ label: `HISTORICAL ${r.config} (pre-integration checkout)`, config: r.config, source: r.source, files: null, integrated: false }] }
+}
+
+function runPass({ root, files, spawn, pass, problems, tag }) {
+  const results = []
   for (const f of files) {
-    const r = spawn(process.execPath, ['--test', '--test-reporter=spec', '--test-concurrency=1', path.join(TEST_DIR, f)], { cwd: root, env: minimalEnv(), encoding: 'utf8', timeout: FILE_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 })
+    const r = spawn(process.execPath, ['--test', '--test-reporter=spec', '--test-concurrency=1', path.join(TEST_DIR, f)], { cwd: root, env: minimalEnv(pass?.config), encoding: 'utf8', timeout: FILE_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 })
     const counts = parseCounts(`${r.stdout ?? ''}\n${r.stderr ?? ''}`); const why = judge(counts, r.status ?? -1)
-    results.push({ file: f, ...counts, status: r.status, problems: why }); if (why.length) problems.push(...why.map((x) => `${f}:${x}`))
-    process.stdout.write(`${why.length ? 'FAIL' : 'ok  '} ${f} tests=${counts.tests} pass=${counts.pass} fail=${counts.fail} skipped=${counts.skipped}\n`)
+    results.push({ file: f, ...counts, status: r.status, problems: why }); if (why.length) problems.push(...why.map((x) => `${tag}${f}:${x}`))
+    process.stdout.write(`${why.length ? 'FAIL' : 'ok  '} ${f} tests=${counts.tests} pass=${counts.pass} fail=${counts.fail} skipped=${counts.skipped}${pass ? ` config=${pass.config}` : ''}\n`)
     // D3.6 integration: a failing file's own output (bounded tail) so a CI failure is diagnosable from the job log. The child env is the rebuilt minimal one (no secrets).
     if (why.length) process.stdout.write(`${`${r.stdout ?? ''}\n${r.stderr ?? ''}`.split('\n').slice(-120).join('\n').slice(-12_000).split('\n').map((l) => `  | ${l}`).join('\n')}\n`)
   }
-  return { ok: problems.length === 0, problems, results, total: results.reduce((s, r) => s + (Number.isFinite(r.tests) ? r.tests : 0), 0) }
+  return results
+}
+const sumTests = (results) => results.reduce((s, r) => s + (Number.isFinite(r.tests) ? r.tests : 0), 0)
+
+/**
+ * Runs the registry. With a `plan` (planAuthorityRuns) the FIRST pass is the primary one (its `results` / `total` are what the top-level numbers report) and each further pass is a separately labelled supplementary pass; every
+ * pass's configuration is printed per file and recorded in the result. Without a plan (the API used by focused tests) one unlabelled pass runs and the suites resolve their own digest-derived default.
+ */
+export function runAll({ root = ROOT, files = discover(root), spawn = spawnSync, plan = null } = {}) {
+  const problems = checkRegistry(files); const passes = plan ? plan.passes : [null]; const done = []
+  for (const [i, pass] of passes.entries()) {
+    const sel = pass?.files ? files.filter((f) => pass.files.includes(f)) : files
+    if (pass) process.stdout.write(`-- ${i === 0 ? 'primary' : 'supplementary'} pass: ${pass.label}; authority state=${plan.state} config=${pass.config} (${pass.source}); ${sel.length} files\n`)
+    const results = runPass({ root, files: sel, spawn, pass, problems, tag: i === 0 ? '' : `pass${i + 1}:` })
+    done.push({ label: pass?.label ?? null, config: pass?.config ?? null, integrated: pass?.integrated ?? null, files: results.length, total_tests: sumTests(results), results })
+  }
+  const primary = done[0]
+  return { ok: problems.length === 0, problems, results: primary.results, total: primary.total_tests, authority: plan ? { state: plan.state, selected_config: plan.selected_config, source: plan.source, passes: done.map(({ results, ...rest }) => rest) } : null }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const r = runAll()
-  process.stdout.write(`${JSON.stringify({ ok: r.ok, total_tests: r.total, files: r.results.length, problems: r.problems })}\n`)
+  const plan = planAuthorityRuns() // D3.9-F1: digest-recognized; a partially integrated / unknown authority runs NOTHING and fails
+  if (!plan.ok) { process.stdout.write(`${JSON.stringify({ ok: false, total_tests: 0, files: 0, problems: plan.problems })}\n`); process.exit(1) }
+  const r = runAll({ plan })
+  process.stdout.write(`${JSON.stringify({ ok: r.ok, total_tests: r.total, files: r.results.length, problems: r.problems, authority: r.authority })}\n`)
   process.exit(r.ok ? 0 : 1)
 }

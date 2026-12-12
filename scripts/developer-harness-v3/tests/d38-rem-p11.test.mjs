@@ -12,7 +12,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ownerHarness } from './d38-helpers.mjs'
 import { runNested } from './d38-nested.mjs'
-import { disposableCopy } from '../orchestrator/sim/delivery-harness.mjs'
+import { disposableCopy, reverseD39Chain } from '../orchestrator/sim/delivery-harness.mjs'
 import { loadContractFile, IDENTITIES } from '../authority/contract.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
 
@@ -33,19 +33,26 @@ test('every proposal file still matches its manifest digest (LF-only), P8 / P9 /
   assert.deepEqual(P('P11').applies_after, ['P8', 'P9'], 'P11 is cut to follow P8 and P9 in the chain (it also applies alone and in any order: tested below)'); assert.ok(Array.isArray(P('P11').integration_changes) && P('P11').integration_changes.length >= 6, 'the coordinated integration changes are listed in the manifest, not hidden')
 })
 
-test('applicability: P11 applies alone, after P8, after P8+P9 and before P8 on DISPOSABLE copies; the repository\'s protected files are byte-identical before and after; the repository contract still says task_ingress', () => {
+// D3.9-F1 (doc 76 §4): P11 is part of the integrated repository authority now. "The repository contract still says task_ingress" was a pre-integration fact: it is kept as a HISTORICAL fact about the digest-verified
+// reconstruction (the D3.9 chain reversed on a copy), and the integrated repository is asserted to name the dedicated owner identity. The applicability matrix itself (P11 alone / after P8 / after P8+P9 / before P8) is unchanged.
+test('applicability: P11 applies alone, after P8, after P8+P9 and before P8 on DISPOSABLE copies; the repository\'s protected files are byte-identical before and after; the reconstructed pre-integration contract says task_ingress, the INTEGRATED repository contract says owner', () => {
   const before = digestsOf()
   for (const chain of [['P11'], ['P8', 'P11'], ['P8', 'P9', 'P11'], ['P11', 'P8']]) {
     const t = disposableCopy(chain.map((id) => P(id).file), FILES, 'dh38-p11-chain-'); const c = JSON.parse(readFileSync(path.join(t, 'docs/developer-harness-v3/authority-contract.json'), 'utf8'))
     assert.deepEqual(c.evidence_types.owner_decision.issuers, ['owner'], chain.join('+')); assert.ok(Object.hasOwn(c.identities, 'owner'), chain.join('+')); assert.match(readFileSync(path.join(t, 'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs'), 'utf8'), /'task_ingress', 'owner', 'policy_promoter'/)
     assert.ok(!Object.keys(c.actions).some((a) => /owner/.test(a)) || chain.includes('P8'), 'P11 adds no action'); assert.match(readFileSync(path.join(t, 'PROPOSAL_UNDER_TEST.txt'), 'utf8'), /NOT the repository's authority/)
   }
-  assert.deepEqual(digestsOf(), before, 'nothing under the repository was patched'); assert.deepEqual(loadContractFile().evidence_types.owner_decision.issuers, ['task_ingress']); assert.ok(!IDENTITIES.includes('owner'))
+  assert.deepEqual(digestsOf(), before, 'nothing under the repository was patched')
+  const base = disposableCopy([], FILES, 'dh38-p11-pre-'); reverseD39Chain(base); assert.deepEqual(JSON.parse(readFileSync(path.join(base, 'docs/developer-harness-v3/authority-contract.json'), 'utf8')).evidence_types.owner_decision.issuers, ['task_ingress'], 'historical: the pre-integration contract')
+  assert.deepEqual(loadContractFile().evidence_types.owner_decision.issuers, ['owner'], 'integrated: the repository contract'); assert.ok(IDENTITIES.includes('owner'))
 })
 
-test('a task_ingress key CANNOT authorize owner_decision under the proposed contract; TODAY it can, if the controller pins its id (R-D38-1: shown, not asserted away); the signed decision and the identity labels are the only moving parts', async () => {
+// D3.9-F1: "today" (task_ingress CAN be pinned as an owner key) is the HISTORICAL pre-integration contract and is now explicitly the labelled `pre_integration` reconstruction; `p11` is P11 alone on that base (labelled
+// historical); `integrated` is the repository's OWN authority — where the refusal must hold with nothing reconstructed. All three run in every authority configuration.
+test('a task_ingress key CANNOT authorize owner_decision under the proposed / INTEGRATED contract; in the HISTORICAL pre-integration contract it could, if the controller pins its id (R-D38-1: shown, not asserted away); the signed decision and the identity labels are the only moving parts', async () => {
   const run = async (mode) => {
-    const h = await ownerHarness({ config: mode === 'p11' ? 'p11' : 'authoritative_test', extraKeys: [{ name: 'owner_decision', identity: mode === 'p11' ? 'owner' : 'task_ingress' }] }) // explicit: independent of DH3_P11 in the environment
+    const h = await ownerHarness({ config: ({ today: 'pre_integration', p11: 'p11', integrated: 'authoritative_test' })[mode], extraKeys: [{ name: 'owner_decision', identity: mode === 'today' ? 'task_ingress' : 'owner' }] }) // explicit: independent of DH3_P11 in the environment
+    if (mode === 'integrated') { assert.match(h.label, /^AUTHORITATIVE_TEST_ACTIVATION/); assert.equal(h.ledger.proposal, false, 'integrated: the repository authority itself') } else if (mode === 'today') assert.match(h.label, /^PRE_INTEGRATION_TEST_ACTIVATION/)
     const { OwnerDecisions, issueChallenge, signOwnerDecision } = await import('./d38-helpers.mjs'); const a = (await import('./d38-helpers.mjs')).api(h, `p11${mode}`); h.block(a)
     const ch = issueChallenge(h.ledger, h.policy, { taskId: a, action: 'unblock', channel: 'cli' }); assert.ok(ch.ok)
     // the CONTROLLER's own ingress key signs an owner_decision as task_ingress, and the controller (the compromised case) pins that key id as an "owner" key
@@ -53,13 +60,13 @@ test('a task_ingress key CANNOT authorize owner_decision under the proposed cont
     const forged = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.pol.keyIds.task_ingress, confirm: () => true, now: h.clock.now(), issuerIdentity: 'task_ingress' })
     od.install() /* this instance's verifier hook is the live one */; const r = od.submit(forged.envelope); const out = { ok: r.ok, applied: r.applied ?? false, code: r.code ?? null, more: r.more ?? [] }
     // and the genuine path of THIS configuration still works with the identity it expects
-    const good = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: mode === 'p11' ? 'owner' : 'task_ingress' })
+    const good = signOwnerDecision({ document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now(), issuerIdentity: mode === 'today' ? 'task_ingress' : 'owner' })
     const od2 = new OwnerDecisions({ ledger: h.ledger, engine: h.engine, policy: h.policy, ownerKeyIds: [h.ownerKeyId], validate: h.authority?.evidence?.validateEvidence }); od2.install()
     if (!out.ok) assert.equal(od2.submit(good.envelope).applied, true); h.close(); return out
   }
-  const today = await run('today'); const p11 = await run('p11')
-  assert.equal(p11.ok, false); assert.equal(p11.code, 'OWNER.EVIDENCE_REJECTED'); assert.ok(p11.more.some((x) => /UNAUTHORIZED_ISSUER|KEY_IDENTITY_MISMATCH/.test(x)), `under P11 the CONTRACT refuses it (${p11.more})`)
-  assert.equal(today.ok, true, 'R-D38-1 (documented residual): today a controller that pins the ingress key id can apply an owner decision signed by it; only P11 + a separate device key closes this')
+  const today = await run('today'); const p11 = await run('p11'); const integrated = await run('integrated')
+  for (const [label, r] of [['P11 alone on the pre-integration base', p11], ['the INTEGRATED authority', integrated]]) { assert.equal(r.ok, false, label); assert.equal(r.code, 'OWNER.EVIDENCE_REJECTED', label); assert.ok(r.more.some((x) => /UNAUTHORIZED_ISSUER|KEY_IDENTITY_MISMATCH/.test(x)), `under ${label} the CONTRACT refuses it (${r.more})`) }
+  assert.equal(today.ok, true, 'R-D38-1 (documented HISTORICAL residual, pre-integration contract): a controller that pins the ingress key id could apply an owner decision signed by it; only P11 + a separate device key closes this')
 })
 
 test('the REAL owner-decision, Telegram, dashboard and end-to-end suites pass on the disposable P11 configuration (owner key under `owner`, signer issuing as `owner`; P8 + P11 for the end-to-end chain) — and still pass on today\'s configuration', { timeout: 15 * 60_000 }, async () => {
@@ -67,7 +74,7 @@ test('the REAL owner-decision, Telegram, dashboard and end-to-end suites pass on
   // per-file floors = each suite's current test count (a shrunk or emptied file fails; a file that registers NO test still reads `tests 1 / pass 1`); d38-e2e is ONE long test, so its title must be reported
   const SUITES = [['d38-owner-decision.test.mjs', { minTests: 14 }], ['d38-telegram.test.mjs', { minTests: 10 }], ['d38-dashboard.test.mjs', { minTests: 8 }], ['d38-e2e.test.mjs', { minTests: 1, mustInclude: ['E2E: progress -> delivery -> genuine owner blocker'] }]]
   for (const [file, floor] of SUITES) {
-    const r = await runNested(file, { DH3_P11: '1' }, floor)
+    const r = await runNested(file, { DH3_P11: '1', DH3_AUTHORITY_CONFIG: 'p8' }, floor) // D3.9-F1: the labelled HISTORICAL P11 reconstruction, stated explicitly — never the digest-derived default (the integrated configuration runs these suites in the primary pass)
     assert.deepEqual(r.problems, [], `${file} on P11: ${JSON.stringify(r.counts)}\n${r.out.slice(-1500)}`)
   }
 })

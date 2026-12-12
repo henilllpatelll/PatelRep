@@ -31,13 +31,34 @@ const PARAMS_SPEC = {
     credential_scope: v.str, customer_agent_effect: v.bool,
     resource_id: v.id,
     // the exact remote target of a delivery effect (a NAME of a target; ownership is judged from trusted.delivery by the delivery_target check)
-    delivery: (d) => isPlainObject(d) && checkShape(d, { required: { repository: v.repo, branch: v.str }, optional: { base: v.str, pr_number: v.int, run_id: v.int, attempt: v.int, head_sha: v.sha40 } }, 'delivery').length === 0 },
+    delivery: (d) => isPlainObject(d) && checkShape(d, { required: { repository: v.repo, branch: v.str }, optional: { base: v.str, pr_number: v.int, run_id: v.int, attempt: v.int, head_sha: v.sha40, expected_base_sha: v.sha40, merge_method: v.oneOf('merge', 'squash') } }, 'delivery').length === 0,
+    // P8 (D3.7): the exact production target of a release / recovery effect (a NAME of a target; the trusted release facts decide whether it is the admitted one)
+    release: (r) => isPlainObject(r) && checkShape(r, { required: { repository: v.repo, kind: v.oneOf('release', 'recovery'), target_sha: v.sha40, request_id: v.id, workflow: v.str, admission_digest: v.sha64 }, optional: { version_bump: v.oneOf('patch'), target_version: v.str } }, 'release').length === 0 },
 }
-const TRUSTED_DELIVERY_SPEC = { required: { repository: v.repo, task_branch: v.str }, optional: { owned_pr_number: (x) => x === null || v.int(x), owned_run_ids: v.arrayOf(v.int, 200) } }
+const TRUSTED_DELIVERY_SPEC = { required: { repository: v.repo, task_branch: v.str }, optional: { owned_pr_number: (x) => x === null || v.int(x), owned_run_ids: v.arrayOf(v.int, 200),
+  // P8: R-41 (the attempt of an owned run, from the authenticated observation) and the merge forms the repository contract allows
+  owned_run_attempts: (x) => isPlainObject(x) && Object.values(x).every(v.int), allowed_merge_methods: v.arrayOf(v.oneOf('merge', 'squash'), 2) } }
+const TRUSTED_RELEASE_SPEC = { required: { repository: v.repo, target_sha: v.sha40, request_id: v.id, workflow: v.str, admission_digest: v.sha64 }, optional: { release_id: v.id, recovery_id: v.id, version_bump: v.oneOf('patch'), target_version: v.str } }
+/** P8: the ONLY workflows a release / recovery may dispatch (the existing trusted production workflows; never another deployment path). */
+const RELEASE_WORKFLOWS = Object.freeze({ release: '.github/workflows/production-release.yml', recovery: '.github/workflows/production-rollback.yml' })
+const RELEASE_TARGET_REQUIRES = Object.freeze({ release: Object.freeze(['target_sha', 'request_id', 'workflow', 'admission_digest', 'version_bump']), recovery: Object.freeze(['target_sha', 'request_id', 'workflow', 'admission_digest', 'target_version']) })
+const RELEASE_ACTION_KIND = Object.freeze({ production_release: 'release', production_recovery: 'recovery' })
+const ADMISSION_OF = Object.freeze({ release: 'release_admission', recovery: 'recovery_admission' })
+// P8v2 (R-51): the reader links each admission evidence to its signed document by `<prefix>-<first 48 hex of the document digest>` (idempotency_id) and names the digest and the request id in the signed payload
+const ADMISSION_PREFIX = Object.freeze({ release: 'rad', recovery: 'cad' })
+const SHA64 = /^[0-9a-f]{64}$/
+/** The presented admission evidence names exactly this target, this request id and this admitted document (digest field AND the document link). */
+function admissionMatches(p, s) {
+  return p.subject_sha === s.sha && typeof s.request_id === 'string' && p.request_id === s.request_id && typeof s.admission_digest === 'string' && SHA64.test(s.admission_digest)
+    && p.admission_digest === s.admission_digest && p.idempotency_id === `${s.prefix}-${s.admission_digest.slice(0, 48)}`
+}
 // D3.6 integration (R-25, exact delivery bindings): the target fields each delivery effect MUST name at the authorization boundary. An omitted field is a refusal, never a
 // wildcard — in particular a staging dispatch is always bound to the exact candidate head and PR it intends (the workflow re-checks that head before any staging work).
-const DELIVERY_TARGET_REQUIRES = Object.freeze({ open_draft_pull_request: Object.freeze(['base', 'head_sha']), update_pull_request_metadata: Object.freeze(['pr_number']),
-  rerun_ci_jobs: Object.freeze(['run_id', 'attempt', 'head_sha']), dispatch_staging_candidate: Object.freeze(['pr_number', 'head_sha']) })
+const DELIVERY_TARGET_REQUIRES = Object.freeze({ publish_candidate_branch: Object.freeze(['head_sha']), open_draft_pull_request: Object.freeze(['base', 'head_sha']), update_pull_request_metadata: Object.freeze(['pr_number']),
+  mark_pull_request_ready: Object.freeze(['pr_number', 'head_sha']),
+  rerun_ci_jobs: Object.freeze(['run_id', 'attempt', 'head_sha']), dispatch_staging_candidate: Object.freeze(['pr_number', 'head_sha']),
+  // P8 (D3.7, R-31 precedent): a merge names its PR, the EXACT head, the expected base and the merge form AT THE AUTHORITY BOUNDARY, never only in the controller
+  merge_pull_request: Object.freeze(['pr_number', 'head_sha', 'expected_base_sha', 'merge_method']) })
 const TRUSTED_ENV_SPEC = { required: { id: v.id, kind: v.oneOf('isolated_vm', 'windows_host', 'github_hosted', 'unknown'), worker_env_names: v.arrayOf(v.str, 2000) },
   optional: { env_value_origins: isPlainObject, ...Object.fromEntries(Object.keys(ISOLATION_PROPERTIES).map((k) => [k, v.bool])) } }
 const CANDIDATE_SPEC = { required: { source: v.oneOf('git'), repository: v.repo, base_sha: v.sha40, candidate_sha: v.sha40, tree_digest: v.sha40, patch_digest: v.sha64,
@@ -46,7 +67,7 @@ const CANDIDATE_SPEC = { required: { source: v.oneOf('git'), repository: v.repo,
 const TRUSTED_LAUNCH_SPEC = { required: { env_names: v.arrayOf((x) => typeof x === 'string', 2000), settings: isPlainObject },
   optional: { auth: (x) => x === null || isPlainObject(x), env_value_origins: (x) => isPlainObject(x) && Object.values(x).every((o) => typeof o === 'string') } }
 const RESOURCE_SPEC = (r) => isPlainObject(r) && v.id(r.owner_task_id) && v.oneOf('process', 'container', 'cache', 'migration')(r.kind) && v.oneOf('idle', 'stale', 'exited', 'running')(r.lifecycle)
-const TASK_SPEC = { required: { task_id: v.id, fencing_token: v.int, state_revision: v.int, authority: isPlainObject }, optional: { author_context_id: v.id, security_review_required: v.bool } }
+const TASK_SPEC = { required: { task_id: v.id, fencing_token: v.int, state_revision: v.int, authority: isPlainObject }, optional: { author_context_id: v.id, security_review_required: v.bool } } // P8: R-40 — an ABSENT flag now means `true` (below)
 
 const deny = (codes, extra = {}) => decision('deny', codes, extra)
 function decision(kind, codes, extra = {}) {
@@ -76,6 +97,7 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger = 
   if (trusted.launch !== undefined && (checkShape(trusted.launch, TRUSTED_LAUNCH_SPEC, 'launch').length || (trusted.launch.settings.env !== undefined && !isPlainObject(trusted.launch.settings.env)))) return bad(['INPUT.MALFORMED:launch'])
   if (trusted.resources !== undefined && !(isPlainObject(trusted.resources) && Object.values(trusted.resources).every(RESOURCE_SPEC))) return bad(['INPUT.MALFORMED:resources'])
   if (trusted.delivery !== undefined && checkShape(trusted.delivery, TRUSTED_DELIVERY_SPEC, 'delivery').length) return bad(['INPUT.MALFORMED:delivery'])
+  for (const k of ['release', 'recovery']) if (trusted[k] !== undefined && checkShape(trusted[k], TRUSTED_RELEASE_SPEC, k).length) return bad([`INPUT.MALFORMED:${k}`])
   if (!Array.isArray(evidence) || evidence.length > 64) return bad(['INPUT.MALFORMED:evidence'])
   const codes = []
   const requestDigest = digestOf(request)
@@ -107,6 +129,7 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger = 
   const authority = trusted.task.authority
   const paths = []
   let subject = null
+  let releaseSubject = null // P8: the target sha the admission evidence must name
 
   let pathsLoaded = false
   const ensurePaths = () => { if (!pathsLoaded) { pathsLoaded = true; loadPaths() } }
@@ -245,13 +268,36 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger = 
         // The requester can only NAME the remote target; ownership comes from the controller's trusted delivery record and the trusted candidate facts.
         const want = trusted.delivery; const got = params.delivery
         if (!want || !got) { codes.push('DELIVERY.TARGET_FACTS_MISSING'); break }
-        for (const k of (Object.hasOwn(DELIVERY_TARGET_REQUIRES, request.action) ? DELIVERY_TARGET_REQUIRES[request.action] : [])) if (got[k] === undefined) codes.push(`DELIVERY.TARGET_FIELD_MISSING:${k}`)
+        // P8, R-39: an action that declares `delivery_target` but has NO required-field definition fails CLOSED (before: it required nothing)
+        if (!Object.hasOwn(DELIVERY_TARGET_REQUIRES, request.action)) { codes.push('DELIVERY.TARGET_REQUIREMENTS_UNDEFINED'); break }
+        for (const k of DELIVERY_TARGET_REQUIRES[request.action]) if (got[k] === undefined) codes.push(`DELIVERY.TARGET_FIELD_MISSING:${k}`)
         if (got.repository !== want.repository || (candidate && got.repository !== candidate.repository)) codes.push('DELIVERY.WRONG_REPOSITORY')
         if (got.branch !== want.task_branch || !/^dh3\/[a-z0-9-]{1,80}$/.test(got.branch)) codes.push('DELIVERY.BRANCH_NOT_TASK_OWNED')
         if (got.base !== undefined && got.base !== 'main') codes.push('DELIVERY.BASE_NOT_MAIN')
         if (got.pr_number !== undefined && got.pr_number !== want.owned_pr_number) codes.push('DELIVERY.PR_NOT_OWNED')
         if (got.run_id !== undefined && !(want.owned_run_ids ?? []).includes(got.run_id)) codes.push('DELIVERY.RUN_NOT_OWNED')
         if (got.head_sha !== undefined && got.head_sha !== candidate?.candidate_sha) codes.push('DELIVERY.HEAD_NOT_CANDIDATE')
+        // P8: a merge is bound to the base the candidate was verified on AND to the current main (strict up-to-date), and to a merge form the repository contract allows
+        if (got.expected_base_sha !== undefined && (got.expected_base_sha !== candidate?.base_sha || got.expected_base_sha !== trusted.target_tip_sha)) codes.push('DELIVERY.BASE_NOT_EXPECTED')
+        if (got.merge_method !== undefined && !(want.allowed_merge_methods ?? []).includes(got.merge_method)) codes.push('DELIVERY.MERGE_METHOD_NOT_ALLOWED')
+        // P8, R-41: a re-run names the attempt the authenticated observation shows for THAT owned run (no longer only a delivery-layer check)
+        if (got.attempt !== undefined && (!want.owned_run_attempts || want.owned_run_attempts[String(got.run_id)] !== got.attempt)) codes.push('DELIVERY.RUN_ATTEMPT_NOT_CURRENT')
+        break
+      }
+      case 'release_target': {
+        // P8 (D3.7): the requester NAMES the production target; the trusted release / recovery facts (derived by the controller from a reader-signed admission) decide whether it is the admitted one
+        const kind = Object.hasOwn(RELEASE_ACTION_KIND, request.action) ? RELEASE_ACTION_KIND[request.action] : null
+        if (!kind) { codes.push('RELEASE.TARGET_REQUIREMENTS_UNDEFINED'); break } // fail closed for any other action that lists the check
+        const got = params.release; const want = trusted[kind]
+        if (!got || !want) { codes.push('RELEASE.TARGET_FACTS_MISSING'); break }
+        for (const k of RELEASE_TARGET_REQUIRES[kind]) if (got[k] === undefined) codes.push(`RELEASE.TARGET_FIELD_MISSING:${k}`)
+        if (got.kind !== kind) codes.push('RELEASE.KIND_MISMATCH')
+        if (got.repository !== want.repository || (candidate && got.repository !== candidate.repository)) codes.push('RELEASE.WRONG_REPOSITORY')
+        for (const k of RELEASE_TARGET_REQUIRES[kind]) if (got[k] !== undefined && got[k] !== want[k]) codes.push(`RELEASE.TARGET_MISMATCH:${k}`)
+        if (got.workflow !== RELEASE_WORKFLOWS[kind] || want.workflow !== RELEASE_WORKFLOWS[kind]) codes.push('RELEASE.WORKFLOW_NOT_TRUSTED')
+        // P8v2 (R-51): the admission is bound to what the REQUEST dispatches — its target, request id and admitted-document digest — and the check below is made against the admission EVIDENCE
+        // actually presented (signed by the reader), never only between two controller-supplied values. Absent fields cannot match (fail closed).
+        releaseSubject = { type: ADMISSION_OF[kind], sha: want.target_sha, request_id: got.request_id, admission_digest: got.admission_digest, prefix: ADMISSION_PREFIX[kind] }
         break
       }
       case 'evidence_validity': break
@@ -259,7 +305,8 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger = 
     }
   }
   // A task whose risk class requires a security review never has a candidate-bound safeguarded action authorized without one (in addition to the per-check rules above).
-  if (trusted.task.security_review_required === true && action.class === 'safeguarded' && (action.checks ?? []).includes('candidate_binding')) extraEvidence.add('security_review')
+  // P8, R-40: ABSENT means required (fail closed): only an explicit `false` from the trusted controller waives the risk-specific security review
+  if (trusted.task.security_review_required !== false && action.class === 'safeguarded' && (action.checks ?? []).includes('candidate_binding')) extraEvidence.add('security_review')
 
   // ── evidence ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
   const required = [...new Set([...(action.required_evidence ?? []), ...extraEvidence])]
@@ -296,7 +343,7 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger = 
     for (const g of good) { if (!byType.has(g.payload.evidence_type)) byType.set(g.payload.evidence_type, []); byType.get(g.payload.evidence_type).push(g) }
     for (const type of required) {
       const have = byType.get(type) ?? []
-      const ok = have.filter((g) => isSatisfying(g.payload))
+      const ok = have.filter((g) => isSatisfying(g.payload) && (releaseSubject === null || type !== releaseSubject.type || admissionMatches(g.payload, releaseSubject))) // P8: an admission for ANOTHER target never authorizes this one; P8v2: nor one for another request or document
       if (!ok.length) { codes.push(have.length ? `EVIDENCE.NOT_PASSING:${type}` : `EVIDENCE.MISSING:${type}`); missing.push(type); continue }
       for (const g of ok) { accepted.push(g.id); if (g.single) consumes.push(g.id) }
     }

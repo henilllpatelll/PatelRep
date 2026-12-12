@@ -13,38 +13,43 @@ const ACTIVE = buildPolicy({ keys: KEYS, activate: ['publish_candidate_branch', 
 const ev = (type, o = {}, p = ACTIVE) => evidence(type, { policy: p.policy, keys: KEYS, ...o })
 const run = (p, req, trusted, evidenceList = [], extra = {}) => evaluate({ policy: p.policy, request: req, trusted, evidence: evidenceList, now: NOW, ledger: new EvidenceLedger(), ...extra })
 const publishTrusted = (over = {}) => trustedFor('trusted_publisher', over)
+// P8: a merge request names its exact target (PR, head, expected base, merge form) and the trusted delivery facts name what the task owns
+const MERGE_TARGET = { repository: 'henilllpatelll/PatelRep', branch: 'dh3/task-1', pr_number: 7, head_sha: HEAD, expected_base_sha: BASE, merge_method: 'merge' }
+const mergeRequest = (target = MERGE_TARGET) => request('merge_pull_request', { params: { delivery: target } })
+const mergeTrusted = (id = 'merger', over = {}) => trustedFor(id, { delivery: { repository: 'henilllpatelll/PatelRep', task_branch: 'dh3/task-1', owned_pr_number: 7, allowed_merge_methods: ['merge'] }, ...over })
 const publishEvidence = (p = ACTIVE, o = {}) => [ev('task_authority', o.task_authority ?? {}, p), ev('test_results', o.test_results ?? {}, p)]
 const codes = (d) => d.reason_codes
 /** task_authority evidence signed over exactly this task authority, as the trusted ingress would issue it */
 const publishEvidenceFor = (t, p = ACTIVE) => [ev('task_authority', { over: { authority_digest: digestOf(t.task.authority) } }, p), ev('test_results', {}, p)]
 
 test('a fully evidenced publication is allowed only once the policy ACTIVATES it; under the shipped policy it is dry-run only', () => {
-  const ok = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), publishEvidence())
+  // R-31: publish_candidate_branch now requires independent_review as contract evidence (the delivery layer already did), so "fully evidenced" includes it
+  const ok = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [...publishEvidence(), ev('independent_review')])
   assert.equal(ok.decision, 'allow', JSON.stringify(ok))
   assert.equal(ok.verified, true)
   assert.deepEqual(codes(ok), ['SAFEGUARDED_VERIFIED'])
   assert.equal(ok.policy_revision, ACTIVE.revision)
-  assert.equal(ok.accepted_evidence.length, 2)
+  assert.equal(ok.accepted_evidence.length, 3)
 
-  const dry = run(SHIPPED, request('publish_candidate_branch'), publishTrusted(), publishEvidence(SHIPPED))
+  const dry = run(SHIPPED, request('publish_candidate_branch'), publishTrusted(), [...publishEvidence(SHIPPED), ev('independent_review', {}, SHIPPED)])
   assert.equal(dry.decision, 'deny')
   assert.deepEqual(codes(dry), ['ACTIVATION.NOT_ACTIVE:publish_candidate_branch'])
   assert.equal(dry.dry_run.requirements_met, true)
 })
 
 test('the evaluator is deterministic: same inputs, byte-identical decision', () => {
-  const evd = publishEvidence()
+  const evd = [...publishEvidence(), ev('independent_review')] // R-31: a complete publish evidence set now includes independent_review (keeps the ALLOW path under test)
   const a = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), evd)
   const b = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), evd)
   assert.equal(JSON.stringify(a), JSON.stringify(b))
 })
 
 test('missing required evidence denies and names what is missing', () => {
-  const d = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [ev('task_authority')])
+  const d = run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [ev('task_authority'), ev('independent_review')]) // R-31: independent_review is now required too
   assert.equal(d.decision, 'deny')
   assert.deepEqual(codes(d), ['EVIDENCE.MISSING:test_results'])
   assert.deepEqual(d.missing_evidence, ['test_results'])
-  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [])).sort(), ['EVIDENCE.MISSING:task_authority', 'EVIDENCE.MISSING:test_results'])
+  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), publishTrusted(), [])).sort(), ['EVIDENCE.MISSING:independent_review', 'EVIDENCE.MISSING:task_authority', 'EVIDENCE.MISSING:test_results'])
 })
 
 test('implementation identity cannot self-approve, merge, publish or review', () => {
@@ -168,16 +173,16 @@ test('malformed envelopes never throw and never get accepted', () => {
 
 test('replay: nonce reuse with different content and re-presented single-use evidence are rejected; identical duplicates are idempotent', () => {
   const a = ev('delivery_verification'); const b = ev('delivery_verification', { over: { nonce: a.payload.nonce, evidence_id: 'ev-other' } })
-  const t = trustedFor('merger'); const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
-  const dup = run(ACTIVE, request('merge_pull_request'), t, [a, a, ...need])
+  const t = mergeTrusted(); const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
+  const dup = run(ACTIVE, mergeRequest(), t, [a, a, ...need])
   assert.equal(dup.decision, 'allow', JSON.stringify(dup))
   assert.deepEqual(dup.consumes, [a.payload.evidence_id])
-  const clash = run(ACTIVE, request('merge_pull_request'), t, [a, b, ...need])
+  const clash = run(ACTIVE, mergeRequest(), t, [a, b, ...need])
   assert.equal(clash.decision, 'deny')
   assert.ok(clash.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.NONCE_REUSE')))
   const ledger = new EvidenceLedger()
   ledger.consume(a.payload.evidence_id)
-  const replay = run(ACTIVE, request('merge_pull_request'), t, [a, ...need], { ledger })
+  const replay = run(ACTIVE, mergeRequest(), t, [a, ...need], { ledger })
   assert.equal(replay.decision, 'deny')
   assert.ok(replay.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.REPLAYED')))
   ledger.recordNonce(a.payload.nonce, 'f'.repeat(64))
@@ -188,11 +193,11 @@ test('replay: nonce reuse with different content and re-presented single-use evi
 
 test('failing or open-finding verdicts do not satisfy a requirement', () => {
   const t = publishTrusted()
-  const failing = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { verdict: 'fail' } })])
+  const failing = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { verdict: 'fail' } })])
   assert.deepEqual(codes(failing), ['EVIDENCE.NOT_PASSING:test_results'])
-  const open = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: false }] } })])
+  const open = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: false }] } })])
   assert.deepEqual(codes(open), ['EVIDENCE.NOT_PASSING:test_results'])
-  const resolved = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: true }] } })])
+  const resolved = run(ACTIVE, request('publish_candidate_branch'), t, [ev('task_authority'), ev('independent_review'), ev('test_results', { over: { findings: [{ id: 'f1', severity: 'high', resolved: true }] } })])
   assert.equal(resolved.decision, 'allow')
 })
 
@@ -241,7 +246,7 @@ test('customer-agent activation is prohibited as an action, as a declared effect
   assert.ok(codes(d).includes('CUSTOMER_AGENT.ACTIVATION_TRIPWIRE'))
   const benign = publishTrusted({ candidate: candidate({ changes: [{ status: 'M', path: 'apps/api/agent_runtime/notes.md' }], added_lines: { 'apps/api/agent_runtime/notes.md': ['document the worker'] } }) })
   benign.task.authority.allowed_paths = ['apps/**']
-  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), benign, publishEvidenceFor(benign))), ['EVIDENCE.MISSING:security_review'], 'customer-agent paths add a security review but are not denied outright')
+  assert.deepEqual(codes(run(ACTIVE, request('publish_candidate_branch'), benign, [...publishEvidenceFor(benign), ev('independent_review')])), ['EVIDENCE.MISSING:security_review'], 'customer-agent paths add a security review but are not denied outright')
 })
 
 test('unauthorized spending and paid authentication are refused; subscription-only launch is the only way in', () => {
@@ -329,16 +334,25 @@ test('resource cleanup only touches task-owned, idle resources and never a migra
 })
 
 test('delivery eligibility and merge need the full gate evidence on the exact candidate', () => {
-  const merge = (evd) => run(ACTIVE, request('merge_pull_request'), trustedFor('merger'), evd)
+  const merge = (evd) => run(ACTIVE, mergeRequest(), mergeTrusted(), evd)
   const full = [ev('delivery_verification'), ev('independent_review'), ev('ci_gate'), ev('staging_gate')]
   assert.equal(merge(full).decision, 'allow', JSON.stringify(merge(full)))
   for (const drop of ['delivery_verification', 'independent_review', 'ci_gate', 'staging_gate']) assert.ok(codes(merge(full.filter((e) => e.payload.evidence_type !== drop))).includes(`EVIDENCE.MISSING:${drop}`), drop)
   const stale = [ev('delivery_verification'), ev('independent_review'), ev('ci_gate', { over: { candidate_sha: 'a'.repeat(40) } }), ev('staging_gate')]
   assert.deepEqual(codes(merge(stale)), ['EVIDENCE.MISSING:ci_gate'], 'CI evidence from an older head must not count')
-  assert.ok(codes(run(SHIPPED, request('merge_pull_request'), trustedFor('merger'), full.map((e) => ev(e.payload.evidence_type, {}, SHIPPED)))).includes('ACTIVATION.NOT_ACTIVE:merge_pull_request'))
-  assert.ok(codes(run(ACTIVE, request('merge_pull_request'), trustedFor('trusted_publisher'), full)).includes('IDENTITY.NOT_PERMITTED:trusted_publisher'))
+  assert.ok(codes(run(SHIPPED, mergeRequest(), mergeTrusted(), full.map((e) => ev(e.payload.evidence_type, {}, SHIPPED)))).includes('ACTIVATION.NOT_ACTIVE:merge_pull_request'))
+  assert.ok(codes(run(ACTIVE, mergeRequest(), mergeTrusted('trusted_publisher'), full)).includes('IDENTITY.NOT_PERMITTED:trusted_publisher'))
+  // P8 (R-31 precedent): the merge's exact target is checked AT THE AUTHORITY BOUNDARY — a bare request, another PR, another head, a stale base or a disallowed form is denied
+  assert.ok(codes(run(ACTIVE, request('merge_pull_request'), mergeTrusted(), full)).includes('DELIVERY.TARGET_FACTS_MISSING'), 'no target named')
+  for (const [k, bad, code] of [['pr_number', 8, 'DELIVERY.PR_NOT_OWNED'], ['head_sha', 'a'.repeat(40), 'DELIVERY.HEAD_NOT_CANDIDATE'], ['expected_base_sha', 'b'.repeat(40), 'DELIVERY.BASE_NOT_EXPECTED'], ['merge_method', 'squash', 'DELIVERY.MERGE_METHOD_NOT_ALLOWED']]) assert.ok(codes(run(ACTIVE, mergeRequest({ ...MERGE_TARGET, [k]: bad }), mergeTrusted(), full)).includes(code), `${k} -> ${code}`)
+  for (const k of ['pr_number', 'head_sha', 'expected_base_sha', 'merge_method']) { const t = { ...MERGE_TARGET }; delete t[k]; assert.ok(codes(run(ACTIVE, mergeRequest(t), mergeTrusted(), full)).includes(`DELIVERY.TARGET_FIELD_MISSING:${k}`), `missing ${k}`) }
+  assert.ok(codes(run(ACTIVE, mergeRequest(), mergeTrusted('merger', { target_tip_sha: 'f'.repeat(40) }), full)).includes('DELIVERY.BASE_NOT_EXPECTED'), 'main advanced: the expected base is no longer the tip')
+  // P8 (R-40): without an explicit `false`, the risk-specific security review is REQUIRED
+  const risky = mergeTrusted(); delete risky.task.security_review_required
+  assert.ok(codes(run(ACTIVE, mergeRequest(), risky, full)).includes('EVIDENCE.MISSING:security_review'), 'absent flag = required')
+  assert.equal(run(ACTIVE, mergeRequest(), risky, [...full, ev('security_review')]).decision, 'allow')
   // the gate evidence must come from the verifier identity, not from whoever holds some key
-  const imposter = ev('ci_gate', { over: { issuer_identity: 'merger' }, keyId: 'k-merger' })
+  const imposter = ev('ci_gate', { over: { issuer_identity: 'trusted_publisher' }, keyId: 'k-trusted_publisher' }) // P8: was the merger's key (the merger no longer issues anything)
   assert.ok(codes(merge([full[0], full[1], imposter, full[3]])).includes('EVIDENCE.MISSING:ci_gate'))
 })
 
@@ -376,7 +390,7 @@ test('every prohibited action is denied for every identity with every kind of ev
 })
 
 test('evaluation never mutates its inputs (pure)', () => {
-  const t = publishTrusted(); const e = publishEvidence(); const r = request('publish_candidate_branch')
+  const t = publishTrusted(); const e = [...publishEvidence(), ev('independent_review')]; const r = request('publish_candidate_branch') // R-31: complete evidence set (ALLOW path)
   const before = JSON.stringify([t, e, r])
   run(ACTIVE, r, t, e)
   assert.equal(JSON.stringify([t, e, r]), before)
@@ -396,13 +410,13 @@ test('task scope is bound to the signed task_authority: widening the scope witho
   assert.equal(d.decision, 'deny')
   assert.ok(d.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.WRONG_AUTHORITY_DIGEST')))
   assert.ok(codes(d).includes('EVIDENCE.MISSING:task_authority'))
-  assert.equal(run(ACTIVE, request('publish_candidate_branch'), widened, publishEvidenceFor(widened)).decision, 'allow', 'fresh ingress evidence over the new scope is a new owner decision')
+  assert.equal(run(ACTIVE, request('publish_candidate_branch'), widened, [...publishEvidenceFor(widened), ev('independent_review')]).decision, 'allow', 'fresh ingress evidence over the new scope is a new owner decision')
 })
 
 test('single-use evidence needs a replay ledger: no ledger means no decision', () => {
   const need = [ev('independent_review'), ev('ci_gate'), ev('staging_gate'), ev('delivery_verification')]
-  const d = evaluate({ policy: ACTIVE.policy, request: request('merge_pull_request'), trusted: trustedFor('merger'), evidence: need, now: NOW })
+  const d = evaluate({ policy: ACTIVE.policy, request: mergeRequest(), trusted: mergeTrusted(), evidence: need, now: NOW })
   assert.equal(d.decision, 'deny')
   assert.ok(codes(d).includes('LEDGER.REQUIRED'))
-  assert.equal(run(ACTIVE, request('merge_pull_request'), trustedFor('merger'), need).decision, 'allow')
+  assert.equal(run(ACTIVE, mergeRequest(), mergeTrusted(), need).decision, 'allow')
 })

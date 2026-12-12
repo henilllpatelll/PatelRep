@@ -4,19 +4,31 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createReleaseHarness } from '../orchestrator/sim/release-harness.mjs'
-import { authorityState } from '../orchestrator/sim/authority-state.mjs'
+import { authorityState, resolveAuthorityConfig } from '../orchestrator/sim/authority-state.mjs'
 
 export const tmp = (p = 'dh37-') => mkdtempSync(path.join(os.tmpdir(), p))
 /**
  * D3.9-R2 (R4: N-7, M2, EVD-1 / EVD-2) — the AUTHORITY CONFIGURATION a suite runs under is explicit and labelled (`DH3_AUTHORITY_CONFIG`); results of the three are reported SEPARATELY:
- *   p8 (default)  HISTORICAL reconstruction: proposal P8 on a disposable copy of the pre-integration authority (the configuration the D3.7-D3.9 suites were written for);
+ *   p8            HISTORICAL reconstruction: proposal P8 on a disposable copy of the pre-integration authority (the configuration the D3.7-D3.9 suites were written for). The default ONLY on a pre-integration checkout;
  *   p8v2          ADMISSION-BOUND reconstruction: P8v2 instead of P8 on a disposable copy (a pre-integration checkout);
  *   integrated    THIS checkout's OWN authority, which must be recognized BY DIGEST as post-integration (P8v2 -> P9 -> P11 -> R31r1, A10 pins). Nothing is applied or reconstructed: a suite run in a checkout
  *                 that is not integrated is REFUSED (a reconstructed historical authority is never counted as integrated-authority verification). P9 is then the repository lifecycle (no reducer).
  */
-export const AUTHORITY_CONFIG = process.env.DH3_AUTHORITY_CONFIG ?? 'p8'
+//
+// D3.9-F1 (doc 76 §7): the configuration is never an inherited default. It is resolved by resolveAuthorityConfig() from the DIGEST-RECOGNIZED authority state: an absent variable on a post-integration checkout is `integrated` (it can no
+// longer fall back to the historical P8 reconstruction), an unknown / empty value, `integrated` on a checkout that is not post-integration, and a partially integrated or unknown authority are REFUSED when this module loads.
+// `pre_integration` is a separate, always-explicit, labelled HISTORICAL harness configuration (the D3.9 chain reversed on a digest-verified disposable copy): it is honored in EVERY mode and is never selected implicitly.
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
+const RESOLVED = resolveAuthorityConfig({ root: REPO, requested: process.env.DH3_AUTHORITY_CONFIG })
+if (!RESOLVED.ok) throw new Error(RESOLVED.code)
+export const AUTHORITY_CONFIG = RESOLVED.config
+/** How the configuration was chosen: `explicit` (DH3_AUTHORITY_CONFIG, validated) or `digest` (derived from the recognized authority state). Reported in evidence. */
+export const AUTHORITY_CONFIG_SOURCE = RESOLVED.source
+/** Explicit, labelled HISTORICAL harness configurations, honored in EVERY authority mode and never selected implicitly: `pre_integration` (the authority with the D3.9 chain reversed, plus the pre-P9 lifecycle) and `p8_pre_p9`
+ * (the historical P8 authority plus the pre-P9 lifecycle: the configuration the D3.7 suites were written for). Both are built on digest-verified disposable copies and are never counted as integrated-authority verification. */
+export const HISTORICAL_CONFIGS = Object.freeze(['pre_integration', 'p8_pre_p9'])
 export function harnessConfig(o = {}) {
+  if (HISTORICAL_CONFIGS.includes(o.config)) return { config: o.config, p9: o.p9 ?? false } // explicit, labelled, historical — in every mode
   if (AUTHORITY_CONFIG === 'integrated') {
     if (authorityState(REPO).state !== 'post_integration') throw new Error('AUTHORITY_CONFIG.INTEGRATED_REQUIRES_POST_INTEGRATION_CHECKOUT')
     return { config: o.config === 'authoritative' ? 'authoritative' : 'authoritative_test', p9: false }

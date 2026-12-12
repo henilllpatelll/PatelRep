@@ -6,6 +6,8 @@
 //     integrated contract would and would not allow WITHOUT the D3.7 proposals (e.g. no reader-issued merge receipt, no release admission).
 //   * P8_PROPOSAL_TEST_ACTIVATION (default for the D3.7 suites): a DISPOSABLE copy of the authority with proposal P8 applied (and, with `p9`, a labelled PROPOSAL_UNDER_TEST lifecycle
 //     reducer with P9) and the same activation. The repository's authority, lifecycle and contracts are never modified; the copy lives only under the OS temp directory.
+//   * PRE_INTEGRATION_TEST_ACTIVATION (HISTORICAL, config `pre_integration`, D3.9-F1): the repository authority with the D3.9 chain REVERSED on a disposable copy (digest-verified) and the labelled pre-P9 lifecycle reducer — the
+//     state before the owner-authorized integration. Always explicit, never implicit; used ONLY to keep historical refusal coverage (e.g. NO_RELEASE_COMPLETION_REQUIRES_P9, the pre-P8 merge-target gap).
 // The simulated production workflows refuse a V3 request exactly like the real ones unless `prod.v3Mode` (= proposal P10, design only, labelled).
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -16,7 +18,8 @@ import { MergeController } from '../release/merge-controller.mjs'
 import { mintSimulatedExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { ReleaseController } from '../release/release-controller.mjs'
 import { RELEASE_ACTIONS } from '../release/release-contract.mjs'
-import { DELIVERY_ACTIONS, createDeliveryHarness, disposableCopy, proposalReducer, testActivationAuthority } from './delivery-harness.mjs'
+import { DELIVERY_ACTIONS, ROOT, createDeliveryHarness, disposableCopy, preD39Reducer, proposalReducer, reverseD39Chain, testActivationAuthority } from './delivery-harness.mjs'
+import { requireKnownAuthorityState } from './authority-state.mjs'
 import { SIM_P10_BLOB, SimProduction } from './sim-production.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from '../release/release-contract.mjs'
 import { FixtureClock } from './harness.mjs'
@@ -44,14 +47,20 @@ export async function p8Authority() {
 // carried with the authority: a harness that registers an owner key under identity `owner` uses THAT generator, never the repository's (which refuses the identity until the owner integrates P11).
 const P11_FILES = [...AUTH_FILES, 'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs']
 const proposalAuthorities = new Map()
-async function copyAuthority(patches, label, prefix) {
+async function copyAuthority(patches, label, prefix, { reverse = false } = {}) {
   if (proposalAuthorities.has(label)) return proposalAuthorities.get(label)
   const t = disposableCopy(patches, P11_FILES, prefix)
+  if (reverse && requireKnownAuthorityState(ROOT) === 'post_integration') reverseD39Chain(t) // D3.9-F1: back to the digest-verified pre-integration authority (labelled HISTORICAL by the caller)
   const m = async (rel) => import(pathToFileURL(path.join(t, rel)).href)
   const contract = await m('scripts/developer-harness-v3/authority/contract.mjs'); const evaluator = await m('scripts/developer-harness-v3/authority/evaluator.mjs'); const evidence = await m('scripts/developer-harness-v3/authority/evidence.mjs'); const custody = await m('scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs')
   const a = Object.freeze({ label, root: t, loadPolicy: contract.loadPolicy, buildPolicyBundle: contract.buildPolicyBundle, policyRevision: contract.policyRevision, contract: contract.loadContractFile(path.join(t, 'docs/developer-harness-v3/authority-contract.json')), evaluate: evaluator.evaluate, evidence, generateKey: custody.generateIssuerKey })
   proposalAuthorities.set(label, a); return a
 }
+/**
+ * D3.9-F1 (doc 76 §4): the HISTORICAL pre-integration authority — the repository authority with the D3.9 chain (P8v2 -> P9 -> P11 -> R31r1) REVERSED on a disposable copy, digest-verified back to the pinned pre-integration bytes.
+ * Config `pre_integration` is explicit and labelled in every authority mode; it is never selected implicitly and never counted as integrated-authority verification.
+ */
+export const preIntegrationAuthority = () => copyAuthority([], 'PRE_INTEGRATION_TEST_ACTIVATION', 'dh39f-pre-authority-', { reverse: true })
 /** The repository's authority + P11 (owner identity) on a disposable copy. */
 export const p11Authority = () => copyAuthority([P11], 'P11_PROPOSAL_TEST_ACTIVATION', 'dh38-p11-authority-')
 /** D3.9 R-51: the revised merge / release / recovery authority P8v2 (applied INSTEAD of P8) on a disposable copy. */
@@ -62,6 +71,8 @@ export const p8p11Authority = () => copyAuthority([P8, P11], 'P8+P11_PROPOSAL_TE
 
 let P9_RED = null
 export const p9Reducer = async () => (P9_RED ??= await proposalReducer([P9]))
+let PRE_D39_RED = null
+const preD39ReducerCached = async () => (PRE_D39_RED ??= await preD39Reducer()) // D3.9-F1: the labelled pre-P9 lifecycle (temp-only), only for config `pre_integration`
 
 /** R-32: a SIMULATED single-controller exclusion. It is NOT OS-enforced and is accepted only by a controller configured `simulated: true`. */
 export const simulatedExclusion = () => mintSimulatedExclusion() // D3.9 R-56: minted by the trusted exclusion module (a look-alike object is refused even in simulation)
@@ -74,12 +85,12 @@ export async function createReleaseHarness({ root, config = 'p8', p9 = false, pr
   // D3.9 R-49: `p10` = the SIMULATED P10 request-expiry mode: the contract declares the input and pins the simulated workflow blob (the repository contract declares neither)
   const contract = p10 ? Object.freeze({ ...(contractIn ?? REPOSITORY_RELEASE_CONTRACT), p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([SIM_P10_BLOB]) }) }) : contractIn
   if (config !== 'authoritative' && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('RELEASE_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
-  const authority = config === 'p8' ? await p8Authority() : config === 'p8v2' ? await p8v2Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'authoritative_test' ? await testActivationAuthority() : null
+  const authority = config === 'p8' || config === 'p8_pre_p9' ? await p8Authority() : config === 'p8v2' ? await p8v2Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'pre_integration' ? await preIntegrationAuthority() : config === 'authoritative_test' ? await testActivationAuthority() : null
   const activate = config === 'authoritative' ? [] : [...DELIVERY_ACTIONS, ...RELEASE_ACTIONS]
   let L = null
   const ancestry = (sha) => { const r = L?.db.prepare('SELECT base_sha, tree_digest FROM candidates WHERE candidate_sha=? ORDER BY candidate_id DESC LIMIT 1').get(sha); return r ? { base: r.base_sha, tree: r.tree_digest } : null }
   const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})], p10WorkflowBlobs: contract?.p10?.workflow_blobs ?? [],
-    ...(p9 ? { proposalLifecycle: await p9Reducer() } : {}), ledgerOptions })
+    ...(p9 ? { proposalLifecycle: await p9Reducer() } : config === 'pre_integration' || config === 'p8_pre_p9' ? { proposalLifecycle: await preD39ReducerCached() } : {}), ledgerOptions })
   L = h.ledger
   const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: prod }); h.github.attachProduction(production)
   const credentials = Object.freeze({ merge: Object.freeze({ scope: 'merge', simulated: true }), production_release: Object.freeze({ scope: 'production_release', simulated: true }), production_recovery: Object.freeze({ scope: 'production_recovery', simulated: true }) })
@@ -101,7 +112,7 @@ export async function createReleaseHarness({ root, config = 'p8', p9 = false, pr
     }
     return { done: until(), rounds: maxRounds, log }
   }
-  const label = { p8: `P8_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, p11: `P11_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, p8p11: `P8+P11_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, authoritative_test: 'AUTHORITATIVE_TEST_ACTIVATION', authoritative: 'AUTHORITATIVE' }[config] + (prod.v3Mode ? '+P10_WORKFLOW_MODE_SIMULATED' : '')
+  const label = { p8: `P8_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, p8v2: `P8v2_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, p8_pre_p9: 'P8_PROPOSAL_TEST_ACTIVATION+PRE_P9_LIFECYCLE(HISTORICAL)', pre_integration: `PRE_INTEGRATION_TEST_ACTIVATION(HISTORICAL)${p9 ? '+P9_PROPOSAL_LIFECYCLE' : '+PRE_P9_LIFECYCLE'}`, p11: `P11_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, p8p11: `P8+P11_PROPOSAL_TEST_ACTIVATION${p9 ? '+P9_PROPOSAL_LIFECYCLE' : ''}`, authoritative_test: 'AUTHORITATIVE_TEST_ACTIVATION', authoritative: 'AUTHORITATIVE' }[config] + (prod.v3Mode ? '+P10_WORKFLOW_MODE_SIMULATED' : '')
   writeFileSync(path.join(root, 'SIMULATED.txt'), `Produced by the D3.7 merge/release/recovery simulation (${label}). No network, GitHub, production, model or real key was involved; proposals were applied to disposable temp copies only.\n`)
   return { ...h, production, merge, release, credentials, drive, label }
 }

@@ -101,6 +101,16 @@ export async function proposalReducer(patches = [], { preIntegration = false } =
   const mod = await import(pathToFileURL(path.join(t, 'scripts/developer-harness-v3/lifecycle/lifecycle.mjs')).href)
   return { label: 'PROPOSAL_UNDER_TEST', applyEvent: mod.applyEvent, createTask: mod.createTask, lc: mod.loadLifecycle() }
 }
+/**
+ * D3.9-F1 (doc 76 §4): the lifecycle the repository had BEFORE the D3.9 chain (the D3.6-integrated P6v3 lifecycle, WITHOUT P9) — a labelled PROPOSAL_UNDER_TEST reducer taken from a DISPOSABLE copy of the integrated lifecycle
+ * files with the D3.9 chain reversed (digest-verified back to the pinned pre-integration bytes inside reverseD39Chain). It exists ONLY to keep the genuine pre-P9 refusal coverage; temp-only, never the repository lifecycle.
+ */
+export async function preD39Reducer() {
+  const t = disposableCopy([], ['scripts/developer-harness-v3/lifecycle/lifecycle.mjs', 'scripts/developer-harness-v3/lib/canonical.mjs', 'docs/developer-harness-v3/task-lifecycle.json'], 'dh3-pre-d39-reducer-')
+  if (requireKnownAuthorityState(ROOT) === 'post_integration') reverseD39Chain(t)
+  const mod = await import(pathToFileURL(path.join(t, 'scripts/developer-harness-v3/lifecycle/lifecycle.mjs')).href)
+  return { label: 'PROPOSAL_UNDER_TEST', applyEvent: mod.applyEvent, createTask: mod.createTask, lc: mod.loadLifecycle() }
+}
 
 /** Test keys for every delivery role + a policy over `authority`'s contract, persisted so a restarted controller reloads the SAME pinned revision. */
 function policyMaker({ authority, activate, extraKeys = [] }) {

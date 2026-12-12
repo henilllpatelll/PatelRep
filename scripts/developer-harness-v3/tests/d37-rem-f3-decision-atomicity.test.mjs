@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { RELEASE_DEFAULTS } from '../orchestrator/release/release-contract.mjs'
 import { sealAfterRestore } from '../orchestrator/ledger/disaster-recovery.mjs'
-import { rh, api, docs, st, until, prodDispatches, tmp } from './d37-helpers.mjs'
+import { rh, api, docs, st, until, prodDispatches, tmp, AUTHORITY_CONFIG } from './d37-helpers.mjs'
 
 const count = (h, sql, ...a) => h.ledger.db.prepare(sql).get(...a).c
 const decisions = (h, id) => count(h, 'SELECT COUNT(*) c FROM release_decisions WHERE task_id=?', id)
@@ -111,21 +111,49 @@ test('F-3 stranded row (pre-atomic crash window / a suspension that ended): a de
   assert.equal((await h.release.decide(d)).progressed ?? false, false); assert.deepEqual([decisions(h, d), completions(h, d), count(h, 'SELECT COUNT(*) c FROM task_events WHERE task_id=?', d)], before); h.close()
 })
 
-test('F-3 authority boundary: a row that DISAGREES with the reader-verified decision is never acted on (terminal suspension, recorded); a forged no-release row cannot complete a production-required task without the lifecycle edge', async () => {
-  // (1) forged "no release required" row for an API change that the reader classifies as release_required
-  const h = await rh({ p9: true }); const a = api(h, 'a'); const realDecide = h.release.decide.bind(h.release); h.release.decide = async () => ({ progressed: false })
+// D3.9-F1 (doc 76 §5, mandatory acceptance condition A). This was ONE test with three sequential authority-boundary checks. Step 2 asserted the PRE-P9 refusal under "the authoritative lifecycle" — which, after the owner-authorized
+// integration, is the integrated P9 lifecycle — so it failed FIRST and, because a failed assertion ends the test, it MASKED the execution of step 3 (the production-required merge restriction). They are now independent, separately
+// named tests: a failure in any one — including the labelled HISTORICAL pre-P9 one — can no longer hide another. Every test prints the authority configuration it ran under in its title. The tests are config-driven exactly like the rest of
+// this file: under DH3_AUTHORITY_CONFIG=integrated they run on the repository's OWN authority and lifecycle (nothing reconstructed, no proposal reducer — asserted below); under the default / p8 configuration they run on the labelled
+// historical reconstruction. The pre-P9 refusal runs ONLY on the explicitly labelled `p8_pre_p9` configuration (the historical P8 authority the D3.7 suites were written for + the pre-P9 lifecycle, the D3.9 chain reversed on a digest-verified disposable copy), in every mode.
+const INTEGRATED_MODE = AUTHORITY_CONFIG === 'integrated'
+/** Shows WHICH configuration a harness really is: the integrated mode must be the repository's own authority + lifecycle (no PROPOSAL_UNDER_TEST reducer); a historical mode must be labelled as such. */
+const configProof = (h) => { if (INTEGRATED_MODE) { assert.equal(h.ledger.proposal, false, 'integrated: the ledger runs the REPOSITORY lifecycle (no proposal reducer)'); assert.match(h.label, /^AUTHORITATIVE_TEST_ACTIVATION/, 'integrated: the repository authority itself, not P8 / P8v2') } else assert.match(h.label, /^P8/, 'historical: the labelled P8 / P8v2 reconstruction') }
+
+test(`F-3 authority boundary (1) [${AUTHORITY_CONFIG}]: a row that DISAGREES with the reader-verified decision is never acted on (terminal suspension, recorded); a forged no-release row cannot complete a production-required API change`, async () => {
+  // forged "no release required" row for an API change that the reader classifies as release_required
+  const h = await rh({ p9: true }); configProof(h); const a = api(h, 'a'); const realDecide = h.release.decide.bind(h.release); h.release.decide = async () => ({ progressed: false })
   await h.drive({ until: () => st(h, a) === 'merged', maxRounds: 900 }); const rc = h.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=?').get(a)
   h.ledger.db.prepare("INSERT INTO release_decisions(task_id,merge_commit_sha,decision,classification_json,evidence_id,decided_at) VALUES (?,?,?,?,?,?)").run(a, rc.merge_commit_sha, 'no_release_required', '{}', 'ev-forged', 1)
   h.release.decide = realDecide; await h.drive({ until: () => !!h.ledger.getSuspension(a), maxRounds: 200 })
   assert.equal(h.ledger.getSuspension(a)?.cause, 'RELEASE_DECISION_ROW_MISMATCH'); assert.equal(h.ledger.getSuspension(a).disposition, 'terminal'); assert.notEqual(st(h, a), 'completed'); assert.equal(prodDispatches(h).length, 0)
+  assert.equal(count(h, "SELECT COUNT(*) c FROM task_events WHERE task_id=? AND to_state='completed'", a), 0, 'the forged row produced no completion transition'); assert.equal(completions(h, a), 0, 'and no completion notification')
   assert.equal(count(h, "SELECT COUNT(*) c FROM recovery_history WHERE task_id=? AND kind='release_decision_row_mismatch'", a), 1); h.close()
-  // (2) under the AUTHORITATIVE lifecycle (no P9) a genuine docs no-release decision on a production-required task still fails closed: suspension, never `completed`
-  const g = await rh(); const d = docs(g, 'e'); await g.drive({ until: () => !!g.ledger.getSuspension(d) || st(g, d) === 'completed', maxRounds: 600 })
+})
+
+test(`F-3 authority boundary (2) [${AUTHORITY_CONFIG}]: a GENUINE reader-verified no-release decision (docs only) follows the P9 lifecycle: the explicit merged -> completed edge with reason NO_RELEASE_REQUIRED, exactly once, with no deployment evidence and no production dispatch`, async () => {
+  const g = await rh({ p9: true }); configProof(g); const d = docs(g, 'e')
+  assert.ok((await g.drive({ until: until(g, d, 'completed'), maxRounds: 600 })).done && st(g, d) === 'completed', `${st(g, d)} ${g.ledger.getSuspension(d)?.cause ?? ''}`)
+  assert.equal(g.ledger.db.prepare('SELECT decision FROM release_decisions WHERE task_id=?').get(d).decision, 'no_release_required'); assert.equal(g.ledger.getSuspension(d), null)
+  assert.equal(count(g, "SELECT COUNT(*) c FROM task_events WHERE task_id=? AND from_state='merged' AND to_state='completed'", d), 1, 'exactly one merged -> completed transition'); assert.match(JSON.stringify(g.ledger.db.prepare("SELECT event_json FROM task_events WHERE task_id=? AND to_state='completed'").get(d)), /NO_RELEASE_REQUIRED/, 'by the explicit P9 reason')
+  assert.equal(completions(g, d), 1, 'announced exactly once'); assert.equal(prodDispatches(g).length, 0); assert.equal(count(g, 'SELECT COUNT(*) c FROM releases'), 0, 'no release identity was manufactured'); g.close()
+})
+
+test('F-3 authority boundary (2h) [HISTORICAL p8_pre_p9, labelled]: under the PRE-P9 lifecycle (the D3.9 chain reversed on a digest-verified copy, with the historical P8 authority the D3.7 suites were written for) a genuine docs no-release decision still fails closed — technical suspension NO_RELEASE_COMPLETION_REQUIRES_P9, never `completed`, not re-driven in a loop', async () => {
+  const g = await rh({ config: 'p8_pre_p9' }); assert.match(g.label, /^P8_PROPOSAL_TEST_ACTIVATION\+PRE_P9_LIFECYCLE\(HISTORICAL\)/, 'this is the labelled HISTORICAL configuration, in every mode'); assert.equal(g.ledger.proposal, true, 'the pre-P9 lifecycle is a labelled PROPOSAL_UNDER_TEST reducer (temp-only), never the repository lifecycle')
+  const d = docs(g, 'e'); await g.drive({ until: () => !!g.ledger.getSuspension(d) || st(g, d) === 'completed', maxRounds: 600 })
   assert.equal(g.ledger.getSuspension(d)?.cause, 'NO_RELEASE_COMPLETION_REQUIRES_P9'); assert.notEqual(st(g, d), 'completed'); const n0 = decisions(g, d); await g.drive({ maxRounds: 40 }); assert.equal(decisions(g, d), n0, 'the held task is not re-driven in a loop'); assert.equal(completions(g, d), 0); g.close()
-  // (3) a production-required, release_required merge is never completed by the decision path: only a verified release completes it
-  const k = await rh(); const x = api(k, 'x'); const realPlan = k.release.plan.bind(k.release); k.release.plan = async () => null
-  await k.drive({ maxRounds: 400, until: () => st(k, x) === 'merged' && decisions(k, x) === 1 }); await k.drive({ maxRounds: 40 }); assert.equal(st(k, x), 'merged', 'the decision follow-up leaves it to the planner'); assert.equal(completions(k, x), 0)
-  k.release.plan = realPlan; assert.ok((await k.drive({ until: until(k, x, 'completed'), maxRounds: 900 })).done); assert.ok(count(k, "SELECT COUNT(*) c FROM release_tasks rt JOIN releases r ON r.release_id=rt.release_id WHERE rt.task_id=? AND r.state='verified_healthy'", x) === 1); k.close()
+})
+
+test(`F-3 authority boundary (3) [${AUTHORITY_CONFIG}]: a production-required release_required merge is NEVER completed by the decision path — it stays merged while the release planner is held (no completion, no notification, no dispatch); restoring the planner permits simulated completion ONLY through a verified-healthy release, exactly once`, async () => {
+  const k = await rh(); configProof(k); const x = api(k, 'x'); const realPlan = k.release.plan.bind(k.release); k.release.plan = async () => null // the planner is HELD
+  await k.drive({ maxRounds: 400, until: () => st(k, x) === 'merged' && decisions(k, x) === 1 }); await k.drive({ maxRounds: 40 })
+  assert.equal(k.ledger.db.prepare('SELECT decision FROM release_decisions WHERE task_id=?').get(x).decision, 'release_required', 'the reader-verified decision is release_required')
+  assert.equal(st(k, x), 'merged', 'the decision follow-up leaves it to the planner'); assert.equal(completions(k, x), 0, 'no completion notification'); assert.equal(count(k, "SELECT COUNT(*) c FROM task_events WHERE task_id=? AND to_state='completed'", x), 0, 'no completion transition')
+  assert.equal(prodDispatches(k).length, 0, 'no production dispatch at all during the held-planner negative-control period'); assert.equal(count(k, 'SELECT COUNT(*) c FROM releases'), 0, 'and no release identity exists yet'); assert.equal(k.ledger.getSuspension(x), null, 'held, not suspended: nothing was concluded')
+  k.release.plan = realPlan; assert.ok((await k.drive({ until: until(k, x, 'completed'), maxRounds: 900 })).done)
+  assert.equal(count(k, "SELECT COUNT(*) c FROM release_tasks rt JOIN releases r ON r.release_id=rt.release_id WHERE rt.task_id=? AND r.state='verified_healthy'", x), 1, 'completed ONLY through a verified-healthy release that contains it')
+  assert.equal(prodDispatches(k, 'production-release.yml').length, 1, 'exactly one (simulated) release request'); assert.equal(completions(k, x), 1, 'completion announced exactly once'); assert.equal(count(k, "SELECT COUNT(*) c FROM task_events WHERE task_id=? AND to_state='completed'", x), 1, 'one completion transition'); k.close()
 })
 
 test('F-3 failure handling: a persistently failing follow-up is isolated (the tick and the other tasks keep running), backs off, becomes an observable technical suspension, and the range it leaves unclassified is REFUSED by the reader (fail closed, observable) — never released', async () => {

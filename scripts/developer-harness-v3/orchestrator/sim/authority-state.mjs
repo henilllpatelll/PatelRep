@@ -61,3 +61,21 @@ export function requireKnownAuthorityState(root, o) {
   const s = authorityState(root, o); if (s.state === 'pre_integration' || s.state === 'post_integration') return s.state
   throw Object.assign(new Error(`${s.code}:${s.files.slice(0, 3).join(',')}`), { code: s.code })
 }
+
+/**
+ * D3.9-F1 (doc 76 §7): the AUTHORITY CONFIGURATION a V3 test run uses is EXPLICIT, VALIDATED and BOUND TO THE RECOGNIZED STATE — never an inherited default.
+ *   integrated  this checkout's OWN authority; valid only when it is recognized BY DIGEST as post_integration (nothing is reconstructed)
+ *   p8 / p8v2   labelled HISTORICAL reconstructions on a disposable copy; valid on either recognized state
+ * `requested` is the value of DH3_AUTHORITY_CONFIG (undefined = absent). Absent resolves FROM THE DIGEST-RECOGNIZED STATE (post_integration -> integrated, pre_integration -> p8), so a bare run on an integrated
+ * checkout can never silently become a historical P8 run. A partially integrated or unknown authority, an unknown or empty value, and `integrated` on a state that is not post_integration are all REFUSED (fail closed).
+ * @returns {{ok:true, state:string, config:string, source:'explicit'|'digest'}|{ok:false, code:string}}
+ */
+export const AUTHORITY_CONFIGS = Object.freeze(['integrated', 'p8', 'p8v2'])
+export function resolveAuthorityConfig({ root, requested } = {}) {
+  const s = authorityState(root)
+  if (s.state !== 'pre_integration' && s.state !== 'post_integration') return { ok: false, code: s.code }
+  if (requested === undefined) return { ok: true, state: s.state, config: s.state === 'post_integration' ? 'integrated' : 'p8', source: 'digest' }
+  if (typeof requested !== 'string' || !AUTHORITY_CONFIGS.includes(requested)) return { ok: false, code: `AUTHORITY_CONFIG.UNKNOWN:${String(requested).slice(0, 20)}` }
+  if (requested === 'integrated' && s.state !== 'post_integration') return { ok: false, code: 'AUTHORITY_CONFIG.INTEGRATED_REQUIRES_POST_INTEGRATION_CHECKOUT' }
+  return { ok: true, state: s.state, config: requested, source: 'explicit' }
+}
