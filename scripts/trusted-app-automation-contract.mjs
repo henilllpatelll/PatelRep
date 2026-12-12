@@ -14,6 +14,11 @@
 //     worktrees are data only (only the trusted publisher runs there) and no package manager runs in a consumer job;
 //   * nothing else binds `trusted-app-automation`; the Release Recorder credential stays exactly where it is (untouched);
 //   * a manual production release/rollback requires the repository owner in the first, unprivileged job.
+//
+// Phase 0.2 Phase E (PR-A) adds checkProductionDatabaseCredentials (same parser, separate entry point): the production migration
+// mutation credential is referenced only by the one approval-gated migrate job, the read-only evidence credential only by the
+// reviewed evidence jobs in their own environment, the legacy write-capable name only by emptiness probes, and every job in those
+// environments runs trusted main's checkout only (no candidate checkout, package manager, local action or other directory).
 
 export const TRUSTED_APP_ENVIRONMENT = 'trusted-app-automation'
 export const APP_KEY_SECRET = 'RELEASE_ENGINEER_APP_PRIVATE_KEY'
@@ -147,7 +152,7 @@ const DYNAMIC_SECRETS = /secrets\s*\[|tojson\(\s*secrets\s*\)/i
 export const OWNER_ONLY_FIRST_STEP = Object.freeze({ 'production-incident-reentry.yml': ['authorize'] })
 
 /** Credential-bearing environments: a job binding one of these (or a computed environment) must start with an initiator guard. */
-const CREDENTIAL_ENVIRONMENTS = new Set(['production', 'release-recording'])
+const CREDENTIAL_ENVIRONMENTS = new Set(['production', 'release-recording', 'production-migration-approval', 'production-migration-evidence'])
 const guardStep = (name, body) => `      - name: ${name}\n        env:\n${body}`
 /** Automated-capable initiator guard: only where the automated Release Engineer request path dispatches. */
 const AUTOMATED_GUARD = guardStep('Require an authorized initiator for this attempt', [
@@ -177,7 +182,7 @@ const OWNER_ONLY_GUARD = guardStep('Require the repository owner for this attemp
 ].join('\n'))
 /** file -> number of credential-bearing jobs (reviewed inventory) and whether the automated-capable guard is allowed there. */
 export const INITIATOR_GUARDED = Object.freeze({
-  'production-release.yml': { jobs: 8, automated: true },
+  'production-release.yml': { jobs: 9, automated: true },
   'production-rollback.yml': { jobs: 5, automated: true },
   'production-release-record.yml': { jobs: 1, automated: false },
   'production-migration-evidence.yml': { jobs: 1, automated: false },
@@ -314,5 +319,115 @@ export function checkTrustedAppAutomation(workflows) {
     }
   }
 
+  return [...problems].sort()
+}
+
+// ---- Phase 0.2 Phase E (PR-A): production database credential isolation -------------------------------------------------
+
+export const MIGRATION_SECRET = 'PRODUCTION_MIGRATION_DATABASE_URL'
+export const EVIDENCE_SECRET = 'PRODUCTION_EVIDENCE_DATABASE_URL'
+export const LEGACY_DB_SECRET = 'PRODUCTION_SUPABASE_DB_URL'
+export const MIGRATION_APPROVAL_ENVIRONMENT = 'production-migration-approval'
+export const MIGRATION_EVIDENCE_ENVIRONMENT = 'production-migration-evidence'
+/** file -> job -> number of references to the mutation credential (all inside the approval environment). */
+export const MIGRATION_CREDENTIAL_CONSUMERS = Object.freeze({ 'production-release.yml': { 'production-db-migrate': 3 } })
+/** file -> job -> number of references to the read-only evidence credential (all inside the evidence environment). */
+export const EVIDENCE_CREDENTIAL_CONSUMERS = Object.freeze({
+  'production-release.yml': { 'production-db-preflight': 1, 'production-migration-gate': 1 },
+  'production-rollback.yml': { 'compatibility-check': 1 },
+  'production-migration-evidence.yml': { audit: 3 },
+})
+const PROBE_SECRETS = Object.freeze({ MUTATION: MIGRATION_SECRET, EVIDENCE: EVIDENCE_SECRET, LEGACY: LEGACY_DB_SECRET })
+/**
+ * `production`-bound jobs that run on every release / rollback and must prove that NO database credential is visible there
+ * (review HIGH-2): the legacy write-capable name has no consumer after PR-A and must be deleted from the environment.
+ */
+export const PRODUCTION_PROBE_JOBS = Object.freeze({ 'production-release.yml': ['resolve-and-verify-eligibility'], 'production-rollback.yml': ['resolve-and-verify-target'] })
+const PROBE_ENV = /^ {10}(MUTATION|EVIDENCE|LEGACY)_CREDENTIAL_PROBE: \$\{\{ secrets\.([A-Z_]+) \}\}$/
+const PROBE_RUN = /^ {6,10}(?:run: )?test -z "\$(MUTATION|EVIDENCE|LEGACY)_CREDENTIAL_PROBE" \|\| \{ echo "::error::[^"$`\\]*"; exit 1; \}$/
+/**
+ * An emptiness probe: a plain run step whose env holds only *_CREDENTIAL_PROBE secrets (mutation name -> MUTATION, legacy name ->
+ * LEGACY) and whose script only fails when one is non-empty. It proves a credential is NOT visible where it must not be.
+ */
+const isProbeStep = (step) => {
+  const lines = step.split('\n')
+  const env = lines.filter((l) => /^ {10}[A-Z_]+:/.test(l))
+  if (!lines[0].startsWith('      - name: ') || env.length === 0 || /^ {8}(uses|if|shell|working-directory|continue-on-error)\s*:/m.test(step)) return false
+  for (const line of env) {
+    const m = PROBE_ENV.exec(line)
+    if (!m || PROBE_SECRETS[m[1]] !== m[2]) return false
+  }
+  const body = lines.filter((l) => !/^ {6}- name: /.test(l) && !/^ {8}(env|run):\s*\|?\s*$/.test(l) && !/^ {10}[A-Z_]+:/.test(l))
+  return body.length > 0 && body.every((l) => PROBE_RUN.test(l))
+}
+
+/**
+ * @param {Record<string, string>} workflows  file name -> workflow text, for EVERY file in .github/workflows
+ * @returns {string[]} problem codes (sorted, unique); empty means the contract holds
+ */
+export function checkProductionDatabaseCredentials(workflows) {
+  const problems = new Set()
+  const add = (code) => problems.add(code)
+  const seen = { migration: {}, evidence: {}, approvalJobs: [] }
+  for (const [file, text] of Object.entries(workflows)) {
+    const jobs = splitJobs(text)
+    // Every reference must sit inside a job step the parser understands (no workflow-level env, no anchors).
+    for (const name of [MIGRATION_SECRET, EVIDENCE_SECRET, LEGACY_DB_SECRET]) {
+      const inSteps = jobs.reduce((n, job) => n + splitSteps(job.body).reduce((m, step) => m + secretRefs(step, name), 0), 0)
+      if (secretRefs(text, name) !== inSteps) add(`DB_CREDENTIAL_OUTSIDE_STEPS:${file}`)
+    }
+    for (const job of jobs) {
+      const where = `${file}/${job.name}`
+      const env = environmentOf(job.body)
+      const steps = splitSteps(job.body)
+      let migration = 0
+      let evidence = 0
+      for (const step of steps) {
+        if (isProbeStep(step)) continue
+        migration += secretRefs(step, MIGRATION_SECRET)
+        evidence += secretRefs(step, EVIDENCE_SECRET)
+        if (secretRefs(step, LEGACY_DB_SECRET) > 0) add(`LEGACY_DB_CREDENTIAL:${where}`)
+      }
+      if (migration > 0) (seen.migration[file] ??= {})[job.name] = migration
+      if (evidence > 0) (seen.evidence[file] ??= {})[job.name] = evidence
+      if (migration > 0 && env !== MIGRATION_APPROVAL_ENVIRONMENT) add(`MIGRATION_CREDENTIAL_ENVIRONMENT:${where}`)
+      if (evidence > 0 && env !== MIGRATION_EVIDENCE_ENVIRONMENT) add(`EVIDENCE_CREDENTIAL_ENVIRONMENT:${where}`)
+      const isApproval = env === MIGRATION_APPROVAL_ENVIRONMENT
+      const isEvidence = env === MIGRATION_EVIDENCE_ENVIRONMENT
+      if (isApproval) seen.approvalJobs.push(where)
+      if (isEvidence && !EVIDENCE_CREDENTIAL_CONSUMERS[file]?.[job.name]) add(`EVIDENCE_ENVIRONMENT_SPREAD:${where}`)
+      if (!isApproval && !isEvidence) continue
+      // Trusted main only: the release candidate is data, never a checkout, a package, a local action or a working directory.
+      for (const step of steps) {
+        const uses = field(step, 'uses')
+        if (uses?.startsWith('actions/checkout@') && (field(step, 'ref') !== '${{ github.sha }}' || field(step, 'persist-credentials') !== 'false' || field(step, 'path') !== null || field(step, 'token') !== null)) add(`DB_JOB_UNTRUSTED_CHECKOUT:${where}`)
+        if (uses?.startsWith('./') || /^ {8}working-directory\s*:/m.test(step)) add(`DB_JOB_CANDIDATE_EXECUTION:${where}`)
+        if (/\b(npm|npx|yarn|pnpm|pip3?|corepack|bun)\b/.test(step.replace(/^ {6}- name: .*$/m, ''))) add(`DB_JOB_TOOLCHAIN:${where}`)
+        if (uses?.startsWith('actions/setup-node@') && field(step, 'package-manager-cache') !== 'false') add(`DB_JOB_TOOLCHAIN:${where}`)
+        for (const m of step.matchAll(/\bnode\s+(\S+)/g)) if (!/^scripts\/[a-z0-9-]+\.mjs$/.test(m[1])) add(`DB_JOB_CANDIDATE_EXECUTION:${where}`)
+        // Other ways to materialize or run candidate content (review LOW-3): only trusted main's schema contracts may be fed to psql.
+        const script = step.replace(/^ {6}- name: .*$/m, '')
+        if (/\bgit\s+(checkout|switch|worktree|restore|show|archive|read-tree|cat-file|apply)\b|\b(bash|sh|zsh|python3?|perl|ruby|deno|source)\s+[^\s-]|(^|\s)\.\s+\S/m.test(script)) add(`DB_JOB_CANDIDATE_EXECUTION:${where}`)
+        for (const m of script.matchAll(/\bpsql\b[^\n]*?(?:--file[= ]|-f\s+)(\S+)/g)) if (m[1] !== 'scripts/schema-contracts.sql') add(`DB_JOB_CANDIDATE_EXECUTION:${where}`)
+      }
+      if (/continue-on-error/.test(job.body) || jobField(job.body, 'defaults') !== null) add(`DB_JOB_SOFT_FAILURE:${where}`)
+      if (isApproval) {
+        if ((steps[0] ?? '') !== OWNER_ONLY_GUARD) add(`MIGRATION_JOB_NOT_OWNER_ONLY:${where}`)
+        if (!/^ {10}test "\$GITHUB_RUN_ATTEMPT" = 1 \|\| \{ echo "::error::[^"]*"; exit 1; \}$/m.test(job.body)) add(`MIGRATION_JOB_REUSABLE:${where}`)
+      }
+    }
+  }
+  for (const [file, jobs] of Object.entries(PRODUCTION_PROBE_JOBS)) {
+    for (const name of jobs) {
+      const target = splitJobs(workflows[file] ?? '').find((j) => j.name === name)
+      const probe = target && splitSteps(target.body).find((step) => isProbeStep(step) && ['MUTATION', 'EVIDENCE', 'LEGACY'].every((kind) => step.includes(`          ${kind}_CREDENTIAL_PROBE: `) && step.includes(`test -z "$${kind}_CREDENTIAL_PROBE"`)))
+      if (!probe || environmentOf(target.body) !== 'production') add(`LEGACY_PROBE_MISSING:${file}/${name}`)
+    }
+  }
+  const shape = (o) => JSON.stringify(Object.keys(o).sort().map((f) => [f, Object.keys(o[f]).sort().map((j) => [j, o[f][j]])]))
+  if (shape(seen.migration) !== shape(MIGRATION_CREDENTIAL_CONSUMERS)) add('MIGRATION_CREDENTIAL_INVENTORY')
+  if (shape(seen.evidence) !== shape(EVIDENCE_CREDENTIAL_CONSUMERS)) add('EVIDENCE_CREDENTIAL_INVENTORY')
+  const expectedApproval = Object.entries(MIGRATION_CREDENTIAL_CONSUMERS).flatMap(([f, jobs]) => Object.keys(jobs).map((j) => `${f}/${j}`)).sort()
+  if (JSON.stringify(seen.approvalJobs.sort()) !== JSON.stringify(expectedApproval)) add('APPROVAL_ENVIRONMENT_SPREAD')
   return [...problems].sort()
 }

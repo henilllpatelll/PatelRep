@@ -72,16 +72,18 @@ test('uses one self-contained Web build context in staging, production, and roll
   assert.match(productionRollback, /up --ci --project "\$PRODUCTION_RAILWAY_PROJECT_ID"/)
 })
 
-test('keeps the production migration preflight fail-closed with pipefail', () => {
+// Phase 0.2 Phase E (PR-A): the preflight no longer pipes the drift CLI through grep; trusted main's boundary script fails the step
+// itself (non-zero exit on any refusal, including unknown production rows), so there is no exit status to lose in a pipe.
+test('keeps the production migration preflight fail-closed', () => {
   const preflight = productionRelease.slice(
     productionRelease.indexOf('  production-db-preflight:'),
     productionRelease.indexOf('  production-db-migrate:'),
   )
-
-  assert.match(preflight, /set -o pipefail\s+node scripts\/check-db-drift\.mjs --environment production --allow-pending \| tee drift\.txt\s+status=\$\?\s+set \+o pipefail/)
-  assert.match(preflight, /Unknown on production/)
-  assert.match(preflight, /exit "\$status"/)
-  assert.doesNotMatch(preflight, /continue-on-error/)
+  assert.match(preflight, /run: node scripts\/production-migration-boundary\.mjs preflight\n/)
+  assert.doesNotMatch(preflight, /\|\s*tee|set \+e|\|\| true|continue-on-error/)
+  const boundary = readFileSync('scripts/production-migration-boundary.mjs', 'utf8')
+  assert.match(boundary, /production has migrations the candidate does not contain/)
+  assert.match(boundary, /process\.exitCode = 1/)
 })
 
 test('uses the staging Environment Project Token and refuses every production Railway target', () => {

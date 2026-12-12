@@ -2,15 +2,33 @@ name: Production Migration Evidence Audit
 
 on:
   workflow_dispatch:
+    inputs:
+      # Phase 0.2 Phase E (PR-A v5, F4): optional read-only review evidence for one release candidate on main. The output is
+      # NOT an authorization and nothing consumes it automatically; leave blank to run only the audit.
+      candidate_sha:
+        description: "Optional: full 40-hex release candidate commit on main to collect review evidence for (read-only, never an authorization)"
+        required: false
+        type: string
+        default: ''
+      release_pr_number:
+        description: "Optional: the release PR number of that candidate"
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
+  # Phase 0.2 Phase E (PR-A): main only, the separate read-only evidence role in its own main-only environment, trusted main's
+  # own scripts. The write-capable migration credential is never available here.
   audit:
     name: Read-only production migration evidence
     runs-on: ubuntu-latest
-    environment: production
+    environment: production-migration-evidence
+    permissions:
+      contents: read
+      actions: read
     steps:
       # Phase 0.2 Phase E (PR-B): operator-only workflow; an App token with actions: write must not start or re-run it.
       - name: Require the repository owner for this attempt
@@ -23,27 +41,69 @@ jobs:
             echo "::error::Only the repository owner may start or re-run this workflow."
             exit 1
           fi
+      - name: Require trusted main
+        run: test "$GITHUB_REF" = refs/heads/main
+      # Trusted control plane only: the run's own commit on main. The release candidate is never checked out in this job; its
+      # migration files are read as git blobs (data) by the trusted boundary script.
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - name: Refuse any non-production database target
-        run: node scripts/production-target-guard.mjs
+          package-manager-cache: false
+      - name: Refuse migration database credentials outside their own environments
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+          MUTATION_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
+          LEGACY_CREDENTIAL_PROBE: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+        run: |
+          test -z "$MUTATION_CREDENTIAL_PROBE" || { echo "::error::PRODUCTION_MIGRATION_DATABASE_URL is visible outside production-migration-approval (repository, organization or this environment). Remove it there."; exit 1; }
+          test -z "$LEGACY_CREDENTIAL_PROBE" || { echo "::error::The write-capable PRODUCTION_SUPABASE_DB_URL is visible outside the production environment (repository or organization secret). Remove it there."; exit 1; }
+      - name: Install PostgreSQL client for read-only verification
+        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      - id: role
+        name: Verify the read-only evidence role and its main-only environment
+        run: node scripts/production-migration-boundary.mjs evidence-role-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
           PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
           PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
           PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
           STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
           STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
-      - name: Install PostgreSQL client
-        run: sudo apt-get update && sudo apt-get install --yes postgresql-client
+      - name: Require the trusted evidence-role verdict
+        env:
+          VERDICT: ${{ steps.role.outputs.verdict }}
+        run: test "$VERDICT" = verified
+      - id: review
+        name: Collect read-only review evidence for the candidate (not an authorization)
+        if: inputs.candidate_sha != ''
+        run: node scripts/production-migration-boundary.mjs review-evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.candidate_sha }}
+          RELEASE_PR_NUMBER: ${{ inputs.release_pr_number }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
+          PRODUCTION_SUPABASE_URL: ${{ vars.PRODUCTION_SUPABASE_URL }}
+          PRODUCTION_EXPECTED_DATABASE_HOST: ${{ vars.PRODUCTION_EXPECTED_DATABASE_HOST }}
+          PRODUCTION_EXPECTED_SUPABASE_HOST: ${{ vars.PRODUCTION_SUPABASE_HOST }}
+          STAGING_DATABASE_HOST: ${{ vars.STAGING_DATABASE_HOST }}
+          STAGING_SUPABASE_HOST: ${{ vars.STAGING_SUPABASE_HOST }}
+      - name: Upload the read-only review evidence (not an authorization)
+        if: inputs.candidate_sha != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: production-migration-review-evidence
+          path: ${{ runner.temp }}/production-migration-review-evidence/production-migration-review-evidence.json
+          if-no-files-found: error
+          retention-days: 30
       - name: Audit production migration evidence in read-only mode
         run: node scripts/audit-production-migration-evidence.mjs --report production-migration-evidence-report.json
         env:
-          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_SUPABASE_DB_URL }}
+          PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_EVIDENCE_DATABASE_URL }}
       - name: Upload sanitized evidence report
         if: always()
         uses: actions/upload-artifact@v7

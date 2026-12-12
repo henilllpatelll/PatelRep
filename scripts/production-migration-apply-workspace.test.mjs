@@ -7,6 +7,7 @@ import test from 'node:test'
 import {
   PINNED_SUPABASE_CLI_VERSION,
   buildVerifiedApplyWorkspace,
+  cliEnvironment,
   optionsFromEnvironment,
   parseAppliedMigrations,
   parseDryRunOutput,
@@ -16,6 +17,20 @@ import {
   verifyApplied,
   verifyFetchedMirror,
 } from './production-migration-apply-workspace.mjs'
+import { historyFingerprint, sha256Hex } from './production-migration-authorization.mjs'
+// Phase 0.2 Phase E (PR-A): the authorization-boundary suites run inside this file, which both required runners already execute
+// (Release Workflow Contract in ci.yml and `npm run db:test`). Listing them in ci.yml directly would change the byte-pinned
+// release-workflow-contract block (scripts/developer-harness-v2-ci-workflow.test.mjs, a V2 enforcement-set file), which needs a
+// separate owner-approved protected transition. The last test below fails if any of these imports is removed.
+import './production-migration-authorization.test.mjs'
+import './production-migration-registry.test.mjs'
+import './production-migration-gate.test.mjs'
+import './production-migration-approval-workflow.test.mjs'
+// Phase 0.2 Phase E (PR-A v5): F1 schema verification, F2 final check + F4 review evidence, F5 evidence role, F3 queue simulation.
+import './production-schema-verification.test.mjs'
+import './production-migration-final-check.test.mjs'
+import './production-evidence-role.test.mjs'
+import './production-concurrency-queue-simulation.test.mjs'
 
 const read = (file) => readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
 const script = read('scripts/production-migration-apply-workspace.mjs')
@@ -83,14 +98,22 @@ function harness(overrides = {}) {
   mkdirSync(migrationsDirectory)
   writeFileSync(join(migrationsDirectory, '001_a.sql'), 'select 1;\n')
   writeFileSync(join(migrationsDirectory, '004_new.sql'), 'select 4;\n')
+  for (const [name, content] of Object.entries(overrides.files ?? {})) writeFileSync(join(migrationsDirectory, name), content)
   writeFileSync(join(root, 'config.toml'), 'project_id = "x"\n')
   const runnerTemp = join(root, 'runner')
   mkdirSync(runnerTemp)
+  // Phase 0.2 Phase E (PR-A): a mutating apply needs the authorization allowance (exact files, raw-byte digests, history).
   const options = {
     databaseUrl: 'postgresql://user:secret@db.example:5432/postgres',
     runnerTemp, migrationsDirectory, configPath: join(root, 'config.toml'),
+    allowance: { id: 'prod-004-r1', files: [{ filename: '004_new.sql', sha256: sha256Hex(Buffer.from('select 4;\n')) }] },
+    expectedHistoryFingerprint: historyFingerprint(REMOTE),
+    // Phase E PR-A v5 (F2): the boundary's mandatory final check; recorded so call order proves it runs right before the push.
+    beforeMutation: (context) => { calls.push('beforeMutation'); finalChecks.push(context) },
+    ...(overrides.options ?? {}),
   }
   const calls = []
+  const finalChecks = []
   const live = () => ({
     remoteRows: REMOTE,
     migrations: [{ filename: '001_a.sql', version: '001' }, { filename: '004_new.sql', version: '004' }],
@@ -121,7 +144,7 @@ function harness(overrides = {}) {
       return { status: 0, stdout: '', stderr: 'Applying migration 004_new.sql...\n' }
     },
   }
-  return { root, runnerTemp, options, calls, deps }
+  return { root, runnerTemp, options, calls, deps, finalChecks }
 }
 const leftovers = (h) => readdirSync(h.runnerTemp)
 
@@ -203,8 +226,10 @@ function mutate(evaluationOverrides) {
 }
 
 test('remote history holding both 020 and 0201 is handed to the real CLI dry run (no pre-CLI ordering guard)', () => {
+  const rows = [...REMOTE, { version: '020', name: 'fix_credits_decimal' }, { version: '0201', name: 'logbook_expires' }]
   const h = harness({
-    live: () => ({ ...base(), remoteRows: [...REMOTE, { version: '020', name: 'fix_credits_decimal' }, { version: '0201', name: 'logbook_expires' }] }),
+    options: { expectedHistoryFingerprint: historyFingerprint(rows) },
+    live: () => ({ ...base(), remoteRows: rows }),
     runSupabase: (args, { cwd }) => {
       if (args[1] !== 'fetch') return null
       mkdirSync(join(cwd, 'supabase', 'migrations'), { recursive: true })
@@ -237,8 +262,13 @@ test('apply rebuilds from scratch, re-verifies, and only then pushes once', () =
   assert.deepEqual(h.calls, [
     'guard', '--version', 'evaluate', 'migration fetch', 'evaluate', 'db push --dry-run',
     'guard', '--version', 'evaluate', 'migration fetch', 'evaluate', 'db push --dry-run',
+    'beforeMutation',
     'db push',
   ])
+  // The final check receives the exact second (verified) workspace, which still exists at that moment.
+  assert.equal(h.finalChecks.length, 1)
+  assert.equal(h.finalChecks[0].workspace, workspaces[1])
+  assert.deepEqual(h.finalChecks[0].pendingFiles, ['004_new.sql'])
   assert.deepEqual(leftovers(h), [])
 })
 
@@ -248,13 +278,95 @@ test('apply refuses when the CLI applied something other than the verified plan'
   assert.deepEqual(leftovers(h), [])
 })
 
-test('apply with nothing pending performs no push', () => {
+// Phase 0.2 Phase E (PR-A): an allowance always names files, so "nothing pending" now means the authorization no longer matches.
+test('apply refuses (and never pushes) when nothing is pending but the authorization names files', () => {
   const h = harness({
     live: () => mutate({ missingOnRemote: [], status: 'CLEAN' }),
     runSupabase: (args) => (args.includes('--dry-run') ? { status: 0, stdout: '', stderr: 'Remote database is up to date.\n' } : null),
   })
-  assert.deepEqual(runApply(h.options, h.deps), { applied: [] })
+  assert.throws(() => runApply(h.options, h.deps), /omit authorized file\(s\): 004_new\.sql/)
   assert.ok(!h.calls.includes('db push'))
+  assert.deepEqual(leftovers(h), [])
+})
+
+// ---- Phase 0.2 Phase E (PR-A): the authorization allowance is re-proven in every build pass ----------------------------
+
+test('apply without the final pre-mutation verification (F2) refuses before any target, CLI or database access', () => {
+  for (const beforeMutation of [undefined, null, 'yes', {}]) {
+    const h = harness({ options: { beforeMutation } })
+    assert.throws(() => runApply(h.options, h.deps), /requires the final pre-mutation verification/)
+    assert.deepEqual(h.calls, [], 'nothing runs')
+  }
+})
+
+test('apply without an authorization allowance refuses before any target, CLI or database access', () => {
+  for (const options of [{ allowance: undefined }, { allowance: { id: 'x', files: [] } }, { expectedHistoryFingerprint: '' }, { expectedHistoryFingerprint: 'f'.repeat(63) }]) {
+    const h = harness({ options })
+    assert.throws(() => runApply(h.options, h.deps), /requires a verified authorization allowance/)
+    assert.deepEqual(h.calls, [], 'nothing runs')
+  }
+})
+failing('the pending file differs from its authorized digest', { options: { allowance: { id: 'x', files: [{ filename: '004_new.sql', sha256: 'a'.repeat(64) }] } } }, /004_new\.sql differs from its authorized digest/, ['guard', '--version', 'evaluate'])
+failing('an extra pending migration is not authorized', {
+  files: { '005_more.sql': 'select 5;\n' },
+  live: () => ({ ...base(), migrations: [...base().migrations, { filename: '005_more.sql', version: '005' }], evaluation: { ...base().evaluation, missingOnRemote: ['4', '5'] } }),
+}, /include unauthorized file\(s\): 005_more\.sql/, ['guard', '--version', 'evaluate'])
+failing('the CLI plans the authorized files in a different order (refused before any push)', {
+  files: { '005_more.sql': 'select 5;\n' },
+  options: { allowance: { id: 'x', files: [{ filename: '004_new.sql', sha256: sha256Hex(Buffer.from('select 4;\n')) }, { filename: '005_more.sql', sha256: sha256Hex(Buffer.from('select 5;\n')) }] } },
+  live: () => ({ ...base(), migrations: [...base().migrations, { filename: '005_more.sql', version: '005' }], evaluation: { ...base().evaluation, missingOnRemote: ['4', '5'] } }),
+  runSupabase: (args) => (args.includes('--dry-run') ? { status: 0, stdout: '', stderr: 'Would push these migrations:\n • 005_more.sql\n • 004_new.sql\n' } : null),
+}, /not the authorized order/)
+test('the Supabase CLI never receives a GitHub credential', () => {
+  const env = cliEnvironment({ PATH: '/bin', GH_TOKEN: 'ghs_x', GITHUB_TOKEN: 'ghs_y', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'z', PRODUCTION_SUPABASE_DB_URL: 'postgresql://x' })
+  assert.deepEqual(Object.keys(env).sort(), ['PATH', 'PRODUCTION_SUPABASE_DB_URL'])
+  assert.match(script, /env: cliEnvironment\(\), maxBuffer/)
+})
+failing('an authorized migration is no longer pending (omitted)', { options: { allowance: { id: 'x', files: [{ filename: '004_new.sql', sha256: sha256Hex(Buffer.from('select 4;\n')) }, { filename: '005_more.sql', sha256: 'b'.repeat(64) }] } } }, /omit authorized file\(s\): 005_more\.sql/)
+failing('production history differs from the authorized history', { options: { expectedHistoryFingerprint: 'c'.repeat(64) } }, /differs from the authorized history/, ['guard', '--version', 'evaluate'])
+test('HARD FAIL before mutation: the pending file is substituted after the first check (re-hashed after the copy)', () => {
+  const h = harness()
+  let evaluations = 0
+  const inner = h.deps.evaluateLive
+  h.deps.evaluateLive = (allowPending) => {
+    evaluations += 1
+    if (evaluations === 2) writeFileSync(join(h.options.migrationsDirectory, '004_new.sql'), 'drop table tenants;\n')
+    return inner(allowPending)
+  }
+  assert.throws(() => runApply(h.options, h.deps), /004_new\.sql differs from its authorized digest/)
+  assert.ok(!h.calls.includes('db push'))
+  assert.deepEqual(leftovers(h), [])
+})
+test('the PR-A boundary suites stay registered in this required test file', () => {
+  const self = read('scripts/production-migration-apply-workspace.test.mjs')
+  for (const suite of ['production-migration-authorization', 'production-migration-registry', 'production-migration-gate', 'production-migration-approval-workflow',
+    'production-schema-verification', 'production-migration-final-check', 'production-evidence-role', 'production-concurrency-queue-simulation']) {
+    assert.match(self, new RegExp(`^import '\./${suite}\.test\.mjs'$`, 'm'), suite)
+  }
+  const ci = read('.github/workflows/ci.yml')
+  assert.match(ci, /node --test [^\n]*scripts\/production-migration-apply-workspace\.test\.mjs/)
+  assert.match(read('package.json'), /"db:test": "node --test [^"]*scripts\/production-migration-apply-workspace\.test\.mjs/)
+})
+
+test('HARD FAIL before mutation: the pending file is substituted between the last check and the copy into the workspace', () => {
+  // Evaluation 4 is the second build pass's post-fetch read: the initial re-check already passed, so only the post-copy
+  // re-hash (Workspace) can catch bytes swapped right before the copy (mutation-proof for that check).
+  const h = harness()
+  let evaluations = 0
+  const inner = h.deps.evaluateLive
+  h.deps.evaluateLive = (allowPending) => {
+    evaluations += 1
+    if (evaluations === 4) writeFileSync(join(h.options.migrationsDirectory, '004_new.sql'), 'drop table tenants;\n')
+    return inner(allowPending)
+  }
+  assert.throws(() => runApply(h.options, h.deps), /Workspace pending production migrations[\s\S]*004_new\.sql differs from its authorized digest|004_new\.sql differs from its authorized digest/)
+  assert.ok(!h.calls.includes('db push'), 'the mutating push never runs')
+  assert.deepEqual(leftovers(h), [])
+})
+
+test('the CLI entry point no longer offers apply (only plan and verify-applied)', () => {
+  assert.match(script, /const commands = \{ plan: runPlan, 'verify-applied': verifyApplied \};/)
+  assert.doesNotMatch(script, /apply: runApply/)
 })
 
 test('apply passes --yes only to the verified real push and never to fetch or dry runs', () => {
@@ -334,37 +446,42 @@ test('production no longer applies migrations from the normal repository workspa
   assert.doesNotMatch(workflow, /continue-on-error/)
 })
 
-test('the migrate job applies through the verified ephemeral workspace under the protected production environment', () => {
+// Phase 0.2 Phase E (PR-A): the apply runs trusted main's boundary (which calls runApply with the authorization allowance and then
+// verifyApplied) inside the approval environment; target guard, drift and post-apply proof run inside that one trusted step.
+test('the migrate job applies through the trusted boundary under the approval-gated environment', () => {
   const migrate = job('production-db-migrate')
-  assert.match(migrate, /environment: production/)
+  assert.match(migrate, /\n {4}environment: production-migration-approval\n/)
   assert.match(migrate, new RegExp(`version: ${PINNED_SUPABASE_CLI_VERSION.replaceAll('.', '\\.')}`))
-  const guard = stepIndex(migrate, 'node scripts/production-target-guard.mjs')
-  const apply = stepIndex(migrate, 'node scripts/production-migration-apply-workspace.mjs apply')
-  const drift = stepIndex(migrate, 'node scripts/check-db-drift.mjs --environment production')
-  const applied = stepIndex(migrate, 'node scripts/production-migration-apply-workspace.mjs verify-applied')
+  const attempt = stepIndex(migrate, 'test "$GITHUB_RUN_ATTEMPT" = 1')
+  const checkout = stepIndex(migrate, 'ref: ${{ github.sha }}')
+  const apply = stepIndex(migrate, 'node scripts/production-migration-boundary.mjs apply')
   const contracts = stepIndex(migrate, '--file scripts/schema-contracts.sql')
-  assert.ok(guard < apply && apply < drift && drift < applied && applied < contracts, 'guard, apply, clean drift, post-apply proof, schema contracts — in order')
-  assert.ok(stepIndex(migrate, 'postgresql-client') < apply, 'psql is installed before the apply script reads history')
-  assert.equal((migrate.match(/production-migration-apply-workspace\.mjs apply/g) ?? []).length, 1)
-  for (const variable of ['PRODUCTION_SUPABASE_DB_URL', 'PRODUCTION_SUPABASE_URL', 'PRODUCTION_EXPECTED_DATABASE_HOST', 'PRODUCTION_EXPECTED_SUPABASE_HOST']) {
-    const applyStep = migrate.slice(apply, drift)
-    assert.match(applyStep, new RegExp(variable), `${variable} reaches the apply step`)
+  assert.ok(attempt < checkout && checkout < apply && apply < contracts, 'first attempt, trusted checkout, authorized apply, schema contracts — in order')
+  assert.ok(stepIndex(migrate, 'postgresql-client') < apply, 'psql is installed before the boundary reads history')
+  assert.doesNotMatch(migrate, /production-migration-apply-workspace\.mjs|target_sha \}\}\n {10}fetch-depth|git checkout --detach/)
+  const applyStep = migrate.slice(apply, contracts)
+  for (const variable of ['PRODUCTION_SUPABASE_DB_URL: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}', 'PRODUCTION_SUPABASE_URL', 'PRODUCTION_EXPECTED_DATABASE_HOST', 'PRODUCTION_EXPECTED_SUPABASE_HOST', 'PREFLIGHT_PENDING_FINGERPRINT', 'PREFLIGHT_HISTORY_FINGERPRINT', 'PREFLIGHT_EVALUATED_AT']) {
+    assert.ok(applyStep.includes(variable), `${variable} reaches the apply step`)
   }
+  const boundary = read('scripts/production-migration-boundary.mjs')
+  const fn = boundary.slice(boundary.indexOf('export function apply('), boundary.indexOf('export function gate('))
+  for (const [a, b] of [['assertRunApproved', 'deps.runApply'], ['authorize(ctx, deps, candidate, facts)', 'deps.runApply'], ['deps.runApply', 'deps.verifyApplied'], ['deps.verifyApplied', "state: 'applied_verified'"]]) {
+    assert.ok(fn.indexOf(a) > 0 && fn.indexOf(a) < fn.indexOf(b), `${a} precedes ${b}`)
+  }
+  assert.match(fn, /allowance: \{ id: entry\.id, files: entry\.files \}, expectedHistoryFingerprint: facts\.historyFingerprint/)
 })
 
-test('the preflight proves the workspace and CLI plan (dry run) before any approval-gated apply', () => {
+test('the preflight is read-only and never runs the CLI or the apply workspace; the dry run runs twice inside the approved apply', () => {
   const preflight = job('production-db-preflight')
-  assert.match(preflight, /environment: production/)
-  const drift = stepIndex(preflight, 'node scripts/check-db-drift.mjs --environment production --allow-pending')
-  const plan = stepIndex(preflight, 'node scripts/production-migration-apply-workspace.mjs plan')
-  assert.ok(drift < plan)
-  assert.match(preflight.slice(plan - 200, plan), /steps\.drift\.outputs\.pending == 'true'/)
-  assert.doesNotMatch(preflight, /migration-apply-workspace\.mjs apply/)
-  assert.ok(stepIndex(preflight, 'node scripts/production-target-guard.mjs') < plan)
+  assert.match(preflight, /\n {4}environment: production-migration-evidence\n/)
+  assert.match(preflight, /run: node scripts\/production-migration-boundary\.mjs preflight/)
+  assert.doesNotMatch(preflight, /setup-cli|migration-apply-workspace\.mjs|secrets\.PRODUCTION_MIGRATION_DATABASE_URL \}\}\n {8}run: node/)
+  assert.match(script, /const first = buildVerifiedApplyWorkspace\(options, deps\);\n {2}first\.cleanup\(\);\n {2}const second = buildVerifiedApplyWorkspace\(options, deps\);/)
 })
 
-test('deployment still waits for the verified migration job', () => {
-  assert.match(job('deploy-api'), /needs: \[[^\]]*production-db-migrate[^\]]*\]/)
+test('deployment waits for the migration gate, which waits for the migration job', () => {
+  assert.match(job('deploy-api'), /needs: \[[^\]]*production-migration-gate[^\]]*\]/)
+  assert.match(job('production-migration-gate'), /needs: \[resolve-and-verify-eligibility, production-db-preflight, production-db-migrate\]/)
 })
 
 // ---- required CI execution of the real-CLI contract --------------------------------------------------------------
