@@ -67,7 +67,7 @@
           },
           "reviewed_source": {
             "pr": 252,
-            "ref": "9f08bd085885c31dec457a9ef6586daae4137b3f",
+            "ref": "3b08a692aad181484cb47512a0bb14bd4ceb9828",
             "pinned_at": "2026-12-12"
           },
           "digests": {
@@ -151,7 +151,7 @@
             "scripts/developer-harness-v3/ops/telegram/render.mjs": "29a27e226a1429ea8d2e2b3193e630e642ce41661fc99d4d25d8f0afa827d4ff",
             "scripts/developer-harness-v3/ops/telegram/transport.mjs": "54549694cee127631d3ad5264207c7134f2bff277b8db334199582e7273de6c3",
             "scripts/developer-harness-v3/ops/trust-observer.mjs": "899499a0eb7b86dce8fdb76c8e84a62d009356c51bfe321d6f49d434e023121b",
-            "scripts/developer-harness-v3/orchestrator/activation-gates.mjs": "eb493775667163655eaeb9deb5d8eb8cdf3a0a1405ab712db421c6d8309675f4",
+            "scripts/developer-harness-v3/orchestrator/activation-gates.mjs": "6f0c3177f692b49dbabe758b087dc11a8c084d7ed3f1c887b1a4d0909289f445",
             "scripts/developer-harness-v3/orchestrator/cleanup.mjs": "233df94e523d7f042adef056448e782dd850d1885e7a8074371165b3e020b9fb",
             "scripts/developer-harness-v3/orchestrator/containment/containment.mjs": "97c84b1fd4159580046db2f88a330ecfa44c4bea828933ccbfe1d3d19d123244",
             "scripts/developer-harness-v3/orchestrator/context-renewal.mjs": "bf104bb3310233fc70ed279fcd025b3cc520af6a7945767452088153b464d16b",
