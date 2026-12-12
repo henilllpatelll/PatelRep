@@ -1,4 +1,4 @@
-// D3.5 — inactive mode and authority boundaries: every D3.5 capability is simulated and inactive; live execution stays refused with every activation gate open; D3.5 changed no
+// D3.5 — inactive mode and authority boundaries: every D3.5 capability is simulated and inactive; live execution stays refused while any activation gate is unclosed; D3.5 changed no
 // protected file (authority code, contracts, the lifecycle reducer — byte-identical to verified main 90204d83 and to the V2 dh3 scope pins); the D3.3 resource thresholds and the
 // one-reasoning-session operational default are unchanged; and the new durable intents/restores never stand in for the authority evaluator.
 import test from 'node:test'
@@ -8,6 +8,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GATES, liveExecutionAllowed } from '../orchestrator/activation-gates.mjs'
+import { D36_CLOSED, closedIds, historicalCounts } from './d36-closure-fixture.mjs'
 import { Engine } from '../orchestrator/engine.mjs'
 import { Scheduler } from '../orchestrator/scheduler.mjs'
 import { D33_THRESHOLDS } from '../runtime/resource-governor.mjs'
@@ -48,12 +49,13 @@ test('protected files change ONLY through the reviewed, digest-pinned integratio
   }
 })
 
-test('inactive: live execution is refused; 43 activation gates (D3.6 added 3, D3.7 10, D3.8 2), none closed; the D3.5 and D3.6 gates exist; simulation alone closes nothing', () => {
-  const g = liveExecutionAllowed(); assert.equal(g.allowed, false); assert.equal(g.open.length, GATES.length); assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */ // D3.7: +10 (intentional, doc 47 §3; none closed); D3.6: +G-DELIVERY-AUTHORITY, G-REMOTE-READER, G-PUBLISHER-CREDENTIAL (doc 40)
-  assert.equal(GATES.filter((x) => x.status === 'closed').length, 0)
+test('inactive: live execution is refused; 43 activation gates (D3.6 added 3, D3.7 10, D3.8 2), only the D3.6 formal-closure set closed (doc 77; none by simulation); the D3.5 and D3.6 gates exist; simulation alone closes nothing', () => {
+  // D3.6 formal closure (doc 77): before, every gate was unclosed (`g.open.length === GATES.length`, 0 closed — kept as the historical register). Now exactly the five reviewed gates are closed; the other 38 still refuse live execution
+  const g = liveExecutionAllowed(); assert.equal(g.allowed, false); assert.deepEqual(g.open, GATES.filter((x) => !D36_CLOSED.includes(x.id)).map((x) => x.id)); assert.equal(g.open.length, GATES.length - D36_CLOSED.length); assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */ // D3.7: +10 (intentional, doc 47 §3; none closed); D3.6: +G-DELIVERY-AUTHORITY, G-REMOTE-READER, G-PUBLISHER-CREDENTIAL (doc 40)
+  assert.deepEqual(closedIds(GATES), [...D36_CLOSED]); assert.equal(historicalCounts().closed, 0, 'D3.5 through D3.9 closed none (historical register)')
   for (const id of ['G-LIFECYCLE-P6', 'G-OWNER-ACTION-EVIDENCE', 'G-LEDGER-FRESHNESS-WITNESS', 'G-PARALLEL-REASONING', 'G-LIVE-RECOVERY-ADAPTERS', 'G-INTENT-EVALUATOR', 'G-ISSUER-INDEPENDENT-FACTS', 'G-LIVE-ADAPTER', 'G-TECH-SUSPENSION-STATE', 'G-UNATTENDED-LONG-WAIT', 'G-FULL-WORKER', 'G-WORKER-ACCOUNT', 'G-CRED-ISOLATION', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH', 'G-OWNER-AUTH', 'G-ISSUER-ACCOUNTS', 'G-ISSUER-KEYS', 'G-V3-CI', 'G-NEIGHBOR-TEST']) assert.ok(GATES.some((x) => x.id === id), id)
   const h = H(); try {
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:43 activation gates open/ /* D3.7: +10 gates */)
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:38 activation gates open/ /* D3.7: +10 gates; D3.6 formal closure (doc 77): 43 - 5 closed = 38 still unclosed */)
     assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false }, snapshotRoot: h.dirs.snapshots }), /SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS/)
   } finally { h.close() }
 })
