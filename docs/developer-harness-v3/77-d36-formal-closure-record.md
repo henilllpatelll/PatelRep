@@ -77,3 +77,38 @@ On landing, D3.6's protected integration is complete: every D3.6 proposal and co
 ## 9. Publication procedure and post-merge record
 Order (V2 doc 13 §9, Option A; doc 76 §10.2 as precedent): implementation commit (register, tests, fixture, this record) → owner re-pin commit (`bypass-pins.mjs --scope dh3-d33 --write --from-ref <implementation commit>`, then only `PINS['docs/developer-harness-v2/bypass-scopes.json']` in `enforcement-set.mjs`) → review of the exact candidate X → authorized publication of the implementation PR → Staging Gate reports exactly two unauthorized protected changes (`bypass-scopes.json` from `eb6af80a…`, `enforcement-set.mjs` from `6c79bd1b…`) → a NEWER register-only PR adds PT-NNNN with those exact from/to digests → owner merges it → ordinary merge commit of `origin/main` into the implementation branch → protected CI (exact Node 24.24.0), Mobile CI, Staging Gate with carry-forward and publication-time revalidation → owner merge-time freshness check → owner merge using an ordinary merge commit (required by the owner for future implementation landings; no squash or rebase), so X stays in `main`'s history → post-merge verification and DH-01 re-pin from trusted `main`.
 Recorded only once observed (UNOBSERVED at writing): implementation PR number, register PR number, PT id, X, H, the re-pin `to` digests, the merge commit, post-merge CI run ids, and the DH-01 reconciliation.
+
+### §9.1 Observed final closeout evidence (2026-12-12 UTC)
+
+This append-only record supplies the evidence that was unobserved when the owner package was written. The earlier sections remain historical; none of the gate requirements or dispositions changes.
+
+| Item | Observed identity / result |
+|---|---|
+| Approved closure patch SHA-256 | `6d1a000baed1b672ffa3ff408d6c0ac299fb385383b3a944cdb84ea8f296987a` |
+| Implementation commit | `3b08a692aad181484cb47512a0bb14bd4ceb9828` |
+| Implementation tree | `788162882790d20a84501892903f1288d958f701` |
+| Re-pin / reviewed candidate X | `2afc5a007f6ac503eff9de86f156abffd2e83c37` |
+| Reviewed X tree | `e044e7e65ef7faf01d0bb5d583d2f9dd15484e74` |
+| Implementation PR | #293, exact X initially published as draft |
+| Authorization PR | #294, register-only commit `8dea274b6d1818178a1542f54dc19d6dfab1a72b` |
+| Authorization | PT-0005; owner-approved December 12–19 inclusive UTC; exactly two protected changes |
+| Trusted authorization commit T | `7ee377105bbfe2d6445449e3504ff1da2364177f` |
+| Authorization register blob | `77296fda2954a9b06ad3777239cf54006c7c3e9c` |
+| Authorization entry canonical digest | `9a50aafc52bd9c411596c52fdfcbdd92ccacde6a197ed329dc0d45315dc93d13` |
+| Carry-forward H | `b14402c9224460d35888b27489f32559313d526b`, parents X and T |
+| H tree | `4f3d84825a3265ada0d540f0bdf06e5d0b4d586e` |
+| Landed main | `4c90774bed90c798f6440573a4a7867125bf284d`, merged 2026-12-12 19:53:09 UTC |
+| Landed tree | Identical to reviewed H tree |
+| Re-pin source | Exact implementation commit above, 185 closure files; 184 unchanged, one changed, none added or removed |
+| Scope LF SHA-256, from → to | `eb6af80a8a9cbf6d6d18a91f30fb83965971c01a12fb64204f12984a70caf4f7` → `372ffe5ef09d91c9b93707caa4ba665c55e7b4a4dc421eb539b94e60c6990f7f` |
+| Enforcement-set LF SHA-256, from → to | `6c79bd1bb59e183ce2241a1c776b6efbbe4c20277c8b6acc1d803c8930ee2a42` → `c2fc4407b6d4a5b07cff89bc3117076685d733844d76317c21ec661b4e8ee714` |
+
+**Protected evidence (independently read through GitHub).** Initial X CI 48951904036 and Mobile CI 48951903961 passed; Staging Candidate 48953069418, provenance job 150564651383, refused exactly the two unauthorized protected changes, with historical provenance and register integrity passing. Register PR #294 CI 48953539272, Mobile CI 48953539245 and staging 48954677877 passed; provenance job 150569799342 observed PT-0005 added and no protected changes. Final H CI 48963431440, Mobile CI 48963431483 and staging 48964336849 passed; provenance job 150600609772 proved the exact carry-forward tree and PT-0005, with no register edits or other problems. Staging Gate check 150600593284 (integration 15368) confirmed publication-time revalidation, exact head, unchanged main and valid authorization. Ruleset 17358515 remained active, strict, with zero bypass actors and both required gates bound to integration 15368.
+
+Post-merge main CI 49018851714 and Mobile CI 49018851755 passed on the landed commit. Release Workflow Contract job 150775365625 retrieved the exact pinned source `3b08a692aad181484cb47512a0bb14bd4ceb9828` (185 files), passed shipped-pin provenance and V2 security regressions, verified exact Linux Node 24.24.0 and enforcing SQLite authorizer (27 classes and virtual tables), and passed 1,284 integrated tests in 134 files plus 24 separately labelled historical supplementary tests, zero reported problems. Main-push staging 49020094172 correctly skipped candidate-only deployment. Production request 49020135194 skipped the request job; no production release is claimed. The original push health check 49018851711 was cancelled; subsequent health checks, including 49028388259, passed. PT-0005 is consumed by the landed from/to transition; its historical entry is retained.
+
+**Owner-reported local DH-01 evidence (not direct independent access to the owner's machine).** On 2026-12-12, the owner ran reconciliation against the exact landed commit/tree. Installed guard and hook sources matched main; one previous pin set with 20 files was backed up with verified integrity; the new single pin set has 20 files, exactly the scope pin changed, all 19 other pins unchanged. Previous installed pin-file SHA-256: `0F4F3A9BB731894BF21F4F3F4A92E25048EA889C403B74CB81FFB5931AC3D4BC`. New installed pin-file SHA-256: `348A1AB09342E0DA08BF9E8DFE92B8C3A53D37E6BAEAF15BA0AEA5CED8B5A054`. Private evidence record dated 20261212T215433Z retained by the owner. Launch guard returned VERIFIED; exact checkout, clean working tree and remote main rechecked; final result DH-01 OWNER RECONCILIATION PASS. No private path or credential material is needed in this record.
+
+**Merge-method discrepancy, preserved rather than waived.** Both #294 and #293 landed as single-parent commits, not the recommended ordinary merge commits; #293's only parent is T. The reviewed H and implementation commit are not preserved in main's ancestry by that landing. Their content was independently verified; the exact pinned implementation was retrieved in post-merge protected CI. This is a procedural deviation from §8–9, not evidence of a weakened check or a resolution of PIN-RETRIEVAL / G-MERGE-STRATEGY-VERIFIED. Historical PR retention remains a retrieval dependency; durable independently verified retrieval and merge-strategy enforcement remain required before activation. No history rewrite, pin substitution or retroactive approval is asserted.
+
+**Closeout verdict.** The technical evidence supports the owner-approved five-gate closure and the D36-CLOSE disposition with G-DELIVERY-AUTHORITY retained prepared. On human landing of this evidence-only record after protected checks, D3.6 formal closure and D3.7 acceptance requirement 9 are recorded as satisfied under the owner-approved carve-out; D3.7 as a whole remains unaccepted. The 43-gate register remains 5 closed, 6 prepared, 32 open. No other residual, security requirement or activation gate is closed by this evidence record. The stronger R-57 policy implementation and verification, R31r1 dedicated independent semantic review, and real externally trusted policy bootstrap remain outstanding prerequisites to G-DELIVERY-AUTHORITY closure. V2 and DH-01 remain authoritative; V3 remains inactive; active actions remain empty. No production or activation authorization is granted.
