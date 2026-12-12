@@ -22,6 +22,7 @@ import { observeAll, recordObservation } from '../ops/observer.mjs'
 import { createProjection } from '../ops/projection/index.mjs'
 import { INDEPENDENCE_GATES, TRUST_STATES, trustState } from '../ops/projection/trust.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
+import { D36_CLOSED, closedIds } from './d36-closure-fixture.mjs'
 import { render } from '../ops/telegram/render.mjs'
 
 const MIN = 60_000
@@ -165,7 +166,7 @@ test('SELF-CLAIMS are ignored: a controller-written payload that says independen
   assert.equal(trust(w.h).containment.trust, 'invalid', 'a positive claim with no check time is invalid'); w.close()
 })
 
-test('trustState(): the ONLY route to independently_verified needs a viewer-verified independent source AND the dependency gates CLOSED; today no gate is closed, so the state is unreachable — and a self-claim can never reach it', () => {
+test('trustState(): the ONLY route to independently_verified needs a viewer-verified independent source AND the dependency gates CLOSED; today no gate it depends on is closed (the D3.6 formal closure closed none of them), so the state is unreachable — and a self-claim can never reach it', () => {
   const closed = GATES.map((g) => ({ ...g, status: 'closed' })); const base = { present: true, valid: true, fresh: true, simulated: true }
   assert.equal(trustState({ ...base, component: 'exclusion', viewerVerified: true, gates: closed }), 'independently_verified'); assert.equal(trustState({ ...base, component: 'restore_seal', viewerVerified: true, gates: closed }), 'independently_verified')
   assert.equal(trustState({ ...base, component: 'exclusion', viewerVerified: true }), 'simulated', 'open gates (the real register)'); assert.equal(trustState({ ...base, component: 'exclusion', viewerVerified: false, gates: closed }), 'simulated', 'not verified by this layer')
@@ -173,7 +174,9 @@ test('trustState(): the ONLY route to independently_verified needs a viewer-veri
   const partial = closed.map((g) => (g.id === 'G-LEDGER-FRESHNESS-WITNESS' ? { ...g, status: 'prepared' } : g)); assert.equal(trustState({ ...base, component: 'restore_seal', viewerVerified: true, gates: partial }), 'simulated', 'every dependency gate must be closed')
   const order = [[{ present: false }, 'unknown'], [{ valid: false }, 'invalid'], [{ unavailable: true, fresh: false }, 'unavailable'], [{ fresh: false }, 'stale'], [{ simulated: false }, 'reported'], [{}, 'simulated']]
   for (const [o, want] of order) assert.equal(trustState({ ...base, ...o }), want, JSON.stringify(o))
-  assert.ok(GATES.every((g) => g.status !== 'closed'), 'no activation gate is closed in this repository')
+  // D3.6 formal closure (doc 77): before, "no activation gate is closed". Now only the reviewed five are, and every trust-dependency gate stays unclosed
+  assert.deepEqual(closedIds(GATES), [...D36_CLOSED], 'only the reviewed D3.6 formal-closure set is closed in this repository')
+  for (const ids of Object.values(INDEPENDENCE_GATES)) for (const id of ids ?? []) assert.notEqual(GATES.find((g) => g.id === id).status, 'closed', `${id}: a trust dependency gate stays unclosed`)
 })
 
 test('the projection is READ-ONLY: viewing writes no observation, requests no seal and engages / releases nothing; the Telegram carrier repeats the projection\'s own words (engaged is always stated; "verified" never appears)', async () => {

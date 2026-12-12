@@ -1,5 +1,5 @@
 // D3.7 authority, isolation and activation accounting: the authoritative policy makes merge / release / recovery impossible; P8 semantics on a disposable copy; identity and
-// credential separation; protected files untouched; no network / termination / credential read in D3.7 code; nothing activated, no gate closed (SIMULATED).
+// credential separation; protected files untouched; no network / termination / credential read in D3.7 code; nothing activated, no gate closed by D3.7 (SIMULATED; the only closed gates are the D3.6 formal-closure set, doc 77).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { evaluate as repoEvaluate } from '../authority/evaluator.mjs'
 import { loadContractFile } from '../authority/contract.mjs'
 import { GATES, liveExecutionAllowed } from '../orchestrator/activation-gates.mjs'
+import { D36_CLOSED, closedIds } from './d36-closure-fixture.mjs'
 import { ReleaseController } from '../orchestrator/release/release-controller.mjs'
 import { p8Authority } from '../orchestrator/sim/release-harness.mjs'
 import { AUTHORITY_STATE_PINS, authorityState } from '../orchestrator/sim/authority-state.mjs'
@@ -104,8 +105,9 @@ test('isolation boundaries: D3.7 code has no network call, no process terminatio
   assert.ok(!/merge_pull_request|production_release|production_recovery/.test(auth.split('ACTION_IDENTITY')[1].split('})')[0]), 'the D3.6 publisher identity map still has no merge / release action')
 })
 
-test('activation accounting: 43 gates (D3.7 +10, D3.8 +2), none closed, live execution refused; a SIMULATED controller exclusion is refused outside simulation (R-32); release ownership never released by time', async () => {
-  assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */; assert.equal(GATES.filter((g) => g.status === 'closed').length, 0); assert.equal(liveExecutionAllowed().allowed, false)
+test('activation accounting: 43 gates (D3.7 +10, D3.8 +2), only the D3.6 formal-closure set closed (none of the D3.7 gates), live execution refused; a SIMULATED controller exclusion is refused outside simulation (R-32); release ownership never released by time', async () => {
+  // D3.6 formal closure (doc 77): before, `0 closed`; now exactly the five reviewed D3.6 gates, and every D3.7 gate below is still unclosed
+  assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */; assert.deepEqual(closedIds(GATES), [...D36_CLOSED]); assert.equal(liveExecutionAllowed().allowed, false)
   for (const id of ['G-MERGE-RELEASE-AUTHORITY', 'G-LIFECYCLE-P9', 'G-RELEASE-WORKFLOW-V3-MODE', 'G-MERGER-CREDENTIAL', 'G-RELEASER-CREDENTIAL', 'G-RECOVERY-CREDENTIAL', 'G-PRODUCTION-READER', 'G-CONTROLLER-EXCLUSION', 'G-DERIVED-TASK-AUTHORITY', 'G-MERGE-STRATEGY-VERIFIED']) assert.ok(GATES.some((g) => g.id === id && g.status !== 'closed'), id)
   const h = await rh()
   const live = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials: h.credentials, exclusion: { kind: 'simulated', verify: () => true }, cfg: {} })

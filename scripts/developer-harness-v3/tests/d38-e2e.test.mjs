@@ -27,6 +27,7 @@ test('E2E: progress -> delivery -> genuine owner blocker -> authenticated resolu
   const t = h.projection.task(a); assert.equal(t.verification.completion.independently_verified, true); assert.equal(t.delivery.merge_receipt.method, 'merge'); assert.ok(h.projection.overview().tasks.by_state.completed === 1)
   assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM task_events WHERE json_extract(event_json,'$.owner_action_id') IS NOT NULL").get().c, 1, 'exactly one owner action, and it was authenticated')
   assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM outbox WHERE status<>'sent'").get().c, 0); assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM notification_deliveries WHERE state IN ('claimed','sending')").get().c, 0)
-  assert.equal(h.projection.overview().activation.v3_active, false); const { GATES } = await import('../orchestrator/activation-gates.mjs'); assert.equal(GATES.filter((g) => g.status === 'closed').length, 0, 'simulation closes no gate')
+  // D3.6 formal closure (doc 77): before, `0 closed`. A complete simulated delivery still closes NO gate: afterwards the closed set is exactly the reviewed D3.6 set and nothing is active
+  assert.equal(h.projection.overview().activation.v3_active, false); const { GATES } = await import('../orchestrator/activation-gates.mjs'); const { D36_CLOSED, closedIds } = await import('./d36-closure-fixture.mjs'); assert.deepEqual(closedIds(GATES), [...D36_CLOSED], 'simulation closes no gate'); assert.equal(h.projection.overview().activation.live_execution_allowed, false)
   void dash; h.close()
 })

@@ -9,6 +9,7 @@ import { FixtureClock, T0, createHarness, defaultTask } from '../orchestrator/si
 import { commitDir, loadWorld, saveWorld } from '../orchestrator/sim/sim-world.mjs'
 import { Engine } from '../orchestrator/engine.mjs'
 import { GATES, liveExecutionAllowed } from '../orchestrator/activation-gates.mjs'
+import { D36_CLOSED, closedIds, historicalCounts } from './d36-closure-fixture.mjs'
 import { reconcileSlot } from '../orchestrator/recovery.mjs'
 import { evaluate } from '../authority/evaluator.mjs'
 import { usableEvidence } from '../orchestrator/ledger/evidence-store.mjs'
@@ -189,7 +190,8 @@ test('prohibitions: live mode and non-simulated adapters are refused; the D3.2 e
   const h = H()
   assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /ENGINE\.LIVE_EXECUTION_DISABLED:\d+ activation gates open/)
   assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false }, snapshotRoot: h.dirs.snapshots }), /SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS/)
-  const open = liveExecutionAllowed(); assert.equal(open.allowed, false); assert.ok(open.open.length >= 15); assert.ok(GATES.every((g) => g.status !== 'closed'), 'D3.4 closes no activation gate'); assert.equal(liveExecutionAllowed(GATES.map((g) => ({ ...g, status: 'closed' }))).allowed, true)
+  // D3.6 formal closure (doc 77): before, "every gate unclosed". D3.4 still closes none (historical register: 0 closed); the only closed gates are the owner-reviewed D3.6 set, and live mode stays refused
+  const open = liveExecutionAllowed(); assert.equal(open.allowed, false); assert.ok(open.open.length >= 15); assert.equal(historicalCounts().closed, 0, 'D3.4 closes no activation gate'); assert.deepEqual(closedIds(GATES), [...D36_CLOSED], 'the only closed gates are the reviewed D3.6 formal-closure set'); assert.equal(liveExecutionAllowed(GATES.map((g) => ({ ...g, status: 'closed' }))).allowed, true)
   for (const action of ['activate_customer_agent_execution', 'grant_customer_agent_autonomy', 'enable_customer_agent_billing', 'use_paid_model_authentication', 'purchase_usage_or_upgrade_subscription', 'enable_host_bypass_permissions', 'bypass_hooks_or_gates', 'use_unofficial_claude_authentication', 'terminate_unowned_processes', 'delete_task_evidence', 'self_approve_candidate', 'start_bypass_permissions_session'])
     for (const identity of ['orchestrator', 'implementer', 'independent_reviewer']) assert.equal(evaluate({ policy: h.policy, request: { action, task_id: 't', params: {} }, trusted: { identity, task: { task_id: 't', fencing_token: 1, state_revision: 1, authority: {} }, environment: { kind: 'windows_host' } }, evidence: [], now: T0 }).decision, 'deny', `${identity}:${action}`)
   const src = ['engine.mjs', 'stages.mjs', 'session-runner.mjs', 'recovery.mjs'].map((f) => readFileSync(new URL(`../orchestrator/${f}`, import.meta.url), 'utf8').replace(/\/\/.*$/gm, '')).join('\n')

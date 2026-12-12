@@ -1,0 +1,74 @@
+// D3.6 FORMAL CLOSURE — test fixture (NOT an authority: the register in orchestrator/activation-gates.mjs is the only source of gate status; this file approves nothing).
+// It pins (1) the owner-approved closed set and the record each closure must cite (docs/developer-harness-v3/77-d36-formal-closure-record.md), and (2) the HISTORICAL pre-closure
+// register at trusted main b9d6abb4db8b9538ff93e9b7bbc1aaaffdec07f0 (activation-gates.mjs LF sha256 eb493775667163655eaeb9deb5d8eb8cdf3a0a1405ab712db421c6d8309675f4) as one canonical
+// digest per entry, so a test can prove that every gate outside the approved set is byte-for-byte the historical entry and that an approved gate changed ONLY its status and closure.
+import { digestOf } from '../lib/canonical.mjs'
+
+export const D36_CLOSURE_RECORD = 'docs/developer-harness-v3/77-d36-formal-closure-record.md'
+export const D36_TRUSTED_MAIN = 'b9d6abb4db8b9538ff93e9b7bbc1aaaffdec07f0'
+/** The owner-approved closed set, in register order (doc 77 §4). */
+export const D36_CLOSED = Object.freeze(['G-V3-CI', 'G-V2-PROVENANCE-FETCH', 'G-TRUSTED-GIT', 'G-TECH-SUSPENSION-STATE', 'G-LIFECYCLE-P6'])
+/** Designated by doc 39 §2 step 6 but NOT closed by the D3.6 formal closure (doc 77 §4.6): it stays `prepared`. */
+export const D36_RETAINED_PREPARED = Object.freeze(['G-DELIVERY-AUTHORITY'])
+/** The record section each closure must cite. */
+export const D36_SECTIONS = Object.freeze({ 'G-V3-CI': '§4.1', 'G-V2-PROVENANCE-FETCH': '§4.2', 'G-TRUSTED-GIT': '§4.3', 'G-LIFECYCLE-P6': '§4.4', 'G-TECH-SUSPENSION-STATE': '§4.5' })
+/** Exactly the residuals each closure keeps OPEN (a closure never closes them). */
+export const D36_RESIDUALS = Object.freeze({ 'G-V3-CI': ['R-34', 'R-38'], 'G-V2-PROVENANCE-FETCH': ['PIN-RETRIEVAL'], 'G-TRUSTED-GIT': ['R-43', 'SAME-USER-PLANTING'], 'G-LIFECYCLE-P6': ['R-33', 'G-OWNER-ACTION-EVIDENCE'], 'G-TECH-SUSPENSION-STATE': [] })
+/** Live evidence identifiers each closure must name (the binding to the verified post-merge run on trusted main). */
+export const D36_EVIDENCE_IDS = Object.freeze({ 'G-V3-CI': ['48931890724', '150495916581', '17358515', 'PR #258', 'PR #289'], 'G-V2-PROVENANCE-FETCH': ['150495916581', '9f08bd085885c31dec457a9ef6586daae4137b3f files=185', 'PR #258'],
+  'G-TRUSTED-GIT': ['PR #258', 'PT-0004', 'PR #291', '150495916581'], 'G-LIFECYCLE-P6': ['PR #258', 'PT-0004', '150495916581'], 'G-TECH-SUSPENSION-STATE': ['PR #258', 'PT-0004', '150495916581'] })
+
+/** The pre-closure register at trusted main: [id, status, canonical digest of the entry, canonical digest of the entry without its status]. */
+export const HISTORICAL_REGISTER = Object.freeze({
+  trusted_main: D36_TRUSTED_MAIN, file_lf_sha256: 'eb493775667163655eaeb9deb5d8eb8cdf3a0a1405ab712db421c6d8309675f4', ids_digest: '58120f531fcaa23e28cd66a21b80b90487298924ce374a9da6379454d76d31a5',
+  rows: Object.freeze([
+  ['G-WORKER-ACCOUNT', 'open', 'c9220dc7bd57f551870a770700bc3d9e9da04092aafada9c23f99e4013029575', '158402c528783b2dc07ab9e2fd276925f99187b47818575f85bb64d3b50ab500'],
+  ['G-FULL-WORKER', 'open', '9259383bd2e3acadc936ac0dd03fceba58f3c91179f5c8c657d91b31a5d3ea05', '0262ee2dedf516a323972cf646590e163f7faee81b55f54ae56c4dc15cfce07f'],
+  ['G-CRED-ISOLATION', 'open', '2f134148407a5ce7af8f292fc4749644269b36260fd06023c549a7372921fab7', 'c2469adaffdb61b4b111d926b624849350ad71ca4b74e82b3d4c9a7be3e59818'],
+  ['G-EGRESS-FIREWALL', 'open', 'ffcab56a63f713ac4b4a4c87f2a8f1c9ca679cd1ac275a8a66b6ef56974c1df0', 'b79d56e35334f87ee17cb174a3887c499aab758f81c7649136f7bcea7cd38837'],
+  ['G-PROVIDER-AUTH', 'open', 'c5f1c018de5b20cd0031494153d2ba1860af7b8d2e134f3983458dbe628a549c', 'f079426d3dda530fa52905434b7d6914d30b0d05ef8917d09cf9c4c37bb0a180'],
+  ['G-OWNER-AUTH', 'open', 'dd3d2c9e48270d39b726e995dfc5084c7d55ce4dfc01a085255335bb0402fe61', 'f890aa992bd1bf9b0750822c28aa21171737c07223fd52433942fcd067d3a0df'],
+  ['G-EXTRA-USAGE', 'open', '0353fde257ead56b4535f6d4bdbffd2d5b42d066d966edb32fe7688ce995d2b7', '7d23deaa8e9e1c436a76f84735484cba3f9b51c46beed7f294b9918c8c57e383'],
+  ['G-ISSUER-KEYS', 'prepared', '5c03c2132da4049212371e4e2cd81aee17a13d8f373ae478a2263b166f0a72c8', '6e2e5dff439c80d3fe4a45b591991232a388c30e71a6099b5223ed2dc09150ca'],
+  ['G-ISSUER-ACCOUNTS', 'prepared', 'ef895a90eb1ebeba7ad9f7189d747d6275221d685cc8e5d426099ec00e0591e0', 'e37d595836799e16c41a56d2b20b82cb58715beb14c82467735659e7bf2e3f89'],
+  ['G-ISSUER-INDEPENDENT-FACTS', 'open', '492daa478ec9d4b6decbd6465ee27990c8c3b4150168c8cf3490ad57bccdf585', '235fc7398949d85ca2740c389ce9a867fb30fe80b0532c1fc03a568fa09b3787'],
+  ['G-ATTESTATION', 'prepared', '9ffdc4eb35a6619eb6afc777ba5d82b38a6b708dc58ea841c2b875f381b41b23', 'faa7faed3edd4c716de30c6966e19a1125029cdef43576b79701520d263c3f68'],
+  ['G-V3-CI', 'prepared', '29b3adebccc71c4cf2af98d8bae34117e2740b4afd6cb2ee0ec51b477d5025b5', '7b26149fec3587aefc11bef9958dc6bf438c01ad8f2d91e1e62ce2e86f9cfa12'],
+  ['G-NEIGHBOR-TEST', 'open', '287b743a6c7c0689f22147d5dda387f969b3ea6d5a8aa29d7e70e91c5f68c5e2', '199defc034dd849542bfaab9ccf77ed29c7dca32d751842925bdac3495218039'],
+  ['G-RESIDUALS', 'open', 'a764169e4ca573efb72e938fa292c3a26daf1e173e75a95125376a3b0a616aef', 'f914e5c329ec576fd75ba9fedf9d7713ef1cba7d81fac6650039bfbf2b8aaa47'],
+  ['G-D33-FOLLOWUPS', 'open', '1005fd273d7ef8be02e4a6db5b0e159684c349d3999c0e5fbd2cbeca75bd9280', 'ecbc0399810466a89af92729ec0f84a0bafc6dba53f86b3778f9e92094ff50ee'],
+  ['G-V2-PROVENANCE-FETCH', 'prepared', 'c7432c544fae13b2b36d1ed602b3ed0f2f4323ec068bd1a511dda6b3a312e8b6', 'ecdf51c47054723f26e5a622b63b9379d397a72e898da43bc5760be6a7e47615'],
+  ['G-TRUSTED-GIT', 'prepared', '1a38706ec798b23604f4b51c3da208e54355cd414bdf945325fb95ed0f3183ea', '9405e0564600413ef71e63aeb1bef8e09d27b645a8b163e5f5a0daf7906200fd'],
+  ['G-CLI-EFFORT', 'open', 'd7bbd1353f84813148e919994a6d3eae58e718a371dc51f62021ecac3c266718', 'c394cecb13ca5dcc3cca4046403e86d402c191e7f33a44ffe3fa66d48fc3e744'],
+  ['G-TECH-SUSPENSION-STATE', 'prepared', '57ea6bdade23455bc6bd30f5bdc87b4707e1f880a7f2c3176dd0b30bdf8e94ac', '2b56f2bf57357163a79e147dfc3cd061ed444f04700addca786cbd199a56aad8'],
+  ['G-UNATTENDED-LONG-WAIT', 'open', '440a47a2c244823ef272d5492e9365df32183ad95e337911897a4faa319007ea', '6eba170c1694f459ff2e224e86227da4c30e0f408f62771504c6487bcce4d089'],
+  ['G-INTENT-EVALUATOR', 'open', '0f2cc1f283fc18c625b5a0ad98b6357409e6261680f41ecf05add156e43b2403', '3b06ab3c1b38e3769b9217e974e1f2577f60816a8e287da49cd7e3add8dd20b2'],
+  ['G-LIVE-ADAPTER', 'open', 'bfe46561f83cfbd8e82582a9c3fb4099852faa6a9824aaa5aa066211bb0b4c43', 'c5a4f1d7ce512760f6f92ad24848a90cdd7fd1239fa2d029618d821f263d69c9'],
+  ['G-LIFECYCLE-P6', 'prepared', '59c4f0eb3721b3631deebeb5a69e67484374beeb6cb1a4b9558cbe23bd1eeb42', 'a93353eed70be124982df620e40788383836d86f4bc31c6379ffa0db957d99b5'],
+  ['G-OWNER-ACTION-EVIDENCE', 'open', 'e4ae4d2f92f6ea58244c28f503601cde0e3ba9aedd4250aa8a15e2b0d7a5df70', 'ec12dad72e1ea6e489b6ca452010fbda6977bda15d54f64ae77b73e164bf7b71'],
+  ['G-LEDGER-FRESHNESS-WITNESS', 'open', 'b95ab6715a745f160f32c80cf2faa532ba1c354aea0c087c0a4b8d540c09235f', '22d42c383057d02cbd903d9dac5c655da2463f77998bcfe7942d4f8645c7d3fb'],
+  ['G-PARALLEL-REASONING', 'open', '5750abd52f9a21439729d7f69b6912dc975a1d99e65471da55bd5b6970804012', '02f56b86adb27bf9a727497cf2af938d15056b4f51fc67147984c1b08ae5a99b'],
+  ['G-LIVE-RECOVERY-ADAPTERS', 'open', '6f2767841eadaadbf59ee582587c4f92fc1e026ca69380bb13f4c0349f9e851d', 'd11bcc04e9a2aef5c4d14ddac6d380e09052232a8dd42d8496e5673d34bbfe98'],
+  ['G-DELIVERY-AUTHORITY', 'prepared', '9bbc69b495736c544f7d1ad775562914f4cdac31d98ad63301f7313d94c2dbb1', '4a49fab4b746847202512a85590b93bfe1a065f1104d1e29e5c1fa078b9cfa8d'],
+  ['G-REMOTE-READER', 'open', '9a2bb74edc298b1539a25b56504eb9a74997901a119fe288d317afc943246c45', '9fd964bf9a9f8f6e594ce1e2d5639dd88f444039199ecc90793041c7a9d19f34'],
+  ['G-PUBLISHER-CREDENTIAL', 'open', '01425af90b49adfba29e0cf5db77e2bab2df2959eac48fa528d0c020f5976c92', '378456a7ff9e1f1d050a1498c01dd526f1e25c6cda7a621c8849c30f7a47c237'],
+  ['G-MERGE-RELEASE-AUTHORITY', 'prepared', '763ceebef796ff72c8bc69acac39bfe8a366aaddeb8c0b00469746ccc9f53bbc', '0ff79c14b403edcc4a4a79e4b33bf2ef75cf084745899e56c35cc4c951729735'],
+  ['G-LIFECYCLE-P9', 'prepared', '5d668ca9b3e19debb3b2bf7ca7b8ebb12a6274ae775a2789cec8b98537b548ac', '6924f11f5c8e1e86593067cb8c81ca3fba0b06f4eda5d5aef5d3804a9d5d8d01'],
+  ['G-RELEASE-WORKFLOW-V3-MODE', 'open', 'f39dd0733eab1afd8401c94064b3f4b07d5291f1ba0295625676e0f343df1f44', 'd126ca924299e3e1ce1a4b6bea223a93adbe5a1702c2ed34d608530e46139a3f'],
+  ['G-MERGER-CREDENTIAL', 'open', '5a05cb920f5c15e2811e237a1c92127f7bab3a1731c5d62f0310e72b927fc26f', '3cc12e3e4ebe1e2cb997803cf80e0ea23751bcb21e1be3d6873aa61a82c5defc'],
+  ['G-RELEASER-CREDENTIAL', 'open', 'cb262fed1554488a6726c4011dc5f696cbc43e475b2621ab32c70d5accd24c1f', 'd6dfa925155a81de8d9a36c1d924a28f4e31ac342c7e5248bb6936c8dab80b2b'],
+  ['G-RECOVERY-CREDENTIAL', 'open', '91427a5336b70dddf6a0f681c05ddc1875eb62f5fe5f3f78ac63e2f366afc82b', 'd4c2b57b8351efc8cb3872379a276c92285103fc1d26636e69deeb85d22a57e5'],
+  ['G-PRODUCTION-READER', 'open', '6e74e786aa5235d0935efc52d614b9953e4a0fbb43be325cb989c2e66e4fb67f', '53eb9ca21590fb1dd466e6c0dd4ec81f10f6e19068081a1b05fabe5e311e9e0b'],
+  ['G-CONTROLLER-EXCLUSION', 'open', '41e79f3e2ccdfc71581400ac162031cd414e26299001361efeda754470187424', '5b2d162d22529275a39b2906acec201cda34deea97dfb4adb5f7d07f7d8207f7'],
+  ['G-DERIVED-TASK-AUTHORITY', 'open', 'a0130fc3c035b9e0e6960e6b29a713b915571d77c158f511ed039755fad9f5e0', '8da5a355acab30ffc7fa858a1b978ba5a27492f6c640d5d3783f2ac8504c9e6d'],
+  ['G-MERGE-STRATEGY-VERIFIED', 'open', '68d405b33503f387370fc89d8c891ff68c243b790cf8feb31301ffaca603430e', '51915b9e2d1526b9722d519410b20c26d9044b3e2b1ebf041b32a21432ca39fc'],
+  ['G-OWNER-SIGNER-IDENTITY', 'open', '5f91523a7bfcc219825a5f25a8d2fb920a68e50fbeddb08e13168c0cccb98b4f', 'e17ce4f7c2867e68e06333863e6db2f3577ba739d5884b74c5c19e54cb593b63'],
+  ['G-TELEGRAM-LIVE', 'open', '8bfd2106a809edf8f3f25a49ce1ba33ee9729bf541538ea118dddcfcb57ee14c', '8d4a92bb4468af8b3b85d85578716b223b814219e486ae75ad107d0bf3b8cee6'],
+  ['G-BYPASS-ACTIVATION', 'open', '538b5dbb600ca3aade94a94fd72043049a1762a872eb52468b00e74ce5536bc7', 'f2458a479a292b116a261521d6d5f1144ea8d73db8778ed330e9396a328f24ff'],
+  ].map((r) => Object.freeze(r))),
+})
+
+export const closedIds = (gates) => gates.filter((g) => g.status === 'closed').map((g) => g.id)
+export const historicalCounts = () => { const by = (s) => HISTORICAL_REGISTER.rows.filter((r) => r[1] === s).length; return { total: HISTORICAL_REGISTER.rows.length, open: by('open'), prepared: by('prepared'), closed: by('closed') } }
+export const entryDigest = (g) => digestOf({ ...g })
+export const entryDigestWithoutStatusAndClosure = (g) => { const { status, closure, ...rest } = g; return digestOf(rest) }

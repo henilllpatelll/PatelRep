@@ -5,6 +5,8 @@ import { opsHarness, api, st, run, toMergeEligible } from './d38-helpers.mjs'
 import { recordObservation } from '../ops/observer.mjs'
 import { createProjection } from '../ops/projection/index.mjs'
 import { withdrawEligibility } from '../orchestrator/delivery/eligibility.mjs'
+import { GATES } from '../orchestrator/activation-gates.mjs'
+import { D36_CLOSED } from './d36-closure-fixture.mjs'
 
 const secret = 'sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 
@@ -156,7 +158,8 @@ test('owner blockers: a genuine blocker is listed with its codes; the controller
 
 test('activation indicator: every view carries the simulated / inactive banner; the gate counts come from the register; live execution is reported NOT allowed', async () => {
   const h = await opsHarness(); const ov = h.projection.overview(); assert.equal(ov.activation.mode, 'SIMULATED'); assert.equal(ov.activation.v3_active, false); assert.equal(ov.activation.live_execution_allowed, false)
-  assert.match(ov.activation.banner, /SIMULATED and INACTIVE/); assert.equal(ov.activation.gates.closed, 0); assert.ok(ov.activation.gates.open > 10); assert.equal(h.projection.health().activation.v3_active, false); h.close()
+  // D3.6 formal closure (doc 77): before, `closed === 0`; the counts still come from the register: 43 = 32 open + 6 prepared + 5 closed, and every unclosed gate is listed
+  assert.match(ov.activation.banner, /SIMULATED and INACTIVE/); assert.equal(ov.activation.gates.closed, D36_CLOSED.length); assert.deepEqual(ov.activation.gates, { total: 43, open: 32, prepared: 6, closed: 5 }); assert.deepEqual(ov.activation.open_gate_ids, GATES.filter((g) => !D36_CLOSED.includes(g.id)).map((g) => g.id)); assert.ok(ov.activation.gates.open > 10); assert.equal(h.projection.health().activation.v3_active, false); h.close()
 })
 
 test('redaction pattern layer (independent of the repository scanner): auth URLs, bearer headers, bot tokens, URL userinfo, callback tokens and secret-named keys never reach a view', async () => {
