@@ -106,6 +106,27 @@
           "to": "6c79bd1bb59e183ce2241a1c776b6efbbe4c20277c8b6acc1d803c8930ee2a42"
         }
       ]
+    },
+    {
+      "id": "PT-0005",
+      "pull_request": 293,
+      "head_sha": "2afc5a007f6ac503eff9de86f156abffd2e83c37",
+      "approved_by": "owner",
+      "approved_on": "2026-12-12",
+      "expires_on": "2026-12-19",
+      "reason": "D3.6 owner-approved five-gate formal closure and dh3 trusted closure re-pin. Exact candidate X, protected Linux CI and both protected transitions independently verified; trusted staging provenance reported only these unauthorized changes. G-DELIVERY-AUTHORITY remains prepared; V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "eb6af80a8a9cbf6d6d18a91f30fb83965971c01a12fb64204f12984a70caf4f7",
+          "to": "372ffe5ef09d91c9b93707caa4ba665c55e7b4a4dc421eb539b94e60c6990f7f"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "6c79bd1bb59e183ce2241a1c776b6efbbe4c20277c8b6acc1d803c8930ee2a42",
+          "to": "c2fc4407b6d4a5b07cff89bc3117076685d733844d76317c21ec661b4e8ee714"
+        }
+      ]
     }
   ]
 }
