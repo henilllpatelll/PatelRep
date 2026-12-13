@@ -369,6 +369,31 @@
       ],
       "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
       "verified": "V3 activation final PR-gamma, P12r2c T1 re-cut r2 (2026-12-13, scratch clones only): same contract.mjs change as the WP-D proposal cut on db887b98 (35e86ae5...), re-based on the D3.9 chain after R42R43 and R57T1; applies with git apply -p1 to the simulated post-alpha main b4e9bdb3 + R57T1 (contract.mjs LF sha256 f37e5ba8... -> 9cd90c80...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 -> P12r2c reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). See P12r2c-T1-verification-r2.json. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "R57T1t",
+      "file": "R57T1t-d39-security-review-test-expectations.patch",
+      "sha256": "494a6695b6120ef19473624b0c53b9a239759e48f67fcad430143ffb568003c9",
+      "size_bytes": 18425,
+      "touches": [
+        "scripts/developer-harness-v3/tests/d39-r31-delivery-target.test.mjs",
+        "scripts/developer-harness-v3/tests/evaluator.test.mjs"
+      ],
+      "protected_class": "V3 chain-touched tests: tests/evaluator.test.mjs (edited by P8v2 and R31r1) and tests/d39-r31-delivery-target.test.mjs (created by R31r1); not authority-state files (no AUTHORITY_STATE_PINS entry)",
+      "purpose": "The reviewed R-57 T1 test-expectation changes (no allow without a security review; commit 506e4c32 on top of R57T1 ca7f841b) in test files that earlier chain entries edit or create, carried as a chain entry so every reconstruction reverses them first and the whole-tree chain reversal (reverseD39Chain) stays exact. Changes no authority-state file.",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c"
+      ],
+      "activation_prerequisite": "G-DELIVERY-AUTHORITY",
+      "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): exactly git diff ca7f841b 506e4c32 over the two test files (sha256 494a6695..., 18425 bytes); on the simulated post-alpha main b4e9bdb3 + R57T1 + its follow-up + P12r2c it reverse-applies, and the whole-tree chain R57T1t -> P12r2c -> R57T1 -> R42R43 -> R31r1 -> P11 -> P9 -> P8v2 then reverses (d39r-post-integration-harness, d37-authority, d34-proposals). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -473,7 +498,8 @@
       "R31r1",
       "R42R43",
       "R57T1",
-      "P12r2c"
+      "P12r2c",
+      "R57T1t"
     ],
     "requires": {
       "P9": [
@@ -508,6 +534,15 @@
         "R31r1",
         "R42R43",
         "R57T1"
+      ],
+      "R57T1t": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c"
       ]
     },
     "never_substitute": {

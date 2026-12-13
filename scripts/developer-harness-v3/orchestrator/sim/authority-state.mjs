@@ -22,6 +22,8 @@ export const D39_CHAIN = Object.freeze([
   // V3 activation PR-gamma: R-57 T1 (frozen track-b patch d57b5222, byte-for-byte) removes the evaluator's security-review waiver in authority/evaluator.mjs. APPENDED, so every reconstruction reverses it first.
   Object.freeze({ id: 'R57T1', file: 'R57T1-d39-evaluator-no-security-review-waiver.patch' }),
   Object.freeze({ id: 'P12r2c', file: 'P12r2c-d39-restore-policy-transition-contract.patch' }), // V3 activation WP-D: the P12r2 restore policy-transition loader fields (proposal, owner-reviewed); re-cut r2: APPENDED after R57T1, so every reconstruction reverses it first
+  // V3 activation PR-gamma: the reviewed R-57 T1 test-expectation changes (506e4c32) in tests that P8v2 / R31r1 edit or create; no authority-state file. APPENDED, so every reconstruction reverses it first.
+  Object.freeze({ id: 'R57T1t', file: 'R57T1t-d39-security-review-test-expectations.patch' }),
 ])
 /** Historical proposals superseded by, or contained in, the chain: requesting them on a post-integration checkout means "on the pre-integration base", never "on top of the integrated chain". */
 export const D39_CHAIN_OR_SUPERSEDED = Object.freeze(['P8-d37-merge-release-recovery-authority.patch', ...D39_CHAIN.map((c) => c.file), 'R31-d39-publish-ready-delivery-target-after-chain.patch'])
