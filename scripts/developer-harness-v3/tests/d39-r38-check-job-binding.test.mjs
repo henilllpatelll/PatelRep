@@ -64,9 +64,9 @@ test('R-38 end to end (simulated GitHub): a genuine CI failure whose CI Gate che
 test('R-38 workflow half: ci.yml checkouts do not persist the token and no CI job is granted checks/statuses write (proposed ci.yml patch, see track-b)', () => {
   const ci = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../.github/workflows/ci.yml'), 'utf8')
   assert.doesNotMatch(ci, /^\s+(checks|statuses): write$/m, 'no CI job may write check runs or statuses')
-  // every job's checkout sets persist-credentials: false, EXCEPT the release-workflow-contract job, whose block is pinned byte-for-byte by the V2 CI contract (RELEASE_CHECKOUT: `uses` only) — a stated residual
+  // every job's checkout sets persist-credentials: false — V3 activation INT-05 closed the former residual: the release-workflow-contract job too (its V2 CI contract pin, RELEASE_CHECKOUT, now requires it)
   const jobs = ci.split(/\n(?=  [a-z0-9-]+:\n)/).filter((b) => b.includes('uses: actions/checkout@'))
   for (const j of jobs) { const id = /^\s*([a-z0-9-]+):/.exec(j)?.[1]; const n = j.split('uses: actions/checkout@').length - 1; const np = (j.match(/uses: actions\/checkout@v\d+\n\s+with:\n(?:\s{8,}[a-z-]+:.*\n)*?\s{8,}persist-credentials: false/g) ?? []).length
-    if (id === 'release-workflow-contract') assert.equal(np, 0, 'the pinned V2 contract job is unchanged'); else assert.equal(np, n, `${id}: ${np}/${n} checkouts without a persisted token`) }
+    assert.equal(np, n, `${id}: ${np}/${n} checkouts without a persisted token`) }
   assert.equal(jobs.length, 18, 'eighteen jobs check out the repository')
 })
