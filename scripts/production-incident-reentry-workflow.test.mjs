@@ -63,7 +63,7 @@ test('Production Release verifies re-entry before any production Environment job
   assert.doesNotMatch(preflight, /environment: production|secrets\.|RAILWAY|SUPABASE|psql|create-github-app-token|gh workflow run/i)
 
   const resolve = jobSection(release, 'resolve-and-verify-eligibility')
-  assert.match(resolve, /needs: verify-production-reentry/)
+  assert.match(resolve, /needs: \[verify-production-reentry, claim-v3-request\]/) // V3 activation INT-01: the atomic V3 request claim (no-op for manual runs) sits between re-entry verification and production
   assert.match(resolve, /environment: production/)
   assert.ok(release.indexOf('verify-production-reentry:') < release.indexOf('resolve-and-verify-eligibility:'))
 })

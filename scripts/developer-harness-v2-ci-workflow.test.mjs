@@ -62,8 +62,11 @@ const BASELINE_GATE_BLOCK_SHA256 = '49333cd7de5dbf7d6bce9a43437d4acbf46c1e9c9158
  * permission changed). Previous pin: f235c68e82a359483c990be04cdd880a5c8be9b1a5f8ea0791d9bd95474703fe.
  * Re-pinned by the D3.9 CI compatibility transition, whose ONLY edit to this block is the exact Node 24.24.0 setup, the V3 runtime gate and their comment, inserted immediately before the V3 suites step (Node 22 and every other step unchanged).
  * Previous pin: 59024bf6f65c7cf9c753beb80407ad61150d660a90780c5abf5afc96aceec8e2.
+ * Re-pinned by the V3 activation PR-beta transition (INT-05 / R-38 and P10 CI wiring), whose ONLY edits to this block are `with: persist-credentials: false` on its checkout
+ * and the two P10 suites (production-v3-request, production-v3-request-workflow) appended to the END of the verify list (the 67-file baseline prefix is unchanged).
+ * Previous pin: 2cc079f8b6944827fde848c21ffae1e566f65e41665a0456be2d59006f977250.
  */
-const BASELINE_RELEASE_BLOCK_SHA256 = '2cc079f8b6944827fde848c21ffae1e566f65e41665a0456be2d59006f977250'
+const BASELINE_RELEASE_BLOCK_SHA256 = '583248962c3c1185b4b3739bab699b02fdca7c19edb39288c317bc6bb16f8c30'
 /**
  * sha256 of the ENTIRE approved ci.yml (LF line endings), literal on purpose (never derived from the checkout). Reviewed at 3f9e9667
  * (Phase 8, pin ad829248…); re-pinned by the CI/Staging least-privilege control-plane change, whose ONLY ci.yml edits are the
@@ -77,7 +80,11 @@ const BASELINE_RELEASE_BLOCK_SHA256 = '2cc079f8b6944827fde848c21ffae1e566f65e416
  * is a regression tripwire, NOT a security boundary against a change authorized to edit both ci.yml and this guard; the structural
  * checks below stay in force independently of it.
  */
-const BASELINE_WORKFLOW_SHA256 = '15a26663b9e07a0431b4dd11f4889d9c1029aa770b552f2497115b538307a243'
+// R-38 (Track B, proposed PT transition): every checkout except the pinned release-workflow-contract job sets persist-credentials: false (previous pin 15a26663b9e07a0431b4dd11f4889d9c1029aa770b552f2497115b538307a243).
+// V3 activation PR-beta (INT-05): the release-workflow-contract checkout too, and the two P10 suites wired into that job (previous pin 0096920b012477db4ca800c3ba08ead7f6707fcfdfdae12afadfa0632fc8a190).
+const BASELINE_WORKFLOW_SHA256 = '0602bee1bffbfe46d12433add8f2bdfe8490c69dba355c7465fed530dbe46b02'
+/** V3 activation PR-beta: the P10 request verifier, claim and workflow contract suites run in the Release Workflow Contract job. */
+const P10_SUITES = Object.freeze(['scripts/production-v3-request.test.mjs', 'scripts/production-v3-request-workflow.test.mjs'])
 /** The ONLY workflow-wide permissions ci.yml may declare: a read-only default, between `concurrency:` and `jobs:`. */
 const TOP_LEVEL_PERMISSIONS = 'permissions:\n  contents: read\n'
 /** Baseline counts of words that grant or identify authority (any case, any YAML spelling): `permissions`, and `CI Gate` / `ci-gate`. */
@@ -264,7 +271,8 @@ function checkWorkflow(raw, gateText = V3_GATE_TEXT) {
   if (/\|\||set \+e|;\s*true\b|\bexit 0\b|2>\s*\/dev\/null|(?<!&)&(?!&)|\bwait\b|\\$/m.test(uncomment(rel))) p.push('RELEASE_JOB_MASKING')
   const st = steps(rel)
   if (st.length !== 8) p.push('RELEASE_STEP_COUNT')
-  if (st[0]?.keys.uses !== 'actions/checkout@v7' || Object.keys(st[0]?.keys ?? {}).join() !== 'uses') p.push('RELEASE_CHECKOUT')
+  // V3 activation INT-05 (R-38): the release job's checkout keeps no token either (its fetches are anonymous, by exact id, from the fixed public URL)
+  if (st[0]?.keys.uses !== 'actions/checkout@v7' || Object.keys(st[0]?.keys ?? {}).join() !== 'uses,with' || st[0]?.text.trimEnd() !== 'uses: actions/checkout@v7\n        with:\n          persist-credentials: false') p.push('RELEASE_CHECKOUT')
   if (st[1]?.keys.uses !== 'actions/setup-node@v7' || !/^ {10}node-version: "22"$/m.test(st[1]?.text ?? '')) p.push('RELEASE_NODE_VERSION')
   const verify = st[2]
   if (verify?.keys.name !== 'Verify release workflow contracts' || Object.keys(verify.keys).sort().join() !== 'name,run') p.push('RELEASE_VERIFY_STEP')
@@ -273,6 +281,9 @@ function checkWorkflow(raw, gateText = V3_GATE_TEXT) {
   if (tokens[0] !== 'node' || tokens[1] !== '--test' || !files.every((x) => /^scripts\/[a-z0-9-]+\.test\.mjs$/.test(x)) || new Set(files).size !== files.length) p.push('RELEASE_VERIFY_COMMAND')
   if (files.length < BASELINE_RELEASE_COUNT || sha256(files.slice(0, BASELINE_RELEASE_COUNT).join(' ')) !== BASELINE_RELEASE_SHA256) p.push('RELEASE_LIST_BASELINE_CHANGED')
   if (!files.includes(GUARD)) p.push('GUARD_NOT_IN_EXISTING_STEP')
+  if (!P10_SUITES.every((x) => files.includes(x))) p.push('P10_SUITES_NOT_WIRED')
+  // V3 activation INT-05 (R-38): NO checkout in ci.yml leaves a persisted token behind
+  for (const [id, block] of Object.entries(all)) for (const s of steps(block)) if (s.keys.uses === 'actions/checkout@v7' && !/^ {10}persist-credentials: false$/m.test(s.text)) p.push(`CHECKOUT_PERSISTS_CREDENTIALS:${id}`)
   const prep = st[3]
   if (!prep || JSON.stringify(Object.entries(prep.keys).sort()) !== JSON.stringify(Object.entries(PREP_STEP).sort())) p.push('PREP_STEP_NOT_EXACT')
   if ((text.match(/fetch-pinned-provenance\.mjs/g) ?? []).length !== 1) p.push('PREP_STEP_NOT_UNIQUE')
@@ -329,7 +340,7 @@ const MUTATIONS = {
   'step timeout removed': ['        timeout-minutes: 30\n', '', 'HARNESS_STEP_NOT_EXACT'],
   'shell override added': [STEP, STEP.replace('        run:', '        shell: bash {0}\n        run:'), 'HARNESS_STEP_NOT_EXACT'],
   'harness step duplicated': [`      - name: Verify release workflow contracts\n`, `${STEP}      - name: Verify release workflow contracts\n`, 'HARNESS_STEP_NOT_UNIQUE'],
-  'guard dropped from the existing step': [` ${GUARD}\n`, '\n', 'GUARD_NOT_IN_EXISTING_STEP'],
+  'guard dropped from the existing step': [` ${GUARD} `, ' ', 'GUARD_NOT_IN_EXISTING_STEP'], // V3 activation PR-beta: the P10 suites now follow the guard on that line
   'baseline release test dropped': [' scripts/security-scan-contract.test.mjs', '', 'RELEASE_LIST_BASELINE_CHANGED'],
   'baseline release tests reordered': ['scripts/feature-builder.test.mjs scripts/feature-builder-workflow.test.mjs', 'scripts/feature-builder-workflow.test.mjs scripts/feature-builder.test.mjs', 'RELEASE_LIST_BASELINE_CHANGED'],
   // Independent review M1: weakenings inside the CI Gate step itself.
@@ -488,7 +499,9 @@ const HARDENING = [
   ['runner backgrounded with & wait', mutate(`run: node ${RUNNER}`, `run: node ${RUNNER} & wait`), ['RELEASE_BLOCK_CHANGED', 'RELEASE_JOB_MASKING']],
   ['runner backgrounded in a block scalar', mutate(`run: node ${RUNNER}\n`, `run: |\n          node ${RUNNER} &\n          wait\n`), ['RELEASE_BLOCK_CHANGED', 'RELEASE_JOB_MASKING']],
   ['runner line continued', mutate(`run: node ${RUNNER}\n`, `run: |\n          node ${RUNNER} \\\n            --help\n`), ['RELEASE_BLOCK_CHANGED', 'RELEASE_JOB_MASKING']],
-  ['existing contract step backgrounded', mutate(` ${GUARD}\n`, ` ${GUARD} & wait\n`), ['RELEASE_BLOCK_CHANGED', 'RELEASE_JOB_MASKING']],
+  ['existing contract step backgrounded', mutate(` ${P10_SUITES.at(-1)}\n`, ` ${P10_SUITES.at(-1)} & wait\n`), ['RELEASE_BLOCK_CHANGED', 'RELEASE_JOB_MASKING']], // the verify list now ends with the P10 suites (V3 activation PR-beta)
+  ['P10 suites unwired from the release job', mutate(' scripts/production-v3-request.test.mjs scripts/production-v3-request-workflow.test.mjs\n', '\n'), ['RELEASE_BLOCK_CHANGED', 'P10_SUITES_NOT_WIRED']],
+  ['release checkout persists its token again (INT-05)', mutate('      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n      - uses: actions/setup-node@v7\n        with:\n          node-version: "22"\n      - name: Verify release workflow contracts', '      - uses: actions/checkout@v7\n      - uses: actions/setup-node@v7\n        with:\n          node-version: "22"\n      - name: Verify release workflow contracts'), ['RELEASE_BLOCK_CHANGED', 'RELEASE_CHECKOUT', 'CHECKOUT_PERSISTS_CREDENTIALS:release-workflow-contract']],
   // Exactness of the pin: a trailing space, a comment edit, a lone CR that YAML reads as a line break.
   ['trailing space in the block', mutate(`run: node ${RUNNER}\n`, `run: node ${RUNNER} \n`), ['RELEASE_BLOCK_CHANGED']],
   ['comment in the block edited', mutate('      # Developer Harness V2 (Phase 8)', '      # Developer Harness V2 (Phase 8, edited)'), ['RELEASE_BLOCK_CHANGED']],

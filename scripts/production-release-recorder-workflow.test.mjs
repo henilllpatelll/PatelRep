@@ -89,10 +89,14 @@ test('recording cannot start unless production verification succeeded; deploys c
   assert.match(jobSection(release, 'production-release-evidence'), /- release-recording-preflight/)
 })
 
-test('the release workflow token is read-only by default; contents: write is confined to the tag job (Release creation)', () => {
+test('the release workflow token is read-only by default; contents: write is confined to the tag job (Release creation) and the V3 request claim job (create-only p10-claim tags)', () => {
   assert.match(release, /^permissions:\n {2}contents: read\n/m)
   assert.match(jobSection(release, 'tag-and-release'), /permissions:\n {6}contents: write\n {6}actions: read\n {6}checks: read/)
-  assert.equal((code(release).match(/^\s+contents: write$/gm) ?? []).length, 1)
+  // V3 activation INT-01: the claim job's write token only creates refs/tags/p10-claim/<request id> through production-v3-request.mjs claim (production-v3-request-workflow.test.mjs pins the job exactly)
+  const claim = jobSection(release, 'claim-v3-request')
+  assert.match(claim, /permissions:\n {6}contents: write\n {4}steps:/); assert.equal((code(claim).match(/^ {10}node /gm) ?? []).length, 1); assert.match(claim, /node scripts\/production-v3-request\.mjs claim release\n/)
+  assert.doesNotMatch(code(claim), /git push|git tag|createTag|createRef|gh release|gh api|environment:|secrets\./)
+  assert.equal((code(release).match(/^\s+contents: write$/gm) ?? []).length, 2)
   assert.doesNotMatch(code(release), /^s+(workflows|id-token): write$/m)
 })
 

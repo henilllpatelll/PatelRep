@@ -151,3 +151,26 @@ test('trusted contradictions hard-fail instead of inventing evidence', async () 
     /manual rollback unexpectedly ran circuit breaker/,
   )
 })
+
+// Proposal P10 (W7): a V3 recovery request is its own mode. Before, it was recorded `automation_source_valid: false` and, with the
+// circuit breaker skipped, `restored_quarantine_unproven`, which the V3 reader refuses (release-reader.mjs ISSUER.ROLLBACK_NOT_RESTORED).
+test('P10 V3 recovery request: own mode, valid source, no Release Engineer quarantine, restored when verified', async () => {
+  const e = await buildProductionRollbackEvidence(base({ automationSourceRunId: 'v3-rec-0123456789abcdef01234567', circuitResult: 'skipped' }), deps)
+  assert.equal(e.source.mode, 'v3_recovery_request')
+  assert.equal(e.source.automation_source_present, true)
+  assert.equal(e.source.automation_source_valid, true)
+  assert.equal(e.source.automation_source_run_id, null)
+  assert.equal(e.source.v3_request_id, 'v3-rec-0123456789abcdef01234567')
+  assert.equal(e.quarantine, 'not_applicable')
+  assert.equal(e.disposition, 'restored')
+})
+
+test('P10: a V3 recovery whose Release Engineer circuit breaker somehow ran is refused, and Release Engineer / malformed ids keep their old records', async () => {
+  await assert.rejects(buildProductionRollbackEvidence(base({ automationSourceRunId: 'v3-rec-0123456789abcdef01234567', circuitResult: 'success' }), deps), /unexpectedly ran circuit breaker/)
+  const re = await buildProductionRollbackEvidence(base({ automationSourceRunId: '37490000001', circuitResult: 'skipped' }), deps)
+  assert.equal(re.source.mode, 'automated_incident'); assert.equal(re.quarantine, 'not_run'); assert.equal(re.disposition, 'restored_quarantine_unproven'); assert.equal(Object.hasOwn(re.source, 'v3_request_id'), false)
+  for (const bad of ['v3-rel-0123456789abcdef01234567', 'v3-rec-XYZ']) {
+    const e = await buildProductionRollbackEvidence(base({ automationSourceRunId: bad, circuitResult: 'skipped' }), deps)
+    assert.equal(e.source.mode, 'automated_incident', bad); assert.equal(e.source.automation_source_valid, false, bad); assert.equal(e.disposition, 'restored_quarantine_unproven', bad)
+  }
+})

@@ -91,8 +91,13 @@ test('production-release.yml changes only deliberately (trusted release path plu
   // PR-B (independent review round 1): every production / release-recording job starts with an initiator guard, because a single-job
   // re-run reuses upstream results; trusted-app-automation-contract.mjs pins the exact guard text. Review round 2: the App branch of
   // the guard is limited to run attempt 1, so only the owner can re-run (whole or single job).
+  // Proposal P10 (D3.7 requirement 8): the V3 request mode — two optional V3-only inputs, the first-job verifier step and its admitted-target
+  // output, the Release Engineer provenance step skipped for v3- ids, the V3-capable initiator guard (trusted-app-automation-contract.mjs) and
+  // the resolved-target binding step; production-v3-request-workflow.test.mjs pins every touch point.
+  // V3 activation (PR-beta): INT-01 the atomic request claim job (claim-v3-request, create-only p10-claim tags) between the first job and every production job, plus
+  // the verified request id / admission digest outputs; INT-02 the V3 no-re-run line in every initiator guard (trusted-app-automation-contract.mjs). Previous pin 3f416980…0e26.
   // Update deliberately whenever production-release.yml is meant to change.
-  assert.equal(digest, '00cd17a8d8fa48d336ac839ddf666c156221d4dcdc546177b9e8c89718fbcd88')
+  assert.equal(digest, 'ecc1ce623b6ef395dd33da9890a58e2d5c2a00ccd9af6ad0e946ed9bb5aecda7')
 })
 
 test('shared Claude settings are portable and CI-safe', () => {

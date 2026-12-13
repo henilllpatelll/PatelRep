@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 const SHA = /^[0-9a-f]{40}$/
 const RUN_ID = /^[1-9][0-9]{0,19}$/
+const V3_RECOVERY_REQUEST = /^v3-rec-[0-9a-f]{24}$/
 const ATTEMPT = /^[1-9][0-9]{0,8}$/
 const VERSION = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/
 const JOB_RESULTS = new Set(['success', 'failure', 'cancelled', 'skipped'])
@@ -61,8 +62,12 @@ export async function buildProductionRollbackEvidence(input, deps = {}) {
   const requestedRaw = clean(input.requestedTargetVersion)
   const requestedTargetVersion = VERSION.test(requestedRaw) ? requestedRaw : null
   const automationRaw = clean(input.automationSourceRunId)
+  // Proposal P10: a Developer Harness V3 recovery request id (`v3-rec-<24 hex>`) is its own mode: never a Release Engineer incident
+  // (production-incident-reentry.mjs reads only `automated_incident`), never run through the Release Engineer circuit breaker.
+  const v3RequestId = V3_RECOVERY_REQUEST.test(automationRaw) ? automationRaw : null
   const automationSourceRunId = RUN_ID.test(automationRaw) ? automationRaw : null
   const automationSourcePresent = automationRaw !== ''
+  const releaseEngineerIncident = automationSourcePresent && !v3RequestId
 
   const jobs = Object.freeze({
     automation_provenance: jobResult('automation provenance', input.provenanceResult),
@@ -116,14 +121,14 @@ export async function buildProductionRollbackEvidence(input, deps = {}) {
   })
 
   const productionVerified = jobs.rollback_verification === 'success'
-  const quarantine = quarantineState({ automated: automationSourcePresent, result: jobs.circuit_breaker })
+  const quarantine = quarantineState({ automated: releaseEngineerIncident, result: jobs.circuit_breaker })
   const afterRuntime = productionVerified && target.resolved
     ? Object.freeze({ state: 'verified_target', sha: target.sha, version: target.version })
     : Object.freeze({ state: 'unproven', sha: null, version: null })
 
   let disposition
   if (productionVerified) {
-    disposition = automationSourcePresent && quarantine !== 'verified'
+    disposition = releaseEngineerIncident && quarantine !== 'verified'
       ? 'restored_quarantine_unproven'
       : 'restored'
   } else if (jobs.automation_provenance !== 'success') {
@@ -143,10 +148,11 @@ export async function buildProductionRollbackEvidence(input, deps = {}) {
     workflow: 'Production Rollback',
     run: { id: runId, attempt: Number(runAttempt), control_plane_sha: controlPlaneSha },
     source: {
-      mode: automationSourcePresent ? 'automated_incident' : 'manual',
+      mode: v3RequestId ? 'v3_recovery_request' : automationSourcePresent ? 'automated_incident' : 'manual',
       automation_source_present: automationSourcePresent,
-      automation_source_valid: !automationSourcePresent || automationSourceRunId !== null,
+      automation_source_valid: !automationSourcePresent || automationSourceRunId !== null || v3RequestId !== null,
       automation_source_run_id: automationSourceRunId,
+      ...(v3RequestId ? { v3_request_id: v3RequestId } : {}),
     },
     before_runtime: beforeRuntime,
     target,
