@@ -8,6 +8,7 @@ import path from 'node:path'
 import { BASE_ENV_ALLOW, closureDigest, closureHazards, executableDigest, validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
 import { LIVE_PORTS, PortRuntime, assembleTrusted, createLivePort, isLivePort } from '../orchestrator/live/adapter-ports.mjs'
+import { RegisterBoundPortRuntime, createInertTestPort } from './support/inert-live-assembly.mjs'
 import { EmergencyContainment, containmentIdentity } from '../orchestrator/containment/containment.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
 import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
@@ -61,13 +62,13 @@ test('A5 TRU-10: each write port accepts exactly the credential scope its CALLER
   const h = await rh(); assert.equal(LIVE_PORTS.publisher.role, h.credential.scope); assert.equal(LIVE_PORTS.merger.role, h.credentials.merge.scope); assert.equal(LIVE_PORTS.releaser.role, h.credentials.production_release.scope); assert.equal(LIVE_PORTS.recovery.role, h.credentials.production_recovery.scope); h.close()
   const closed = GATES.map((g) => ({ ...g, status: 'closed' })); const iss = new GenerationIssuer(); const tok = iss.issue({ ledgerIdentity: 'led-1', holder: 'x' }); const fence = new BrokerFence(null, { authority: iss.authority, ledgerIdentity: 'led-1' })
   const d = tmp(); const cid = containmentIdentity(d, { ledgerIdentity: 'led-1', authority: 'a'.repeat(64) }); EmergencyContainment.initialize(d, cid); const C = new EmergencyContainment({ file: path.join(d, 'kill-switch'), expected: cid }); const calls = [] // D3.9-R2 (N-9, intentional): bound to its intended identity
-  const rt = (o = {}) => new PortRuntime('merger', { transport: async (op) => { calls.push(op); return { status: 200 } }, gates: closed, fence, containment: C, ...o })
+  const rt = (o = {}) => new RegisterBoundPortRuntime('merger', { transport: async (op) => { calls.push(op); return { status: 200 } }, gates: closed, fence, containment: C, ...o })
   assert.equal((await rt().call('merge_pull', {}, { credential: { scope: 'merge' }, generation: tok })).status, 200)
   await assert.rejects(() => rt({ containment: { guard: () => ({ ok: true }) } }).call('merge_pull', {}, { credential: { scope: 'merge' }, generation: tok }), (e) => e.code === 'ADAPTER.NO_CONTAINMENT', 'a look-alike switch')
   writeFileSync(path.join(d, 'kill-switch'), '{}'); await assert.rejects(() => rt().call('merge_pull', {}, { credential: { scope: 'merge' }, generation: tok }), (e) => e.code === 'ADAPTER.CONTAINMENT_ENGAGED'); assert.equal(calls.length, 1, 'refused before the transport')
-  const ro = new PortRuntime('production_reader', { transport: async () => ({ status: 200 }), gates: closed }); assert.equal((await ro.call('read_runs', {}, { credential: { scope: 'delivery_verifier' } })).status, 200, 'a READ needs neither fence nor switch')
-  const leaky = new PortRuntime('production_reader', { transport: async () => { throw Object.assign(new Error('token ghp_SECRET leaked in a message'), { reset_at: 123 }) }, gates: closed })
+  const ro = new RegisterBoundPortRuntime('production_reader', { transport: async () => ({ status: 200 }), gates: closed }); assert.equal((await ro.call('read_runs', {}, { credential: { scope: 'delivery_verifier' } })).status, 200, 'a READ needs neither fence nor switch')
+  const leaky = new RegisterBoundPortRuntime('production_reader', { transport: async () => { throw Object.assign(new Error('token ghp_SECRET leaked in a message'), { reset_at: 123 }) }, gates: closed })
   await assert.rejects(() => leaky.call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), (e) => e.code === 'ADAPTER.TRANSPORT_FAILED' && !/SECRET/.test(e.message) && e.reset_at === 123)
-  const ac = new AbortController(); const slow = new PortRuntime('production_reader', { transport: async () => { ac.abort(); throw new Error('aborted') }, gates: closed })
+  const ac = new AbortController(); const slow = new RegisterBoundPortRuntime('production_reader', { transport: async () => { ac.abort(); throw new Error('aborted') }, gates: closed })
   await assert.rejects(() => slow.call('read_runs', {}, { credential: { scope: 'delivery_verifier' }, signal: ac.signal }), (e) => e.code === 'ADAPTER.ABORTED_IN_FLIGHT')
 })

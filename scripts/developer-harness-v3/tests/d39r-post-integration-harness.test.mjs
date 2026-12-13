@@ -22,7 +22,7 @@ const post = () => disposableCopy(D39_CHAIN.map((c) => c.file), CHAIN_FILES, 'dh
 test('A10: this checkout is recognized EXACTLY as the pinned post-integration authority state; the authority files reconstructed from it (chain reversed on a copy) are recognized EXACTLY as the pinned pre-integration state', () => {
   assert.deepEqual(authorityState(ROOT), { state: 'post_integration' }); assert.equal(requireKnownAuthorityState(ROOT), 'post_integration')
   const pre = disposableCopy([], AUTHORITY_STATE_FILES, 'dh39r-recon-pre-'); reverseD39Chain(pre); assert.deepEqual(authorityState(pre), { state: 'pre_integration' }, 'historical: the reconstruction is the pinned pre-integration state, byte for byte'); assert.equal(requireKnownAuthorityState(pre), 'pre_integration')
-  assert.equal(AUTHORITY_STATE_FILES.length, 7); for (const f of AUTHORITY_STATE_FILES) assert.notEqual(AUTHORITY_STATE_PINS.pre_integration[f], AUTHORITY_STATE_PINS.post_integration[f], `${f} is changed by the chain`)
+  assert.equal(AUTHORITY_STATE_FILES.length, 8); for (const f of AUTHORITY_STATE_FILES) assert.notEqual(AUTHORITY_STATE_PINS.pre_integration[f], AUTHORITY_STATE_PINS.post_integration[f], `${f} is changed by the chain`)
 })
 
 test('A10: the chain P8v2 -> P9 -> P11 -> R31r1 applied to a disposable copy yields EXACTLY the pinned post-integration state; reversing it on the copy yields EXACTLY the pinned pre-integration state', () => {
@@ -53,7 +53,7 @@ test('SEC-13: the chain order is MACHINE-ENFORCED — P8 is never a substitute f
 
 test('A10 preservation: the historical proposals stay byte-for-byte with their pinned digests (P8, R31 and the chain files); the historical P11 ordering text is preserved and superseded by d39r_chain, not rewritten', () => {
   const m = manifest()
-  for (const id of ['P8', 'P8v2', 'P9', 'P11', 'R31', 'R31r1']) { const p = m.proposals.find((x) => x.id === id); assert.ok(p, id); assert.equal(createHash('sha256').update(readFileSync(path.join(PROPOSALS, p.file))).digest('hex'), p.sha256, id) }
+  for (const id of ['P8', 'P8v2', 'P9', 'P11', 'R31', 'R31r1', 'R42R43']) { const p = m.proposals.find((x) => x.id === id); assert.ok(p, id); assert.equal(createHash('sha256').update(readFileSync(path.join(PROPOSALS, p.file))).digest('hex'), p.sha256, id) }
   assert.deepEqual(m.proposals.find((p) => p.id === 'P11').applies_after, ['P8', 'P9'], 'historical text kept'); assert.equal(m.proposals.find((p) => p.id === 'R31').sha256, 'b5b75796e1ce939e2f2c66cb017d6006309eed48bdc020c5c969b809168ce58f')
   assert.equal(m.proposals.find((p) => p.id === 'R31r1').rebases, 'R31'); assert.deepEqual(m.d39r_chain.never_substitute.P8v2, ['P8'])
 })

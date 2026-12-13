@@ -13,6 +13,10 @@ import { verifyDocument } from './documents.mjs'
 import { dropKept } from './kept-documents.mjs'
 import { WORKFLOWS } from './release-contract.mjs'
 import { chooseStrategy, classifyFailure } from './recovery-policy.mjs'
+import { encodeAdmissionArtifact } from './admission-artifact.mjs'
+
+/** P10 C2 (same rule as release-controller.mjs): undefined = not P10; null = P10 but no signed admission to send (re-admit). */
+const p10Artifact = (kept) => (kept?.document?.valid_until === undefined ? undefined : encodeAdmissionArtifact(kept))
 
 const P = (action) => ({ progressed: true, action })
 const hex = (s) => createHash('sha256').update(s).digest('hex')
@@ -90,7 +94,7 @@ export function installRecovery(C) {
           }
           const v = verifyDocument(this.policy, 'recovery_admission', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id))
           if (!v.ok || v.document.recovery_id !== rec.recovery_id || v.document.request_id !== detail.request_id) return this.wait(id, sub, v.code ?? 'RECOVERY.ADMISSION_NOT_THIS_RECOVERY')
-          L.tx(() => { L.setMeta(`recovery_admission:${rec.recovery_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id }))
+          L.tx(() => { L.setMeta(`recovery_admission:${rec.recovery_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id, document_signature: a.issued.document_signature })) // P10 C2: the reader's signature is kept with the admission
             L.db.prepare('UPDATE production_recoveries SET target_sha=? WHERE recovery_id=?').run(v.document.target_sha, rec.recovery_id); dropKept(L, 'recovery_admission', rec.recovery_id)
             this.journal('production_recoveries', rec.recovery_id, 'target', { kind: 'document', doc_kind: 'recovery_admission', document: v.document, evidence_id: a.evidence_id }) })
         }
@@ -108,7 +112,8 @@ export function installRecovery(C) {
         }
         if (!ri || !['succeeded', 'reconciled_succeeded'].includes(ri.status)) {
           const a = this.recoveryAdmission(rec.recovery_id).document
-          const r = await this.effects.effect(id, 'production_recovery', `recovery:${rec.recovery_id}${a.valid_until !== undefined ? `:${a.valid_until}` : ''}`, { repository: L.getTask(id).repository, workflow: WORKFLOWS.rollback, target_sha: a.target_sha, target_version: a.target_version, request_id: a.request_id, admission_digest: this.recoveryAdmission(rec.recovery_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}) })
+          const art = p10Artifact(this.recoveryAdmission(rec.recovery_id)); if (art === null) { L.db.prepare('DELETE FROM meta WHERE key=?').run(`recovery_admission:${rec.recovery_id}`); return this.wait(id, sub, 'RECOVERY.ADMISSION_REISSUE_FOR_ARTIFACT') } // a P10 admission kept without its signature is re-admitted, never dispatched
+          const r = await this.effects.effect(id, 'production_recovery', `recovery:${rec.recovery_id}${a.valid_until !== undefined ? `:${a.valid_until}` : ''}`, { repository: L.getTask(id).repository, workflow: WORKFLOWS.rollback, target_sha: a.target_sha, target_version: a.target_version, request_id: a.request_id, admission_digest: this.recoveryAdmission(rec.recovery_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}), ...(art !== undefined ? { admission_artifact: art } : {}) })
           if (['uncertain', 'in_flight'].includes(r.status)) { this.status(id, 'rollback_requested', { release_id: rel.release_id, recovery_id: rec.recovery_id, target: a.target_version }); return P('rollback_requested') }
           if (r.status === 'refused') {
             const codes = r.decision?.reason_codes ?? []

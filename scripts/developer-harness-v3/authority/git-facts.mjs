@@ -17,9 +17,11 @@ const MAX_TRIPWIRE_PATHS = 200
 // HOME, GIT_* or credential variables) and every command-executing configuration key neutralised on the command line, so hostile REPOSITORY configuration cannot
 // run code. See authority/trusted-git.mjs (moved inside the owner-only authority boundary by P1v2). The extra -c options below are the ones this module has always used.
 const TRUSTED = new Map()
-const gitFor = (repoDir) => { let g = TRUSTED.get(repoDir); if (!g) { g = resolveGit({ forbiddenRoots: [repoDir] }); TRUSTED.set(repoDir, g) } if (!g.ok) throw new Error(g.code); return g.exe }
+// D3.9 R-43: the digest observed at resolution is re-checked before EVERY run (trustedGit `expectSha256`), so a binary replaced after
+// resolution is refused with GIT.EXECUTABLE_CHANGED_AFTER_RESOLUTION instead of being executed.
+const gitFor = (repoDir) => { let g = TRUSTED.get(repoDir); if (!g) { g = resolveGit({ forbiddenRoots: [repoDir] }); TRUSTED.set(repoDir, g) } if (!g.ok) throw new Error(g.code); return g }
 const EXTRA = ['-c', 'diff.context=3', '-c', 'diff.interHunkContext=0', '-c', 'diff.algorithm=default', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false']
-const git = (repoDir, args, { maxBuffer = 64 * 1024 * 1024 } = {}) => trustedGit(gitFor(repoDir), repoDir, [...EXTRA, ...args], { maxBuffer })
+const git = (repoDir, args, { maxBuffer = 64 * 1024 * 1024 } = {}) => { const g = gitFor(repoDir); return trustedGit(g.exe, repoDir, [...EXTRA, ...args], { maxBuffer, expectSha256: g.sha256 }) }
 
 /** `git diff --raw -z --no-abbrev`: ":oldmode newmode oldsha newsha STATUS\0path\0". Modes 120000 (symlink) and 160000 (gitlink) are reported separately. */
 function parseRaw(buf) {

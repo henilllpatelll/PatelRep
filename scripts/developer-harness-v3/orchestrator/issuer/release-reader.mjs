@@ -44,6 +44,17 @@ async function document(cap, kind, fields, x, subjectKey, extra = {}) {
   if (e.duplicate) return e.bundle ? { ...e, ...e.bundle } : refuse('ISSUER.DUPLICATE_WITHOUT_DOCUMENT')
   return { ...e, ...bundle }
 }
+/**
+ * Proposal P10 companion (R-49 + R-62). Under the P10 contract an admission carries (1) `valid_until` (the workflow refuses a later run, so absence becomes provable) and (2) `workflow_blob_sha`:
+ * the git blob of the production workflow file as the READER reads it at main, admitted only when the OWNER pinned that blob (contract.p10.workflow_blobs). The workflow's first job refuses a run whose
+ * own checkout has another blob (scripts/production-v3-request.mjs). Without the P10 contract nothing is added (today's workflows have no such inputs).
+ */
+export function p10AdmissionFields(cap, contract, p, which) {
+  if (contract.p10?.request_expiry_input !== true) return { ok: true, fields: {} }
+  const blob = p.workflow_fence?.[which]?.blob_sha
+  if (typeof blob !== 'string' || !(contract.p10?.workflow_blobs ?? []).includes(blob)) return refuse('ISSUER.P10_WORKFLOW_BLOB_NOT_PINNED')
+  return { ok: true, fields: { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs, workflow_blob_sha: blob } }
+}
 const releaseRow = (cap, id) => (idOf(id) ? cap.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(id) ?? null : null)
 
 /**
@@ -216,9 +227,10 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         const needed = included.filter((y) => y.decision === 'release_required').map((y) => y.task_id)
         if (needed.some((tid) => !listed.some((y) => y.task_id === tid))) return refuse('ISSUER.RELEASE_TASKS_INCOMPLETE')
         if (listed.some((y) => !range.includes(y.merge_commit_sha) && !isAncestor(r.view.commits, y.merge_commit_sha, rt.sha))) return refuse('ISSUER.RELEASE_TASK_NOT_IN_RANGE')
+        const fence = p10AdmissionFields(cap, contract, p, 'release'); if (!fence.ok) return fence
         const fields = { release_id: rel.release_id, request_id: currentRequestId(cap.ledger, rel), target_sha: rel.target_sha, workflow: WORKFLOWS.release, version_bump: REPOSITORY_RELEASE_CONTRACT.automated_version_bump, tasks: included, external,
           range, production_before: { sha: rt.sha, version: rt.version }, previous_release: p.releases.at(-1), reentry_source_run_id: inc?.rollback_run_id != null ? String(inc.rollback_run_id) : null,
-          ...(contract.p10?.request_expiry_input === true ? { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs } : {}) } // R-49: the P10 workflow refuses this request after valid_until // review O3: never the string 'null'
+          ...fence.fields } // R-49: the P10 workflow refuses this request after valid_until; R-62: and refuses a run whose own workflow blob differs // review O3: never the string 'null'
         return document(cap, 'release_admission', fields, x, `release_admission:${rel.release_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: rel.target_sha })
       }
       // ---------------------------------------------------------------- release receipt: the trusted workflow run of OUR request, released, the exact runtime, the managed record
@@ -267,7 +279,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         if (day.length >= RELEASE_DEFAULTS.maxRollbacksPerTargetPerDay) return refuse('ISSUER.ROLLBACK_CIRCUIT_OPEN') // the loop guard: one automated rollback to a target per day
         if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
         const req = JSON.parse(rec.detail_json).request_id
-        return document(cap, 'recovery_admission', { release_id: rel.release_id, recovery_id: rec.recovery_id, request_id: req, workflow: WORKFLOWS.rollback, target_version: target.tag, target_sha: target.sha, failed_sha: rel.target_sha, incident_id: inc.id, ...(contract.p10?.request_expiry_input === true ? { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs } : {}) }, x, `recovery_admission:${rec.recovery_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: target.sha })
+        const fence = p10AdmissionFields(cap, contract, p, 'rollback'); if (!fence.ok) return fence
+        return document(cap, 'recovery_admission', { release_id: rel.release_id, recovery_id: rec.recovery_id, request_id: req, workflow: WORKFLOWS.rollback, target_version: target.tag, target_sha: target.sha, failed_sha: rel.target_sha, incident_id: inc.id, ...fence.fields }, x, `recovery_admission:${rec.recovery_id}:${cap.clock()}`, { ...cap.binds(x), subject_sha: target.sha })
       }
       // ---------------------------------------------------------------- recovery receipt: a rollback (ours or the existing automation's) restored the known-good runtime
       case 'issue_recovery_receipt': {

@@ -303,6 +303,29 @@
       ],
       "activation_prerequisite": "G-DELIVERY-AUTHORITY",
       "verified": "D3.9-R checkpoint 3 (2026-12-10, disposable copies only): per-file comparison with R31 ignoring index lines and hunk offsets: 9 files IDENTICAL, run-v3-suites.mjs SAME_CHANGES_CONTEXT_DIFFERS; the chain P8v2 -> P9 -> P11 -> R31r1 applied to the candidate reproduces the pinned post-integration authority digests (orchestrator/sim/authority-state.mjs) and reverses to the pinned pre-integration digests (d39r-post-integration-harness). NOT applied to the repository."
+    },
+    {
+      "id": "R42R43",
+      "file": "R42R43-d39-own-keys-and-git-digest-recheck.patch",
+      "sha256": "9dce2f124e0bbdc94f36e480507fc0f8ccacb91a7e76be7371d72b18a48c9ecb",
+      "size_bytes": 6238,
+      "touches": [
+        "scripts/developer-harness-v3/lib/canonical.mjs",
+        "scripts/developer-harness-v3/authority/git-facts.mjs",
+        "scripts/developer-harness-v3/tests/d39-r42-r43-hardening.test.mjs (new)"
+      ],
+      "protected_class": "V3 root of trust: authority/git-facts.mjs (authority-state file, digest-pinned in orchestrator/sim/authority-state.mjs) + lib/canonical.mjs (imported by the authority; dh3 closure pin) + one new test",
+      "purpose": "R-42 (checkShape inspects OWN keys only: an inherited name is never mistaken for a declared field) and R-43 (git object facts re-hashed from the raw object bytes instead of trusting the object store's name). The reviewed patch, byte-for-byte (independent review accepted 2026-12-13; frozen digest 9dce2f12...). Appended to the D3.9 chain so the root-of-trust reconstruction reverses it before the D3.6 chain (C1 touches git-facts.mjs).",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1"
+      ],
+      "activation_prerequisite": "G-TRUSTED-GIT",
+      "verified": "V3 activation final (2026-12-13, scratch clones only): applies to main dba759d2 with git apply -p1; on the integrated candidate the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 reverses to the pinned pre-integration digests (git-facts.mjs af64c854... <- 0184cf9e...) and the D3.6 chain then reverse-applies (d34-proposals, d35-boundaries, d35-lifecycle-proposal, d35-rem2-f2-dependency, d34-rem-round3, d37-authority, d39r-post-integration-harness). Lands only through the protected PR-alpha transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -404,7 +427,8 @@
       "P8v2",
       "P9",
       "P11",
-      "R31r1"
+      "R31r1",
+      "R42R43"
     ],
     "requires": {
       "P9": [
@@ -418,6 +442,12 @@
         "P8v2",
         "P9",
         "P11"
+      ],
+      "R42R43": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1"
       ]
     },
     "never_substitute": {

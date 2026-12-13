@@ -308,6 +308,7 @@ export class Ledger {
   submitTask(input) {
     const problems = checkShape(input, SUBMIT_SPEC, 'task')
     if (problems.length) return { ok: false, problems: ['TASK.MALFORMED', ...problems] }
+    if (input.security_review_required === false) return { ok: false, problems: ['TASK.SECURITY_REVIEW_WAIVER_REFUSED'] } // R-57: no task is created without the security review stage
     const identity = { repository: input.repository, base_sha: input.base_sha, requirements: input.requirements, scope: input.scope, acceptance: input.acceptance, risk_class: input.risk_class }
     let submitKey; try { submitKey = digestOf(identity); json(identity) } catch { return { ok: false, problems: ['TASK.UNCANONICAL_OR_TOO_LARGE'] } }
     return this.tx(() => {
@@ -315,7 +316,7 @@ export class Ledger {
       if (existing) return input.task_id && input.task_id !== existing.task_id ? { ok: false, problems: ['TASK.SUBMIT_KEY_CONFLICT'] } : { ok: true, duplicate: true, task: this.getTask(existing.task_id) }
       const taskId = input.task_id ?? `task-${submitKey.slice(0, 20)}`
       if (this.db.prepare('SELECT 1 FROM tasks WHERE task_id=?').get(taskId)) return { ok: false, problems: ['TASK.ID_CONFLICT'] }
-      const lc = this.reducer.createTask({ task_id: taskId, production_required: input.acceptance.production_required !== false, security_review_required: input.security_review_required !== false, policy_revision: input.policy_revision ?? null })
+      const lc = this.reducer.createTask({ task_id: taskId, production_required: input.acceptance.production_required !== false, security_review_required: true, policy_revision: input.policy_revision ?? null })
       const now = this.now()
       this.db.prepare(`INSERT INTO tasks(task_id,submit_key,repository,base_sha,requirements_json,requirements_digest,scope_json,acceptance_json,risk_class,priority,lifecycle_json,state,state_revision,fencing_token,head_sha,policy_revision,environment_id,created_at,updated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(taskId, submitKey, input.repository, input.base_sha, json(input.requirements), digestOf(input.requirements), json(input.scope), json(input.acceptance), input.risk_class,

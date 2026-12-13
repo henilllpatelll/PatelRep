@@ -5,6 +5,10 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ACTIONS_APP_ID, TRUSTED_CHECKS, WORKFLOWS, checkState, ciState, deriveRequiredChecks } from '../orchestrator/delivery/required-checks.mjs'
+// R-38: the reader's jobs listing: every github-actions check here is a job's own check run unless a test marks it `unbound`
+// INT-05: plus the per-attempt listing (explicitly complete), the job's head SHA, the run's check suite and the trusted definition blobs (r38-reader-facts.mjs)
+import { withReaderFacts } from './r38-reader-facts.mjs'
+const J = (v) => withReaderFacts(v)
 import { diagnose, redact } from '../orchestrator/delivery/diagnostics.mjs'
 import { acquireStaging, markStagingUnresolved, releaseStaging, resolveStaging, stagingOwner } from '../orchestrator/delivery/state.mjs'
 import { harness, intents, ops, state, untilState } from './d36-helpers.mjs'
@@ -26,10 +30,10 @@ test('expected checks are DERIVED from the trusted workflow files and must equal
 test('aggregation is EXACT-HEAD: wrong app (spoofed), wrong workflow/event/branch, an older head, a stale attempt, duplicates, skipped and missing are never success', () => {
   const run = (id, o = {}) => ({ id, workflow: WORKFLOWS.ci, event: 'pull_request', head_sha: H1, head_branch: 'dh3/t', attempt: 1, status: 'completed', conclusion: 'success', created_at: id, ...(o.attempt > 1 ? { started_at: id + 5 } : {}), ...o })
   const chk = (id, runId, o = {}) => ({ id, name: 'CI Gate', head_sha: H1, app_id: ACTIONS_APP_ID, run_id: runId, attempt: 1, status: 'completed', conclusion: 'success', ...o })
-  const s = (runs, checks, head = H1) => checkState({ runs, checks }, { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: head, head_branch: 'dh3/t' }).state
+  const s = (runs, checks, head = H1) => checkState(J({ runs, checks }), { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: head, head_branch: 'dh3/t' }).state
   assert.equal(s([run(1)], [chk(10, 1)]), 'success')
   assert.equal(s([run(1)], [chk(10, 1, { app_id: 999 })]), 'missing', 'a CI Gate from another app is ignored')
-  assert.equal(checkState({ runs: [run(1)], checks: [chk(10, 1, { app_id: 999 })] }, { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H1, head_branch: 'dh3/t' }).spoofed, 1)
+  assert.equal(checkState(J({ runs: [run(1)], checks: [chk(10, 1, { app_id: 999 })] }), { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H1, head_branch: 'dh3/t' }).spoofed, 1)
   assert.equal(s([run(1, { workflow: '.github/workflows/evil.yml' })], [chk(10, 1)]), 'missing'); assert.equal(s([run(1, { event: 'workflow_dispatch' })], [chk(10, 1)]), 'missing'); assert.equal(s([run(1, { head_branch: 'other' })], [chk(10, 1)]), 'missing')
   assert.equal(s([run(1)], [chk(10, 1)], H2), 'missing', 'success on an EARLIER head is never success for the replacement head')
   assert.equal(s([run(1, { attempt: 2, status: 'in_progress', conclusion: null })], [chk(10, 1, { attempt: 1 })]), 'pending', 'a result of a superseded attempt is stale while the newer attempt is running (D3.6 remediation F1: was "missing"; a COMPLETED successful attempt carries an earlier success only as a partial re-run, tested in d36-rem-latest-run)')
@@ -38,7 +42,7 @@ test('aggregation is EXACT-HEAD: wrong app (spoofed), wrong workflow/event/branc
   assert.equal(s([run(1)], [chk(10, 1), chk(11, 1, { conclusion: 'failure' })]), 'ambiguous', 'two trusted results for ONE attempt: fail closed')
   for (const c of ['skipped', 'neutral']) assert.equal(s([run(1)], [chk(10, 1, { conclusion: c })]), 'skipped')
   assert.equal(s([run(1)], [chk(10, 1, { conclusion: 'cancelled' })]), 'cancelled'); assert.equal(s([run(1)], [chk(10, 1, { status: 'in_progress', conclusion: null })]), 'pending')
-  const all = ciState({ runs: [run(1)], checks: [chk(10, 1)] }, { head_sha: H1, head_branch: 'dh3/t' }); assert.equal(all.overall, 'missing', 'CI Gate alone is not enough: the Mobile CI checks are required by V3 too')
+  const all = ciState(J({ runs: [run(1)], checks: [chk(10, 1)] }), { head_sha: H1, head_branch: 'dh3/t' }); assert.equal(all.overall, 'missing', 'CI Gate alone is not enough: the Mobile CI checks are required by V3 too')
 })
 
 test('diagnosis is deterministic and REDACTED before anything reads it; the fingerprint survives attempts; credential-shaped text never reaches the implementer', () => {
@@ -139,7 +143,7 @@ test('staging failures: a migration or smoke failure returns to the implementer;
   assert.notEqual(head2, head1); assert.ok(h.ledger.recoveryHistory(id).some((r) => r.kind === 'delivery_remediation' && r.detail.reason === 'STAGING_FAILED'))
   assert.equal(ops(h, 'dispatch_staging').length, 1, 'the transient deployment failure was re-dispatched once')
   assert.ok(h.ledger.db.prepare("SELECT candidate_sha FROM evidence WHERE task_id=? AND evidence_type='staging_gate'").all(id).every((e) => e.candidate_sha === head2))
-  assert.equal(checkState({ runs: h.github.s.runs, checks: h.github.s.checks }, { name: 'Staging Gate', workflow: WORKFLOWS.staging, head_sha: head1, events: ['workflow_run', 'workflow_dispatch'] }).state, 'failed', 'the old head keeps its own (failed) result'); h.close()
+  assert.equal(checkState(J({ runs: h.github.s.runs, checks: h.github.s.checks }), { name: 'Staging Gate', workflow: WORKFLOWS.staging, head_sha: head1, events: ['workflow_run', 'workflow_dispatch'] }).state, 'failed', 'the old head keeps its own (failed) result'); h.close()
 })
 
 test('R-25 exact-head dispatch (adapter + simulated workflow): every V3 staging dispatch names the exact candidate head; a missing or malformed head is refused before any effect; a head that moved is never staged', async () => {

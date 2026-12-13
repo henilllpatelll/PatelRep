@@ -38,12 +38,19 @@ export async function reconcileSlot(e, { reason = 'HOST_RESTARTED', taskId = nul
   // The task is shown as recovering BEFORE the lease is superseded, so a crash between the two is still found in `worker_recovery`.
   const t = L.getTask(holder.task_id)
   if (!t.lifecycle.resume_to && t.state !== 'completed') L.transition(holder.task_id, 'worker_recovery', { reason_code: reason === 'HOST_RESTARTED' ? 'HOST_RESTARTED' : 'WORKER_TERMINATED' })
-  let verified = false
+  // V3 activation INT-04 (R-C3): in LIVE mode a session is never abandoned (lease superseded) or replaced on a guest statement. The HOST must prove the termination: the worker VM's own job (stop) or the
+  // session's own job (`terminateSession`, bound to this execution) emptied under the pinned native helper (live adapters return `host:true` only for such a proof). Simulated mode is unchanged.
+  const live = e.mode === 'live'
+  let verified = false; let hostProof = false
   try {
-    if (d.action === 'terminate' || d.action === 'mark_exited') verified = (await A.worker.stopWorker?.(w))?.verified === true
-    // 'reattach' / 'none': the session under the OLD lease must be dead before the new lease exists — kill, then independently verify that no worker process remains
-    else verified = (await A.worker.cleanupGuest?.(w))?.verified === true && (await A.worker.verifyNoWorkerProcesses?.(w))?.verified === true
+    if (d.action === 'terminate' || d.action === 'mark_exited') { const s = await A.worker.stopWorker?.(w); verified = s?.verified === true; hostProof = verified && s?.host === true }
+    else {
+      if (live) { const h = await A.worker.terminateSession?.(holder); hostProof = h?.verified === true && h?.host === true }
+      // 'reattach' / 'none': the session under the OLD lease must be dead before the new lease exists — kill, then independently verify that no worker process remains
+      verified = (!live || hostProof) && (await A.worker.cleanupGuest?.(w))?.verified === true && (await A.worker.verifyNoWorkerProcesses?.(w))?.verified === true
+    }
   } catch { verified = false }
+  if (live && !hostProof) { L.recordRecovery(holder.task_id, 'recovery_host_termination_unverified', { decision: d.action, codes: ['RECOVERY.HOST_TERMINATION_UNVERIFIED'] }); return { cleared: false, code: 'RECOVERY.HOST_TERMINATION_UNVERIFIED', decision: d.action } }
   const lc = reason === 'HOST_RESTARTED' ? 'HOST_RESTARTED' : 'WORKER_TERMINATED'
   const stage = L.getExecution(holder.execution_id)?.stage ?? null
   const cap = verified ? await captureWork(e, holder.task_id, null) : null // only a verified-dead session leaves a quiescent tree to read

@@ -142,6 +142,12 @@ async function replaceWorker(e, taskId, inc, cfg) {
   quarantine(L, { taskId, kind: 'worker_overlay', ref: inc.detail?.overlay ?? 'task-overlay', reason: inc.code ?? inc.kind, evidence: { preserved_checkpoint: kept.id ?? null } })
   const g = await goldenVerified(e, taskId)
   if (!g.ok) return goldenBlocked(e, taskId, g.code)
+  // V3 activation INT-04: in LIVE mode the worker being replaced must be proven stopped by the HOST (the VM's own job emptied under the pinned native helper) before a replacement is provisioned; a guest
+  // statement never suffices. The work was already preserved above; the incident stays pending and retries after its back-off.
+  if (e.mode === 'live') {
+    let s = null; try { s = await A.worker.stopWorker?.({ lease: null }) } catch { s = null }
+    if (s?.verified !== true || s?.host !== true) { L.recordRecovery(taskId, 'worker_replacement_host_termination_unverified', { code: s?.code ?? 'RECOVERY.HOST_TERMINATION_UNVERIFIED', incident: inc.kind }); return { progressed: true, action: 'replacement_waits_for_verified_termination' } }
+  }
   let r = null; try { r = await A.worker.reprovisionOverlay?.({ taskId, golden_sha256: g.sha256 }) } catch { r = null }
   if (r?.ok !== true) { L.recordRecovery(taskId, 'worker_reprovision_failed', { code: r?.code ?? 'UNKNOWN' }); return { progressed: true, action: 'reprovision_failed_backoff' } } // the incident stays pending: next attempt after back-off
   succeeded(L, taskId, 'worker_replace'); clearIncident(L, taskId)

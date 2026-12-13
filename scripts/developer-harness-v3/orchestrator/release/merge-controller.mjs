@@ -13,6 +13,7 @@ import { verifyDocument } from './documents.mjs'
 import { acceptKept, dropKept } from './kept-documents.mjs'
 import { ReleaseEffects } from './release-effects.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from './release-contract.mjs'
+import { verifyMergeStrategy } from './merge-strategy.mjs'
 import { checkExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { ensureEffectGate } from '../effects/effect-gate.mjs'
 
@@ -52,11 +53,22 @@ export class MergeController {
       if (p.head_sha !== t.head_sha || !c || c.candidate_sha !== t.head_sha || p.head_tree !== c.tree_digest) return { ok: false, code: 'MERGE.HEAD_NOT_CANDIDATE' }
       if (p.expected_base_sha !== L.currentBase(t.task_id)) return { ok: false, code: 'MERGE.BASE_NOT_CURRENT' }
       if (!this.contract.allowed_merge_methods.includes(p.merge_method)) return { ok: false, code: 'MERGE.METHOD_NOT_ALLOWED' }
+      const ms = await this.mergeStrategy(); if (!ms.ok) return { ok: false, code: ms.code } // G-MERGE-STRATEGY-VERIFIED: at intent creation AND at the dispatch boundary
       const e = await this.liveEligibility(t, p) // LIVE: re-observed now; withdrawn / superseded results make it false although the package signature is unexpired
       if (!e.eligible) return { ok: false, code: `MERGE.NOT_ELIGIBLE:${e.problems[0] ?? 'UNKNOWN'}` }
       if (e.observed?.candidate_sha !== p.head_sha || e.observed?.pr_head_sha !== p.head_sha || e.observed?.main !== p.expected_base_sha) return { ok: false, code: 'MERGE.REMOTE_MOVED' }
       return { ok: true }
     }
+  }
+  /**
+   * G-MERGE-STRATEGY-VERIFIED: a FRESH reader-signed observation of the repository merge settings and the main ruleset, judged against THIS controller's trusted contract (merge-strategy.mjs). Absent or
+   * non-compliant facts refuse every merge (`MERGE.STRATEGY_NOT_VERIFIED:<first problem>`); nothing is cached across calls.
+   */
+  async mergeStrategy() {
+    const o = await this.d.observe('observe_merge_strategy', {}, { subject: 'repository:merge_strategy' }); if (!o.ok) return { ok: false, code: `MERGE.STRATEGY_UNOBSERVED:${o.code}` }
+    if (o.observation.state !== 'present') return { ok: false, code: 'MERGE.STRATEGY_NOT_VERIFIED:MERGE_STRATEGY.FACTS_MISSING' }
+    const v = verifyMergeStrategy(o.observation.details.settings, { contract: this.contract })
+    return v.ok ? { ok: true, ruleset_id: v.ruleset_id } : { ok: false, code: `MERGE.STRATEGY_NOT_VERIFIED:${v.problems[0]}` }
   }
   /**
    * currentEligibility(task), with ONE exception: the single-use delivery_verification this very intent consumed (atomically, at creation) is HELD, not missing — accepted only while it is
@@ -115,6 +127,7 @@ export class MergeController {
     const f = await this.d.facts.candidate(t)
     if (!f?.ok) return this.wait(taskId, f?.code ?? 'FACTS.CANDIDATE_UNAVAILABLE')
     if (f.facts.changes.some((x) => matchesAny([`${this.policy.contract.migrations.directory}/**`], x.path))) return this.suspend(taskId, 'MERGE_MIGRATION_EVIDENCE_UNAVAILABLE', ['R-30'], { terminal: true, howToResume: 'This candidate adds or changes a database migration. V3 has no migration authorization or tenant-isolation evidence in task authority (R-30): merge it through the existing human-reviewed process.' })
+    const ms = await this.mergeStrategy(); if (!ms.ok) return this.wait(taskId, ms.code) // G-MERGE-STRATEGY-VERIFIED: no merge intent while the live repository merge form is not the reviewed one
     const params = { repository: t.repository, branch: dl.branch, pr_number: dl.pr_number, head_sha: t.head_sha, head_tree: c.tree_digest, expected_base_sha: L.currentBase(taskId), merge_method: this.contract.allowed_merge_methods[0] }
     // one intent per (head, base, verified package): a fresh package after an expiry is a NEW intent with its own single-use evidence; a stale never-dispatched intent stays inert
     const pkg = packageOf(L, taskId, t.head_sha); if (!pkg?.package_digest) return this.wait(taskId, 'MERGE_PACKAGE_MISSING')

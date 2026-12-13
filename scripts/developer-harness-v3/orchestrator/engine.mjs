@@ -12,6 +12,10 @@ import { routeStage } from './routing.mjs'
 import { RENEWAL_DEFAULTS } from './context-renewal.mjs'
 import { RETRY_DEFAULTS } from './ledger/intents.mjs'
 import { liveExecutionAllowed } from './activation-gates.mjs'
+import path from 'node:path'
+import { Ledger } from './ledger/ledger.mjs'
+import { liveAssemblyAttestation } from './live/live-assembly.mjs'
+import { isLiveEngineAdapters } from './live/engine-adapters.mjs'
 import * as stages from './stages.mjs'
 import { reconcileSlot } from './recovery.mjs'
 import { unitFloorReady } from './test-units.mjs'
@@ -33,12 +37,23 @@ export function extraUsageStaleButOff(gov, now, ttl = GOVERNOR_DEFAULTS.extra_us
 }
 
 export class Engine {
+  /**
+   * V3 activation (Track C, INT-03) — live admission. A live engine runs ONLY the adapter set of the REAL live assembly (live/live-assembly.mjs `assembleLive`), bound to THIS ledger, under the REAL activation
+   * register; there is no test branch, no register taken from an attestation and no temporary-ledger exception here. Order matters: the real gates refuse first, whatever was passed. (The inert end-to-end tests
+   * use a subclass in tests/support/inert-live-assembly.mjs that replaces this static method; a boundary test confines Engine subclasses to tests.)
+   */
+  static admitLive({ adapters, ledger, mode }) {
+    const g = liveExecutionAllowed()
+    if (mode !== 'live' || !g.allowed) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${g.open.length} activation gates open`)
+    const att = liveAssemblyAttestation(adapters)
+    if (!att || !isLiveEngineAdapters(adapters) || adapters.simulated !== false) throw new Error('ENGINE.LIVE_ADAPTERS_NOT_ASSEMBLED')
+    const lf = ledger?.file ?? null
+    if (Ledger.isTempLedgerPath(lf)) throw new Error('ENGINE.LIVE_LEDGER_IS_FIXTURE')
+    if (att.ledgerFile !== path.resolve(String(lf))) throw new Error('ENGINE.ASSEMBLY_NOT_FOR_THIS_LEDGER')
+  }
   constructor({ ledger, policy, adapters, cfg = {}, rng = Math.random, hook = null, snapshotRoot, mode = 'simulated' }) {
-    if (mode !== 'simulated') {
-      const g = liveExecutionAllowed()
-      throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${g.open.length} activation gates open`)
-    }
-    if (adapters?.simulated !== true) throw new Error('ENGINE.SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS')
+    if (mode !== 'simulated') new.target.admitLive({ adapters, ledger, mode })
+    else if (adapters?.simulated !== true) throw new Error('ENGINE.SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS')
     Object.assign(this, { ledger, policy, adapters, rng, hookFn: hook, snapshotRoot, mode, cfg: { ...ENGINE_DEFAULTS, ...cfg, renewal: { ...RENEWAL_DEFAULTS, ...(cfg.renewal ?? {}) }, retry: { ...RETRY_DEFAULTS, ...(cfg.retry ?? {}) }, technical: { ...TECH_DEFAULTS, ...(cfg.technical ?? {}) } } })
   }
   hook(name, ctx = {}) { this.hookFn?.(name, ctx) }

@@ -23,6 +23,7 @@ import { RevocationAuthority } from '../orchestrator/issuer/revocation-authority
 import { validateRuntime, executableDigest, closureDigest, unsafeSearchPath } from '../orchestrator/live/trusted-runtime.mjs'
 import { containmentIdentity } from '../orchestrator/containment/containment.mjs'
 import { PortRuntime } from '../orchestrator/live/adapter-ports.mjs'
+import { RegisterBoundPortRuntime, createInertTestPort } from './support/inert-live-assembly.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
 import { classifyMutation, failureCauses, titlesOf } from '../ops/sim/mutation-check.mjs'
@@ -111,7 +112,7 @@ test('N-9: the containment switch is bound to its INTENDED identity (location, l
   assert.throws(() => EmergencyContainment.initialize(tmp('dh3r2-n9x-'), id), /IDENTITY_INVALID/, 'an identity of another location is never written'); assert.throws(() => containmentIdentity(d, { ledgerIdentity: 'led-1', authority: 'short' }), /IDENTITY_INVALID/)
   const unbound = new EmergencyContainment({ file: path.join(plain, 'kill-switch') }); assert.equal(unbound.identityBound, false)
   const closed = GATES.map((g) => ({ ...g, status: 'closed' })); const iss = new GenerationIssuer(); const tok = iss.issue({ ledgerIdentity: 'led-1', holder: 'x' }); const fence = new BrokerFence(null, { authority: iss.authority, ledgerIdentity: 'led-1' }); let sent = 0
-  const port = (c) => new PortRuntime('merger', { transport: async () => { sent += 1; return { status: 200 } }, gates: closed, fence, containment: c })
+  const port = (c) => new RegisterBoundPortRuntime('merger', { transport: async () => { sent += 1; return { status: 200 } }, gates: closed, fence, containment: c })
   await assert.rejects(() => port(unbound).call('merge_pull', {}, { credential: { scope: 'merge' }, generation: tok }), (e) => e.code === 'ADAPTER.CONTAINMENT_IDENTITY_UNBOUND'); assert.equal(sent, 0)
   assert.equal((await port(C).call('merge_pull', {}, { credential: { scope: 'merge' }, generation: tok })).status, 200, 'control: the bound switch'); assert.equal(sent, 1)
 })

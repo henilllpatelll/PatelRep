@@ -17,6 +17,8 @@ export const D39_CHAIN = Object.freeze([
   Object.freeze({ id: 'P9', file: 'P9-d37-no-release-completion-lifecycle.patch' }),
   Object.freeze({ id: 'P11', file: 'P11-d38-owner-identity.patch' }),
   Object.freeze({ id: 'R31r1', file: 'R31r1-d39-publish-ready-delivery-target-after-chain-rebased.patch' }),
+  // V3 activation final: R-42 / R-43 (reviewed patch 9dce2f12, byte-for-byte) changes authority/git-facts.mjs, a root-of-trust file the D3.6 correction C1 also touched. It is APPENDED here so every reconstruction reverses it first.
+  Object.freeze({ id: 'R42R43', file: 'R42R43-d39-own-keys-and-git-digest-recheck.patch' }),
 ])
 /** Historical proposals superseded by, or contained in, the chain: requesting them on a post-integration checkout means "on the pre-integration base", never "on top of the integrated chain". */
 export const D39_CHAIN_OR_SUPERSEDED = Object.freeze(['P8-d37-merge-release-recovery-authority.patch', ...D39_CHAIN.map((c) => c.file), 'R31-d39-publish-ready-delivery-target-after-chain.patch'])
@@ -29,6 +31,7 @@ export const AUTHORITY_STATE_PINS = Object.freeze({
     'docs/developer-harness-v3/authority-contract.json': '9de91ee11e48c3c62328afebced92c8aac632912e1d0d482f06b4e16eaebd903',
     'docs/developer-harness-v3/task-lifecycle.json': '5e6b82a04b9753a7187aea65a5483c7fb28e77f5bdf727b31ca2c5d8dd02e549',
     'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs': '51384ff5549dc57d3456df0daecc8f74c31e4181b297969b70e6c16e74b495d0',
+    'scripts/developer-harness-v3/authority/git-facts.mjs': 'af64c854d28597cb77b5d552f8339d927c57535373df755c0490efadc342d9a4', // = its D3.6 post-chain digest (the layers join)
   }),
   post_integration: Object.freeze({
     'scripts/developer-harness-v3/authority/contract.mjs': 'f37e5ba8f7db2fee56c1ebaab67607fb80115178a83bfa23ed77069e2c95b9ba',
@@ -38,6 +41,7 @@ export const AUTHORITY_STATE_PINS = Object.freeze({
     'docs/developer-harness-v3/authority-contract.json': '11e57f1120333bae406e31af92ea6bf2836f87640aeb8d0ac78e942609475d7b',
     'docs/developer-harness-v3/task-lifecycle.json': 'f9772831e7b1110623dd477c812c4ca34d276e0141be14722bd5acc33eecc9ac',
     'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs': 'acc6d8a3ba8f530397b02c4b989060c1d2ef9bd2bc04f5ee4b452223a5f6fe5a',
+    'scripts/developer-harness-v3/authority/git-facts.mjs': '0184cf9e6821fc406ace064b7d7f656fb2f3708ff6a0dfdf88cdf5b2f49cabed', // R42R43 applied
   }),
 })
 export const AUTHORITY_STATE_FILES = Object.freeze(Object.keys(AUTHORITY_STATE_PINS.pre_integration))

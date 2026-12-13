@@ -61,11 +61,13 @@ export function checkShape(obj, { required = {}, optional = {} } = {}, label = '
   if (!isPlainObject(obj)) return [`${label}: not a plain object`]
   const problems = []
   for (const [k, ok] of Object.entries(required)) {
-    if (!(k in obj)) problems.push(`${label}.${k}: missing`)
+    // D3.9 R-42: OWN keys only. With `in`, an inherited name ('constructor', 'toString', ...) counted as declared, so such an own
+    // key in the input passed the unknown-key check, and a required key could be satisfied by the prototype chain.
+    if (!Object.hasOwn(obj, k)) problems.push(`${label}.${k}: missing`)
     else if (!ok(obj[k])) problems.push(`${label}.${k}: invalid`)
   }
-  for (const [k, ok] of Object.entries(optional)) if (k in obj && !ok(obj[k])) problems.push(`${label}.${k}: invalid`)
-  for (const k of Object.keys(obj)) if (!(k in required) && !(k in optional)) problems.push(`${label}.${k}: unknown key`)
+  for (const [k, ok] of Object.entries(optional)) if (Object.hasOwn(obj, k) && !ok(obj[k])) problems.push(`${label}.${k}: invalid`)
+  for (const k of Object.keys(obj)) if (!Object.hasOwn(required, k) && !Object.hasOwn(optional, k)) problems.push(`${label}.${k}: unknown key`)
   return problems
 }
 

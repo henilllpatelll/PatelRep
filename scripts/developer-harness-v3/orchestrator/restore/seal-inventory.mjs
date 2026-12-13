@@ -20,6 +20,7 @@ import { digestOf } from '../../lib/canonical.mjs'
 import { signingMessage } from '../../authority/evidence.mjs'
 import { verifyRemoteObservation } from '../delivery/observation.mjs'
 import { effectSubject } from '../delivery/effect-subjects.mjs'
+import { stagingReleaseProblem } from '../delivery/staging-binding.mjs'
 import { SEALED_READ_PREFIX, reconciliationDecision } from '../ledger/intents.mjs'
 import { DOCUMENT_PREFIX } from '../release/release-contract.mjs'
 
@@ -211,7 +212,9 @@ function stagingRule(c, s, r) {
   if (from === 'held' && r.state === 'unresolved') return null
   if (from === 'held' && r.state === 'released') {
     const j = transitionsOf(c, 'staging_reservations', r.reservation_id, 'released'); if (j === null) return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
-    return j.some((e) => { const o = observationOk(c, e.basis, { task_id: r.task_id, subject: `delivery:${r.task_id}` }); return !!o && (o.details?.staging_runs ?? []).every((x) => !['pending', 'in_progress'].includes(x.status) || x.ineligible) }) ? null : 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
+    // S-U1…S-U3 (doc 76 §6): besides the idle read, no staging intent of the task is unresolved, and the journaled read names the latest (conclusive) staging dispatch and this reservation's head
+    return j.some((e) => { const o = observationOk(c, e.basis, { task_id: r.task_id, subject: `delivery:${r.task_id}` }); return !!o && (o.details?.staging_runs ?? []).every((x) => !['pending', 'in_progress'].includes(x.status) || x.ineligible)
+      && stagingReleaseProblem({ db: c.L.db, taskId: r.task_id, reservation: r, observation: o }) === null }) ? null : 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
   }
   return 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED'
 }
