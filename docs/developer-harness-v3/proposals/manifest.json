@@ -347,7 +347,7 @@
         "R42R43"
       ],
       "activation_prerequisite": "G-DELIVERY-AUTHORITY",
-      "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): applies with git apply -p1 to the simulated post-alpha main a7a022cb (evaluator.mjs blob 2f5fa0a7 -> 3ae4290d, LF sha256 89db7ba0... -> c4947bc5...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). Lands only through the protected PR-gamma transition (PT entry + pre-merge dh3 re-pin)."
+      "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): applies with git apply -p1 to the simulated post-alpha main b4e9bdb3 (evaluator.mjs blob 2f5fa0a7 -> 3ae4290d, LF sha256 89db7ba0... -> c4947bc5...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). Lands only through the protected PR-gamma transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
