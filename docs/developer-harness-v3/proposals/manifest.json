@@ -326,6 +326,28 @@
       ],
       "activation_prerequisite": "G-TRUSTED-GIT",
       "verified": "V3 activation final (2026-12-13, scratch clones only): applies to main dba759d2 with git apply -p1; on the integrated candidate the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 reverses to the pinned pre-integration digests (git-facts.mjs af64c854... <- 0184cf9e...) and the D3.6 chain then reverse-applies (d34-proposals, d35-boundaries, d35-lifecycle-proposal, d35-rem2-f2-dependency, d34-rem-round3, d37-authority, d39r-post-integration-harness). Lands only through the protected PR-alpha transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "R57T1",
+      "file": "R57T1-d39-evaluator-no-security-review-waiver.patch",
+      "sha256": "d57b5222a82c630b1c6d8cbba8e73e14727826aea7918dc97992f2e48f4f7378",
+      "size_bytes": 3205,
+      "touches": [
+        "scripts/developer-harness-v3/authority/evaluator.mjs"
+      ],
+      "protected_class": "V3 root of trust: authority/evaluator.mjs (authority-state file, digest-pinned in orchestrator/sim/authority-state.mjs; owner-only)",
+      "purpose": "R-57 T1 (owner-selected stronger policy, doc 77 section 8 item 2): EVERY candidate-bound safeguarded action requires a security review, whatever the trusted task says. The evaluator no longer honours an explicit `security_review_required:false` (the P8 R-40 waiver); the flag stays in the trusted task shape for compatibility but can no longer remove the requirement. The T3 half (no waiver in delivery authorization, task creation or the reader package) is already on main. The frozen track-b patch, byte-for-byte (digest d57b5222...). Appended to the D3.9 chain so every reconstruction reverses it first (evaluator.mjs post-integration 89db7ba0... -> c4947bc5...).",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43"
+      ],
+      "activation_prerequisite": "G-DELIVERY-AUTHORITY",
+      "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): applies with git apply -p1 to the simulated post-alpha main a7a022cb (evaluator.mjs blob 2f5fa0a7 -> 3ae4290d, LF sha256 89db7ba0... -> c4947bc5...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). Lands only through the protected PR-gamma transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -428,7 +450,8 @@
       "P9",
       "P11",
       "R31r1",
-      "R42R43"
+      "R42R43",
+      "R57T1"
     ],
     "requires": {
       "P9": [
@@ -448,6 +471,13 @@
         "P9",
         "P11",
         "R31r1"
+      ],
+      "R57T1": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43"
       ]
     },
     "never_substitute": {
