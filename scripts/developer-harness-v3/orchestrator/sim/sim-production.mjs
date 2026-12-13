@@ -58,12 +58,15 @@ export class SimProduction {
   }
   /** The simulated run name exactly as the workflows' `run-name` renders it. */
   #title(run) { const i = run.inputs; const src = i.automation_source_run_id ? ` (automated request from run ${i.automation_source_run_id})` : ''; return run.workflow === WORKFLOWS.release ? `Production Release ${i.release_sha || 'main-tip'}${src}` : `Production Rollback ${i.target_version}${src}` }
+  /** W8: the git blob of the simulated P10 workflow file of `which` (release | rollback) — what the reader reads at main and what the workflow's own checkout has. `scenario.workflowBlobs` (set by the release harness from its ONE
+   *  effective contract: the owner-pinned ids of the repository contract, which on b4e9bdb3 ARE the content-addressed blobs of the two workflow files) or the labelled simulated id. */
+  #blob(which) { const b = this.sc.workflowBlobs?.[which]; return typeof b === 'string' ? b : SIM_P10_BLOB }
   /** P10 C2: the REAL verifier, labelled acceptance of exactly the simulation flag (see the header). */
   #p10(run) {
     const mode = run.workflow === WORKFLOWS.release ? 'release' : 'rollback'
     const listing = this.s.runs.filter((r) => r.workflow === run.workflow).map((r) => ({ id: r.id, display_title: this.#title(r), created_at: new Date(r.created_at).toISOString() }))
     const r = verifyV3ProductionRequest({ mode, inputs: run.inputs, actor: run.actor, triggeringActor: run.actor, runAttempt: run.attempt, runId: run.id, artifact: run.inputs.admission_artifact, readerKeys: this.sc.readerKeys ?? null,
-      now: run.started_at ?? this.clock(), workflowBlobSha: SIM_P10_BLOB, priorRuns: listing, listingComplete: true })
+      now: run.started_at ?? this.clock(), workflowBlobSha: this.#blob(mode), priorRuns: listing, listingComplete: true })
     run.p10 = r.ok ? 'OK' : r.code
     return r.ok || r.code === 'P10.SIMULATED_ADMISSION_REFUSED' ? { ok: true } : { ok: false, code: r.code }
   }
@@ -167,7 +170,7 @@ export class SimProduction {
     if (this.s.down) throw Object.assign(new Error('PRODUCTION.UNREACHABLE'), { code: 'PRODUCTION.UNREACHABLE' })
     this.tick(); const s = structuredClone(this.s); const vis = (r) => r.workflow !== WORKFLOWS.stabilization || r.completed_at <= this.clock()
     const rt = s.runtime
-    return { simulated: true, at: this.clock(), workflow_fence: this.sc.v3Mode === true && this.sc.requestExpiry !== false ? { release: { request_expiry: true, blob_sha: SIM_P10_BLOB }, rollback: { request_expiry: true, blob_sha: SIM_P10_BLOB } } : {}, releases: s.releases, runs: s.runs.filter(vis), artifacts: Object.fromEntries(Object.entries(s.artifacts).filter(([id]) => vis(s.runs.find((r) => String(r.id) === String(id)) ?? {}))), incidents: s.incidents, deploy_health: s.deploy_health.slice(-20),
+    return { simulated: true, at: this.clock(), workflow_fence: this.sc.v3Mode === true && this.sc.requestExpiry !== false ? { release: { request_expiry: true, blob_sha: this.#blob('release') }, rollback: { request_expiry: true, blob_sha: this.#blob('rollback') } } : {}, releases: s.releases, runs: s.runs.filter(vis), artifacts: Object.fromEntries(Object.entries(s.artifacts).filter(([id]) => vis(s.runs.find((r) => String(r.id) === String(id)) ?? {}))), incidents: s.incidents, deploy_health: s.deploy_health.slice(-20),
       runtime: { api: { status: rt.health === 'ok' ? 'ok' : 'degraded', db: rt.db, environment: 'production', release_sha: rt.sha, release_version: rt.version }, ready: { status: rt.health === 'ok' ? 'ready' : 'not_ready', database: rt.schema, release_sha: rt.sha, release_version: rt.version }, web: { release_sha: rt.web_sha, release_version: rt.web_version, api_url: this.sc.apiUrlDrift ? 'https://retired-api.example.invalid' : 'https://noble-cooperation-production.up.railway.app' } } }
   }
 }

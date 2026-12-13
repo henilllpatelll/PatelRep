@@ -10,6 +10,7 @@ import { verifyReceiptLinkage } from '../orchestrator/release/receipt-linkage.mj
 import { INTENT_CLASS, applyReservationDisposition, classifyProductionIntent, validateReservationDisposition } from '../orchestrator/release/reservation-disposition.mjs'
 import { DeliveryIssuer } from '../orchestrator/issuer/delivery-issuer.mjs'
 import { rh, api, st, stopped, prodDispatches } from './d37-helpers.mjs'
+import { PRE_W8_RELEASE_CONTRACT } from '../orchestrator/sim/release-harness.mjs'
 
 const HOUR = 3_600_000
 const sha = (i) => createHash('sha1').update(`c${i}`).digest('hex')
@@ -98,7 +99,7 @@ test('REL-1: a release whose dispatch is refused BEFORE the transport for longer
 })
 
 test('REL-1 control: an intent that MAY have been sent (uncertain) keeps production OWNED — the same terminal-release path never releases it, whatever the time', async () => {
-  const h = await rh(); api(h); h.github.inject('dispatch_workflow', 'timeout_before')
+  const h = await rh({ contract: PRE_W8_RELEASE_CONTRACT }); api(h); h.github.inject('dispatch_workflow', 'timeout_before') // W8: without the P10 fence (pre-W8 contract, explicit) nothing proves absence
   await h.drive({ until: () => intents(h)[0]?.status === 'uncertain', maxRounds: 1500 }); assert.equal(classifyProductionIntent(h.ledger, intents(h)[0]), INTENT_CLASS.RESPONSE_LOST)
   h.ledger.db.prepare("UPDATE releases SET state='suspended'").run() // a TERMINAL release whose production is observed idle: exactly the condition under which never-sent intents are retired
   h.clock.advance(10 * 60_000); for (let k = 0; k < 6; k += 1) { await h.release.tick(); h.clock.advance(60_000) }
@@ -120,7 +121,7 @@ test('REL-6 (fence variant): an UNRESOLVED reservation returns to HELD once the 
 })
 
 test('REL-6 (present variant): a late run that LANDS resolves the retained effect by authenticated presence; the terminal release then frees ownership on an observed idle production (it used to stay unresolved forever)', async () => {
-  const h = await rh({ dcfg: { unresolvedEffectAfterMs: 10 * 60_000 }, gh: { delayedEffectMs: HOUR } }); const a = api(h); h.github.inject('dispatch_workflow', 'delay_effect')
+  const h = await rh({ contract: PRE_W8_RELEASE_CONTRACT, dcfg: { unresolvedEffectAfterMs: 10 * 60_000 }, gh: { delayedEffectMs: HOUR } }); const a = api(h); h.github.inject('dispatch_workflow', 'delay_effect') // W8: no P10 fence (pre-W8 contract, explicit), so only the late run's presence can resolve it
   await h.drive({ until: () => reservation(h)?.state === 'unresolved', maxRounds: 1500 })
   await h.drive({ until: () => history(h, 'production_reservation_resolved').length > 0, maxRounds: 2500 }); assert.equal(history(h, 'production_reservation_resolved').length, 1, 'resolved (asserted, not dereferenced)'); assert.deepEqual(history(h, 'production_reservation_resolved')[0].basis, [INTENT_CLASS.PRESENT])
   if (st(h, a) === 'blocked') assert.ok(h.engine.ownerResolve(a, 'owner-test-rel6p').ok)

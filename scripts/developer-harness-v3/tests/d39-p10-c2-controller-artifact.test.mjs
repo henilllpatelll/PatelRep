@@ -9,6 +9,7 @@ import { decodeAdmissionArtifact } from '../../production-v3-request.mjs'
 import { MAX_ADMISSION_ARTIFACT_BYTES, artifactMatchesKept, encodeAdmissionArtifact } from '../orchestrator/release/admission-artifact.mjs'
 import { artifactBound, p10Artifact } from '../orchestrator/release/release-controller.mjs'
 import { rh, api, st, stopped, prodDispatches } from './d37-helpers.mjs'
+import { PRE_W8_RELEASE_CONTRACT } from '../orchestrator/sim/release-harness.mjs'
 
 const one = (h, sql, ...a) => h.ledger.db.prepare(sql).get(...a)
 const relRuns = (h) => h.production.s.runs.filter((x) => x.workflow.endsWith('production-release.yml'))
@@ -75,7 +76,7 @@ test('P10 C2 validator: the authorized intent may carry ONLY the kept reader-sig
 })
 
 test('P10 C2 without the P10 contract: no artifact (today\'s workflows have no such input) and nothing about the dispatch changes', async () => {
-  const h = await rh(); const a = api(h)
+  const h = await rh({ contract: PRE_W8_RELEASE_CONTRACT }); const a = api(h) // W8: the repository contract now pins P10; the pre-P10 contract is modelled explicitly
   const r = await h.drive({ until: () => st(h, a) === 'completed' || stopped(h, a), maxRounds: 2500 }); assert.ok(r.done && st(h, a) === 'completed')
   const d = prodDispatches(h, 'production-release.yml'); assert.equal(d.length, 1); assert.equal(Object.hasOwn(d[0].inputs, 'admission_artifact'), false); assert.equal(Object.hasOwn(d[0].inputs, 'admission_valid_until'), false); h.close()
 })

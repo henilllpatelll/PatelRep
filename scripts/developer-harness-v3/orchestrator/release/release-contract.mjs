@@ -22,7 +22,9 @@ export const REPOSITORY_RELEASE_CONTRACT = Object.freeze({
   strict_up_to_date: true,
   // D3.9 R-49 / F-4 + R-62: the production workflows' V3 request-expiry mode (proposal P10). `request_expiry_input:false` = TODAY's workflows (no such input exists; the dispatch inputs are unchanged and an unresolved dispatch can never be
   // proven absent). `workflow_blobs` = the OWNER-PINNED git blob ids of the P10 workflow definitions; only a workflow the reader sees at a pinned blob counts as an enforced fence. Both stay empty / false until the owner integrates P10.
-  p10: Object.freeze({ request_expiry_input: false, workflow_blobs: Object.freeze([]) }),
+  // W8 (owner pin, step 2 of W8-OWNER-PIN-PROPOSAL): the blobs of production-release.yml and production-rollback.yml, in that order, as `git rev-parse <main>:<workflow>` reports them on the main that carries the P10
+  // workflows (b4e9bdb3). Any later edit of either workflow changes its blob and the reader refuses admissions (ISSUER.P10_WORKFLOW_BLOB_NOT_PINNED) until the owner re-pins (R-62).
+  p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze(['5e3e30b26a4088415680770f4e61ecaa07b840dc', '124a732ab3b3a984d684317104fb7fe03dac742a']) }),
   automated_version_bump: 'patch', // the only bump any automation dispatches today; minor/major is an owner decision
   // Paths whose change requires a production release (API + web are deployed by production-release.yml; migrations are applied by it).
   deployable_globs: Object.freeze(['apps/api/**', 'apps/web/**', 'supabase/migrations/**', 'railway.toml', 'vercel.json', 'package.json', 'package-lock.json']),

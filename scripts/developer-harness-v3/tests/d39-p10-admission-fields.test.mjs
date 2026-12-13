@@ -10,9 +10,16 @@ const pinned = 'a1'.repeat(20); const other = 'b2'.repeat(20)
 const P10 = Object.freeze({ ...REPOSITORY_RELEASE_CONTRACT, p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([pinned]) }) })
 const view = (release, rollback = release) => ({ workflow_fence: { release: { request_expiry: true, blob_sha: release }, rollback: { request_expiry: true, blob_sha: rollback } } })
 
-test('P10 companion: the authoritative contract (P10 not integrated) adds nothing to an admission', () => {
-  assert.deepEqual(p10AdmissionFields(cap, REPOSITORY_RELEASE_CONTRACT, view(pinned), 'release'), { ok: true, fields: {} })
-  assert.deepEqual(p10AdmissionFields(cap, REPOSITORY_RELEASE_CONTRACT, {}, 'rollback'), { ok: true, fields: {} })
+// W8: the repository contract now carries the OWNER PIN (request expiry on, the two workflow blobs). The pre-W8 contract (P10 not integrated) is modelled explicitly.
+test('P10 companion: a contract WITHOUT P10 (the pre-W8 repository contract) adds nothing to an admission; the W8 repository contract admits only an owner-pinned workflow blob', () => {
+  const PRE_W8 = Object.freeze({ ...REPOSITORY_RELEASE_CONTRACT, p10: Object.freeze({ request_expiry_input: false, workflow_blobs: Object.freeze([]) }) })
+  assert.deepEqual(p10AdmissionFields(cap, PRE_W8, view(pinned), 'release'), { ok: true, fields: {} })
+  assert.deepEqual(p10AdmissionFields(cap, PRE_W8, {}, 'rollback'), { ok: true, fields: {} })
+  const [rel, rb] = REPOSITORY_RELEASE_CONTRACT.p10.workflow_blobs
+  assert.deepEqual(p10AdmissionFields(cap, REPOSITORY_RELEASE_CONTRACT, view(rel, rb), 'release'), { ok: true, fields: { valid_until: 1_000_000 + FENCE_DEFAULTS.requestValidityMs, workflow_blob_sha: rel } })
+  assert.equal(p10AdmissionFields(cap, REPOSITORY_RELEASE_CONTRACT, view(rel, rb), 'rollback').fields.workflow_blob_sha, rb)
+  assert.equal(p10AdmissionFields(cap, REPOSITORY_RELEASE_CONTRACT, view(pinned), 'release').code, 'ISSUER.P10_WORKFLOW_BLOB_NOT_PINNED', 'a blob the owner did not pin is never admitted')
+  assert.equal(p10AdmissionFields(cap, REPOSITORY_RELEASE_CONTRACT, {}, 'rollback').code, 'ISSUER.P10_WORKFLOW_BLOB_NOT_PINNED', 'no fence observed, no admission')
 })
 test('P10 companion: under P10 an admission names valid_until and the OWNER-PINNED workflow blob the reader observed', () => {
   assert.deepEqual(p10AdmissionFields(cap, P10, view(pinned), 'release'), { ok: true, fields: { valid_until: 1_000_000 + FENCE_DEFAULTS.requestValidityMs, workflow_blob_sha: pinned } })

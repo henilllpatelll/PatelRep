@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 import { fenceAbsenceProven } from '../orchestrator/delivery/observation.mjs'
 import { FENCE_DEFAULTS, RELEASE_DEFAULTS } from '../orchestrator/release/release-contract.mjs'
 import { rh, api, st, stopped, prodDispatches } from './d37-helpers.mjs'
+import { PRE_W8_RELEASE_CONTRACT } from '../orchestrator/sim/release-harness.mjs'
 
 const one = (h, sql, ...a) => h.ledger.db.prepare(sql).get(...a)
 const rows = (h) => h.ledger.db.prepare("SELECT * FROM action_intents WHERE action='production_release' ORDER BY created_at").all()
@@ -41,7 +42,7 @@ test('R-49 fenceAbsenceProven: only the CURRENT absent read with the reader\'s o
 
 // ----------------------------------------------------------------------------------------------- (a) + (c): no fence
 test('R-49 (a)/(c) without the P10 fence: a dispatch that never reached the remote stays UNRESOLVED forever — nothing is re-dispatched, production stays OWNED, and the stall is an OBSERVABLE owner block (once), never silent', async () => {
-  const h = await rh(); const a = api(h); h.github.inject('dispatch_workflow', 'timeout_before')
+  const h = await rh({ contract: PRE_W8_RELEASE_CONTRACT }); const a = api(h); h.github.inject('dispatch_workflow', 'timeout_before') // W8: the pre-P10 world (no fence) is modelled explicitly
   await h.drive({ until: () => rows(h).length > 0 && rows(h)[0].status === 'uncertain', maxRounds: 1500 }); assert.equal(rows(h)[0].status, 'uncertain'); assert.equal(prodDispatches(h, 'production-release.yml').length, 0, 'the dispatch never reached production')
   // the owner-block bound (6 h) passes: observable, once
   await h.drive({ until: () => st(h, a) === 'blocked', maxRounds: 600 }); assert.equal(st(h, a), 'blocked'); assert.match(blocks(h), /PRODUCTION_EFFECT_UNRESOLVED/)
@@ -100,8 +101,8 @@ test('R-49 (b) expired admission: a request whose validity ran out BEFORE the di
   assert.equal(h.production.s.runs.filter((x) => h.production.s.artifacts[x.id]?.['production-release-evidence']?.refusal === 'REQUEST_EXPIRED').length, 0, 'the workflow never had to refuse it'); h.close()
 })
 
-test('R-49 constants: the fence rule is conservative (grace >= 5 min, >= 2 reads, spaced) and the contract default declares NO fence (today\'s workflows)', async () => {
+test('R-49 constants: the fence rule is conservative (grace >= 5 min, >= 2 reads, spaced) and the contract declares the OWNER-PINNED P10 fence (W8: request expiry on, the two workflow blobs in release, rollback order)', async () => {
   const { REPOSITORY_RELEASE_CONTRACT } = await import('../orchestrator/release/release-contract.mjs')
-  assert.ok(FENCE_DEFAULTS.graceMs >= 5 * 60_000 && FENCE_DEFAULTS.minReads >= 2 && FENCE_DEFAULTS.gapMs >= 60_000); assert.equal(REPOSITORY_RELEASE_CONTRACT.p10.request_expiry_input, false); assert.deepEqual([...REPOSITORY_RELEASE_CONTRACT.p10.workflow_blobs], [])
+  assert.ok(FENCE_DEFAULTS.graceMs >= 5 * 60_000 && FENCE_DEFAULTS.minReads >= 2 && FENCE_DEFAULTS.gapMs >= 60_000); assert.equal(REPOSITORY_RELEASE_CONTRACT.p10.request_expiry_input, true); assert.deepEqual([...REPOSITORY_RELEASE_CONTRACT.p10.workflow_blobs], ['5e3e30b26a4088415680770f4e61ecaa07b840dc', '124a732ab3b3a984d684317104fb7fe03dac742a'])
   assert.ok(RELEASE_DEFAULTS.unresolvedEffectAfterMs >= 6 * HOUR)
 })
