@@ -21,6 +21,7 @@ export const D39_CHAIN = Object.freeze([
   Object.freeze({ id: 'R42R43', file: 'R42R43-d39-own-keys-and-git-digest-recheck.patch' }),
   // V3 activation PR-gamma: R-57 T1 (frozen track-b patch d57b5222, byte-for-byte) removes the evaluator's security-review waiver in authority/evaluator.mjs. APPENDED, so every reconstruction reverses it first.
   Object.freeze({ id: 'R57T1', file: 'R57T1-d39-evaluator-no-security-review-waiver.patch' }),
+  Object.freeze({ id: 'P12r2c', file: 'P12r2c-d39-restore-policy-transition-contract.patch' }), // V3 activation WP-D: the P12r2 restore policy-transition loader fields (proposal, owner-reviewed); re-cut r2: APPENDED after R57T1, so every reconstruction reverses it first
 ])
 /** Historical proposals superseded by, or contained in, the chain: requesting them on a post-integration checkout means "on the pre-integration base", never "on top of the integrated chain". */
 export const D39_CHAIN_OR_SUPERSEDED = Object.freeze(['P8-d37-merge-release-recovery-authority.patch', ...D39_CHAIN.map((c) => c.file), 'R31-d39-publish-ready-delivery-target-after-chain.patch'])
@@ -36,7 +37,7 @@ export const AUTHORITY_STATE_PINS = Object.freeze({
     'scripts/developer-harness-v3/authority/git-facts.mjs': 'af64c854d28597cb77b5d552f8339d927c57535373df755c0490efadc342d9a4', // = its D3.6 post-chain digest (the layers join)
   }),
   post_integration: Object.freeze({
-    'scripts/developer-harness-v3/authority/contract.mjs': 'f37e5ba8f7db2fee56c1ebaab67607fb80115178a83bfa23ed77069e2c95b9ba',
+    'scripts/developer-harness-v3/authority/contract.mjs': '9cd90c803013c1fe9a6d11b27664c0d9c3d4d922db1764b83128e4895d360c75', // P12r2c applied (was f37e5ba8... before P12r2c)
     'scripts/developer-harness-v3/authority/evaluator.mjs': 'c4947bc52390e2468fb6434501d049e3f028d81f9ac6589fa12d9a1aee6edca3', // R57T1 applied (was 89db7ba0... after R31r1)
     'scripts/developer-harness-v3/authority/evidence.mjs': '39bb7f0e352472f79f21926a37417826b98386d1ca1af7909734e8d59a798800',
     'scripts/developer-harness-v3/lifecycle/lifecycle.mjs': '0c4935c0b7e6c29c46401ddf5bc8906a461ade29b7a60a9949194a5db14e0e57',

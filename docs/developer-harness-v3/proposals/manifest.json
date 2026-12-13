@@ -348,6 +348,27 @@
       ],
       "activation_prerequisite": "G-DELIVERY-AUTHORITY",
       "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): applies with git apply -p1 to the simulated post-alpha main b4e9bdb3 (evaluator.mjs blob 2f5fa0a7 -> 3ae4290d, LF sha256 89db7ba0... -> c4947bc5...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). Lands only through the protected PR-gamma transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "P12r2c",
+      "file": "P12r2c-d39-restore-policy-transition-contract.patch",
+      "sha256": "5dc5fb35c341d9e2c52c08e24e59e7167b35da59c4817b99c99be2341d7012d5",
+      "size_bytes": 7546,
+      "touches": [
+        "scripts/developer-harness-v3/authority/contract.mjs"
+      ],
+      "protected_class": "V3 authority loader (owner-only; root of trust)",
+      "purpose": "P12r2 restore policy transition, protected half: optional contract fields owner_root_of_trust + restore_policy_transition validated at load (shape, owner signature, parent binding, root/issuer separation). Absent = every rotation fails closed (today). The T3 seal wiring (orchestrator/restore/policy-transition-seal.mjs) honours a predecessor seal only by MEMBERSHIP.",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1"
+      ],
+      "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
+      "verified": "V3 activation final PR-gamma, P12r2c T1 re-cut r2 (2026-12-13, scratch clones only): same contract.mjs change as the WP-D proposal cut on db887b98 (35e86ae5...), re-based on the D3.9 chain after R42R43 and R57T1; applies with git apply -p1 to the simulated post-alpha main b4e9bdb3 + R57T1 (contract.mjs LF sha256 f37e5ba8... -> 9cd90c80...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 -> P12r2c reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). See P12r2c-T1-verification-r2.json. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -451,7 +472,8 @@
       "P11",
       "R31r1",
       "R42R43",
-      "R57T1"
+      "R57T1",
+      "P12r2c"
     ],
     "requires": {
       "P9": [
@@ -478,6 +500,14 @@
         "P11",
         "R31r1",
         "R42R43"
+      ],
+      "P12r2c": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1"
       ]
     },
     "never_substitute": {
