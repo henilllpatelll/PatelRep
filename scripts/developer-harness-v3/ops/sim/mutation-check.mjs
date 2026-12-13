@@ -1,7 +1,7 @@
 // D3.8 evidence tool (NOT part of CI, NOT production code): proves each new SECURITY test detects its failure mode. It copies scripts/developer-harness-v3 + docs/developer-harness-v3 to a
 // temp tree, applies ONE small defect at a time, runs the named test file and requires it to FAIL; the unmutated copy must PASS. The repository is never modified.
 //   node scripts/developer-harness-v3/ops/sim/mutation-check.mjs [out.json]
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import os from 'node:os'
@@ -18,6 +18,13 @@ import { EXPECTED_FAILURES } from './mutation-signatures.mjs'
 import { AUTHORITY_CONFIGS, resolveAuthorityConfig } from '../../orchestrator/sim/authority-state.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..')
+/**
+ * E-10: the files OUTSIDE the two copied trees that a mutation suite's import graph needs. PR-alpha's orchestrator/sim/sim-production.mjs imports the REAL workflow verifier
+ * scripts/production-v3-request.mjs; without it 42 of the 49 suites failed to LOAD in the copy (ERR_MODULE_NOT_FOUND), so their mutations were BASELINE_RED (never verified) while the
+ * in-place suites stayed green. Each file is copied byte-for-byte to the same relative path (its own imports resolve into the copied dh3 tree, so a mutated dh3 module is seen exactly as in
+ * place); a missing one is refused before anything runs. tests/d38-ci-mutation-check pins this list to the suites' actual cross-tree imports.
+ */
+export const EXTERNAL_CLOSURE = Object.freeze(['scripts/production-v3-request.mjs'])
 /** The HISTORICAL registry M01-M201 exactly as recorded (never edited; see mutation-amendments.mjs for recorded amendments). */
 export const HISTORICAL_MUTATIONS = [
   ['M01 owner key pin removed', 'ops/owner/decision.mjs', "if (!this.ownerKeyIds.has(env.signature?.key_id))", "if (false && !this.ownerKeyIds.has(env.signature?.key_id))", 'd38-owner-decision'],
@@ -194,6 +201,7 @@ export function run(only = null, { authorityConfig } = {}) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'dh38-mut-')); const base = path.join(tmp, 'scripts/developer-harness-v3'); const results = []
   try {
     cpSync(path.join(ROOT, 'scripts/developer-harness-v3'), base, { recursive: true }); cpSync(path.join(ROOT, 'docs/developer-harness-v3'), path.join(tmp, 'docs/developer-harness-v3'), { recursive: true })
+    for (const f of EXTERNAL_CLOSURE) { const src = path.join(ROOT, f); if (!existsSync(src)) throw new Error(`MUTATION.EXTERNAL_CLOSURE_MISSING:${f}`); cpSync(src, path.join(tmp, f)) } // E-10
     const resolved = resolveAuthorityConfig({ root: tmp, requested: authorityConfig }); if (!resolved.ok) throw new Error(`AUTHORITY_CONFIG.REFUSED:${resolved.code}`)
     const testEnv = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1', ...(authorityConfig !== undefined ? { DH3_AUTHORITY_CONFIG: authorityConfig } : {}) }
     const test = (name) => spawnSync(process.execPath, ['--test', '--test-reporter=spec', '--test-timeout=90000', '--test-concurrency=1', path.join(base, `tests/${name}.test.mjs`)], { cwd: tmp, encoding: 'utf8', timeout: 300_000, env: testEnv })
