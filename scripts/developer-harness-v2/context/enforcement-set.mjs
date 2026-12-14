@@ -193,7 +193,7 @@ export const PINS = Object.freeze({
   'scripts/developer-harness-v2/coordination/resume.mjs': '2dc44ff1ec29c8b4b8a4440ce9e0c7e724309d466a1829154286bffe53a4c3e9',
   'scripts/developer-harness-v2/coordination/states.mjs': 'a88d510f547f5292a4402acaaa8e74b3960979ef14f5fe2c50c5d4a5408d5a54',
   'scripts/developer-harness-v2/routing/router.mjs': '6460ff3a2640d554a5af6dc54bbc8f21060df3ae1d37113bc3b59157575a8276',
-  'scripts/developer-harness-v2/testing/catalog.mjs': '2c4e8fe0f5e8a170567c2551568028af6ef74975038c74d6a0115585a2731408',
+  'scripts/developer-harness-v2/testing/catalog.mjs': 'bf1d7951a73506af85f17101c7874f408a71321ddef5457a43135f64f2cde31e',
   'scripts/developer-harness-v2/testing/rules.mjs': '82689b684734735a014257f68e43922c437ec27216716cb17de7541157cd682c',
   'scripts/developer-harness-v2/testing/runner.mjs': 'cbad8eabc567f74321758d667564b13f1b7713cac19b363cf0b7bc52c5a32f73',
   'scripts/developer-harness-v2/context/memory-curate.test.mjs': '193f2a0692c8d97f1d59be8a4ff3bee01a3dd839831755ce17483a777d5b3fb4',

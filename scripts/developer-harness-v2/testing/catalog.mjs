@@ -147,7 +147,8 @@ scripts/staging-trusted-control-plane.test.mjs scripts/staging-trusted-execution
 scripts/staging-reviewed-migration-preview-workflow.test.mjs scripts/dependency-orchestrator-policy.test.mjs
 scripts/dependency-orchestrator-engine.test.mjs scripts/dependency-orchestrator-run.test.mjs scripts/dependency-orchestrator-workflow.test.mjs
 scripts/ci-gate-room-board.test.mjs scripts/github-actions-upgrade-contract.test.mjs scripts/actions-runtime-contract.test.mjs
-scripts/security-scan-contract.test.mjs scripts/developer-harness-v2-ci-workflow.test.mjs`)
+scripts/security-scan-contract.test.mjs scripts/developer-harness-v2-ci-workflow.test.mjs scripts/production-v3-request.test.mjs
+scripts/production-v3-request-workflow.test.mjs`)
 const DB_STATIC = L(`scripts/check-migrations.test.mjs scripts/build-migration-replay-workspace.test.mjs scripts/check-db-drift.test.mjs
 scripts/staging-target-guard.test.mjs scripts/production-target-guard.test.mjs scripts/check-feature-flag-registry.test.mjs
 scripts/public-smoke.test.mjs scripts/release-content-summary.test.mjs scripts/remote-migration-apply.test.mjs scripts/destructive-db-guard.test.mjs
