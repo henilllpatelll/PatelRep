@@ -67,8 +67,8 @@
           },
           "reviewed_source": {
             "pr": 252,
-            "ref": "aacf11d468fb8cd770aabe4b0f2eca1b8d747cdf",
-            "pinned_at": "2026-12-14"
+            "ref": "06abb9f54572a16ed5d186c82c19d5229ffef1ba",
+            "pinned_at": "2026-12-15"
           },
           "digests": {
             "docs/developer-harness-v3/authority-contract.json": "11e57f1120333bae406e31af92ea6bf2836f87640aeb8d0ac78e942609475d7b",
