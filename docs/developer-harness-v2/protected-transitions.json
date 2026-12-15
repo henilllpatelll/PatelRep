@@ -154,5 +154,26 @@
         }
       ]
     }
-  ]
+    {
+      "id": "PT-0007",
+      "pull_request": 299,
+      "head_sha": "cfa6962bf6ce854840f3cd51e4e859a537e508d1",
+      "approved_by": "owner",
+      "approved_on": "2026-12-15",
+      "expires_on": "2026-12-22",
+      "reason": "Owner-approved corrected V3 Alpha inactive integration. Final independent acceptance passed, PIN-RETRIEVAL and candidate-specific PUB-1 disposition resolved, SSX-0014 landed, protected Linux CI passed, and trusted staging provenance reported exactly these two protected changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "372ffe5ef09d91c9b93707caa4ba665c55e7b4a4dc421eb539b94e60c6990f7f",
+          "to": "d2cbf16ca1f91aab5d1b391caee8e31ab47f48c5c2f4a7f40612d10b6ed81473"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "8fb8e3308358ab79f681eab2b0525a9f3733c3907776cd8fa420ae2afb82b11f",
+          "to": "1681c915ff74b7285c9b1b58a481d16cb4608bdac90259f568caed4398408b85"
+        }
+      ]
+    }
+  }
 }
