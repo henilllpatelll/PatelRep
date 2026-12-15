@@ -33,6 +33,17 @@ on:
         required: false
         default: ""
         type: string
+      # Proposal P10: Developer Harness V3 recovery requests only (automation_source_run_id = v3-rec-...); leave blank otherwise.
+      admission_valid_until:
+        description: "V3 only: the signed admission's valid_until (ms since epoch); leave blank otherwise"
+        required: false
+        default: ""
+        type: string
+      admission_artifact:
+        description: "V3 only: base64 reader-signed recovery admission; leave blank otherwise"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   # Shared with production-release.yml -- a release and a rollback can never
@@ -51,6 +62,10 @@ jobs:
     name: Verify automated rollback provenance
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      v3_target_sha: ${{ steps.v3.outputs.target_sha }}
+      v3_request_id: ${{ steps.v3.outputs.request_id }}
+      v3_admission_digest: ${{ steps.v3.outputs.admission_digest }}
     steps:
       - uses: actions/checkout@v7
         if: inputs.automation_source_run_id != ''
@@ -81,7 +96,7 @@ jobs:
             exit 1
           fi
       - name: Independently revalidate automated rollback before production access
-        if: inputs.automation_source_run_id != ''
+        if: inputs.automation_source_run_id != '' && !startsWith(inputs.automation_source_run_id, 'v3-')
         run: |
           test "$GITHUB_REF" = refs/heads/main
           node scripts/production-auto-rollback-request.mjs rollback
@@ -91,6 +106,30 @@ jobs:
           SOURCE_RUN_ID: ${{ inputs.automation_source_run_id }}
           TARGET_VERSION: ${{ inputs.target_version }}
           PRODUCTION_AUTO_ROLLBACK_ENABLED: ${{ vars.PRODUCTION_AUTO_ROLLBACK_ENABLED }}
+      # Proposal P10 (D3.7 requirement 8): a Developer Harness V3 recovery request (v3-rec-...) is verified HERE, before any
+      # production Environment job: the V3 recovery App on attempt 1, a reader-signed admission under the owner-pinned
+      # V3_READER_PUBLIC_KEYS, exact input binding, the R-49 expiry fence, the R-62 workflow-blob binding and durable request
+      # deduplication (the workflow-level production-deploy concurrency group, pinned by that blob, serializes every run).
+      # It never accepts Release Engineer provenance, and the Release Engineer revalidation above never accepts a V3 id.
+      - id: v3
+        name: Verify V3 production request (P10)
+        if: startsWith(inputs.automation_source_run_id, 'v3-')
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/production-v3-request.mjs rollback
+        env:
+          AUTOMATION_SOURCE_RUN_ID: ${{ inputs.automation_source_run_id }}
+          TARGET_VERSION: ${{ inputs.target_version }}
+          ADMISSION_VALID_UNTIL: ${{ inputs.admission_valid_until }}
+          ADMISSION_ARTIFACT: ${{ inputs.admission_artifact }}
+          V3_READER_PUBLIC_KEYS: ${{ vars.V3_READER_PUBLIC_KEYS }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
 
   capture-pre-rollback-runtime:
     name: Capture pre-rollback runtime identity
@@ -115,9 +154,47 @@ jobs:
         name: Capture public Web/API identity without production credentials
         run: node scripts/production-rollback-runtime-capture.mjs
 
+  # V3 activation INT-01: the ATOMIC, durable request claim, between the verification above and every production job. GitHub creates
+  # refs/tags/p10-claim/<request id> for exactly one caller (create-only; the owner tag ruleset forbids deleting or moving p10-claim/**),
+  # so a replayed, delayed or concurrent duplicate request can never reach production, whatever the run listing shows. For a manual
+  # dispatch every step is skipped (nothing is written). It is the only job before production that holds contents: write.
+  claim-v3-request:
+    name: Claim the V3 request (P10)
+    needs: verify-automation-provenance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        if: startsWith(inputs.automation_source_run_id, 'v3-')
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        if: startsWith(inputs.automation_source_run_id, 'v3-')
+        with:
+          node-version: '22'
+      - name: Claim the V3 request id (P10)
+        if: startsWith(inputs.automation_source_run_id, 'v3-')
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node scripts/production-v3-request.mjs claim rollback
+        env:
+          AUTOMATION_SOURCE_RUN_ID: ${{ inputs.automation_source_run_id }}
+          V3_VERIFIED_REQUEST_ID: ${{ needs.verify-automation-provenance.outputs.v3_request_id }}
+          V3_ADMITTED_TARGET_SHA: ${{ needs.verify-automation-provenance.outputs.v3_target_sha }}
+          V3_ADMISSION_DIGEST: ${{ needs.verify-automation-provenance.outputs.v3_admission_digest }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+
   resolve-and-verify-target:
     name: Resolve and verify rollback target
-    needs: [verify-automation-provenance, capture-pre-rollback-runtime]
+    needs: [verify-automation-provenance, capture-pre-rollback-runtime, claim-v3-request]
     runs-on: ubuntu-latest
     environment: production
     outputs:
@@ -132,11 +209,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          V3_MODE: ${{ startsWith(inputs.automation_source_run_id, 'v3-') }}
         run: |
           test -n "$OWNER"
+          if [ "$V3_MODE" = true ] && [ "$RUN_ATTEMPT" != 1 ]; then echo "::error::A V3 request runs once: no re-run of any of its jobs, not even by the owner (every attempt needs a fresh reader admission and claim). Use a new manual dispatch instead."; exit 1; fi
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
-          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" != true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-v3-recovery[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App or this workflow's V3 App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
         with:
@@ -193,6 +273,19 @@ jobs:
             core.setOutput('target_sha', targetSha)
             core.setOutput('short_sha', targetSha.slice(0, 7))
             core.setOutput('target_version', requestedVersion)
+      # P10-IR-02: a tag can be moved after the reader admitted it, so comparing the requested VERSION is not enough. In V3 mode the
+      # commit resolved above (the one every later job checks out and deploys) must equal the admitted, reader-signed target_sha the
+      # first job verified; a mismatch fails this job, so no later job runs.
+      - uses: actions/setup-node@v7
+        if: startsWith(inputs.automation_source_run_id, 'v3-')
+        with:
+          node-version: '22'
+      - name: Bind the resolved rollback commit to the V3 admission (P10)
+        if: startsWith(inputs.automation_source_run_id, 'v3-')
+        run: node scripts/production-v3-request.mjs bind-target rollback
+        env:
+          V3_ADMITTED_TARGET_SHA: ${{ needs.verify-automation-provenance.outputs.v3_target_sha }}
+          RESOLVED_TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
 
   compatibility-check:
     name: Database compatibility check
@@ -207,11 +300,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          V3_MODE: ${{ startsWith(inputs.automation_source_run_id, 'v3-') }}
         run: |
           test -n "$OWNER"
+          if [ "$V3_MODE" = true ] && [ "$RUN_ATTEMPT" != 1 ]; then echo "::error::A V3 request runs once: no re-run of any of its jobs, not even by the owner (every attempt needs a fresh reader admission and claim). Use a new manual dispatch instead."; exit 1; fi
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
-          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" != true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-v3-recovery[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App or this workflow's V3 App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
         with:
@@ -288,11 +384,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          V3_MODE: ${{ startsWith(inputs.automation_source_run_id, 'v3-') }}
         run: |
           test -n "$OWNER"
+          if [ "$V3_MODE" = true ] && [ "$RUN_ATTEMPT" != 1 ]; then echo "::error::A V3 request runs once: no re-run of any of its jobs, not even by the owner (every attempt needs a fresh reader admission and claim). Use a new manual dispatch instead."; exit 1; fi
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
-          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" != true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-v3-recovery[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App or this workflow's V3 App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
         with:
@@ -358,11 +457,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          V3_MODE: ${{ startsWith(inputs.automation_source_run_id, 'v3-') }}
         run: |
           test -n "$OWNER"
+          if [ "$V3_MODE" = true ] && [ "$RUN_ATTEMPT" != 1 ]; then echo "::error::A V3 request runs once: no re-run of any of its jobs, not even by the owner (every attempt needs a fresh reader admission and claim). Use a new manual dispatch instead."; exit 1; fi
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
-          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" != true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-v3-recovery[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App or this workflow's V3 App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
         with:
@@ -412,11 +514,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           AUTOMATED: ${{ inputs.automation_source_run_id != '' }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          V3_MODE: ${{ startsWith(inputs.automation_source_run_id, 'v3-') }}
         run: |
           test -n "$OWNER"
+          if [ "$V3_MODE" = true ] && [ "$RUN_ATTEMPT" != 1 ]; then echo "::error::A V3 request runs once: no re-run of any of its jobs, not even by the owner (every attempt needs a fresh reader admission and claim). Use a new manual dispatch instead."; exit 1; fi
           if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
-          if [ "$AUTOMATED" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
-          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" != true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" = true ] && [ "$TRIGGERING_ACTOR" = "patelrep-v3-recovery[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi
+          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App or this workflow's V3 App) may start or re-run this production job."
           exit 1
       - uses: actions/checkout@v7
         with:
@@ -448,7 +553,8 @@ jobs:
   verify-automated-circuit-breaker:
     name: Verify automated rollback circuit breaker
     needs: [resolve-and-verify-target, verify-rollback]
-    if: ${{ inputs.automation_source_run_id != '' && needs.verify-rollback.result == 'success' }}
+    # Release Engineer incidents only: a V3 recovery is quarantined by the V3 controller's own recovery policy, never by this breaker.
+    if: ${{ inputs.automation_source_run_id != '' && needs.verify-rollback.result == 'success' && !startsWith(inputs.automation_source_run_id, 'v3-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -143,3 +143,24 @@ test('malformed evidence hard-fails and serialized evidence is sanitized', async
   const text = JSON.stringify(await buildProductionReleaseEvidence(base(), deps))
   assert.doesNotMatch(text, /credential|database_url|supabase_url|railway|https?:\/\//i)
 })
+
+// Proposal P10 (W7): a Developer Harness V3 request id is its own evidence mode. Today this module THREW on it, so a V3 release
+// had no evidence artifact and the V3 reader could never see it released (release-reader.mjs requires disposition `released`).
+test('P10 V3 release request: own mode, the request id recorded separately, never Release Engineer provenance', async () => {
+  const e = await buildProductionReleaseEvidence(base({ automationSourceRunId: 'v3-rel-0123456789abcdef01234567' }), deps)
+  assert.equal(e.source.mode, 'v3_release_request')
+  assert.equal(e.source.automation_source_run_id, null)
+  assert.equal(e.source.v3_request_id, 'v3-rel-0123456789abcdef01234567')
+  assert.equal(e.disposition, 'released')
+  assert.equal(e.production_verified, true)
+})
+
+test('P10: malformed or other-kind V3 ids are still refused exactly as before; Release Engineer and manual records carry no V3 field', async () => {
+  for (const bad of ['v3-rel-XYZ', 'v3-rec-0123456789abcdef01234567', 'V3-REL-0123456789ABCDEF01234567', 'v3-rel-0123456789abcdef012345678']) {
+    await assert.rejects(buildProductionReleaseEvidence(base({ automationSourceRunId: bad }), deps), /invalid automation source run id/, bad)
+  }
+  const re = await buildProductionReleaseEvidence(base({ automationSourceRunId: '37480000001' }), deps)
+  assert.equal(re.source.mode, 'automated_recovery_request'); assert.equal(Object.hasOwn(re.source, 'v3_request_id'), false)
+  const manual = await buildProductionReleaseEvidence(base(), deps)
+  assert.equal(manual.source.mode, 'manual'); assert.equal(Object.hasOwn(manual.source, 'v3_request_id'), false)
+})

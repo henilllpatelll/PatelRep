@@ -164,6 +164,27 @@ const AUTOMATED_GUARD = guardStep('Require an authorized initiator for this atte
   '          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App) may start or re-run this production job."',
   '          exit 1',
 ].join('\n'))
+/**
+ * Proposal P10 (D3.7 requirement 8): the V3-capable automated guard of the two production workflows. In V3 mode (any `v3-` request id;
+ * GitHub's startsWith is case-insensitive, the first job's verifier then refuses every malformed id) ONLY that workflow's V3 App may start
+ * the first attempt and the Release Engineer App is never admitted; outside V3 mode the Release Engineer line is the one above, unchanged.
+ */
+export const v3AutomatedGuard = (app) => guardStep('Require an authorized initiator for this attempt', [
+  '          TRIGGERING_ACTOR: ${{ github.triggering_actor }}',
+  '          OWNER: ${{ github.repository_owner }}',
+  "          AUTOMATED: ${{ inputs.automation_source_run_id != '' }}",
+  '          RUN_ATTEMPT: ${{ github.run_attempt }}',
+  "          V3_MODE: ${{ startsWith(inputs.automation_source_run_id, 'v3-') }}",
+  '        run: |',
+  '          test -n "$OWNER"',
+  // V3 activation INT-02: a V3 request runs once. A single-job re-run reuses the first job's verification and claim, so in V3 mode no later attempt (not even the owner's) runs a production job.
+  '          if [ "$V3_MODE" = true ] && [ "$RUN_ATTEMPT" != 1 ]; then echo "::error::A V3 request runs once: no re-run of any of its jobs, not even by the owner (every attempt needs a fresh reader admission and claim). Use a new manual dispatch instead."; exit 1; fi',
+  '          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi',
+  '          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" != true ] && [ "$TRIGGERING_ACTOR" = "patelrep-release-engineer[bot]" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi',
+  `          if [ "$AUTOMATED" = true ] && [ "$V3_MODE" = true ] && [ "$TRIGGERING_ACTOR" = "${app}" ] && [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi`,
+  '          echo "::error::Only the repository owner (or, in automated mode, the Release Engineer App or this workflow\'s V3 App) may start or re-run this production job."',
+  '          exit 1',
+].join('\n'))
 /** Owner-only initiator guard: every other credential-bearing job. */
 const OWNER_ONLY_GUARD = guardStep('Require the repository owner for this attempt', [
   '          TRIGGERING_ACTOR: ${{ github.triggering_actor }}',
@@ -177,8 +198,8 @@ const OWNER_ONLY_GUARD = guardStep('Require the repository owner for this attemp
 ].join('\n'))
 /** file -> number of credential-bearing jobs (reviewed inventory) and whether the automated-capable guard is allowed there. */
 export const INITIATOR_GUARDED = Object.freeze({
-  'production-release.yml': { jobs: 8, automated: true },
-  'production-rollback.yml': { jobs: 5, automated: true },
+  'production-release.yml': { jobs: 8, automated: true, v3App: 'patelrep-v3-releaser[bot]' },
+  'production-rollback.yml': { jobs: 5, automated: true, v3App: 'patelrep-v3-recovery[bot]' },
   'production-release-record.yml': { jobs: 1, automated: false },
   'production-migration-evidence.yml': { jobs: 1, automated: false },
   'feature-rollout.yml': { jobs: 1, automated: false },
@@ -299,7 +320,8 @@ export function checkTrustedAppAutomation(workflows) {
       if (env === null || env === TRUSTED_APP_ENVIRONMENT || !(CREDENTIAL_ENVIRONMENTS.has(env) || env.includes('${{') || env === UNPARSEABLE)) continue
       guarded += 1
       const first = splitSteps(job.body)[0] ?? ''
-      const allowed = INITIATOR_GUARDED[file]?.automated ? [AUTOMATED_GUARD, OWNER_ONLY_GUARD] : [OWNER_ONLY_GUARD]
+      const g = INITIATOR_GUARDED[file]
+      const allowed = g?.automated ? [g.v3App ? v3AutomatedGuard(g.v3App) : AUTOMATED_GUARD, OWNER_ONLY_GUARD] : [OWNER_ONLY_GUARD] // P10: the production workflows accept ONLY their V3-capable guard
       if (!allowed.includes(first)) add(`INITIATOR_GUARD:${file}/${job.name}`)
       // A job-level shell default could neutralize the guard's `exit 1` (review round 2, N3).
       if (jobField(job.body, 'defaults') !== null) add(`INITIATOR_GUARD_DEFAULTS:${file}/${job.name}`)

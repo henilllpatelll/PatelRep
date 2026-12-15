@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 
 const SHA = /^[0-9a-f]{40}$/
 const RUN_ID = /^[1-9][0-9]{0,19}$/
+const V3_RELEASE_REQUEST = /^v3-rel-[0-9a-f]{24}$/
 const ATTEMPT = /^[1-9][0-9]{0,8}$/
 const PR_NUMBER = /^[1-9][0-9]{0,9}$/
 const VERSION = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/
@@ -62,7 +63,10 @@ export async function buildProductionReleaseEvidence(input, deps = {}) {
   const prNumber = optionalMatch('PR number', input.prNumber, PR_NUMBER)
   const previousTag = optionalMatch('previous release tag', input.previousTag, VERSION)
   const nextVersion = optionalMatch('candidate release version', input.nextVersion, VERSION)
-  const automationSourceRunId = optionalMatch('automation source run id', input.automationSourceRunId, RUN_ID)
+  // Proposal P10: a Developer Harness V3 request id (`v3-rel-<24 hex>`) is its own mode, never Release Engineer provenance.
+  const automationRaw = optional(input.automationSourceRunId)
+  const v3RequestId = V3_RELEASE_REQUEST.test(automationRaw) ? automationRaw : null
+  const automationSourceRunId = v3RequestId ? null : optionalMatch('automation source run id', automationRaw, RUN_ID)
   const reentryRaw = optional(input.reentrySourceRunId)
   const reentrySourceRunId = RUN_ID.test(reentryRaw) ? reentryRaw : null
   const reentryPresent = reentryRaw !== ''
@@ -115,8 +119,9 @@ export async function buildProductionReleaseEvidence(input, deps = {}) {
     workflow: 'Production Release',
     run: { id: runId, attempt: Number(runAttempt), control_plane_sha: controlPlaneSha },
     source: {
-      mode: automationSourceRunId ? 'automated_recovery_request' : 'manual',
+      mode: v3RequestId ? 'v3_release_request' : automationSourceRunId ? 'automated_recovery_request' : 'manual',
       automation_source_run_id: automationSourceRunId,
+      ...(v3RequestId ? { v3_request_id: v3RequestId } : {}),
       version_bump: versionBump,
       reentry: {
         present: reentryPresent,

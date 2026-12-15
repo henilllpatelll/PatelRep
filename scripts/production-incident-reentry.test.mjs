@@ -392,3 +392,15 @@ test('authorization provenance and contents fail closed when malformed', () => {
     /invalid authorized rollback target version/,
   )
 })
+
+// Proposal P10 (W7): the re-entry preflight treats a V3 request id like any automated request: refused while a Release Engineer rollback incident is open,
+// unaffected when none is open (a V3 release never needs, and can never supply, re-entry authorization for an incident it did not cause).
+test('P10: a V3 release request cannot re-enter an open rollback incident and passes when none is open', async () => {
+  await assert.rejects(
+    verifyProductionReleaseReentry({ repo: REPO, releaseSha: D, versionBump: 'patch', reentrySourceRunId: '', automationSourceRunId: 'v3-rel-0123456789abcdef01234567' }, deps()),
+    /automatic Production Release requests cannot re-enter/,
+  )
+  const none = { ...deps(), listRollbackRuns: async () => [] }
+  const result = await verifyProductionReleaseReentry({ repo: REPO, releaseSha: D, versionBump: 'patch', reentrySourceRunId: '', automationSourceRunId: 'v3-rel-0123456789abcdef01234567' }, none)
+  assert.deepEqual(result, { required: false, rollback_run_id: null, authorization_run_id: null })
+})

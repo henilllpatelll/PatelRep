@@ -25,7 +25,7 @@ test('Phase 4A captures before-runtime identity read-only before target resoluti
   assert.doesNotMatch(captureJob, /environment: production|secrets\.|RAILWAY|SUPABASE|psql|create-github-app-token|gh workflow run/)
 
   const resolve = jobSection(rollback, 'resolve-and-verify-target')
-  assert.match(resolve, /needs: \[verify-automation-provenance, capture-pre-rollback-runtime\]/)
+  assert.match(resolve, /needs: \[verify-automation-provenance, capture-pre-rollback-runtime, claim-v3-request\]/) // V3 activation INT-01
   assert.ok(rollback.indexOf('capture-pre-rollback-runtime:') < rollback.indexOf('resolve-and-verify-target:'))
 })
 
