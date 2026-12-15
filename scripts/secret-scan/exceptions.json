@@ -105,6 +105,14 @@
       "fingerprint": "sha256:5082421acc637171d4367a7db9dd9787008544e5be1151bd6dccd887f0ab42be",
       "reason": "Non-secret diagnostic identifier production-migration-evidence.yml/audit in the expected error array of a workflow credential mutation test. Independently verified fingerprint; the value grants no access.",
       "reviewed_in": "#280"
+    },
+    {
+      "id": "SSX-0014",
+      "path": "docs/developer-harness-v2/bypass-scopes.json",
+      "rule": "generic-secret-assignment",
+      "fingerprint": "sha256:561e6edcd046eede13c81f0f549279d04eaca47336287aa3c98b02a4d6bde151",
+      "reason": "Independently verified LF-normalized SHA-256 integrity pin for scripts/developer-harness-v3/transports/github/app-token.mjs at reviewed source 06abb9f54572a16ed5d186c82c19d5229ffef1ba. V2 compares it with file content. It grants no access.",
+      "reviewed_in": "#300"
     }
   ]
 }
