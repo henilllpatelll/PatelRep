@@ -6,19 +6,24 @@
 //   * no injection point may be supplied at all (FORBIDDEN_INJECTION) — not even `undefined`-valued keys are trusted to mean "not supplied" — and every option outside LIVE_OPTION_KEYS is refused (deny by default);
 //   * no fixture configuration crosses into operational startup: an in-memory ledger, any path under the OS temp directory, a `simulated` mode or adapter, or a fixture opt-out is refused;
 //   * the exclusion comes only from acquireOsExclusion() (trusted-exclusion.mjs), which FAILS CLOSED until a reviewed kernel-lifetime mechanism exists (G-CONTROLLER-EXCLUSION).
-// Even when every check passes, the composition answers LIVE.ASSEMBLY_NOT_IMPLEMENTED: no live session adapter, remote reader, publisher, merger, releaser or recovery adapter is assembled in D3.9
-// (G-LIVE-ADAPTER, G-REMOTE-READER, G-PRODUCTION-READER, the credential gates). It constructs nothing and touches no network, process or credential.
+// V3 activation Track C: after these checks the composition is handed to the LIVE ASSEMBLY (live-assembly.mjs, real environment only), which builds the live session adapter, the independent review sessions, the
+// worker admission, the custody boundary, the broker effect transport and the owner notifier — and refuses on every real condition that is not met (activation register, the OS lock from the reviewed native helper,
+// the runtime pin, the account-provisioning record, the worker pin, reviewed transports). The former unconditional LIVE.ASSEMBLY_NOT_IMPLEMENTED is replaced by those concrete refusals; nothing is relaxed. The
+// exclusion is never taken from the options (FORBIDDEN_INJECTION): only acquireOsExclusion() can supply it.
 import os from 'node:os'
 import path from 'node:path'
 import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
 import { acquireOsExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { assembleLive } from './live-assembly.mjs'
 
 export const FORBIDDEN_INJECTION = Object.freeze(['evaluateFn', 'View', 'validateEvidence', 'exclusion', 'proposalReducer', 'ownerActionVerifier', 'testActivation', 'activate', 'authority', 'extraKeys', 'gates', 'clock'])
 const FIXTURE_PATH_KEYS = Object.freeze(['ledgerFile', 'root', 'stateDir', 'keyDir', 'issuerStoreDir', 'backupDir'])
+/** the owner-supplied assembly inputs (each validated by the assembly itself; none of them can supply an exclusion, a register, an evaluator or a fixture) */
+const ASSEMBLY_INPUT_KEYS = Object.freeze(['runtime', 'effectGate', 'transports', 'fence', 'containment', 'provisioning', 'workerPin', 'services'])
 /** DENY BY DEFAULT: the only option names a live configuration may carry. Anything else — including every fixture / test opt-out of the ledger or the harness — is LIVE.UNKNOWN_OPTION (never named here). */
-export const LIVE_OPTION_KEYS = Object.freeze(['mode', 'simulated', 'adapters', ...FIXTURE_PATH_KEYS])
+export const LIVE_OPTION_KEYS = Object.freeze(['mode', 'simulated', 'adapters', ...FIXTURE_PATH_KEYS, ...ASSEMBLY_INPUT_KEYS])
 
-/** @param {object} options  the requested live configuration  @returns {{ok:false, problems:string[]}}  never ok in D3.9 */
+/** @param {object} options  the requested live configuration  @returns {{ok:false, problems:string[]}|{ok:true, assembly:object}}  never ok while any real condition is unmet (today: always refused) */
 export function composeLive(options = {}) {
   const problems = []; const o = options && typeof options === 'object' ? options : {}
   const g = liveExecutionAllowed(GATES); if (!g.allowed) problems.push(`ACTIVATION.GATES_OPEN:${g.open.length}`)
@@ -32,6 +37,7 @@ export function composeLive(options = {}) {
   }
   for (const [name, a] of Object.entries(o.adapters ?? {})) if (!a || a.simulated === true || a.kind === 'simulated' || /SIMULATED/i.test(String(a.label ?? ''))) problems.push(`LIVE.SIMULATED_ADAPTER:${name}`)
   const ex = acquireOsExclusion(); if (!ex.ok) problems.push(ex.code)
-  problems.push('LIVE.ASSEMBLY_NOT_IMPLEMENTED')
-  return { ok: false, problems }
+  const parts = { mode: o.mode, ledgerFile: o.ledgerFile, exclusion: ex.ok ? ex.exclusion : undefined, ...Object.fromEntries(ASSEMBLY_INPUT_KEYS.filter((k) => Object.hasOwn(o, k)).map((k) => [k, o[k]])) }
+  const a = assembleLive(parts); if (!a.ok) problems.push(...a.problems.filter((x) => !problems.includes(x)))
+  return problems.length ? { ok: false, problems } : { ok: true, assembly: a.assembly }
 }

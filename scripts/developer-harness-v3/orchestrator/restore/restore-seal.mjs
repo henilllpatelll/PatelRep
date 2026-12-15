@@ -18,6 +18,7 @@ import { verifyRemoteObservation } from '../delivery/observation.mjs'
 import { enqueueOutbox } from '../ledger/intents.mjs'
 import { verifyRestoreAdmission } from './restore-admission.mjs'
 import { buildInventory, checkInventory, inventoryCounts } from './seal-inventory.mjs'
+import { verifyRotatedSeal } from './policy-transition-seal.mjs'
 
 export const SEAL_REPOSITORY_TASK = 'repository'
 export const SEAL_SUBJECT = (epoch) => `restore_seal:${epoch}`
@@ -74,13 +75,22 @@ export function buildSealDetails(L, at, { authorities = [], witness = null, epoc
  * Verify a seal envelope against the CURRENT ledger. @returns {{ok:true, epoch:string, seal_at:number}|{ok:false, code:string}}
  * `L` is the controller's own handle: nothing it holds is trusted — the signature, the identity and the recomputed evidence set decide.
  */
-export function verifyRestoreSeal(L, policy, envelope, { now = L.now(), inventory = null, witness = null } = {}) {
+export function verifyRestoreSeal(L, policy, envelope, { now = L.now(), inventory = null, witness = null, continuation = null } = {}) {
   const rs = restoreHistory(L); if (!rs.restored) return { ok: true, epoch: 'none', seal_at: 0, unrestored: true }
   if (!envelope) return { ok: false, code: 'RESTORE.SEAL_MISSING' }
-  const v = verifyRemoteObservation(envelope, { policy, now, expect: { task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(rs.epoch) }, maxAgeMs: Number.MAX_SAFE_INTEGER })
+  let v = verifyRemoteObservation(envelope, { policy, now, expect: { task_id: SEAL_REPOSITORY_TASK, subject: SEAL_SUBJECT(rs.epoch) }, maxAgeMs: Number.MAX_SAFE_INTEGER })
   // D3.9-R2 (restore limitation 2): a seal (and every basis) signed under an EARLIER policy revision is refused with a precise code — old authority is never accepted under a new policy. A legitimate continuation needs
   // the authenticated predecessor pin of the NEW policy (protected root of trust, P12 `restore_policy_transition`, inert); until then a rotation after a restore fails closed (owner-visible), never open.
-  if (!v.ok) return { ok: false, code: /WRONG_SUBJECT/.test(v.problems.join()) ? 'RESTORE.SEAL_WRONG_EPOCH' : v.problems.includes('OBSERVATION.WRONG_POLICY_REVISION') ? 'RESTORE.SEAL_POLICY_ROTATED' : 'RESTORE.SEAL_INVALID', problems: v.problems.slice(0, 3) }
+  // V3 activation WP-D (P12r2 wiring, DISABLED BY DEFAULT): only with explicit `continuation` inputs AND a loaded policy carrying the protected P12r2c fields can a predecessor-policy seal continue, by MEMBERSHIP
+  // (policy-transition-seal.mjs). Without both, every rotation keeps failing closed exactly as before. The ledger-side checks below run unchanged on the continued seal.
+  if (!v.ok) {
+    const rotated = !/WRONG_SUBJECT/.test(v.problems.join()) && v.problems.includes('OBSERVATION.WRONG_POLICY_REVISION')
+    if (!rotated || continuation === null) return { ok: false, code: /WRONG_SUBJECT/.test(v.problems.join()) ? 'RESTORE.SEAL_WRONG_EPOCH' : rotated ? 'RESTORE.SEAL_POLICY_ROTATED' : 'RESTORE.SEAL_INVALID', problems: v.problems.slice(0, 3) }
+    const c = verifyRotatedSeal({ policy, envelope, inventory, ledgerIdentity: L.meta('ledger_id'), restoreSeq: rs.restore_seq, witnessRead: witness, now, continuation })
+    if (!c.ok) return { ok: false, code: c.code, detail: c.detail }
+    if (c.observation.subject !== SEAL_SUBJECT(rs.epoch)) return { ok: false, code: 'RESTORE.SEAL_WRONG_EPOCH' }
+    v = { ok: true, observation: c.observation }
+  }
   const d = v.observation.details
   if (d.ledger_identity !== L.meta('ledger_id')) return { ok: false, code: 'RESTORE.SEAL_WRONG_LEDGER' }
   if (d.restore_epoch !== rs.epoch || d.manifest_sha256 !== rs.manifest_sha256) return { ok: false, code: 'RESTORE.SEAL_WRONG_EPOCH' }
@@ -105,7 +115,7 @@ export function verifyRestoreSeal(L, policy, envelope, { now = L.now(), inventor
  */
 export class RestoreSealGate {
   #cache = null; #status = null
-  constructor({ ledger, policy, fetchSeal, now = () => ledger.now(), reverifyMs = SEAL_REVERIFY_MS, witness = null }) { Object.assign(this, { L: ledger, policy, fetchSeal, now, reverifyMs, witness }) } // `witness(ledgerIdentity)`: a READ of the external revocation witness (D3.9-R A4)
+  constructor({ ledger, policy, fetchSeal, now = () => ledger.now(), reverifyMs = SEAL_REVERIFY_MS, witness = null, continuation = null }) { Object.assign(this, { L: ledger, policy, fetchSeal, now, reverifyMs, witness, continuation }) } // `witness(ledgerIdentity)`: a READ of the external revocation witness (D3.9-R A4); `continuation` (WP-D, P12r2, default null = disabled): `() => {enumeration, readerContinuation, fromPolicySha256}` read from the owner's retained enumeration next to the policy
   /**
    * The gate ALWAYS consults the reader — also for a ledger that looks unrestored: the reader remembers every epoch it sealed, so a ledger whose restore history AND mirrors were erased is answered with the reader's
    * seal and refused (RESTORE.SEAL_HISTORY_ERASED). `fetchSeal(epoch|null)` returns the reader's raw answer `{ok, envelope?, code?}`; an unreachable reader is a refusal (fail closed), never a pass.
@@ -116,7 +126,7 @@ export class RestoreSealGate {
     let a; try { a = await this.fetchSeal(rs.restored ? rs.epoch : null) } catch { a = { ok: false, code: 'RESTORE.SEAL_READER_UNAVAILABLE' } }
     let r
     if (!rs.restored) r = a?.ok === true && a.envelope ? { ok: false, code: 'RESTORE.SEAL_HISTORY_ERASED' } : a?.ok === false && a.code === 'RESTORE.NOT_RESTORED' ? { ok: true } : { ok: false, code: 'RESTORE.SEAL_READER_UNAVAILABLE' }
-    else r = verifyRestoreSeal(L, this.policy, a?.ok === true ? a.envelope : null, { now: t, inventory: a?.ok === true ? a.inventory ?? null : null, witness: this.witness })
+    else { let cont = null; if (typeof this.continuation === 'function') { try { cont = this.continuation() ?? null } catch { cont = null } } r = verifyRestoreSeal(L, this.policy, a?.ok === true ? a.envelope : null, { now: t, inventory: a?.ok === true ? a.inventory ?? null : null, witness: this.witness, continuation: cont }) }
     const readerCode = typeof a?.code === 'string' ? a.code.slice(0, 60) : null // D3.9-R2: the reader's own refusal / mismatch code (epoch, store, admission) — diagnostics only; the decision above is unchanged
     this.#status = { ok: r.ok === true, code: r.ok ? null : String(r.code).slice(0, 60), reader_code: readerCode, restored: rs.restored, epoch: rs.epoch, checked_at: t } // D3.9-R A7: the gate's OWN last result, for the health observer
     if (!r.ok) { this.#cache = null; let prior = null; try { prior = L.meta('restore_seal_refused') } catch { prior = null } if (prior !== r.code) try { L.tx(() => { L.setMeta('restore_seal_refused', r.code); L.recordRecovery(null, 'restore_seal_refused', { code: r.code, epoch: rs.epoch }); enqueueOutbox(L, { taskId: null, kind: 'delivery_status', dedupeKey: `restore_seal_refused:${rs.epoch}:${r.code}`, payload: { milestone: 'restore_seal_refused', code: r.code, epoch: rs.epoch, simulated: true } }) }) } catch { /* D3.9-R2: a handle that can no longer write (closed / fenced) still REFUSES; the record is best effort */ } return { ok: false, code: r.code } } // the refusal, its history and its notification in ONE transaction (A7)

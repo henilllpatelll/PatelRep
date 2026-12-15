@@ -19,10 +19,13 @@ import { OBSERVATION_SCHEMA, observationMessage } from '../delivery/observation.
 import { authorityOf } from '../ledger/evidence-store.mjs'
 import { ciState, stagingGate, WORKFLOWS } from '../delivery/required-checks.mjs'
 import { diagnose } from '../delivery/diagnostics.mjs'
+import { latestStagingDispatch } from '../delivery/staging-binding.mjs'
 import { observeEffect } from '../delivery/effect-subjects.mjs'
+import { branchFor } from '../delivery/state.mjs'
+import { checkIssuerParams, isReaderFactSource, isReaderGitFacts, isReaderView } from '../reader/reader-facts.mjs'
 
 export const DELIVERY_OPS = Object.freeze({
-  delivery_verifier: Object.freeze(['observe_intent', 'observe_delivery', 'observe_main', 'ci_failure_details', 'staging_failure_details', 'issue_ci_gate', 'issue_ci_failure_diagnosis', 'issue_staging_admission', 'issue_staging_gate', 'issue_delivery_verification']),
+  delivery_verifier: Object.freeze(['observe_intent', 'observe_delivery', 'observe_main', 'observe_merge_strategy', 'ci_failure_details', 'staging_failure_details', 'issue_ci_gate', 'issue_ci_failure_diagnosis', 'issue_staging_admission', 'issue_staging_gate', 'issue_delivery_verification']),
   trusted_publisher: Object.freeze(['issue_publication_receipt']),
   task_ingress: Object.freeze(['issue_task_authority']),
 })
@@ -59,7 +62,17 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 export class DeliveryIssuer {
   /** @param {{identity:string, keyId:string, keyDir:string, ledger:object, policy:object, reader:{view:Function, jobLog:Function}, facts:{candidate:Function}, clock?:Function, storeFile:string}} o  `ledger` MUST be read-only. */
   /** `extensions` (D3.7): [{ops:{identity:[op]}, handle(op, params, capability)}] — further READER operations built on the SAME derivation, signing and emission rules (no sign-this operation). */
-  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [], p10WorkflowBlobs = null, restoreAuthorities = [], revocationWitness = null, restoreEpochWitness = null }) {
+  /**
+   * V3 activation WP-D (G-ISSUER-INDEPENDENT-FACTS): `independentFacts: true` = the reader-account configuration (issuer/independent-issuer.mjs always sets it). Then (1) `reader` must be a reader fact source and
+   * `facts` the reader's own git facts (reader/reader-facts.mjs brands; a controller-built look-alike refuses construction); (2) every remote fact is read from a branded reader view; (3) a request carries identifiers
+   * only (checkIssuerParams: a view, a check list, a SHA, a branch or any object is a controller-supplied fact and is refused); (4) the delivery branch is RE-DERIVED from the task id (branchFor) and a ledger row that
+   * names another branch is refused. `checkpointStore` = the reader's durable, rollback-refusing checkpoint store (issuer/checkpoint-signer.mjs); absent = the issuer's own table (unchanged).
+   */
+  constructor({ identity, keyId, keyDir, ledger, policy, reader, facts, clock = Date.now, storeFile, extensions = [], p10WorkflowBlobs = null, restoreAuthorities = [], revocationWitness = null, restoreEpochWitness = null, independentFacts = false, checkpointStore = null }) {
+    if (independentFacts === true && !isReaderFactSource(reader)) throw Object.assign(new Error('ISSUER.READER_NOT_INDEPENDENT'), { code: 'ISSUER.READER_NOT_INDEPENDENT' })
+    if (independentFacts === true && !isReaderGitFacts(facts)) throw Object.assign(new Error('ISSUER.FACTS_NOT_INDEPENDENT'), { code: 'ISSUER.FACTS_NOT_INDEPENDENT' })
+    if (checkpointStore !== null && (typeof checkpointStore?.latest !== 'function' || typeof checkpointStore?.put !== 'function')) throw Object.assign(new Error('ISSUER.CHECKPOINT_STORE_INVALID'), { code: 'ISSUER.CHECKPOINT_STORE_INVALID' })
+    this.independentFacts = independentFacts === true; this.checkpointStore = checkpointStore
     // D3.9-R A4: `restoreAuthorities` = the PINNED public keys of the independent restore admission authority (none = no restore is ever sealed: fail closed); `revocationWitness(ledgerIdentity)` = a read of the external witness
     // D3.9-R2 (H3): `restoreEpochWitness(ledgerIdentity)` = the restore authority's SIGNED statement of the highest sequence it ever admitted (verified by the reader against the same pinned keys); none = no restored ledger is ever sealed
     this.restoreAuthorities = Object.freeze([...restoreAuthorities].map((a) => Object.freeze({ key_id: a.key_id, public_key: a.public_key }))); this.revocationWitness = typeof revocationWitness === 'function' ? revocationWitness : null
@@ -87,6 +100,7 @@ export class DeliveryIssuer {
   async handle(op, params = {}) {
     const ext = this.extensions.find((e) => e.ops?.[this.identity]?.includes(op))
     if (!DELIVERY_OPS[this.identity].includes(op) && !ext) return refuse('ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
+    if (this.independentFacts) { const pc = checkIssuerParams(op, params); if (!pc.ok) return refuse(pc.code, pc.key ?? null) } // WP-D: identifiers only; a controller can name WHAT to look at, never what is true
     try {
       if (ext) { const grant = EXTENSION_GRANTS[op]; if (!grant) return refuse('ISSUER.EXTENSION_OP_NOT_GRANTED'); return await ext.handle(op, params, this.#capability(op, grant)) }
       const fn = this[`op_${op}`]; return fn ? await fn.call(this, params) : refuse('ISSUER.UNKNOWN_OPERATION')
@@ -139,6 +153,7 @@ export class DeliveryIssuer {
     if (t.cancelled && !observeOnly) return refuse('ISSUER.TASK_CANCELLED') // evidence is never issued for a cancelled task; a READ-ONLY observation still is (it proves what is left running)
     if (t.policy_revision !== this.policy.revision) return refuse('ISSUER.POLICY_REVISION_MISMATCH')
     const c = this.ledger.currentCandidate(taskId); const d = this.ledger.delivery(taskId)
+    if (this.independentFacts && d && d.branch !== branchFor(taskId)) return refuse('ISSUER.DELIVERY_BRANCH_NOT_DERIVED') // WP-D: the branch is re-derived from the task id; a row naming another branch is never followed
     return { ok: true, t, c: c && c.candidate_sha === t.head_sha ? c : null, d, base: this.ledger.currentBase(taskId) }
   }
   #candidateAgrees(t, c, base) {
@@ -186,8 +201,8 @@ export class DeliveryIssuer {
   // D3.9-R2 (M3): the reader's stores distinguish CONFIRMED ABSENCE (null) from a read / parse failure or corrupt state, which THROWS `RESTORE.SEAL_STORE_UNREADABLE` / `WITNESS.CHECKPOINT_STORE_UNREADABLE` — the caller
   // refuses. Before, every failure returned null ("no seal / no checkpoint"), which skipped the latest-epoch guard and the rollback check (fail open).
   #storeRead(code, fn) { try { return fn() } catch { throw Object.assign(new Error(code), { code }) } }
-  #cpLatest() { return this.#storeRead('WITNESS.CHECKPOINT_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT checkpoint_seq, authority_seq, ledger_identity FROM ledger_checkpoints ORDER BY checkpoint_seq DESC LIMIT 1').get(); if (r && (!Number.isSafeInteger(r.checkpoint_seq) || !Number.isSafeInteger(r.authority_seq) || typeof r.ledger_identity !== 'string')) throw new Error('corrupt'); return r ? { checkpoint_seq: r.checkpoint_seq, authority_seq: r.authority_seq, ledger_identity: r.ledger_identity } : null }) }
-  #cpPut(d, env) { this.store.prepare('INSERT INTO ledger_checkpoints(checkpoint_seq,authority_seq,ledger_identity,envelope_json) VALUES (?,?,?,?)').run(d.checkpoint_seq, d.authority_seq, d.ledger_identity, JSON.stringify(env)) }
+  #cpLatest() { if (this.checkpointStore) return this.#storeRead('WITNESS.CHECKPOINT_STORE_UNREADABLE', () => this.checkpointStore.latest()); return this.#storeRead('WITNESS.CHECKPOINT_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT checkpoint_seq, authority_seq, ledger_identity FROM ledger_checkpoints ORDER BY checkpoint_seq DESC LIMIT 1').get(); if (r && (!Number.isSafeInteger(r.checkpoint_seq) || !Number.isSafeInteger(r.authority_seq) || typeof r.ledger_identity !== 'string')) throw new Error('corrupt'); return r ? { checkpoint_seq: r.checkpoint_seq, authority_seq: r.authority_seq, ledger_identity: r.ledger_identity } : null }) }
+  #cpPut(d, env) { if (this.checkpointStore) { const r = this.checkpointStore.put(d, env); if (r?.ok !== true) throw Object.assign(new Error(r?.code ?? 'WITNESS.CHECKPOINT_NOT_PERSISTED'), { code: r?.code ?? 'WITNESS.CHECKPOINT_NOT_PERSISTED' }); return } this.store.prepare('INSERT INTO ledger_checkpoints(checkpoint_seq,authority_seq,ledger_identity,envelope_json) VALUES (?,?,?,?)').run(d.checkpoint_seq, d.authority_seq, d.ledger_identity, JSON.stringify(env)) }
   #sealGet(epoch) { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const r = this.store.prepare('SELECT envelope_json FROM restore_seals WHERE epoch=?').get(String(epoch)); return r ? JSON.parse(r.envelope_json) : null }) }
   /** The newest sealed epoch (by the ADMITTED restore sequence encoded in it, `a<seq>:<manifest>` — D3.9-R A4): the reader's monotone memory of what it has sealed. A row whose epoch it cannot parse, or an unreadable store, refuses. */
   #sealLatest() { return this.#storeRead('RESTORE.SEAL_STORE_UNREADABLE', () => { const rows = this.store.prepare('SELECT epoch, envelope_json FROM restore_seals').all().map((r) => { const m = /^a(\d+):/.exec(r.epoch); if (!m || !Number.isSafeInteger(Number(m[1]))) throw new Error('corrupt'); return { epoch: r.epoch, seq: Number(m[1]), envelope: JSON.parse(r.envelope_json) } }); return rows.sort((a, b) => b.seq - a.seq)[0] ?? null }) }
@@ -213,7 +228,8 @@ export class DeliveryIssuer {
   #binds(x) { return { base_sha: x.base, candidate_sha: x.c.candidate_sha, tree_digest: x.c.tree_digest, patch_digest: x.c.patch_digest } }
   /** The remote facts of the task's delivery, from ONE read. */
   #remote(x) {
-    const view = this.reader.view(); const branch = x.d?.branch ?? null
+    const view = this.reader.view(); if (this.independentFacts && !isReaderView(view)) throw Object.assign(new Error('ISSUER.FACTS_NOT_READER_OBSERVED'), { code: 'ISSUER.FACTS_NOT_READER_OBSERVED' })
+    const branch = x.d?.branch ?? null
     const prs = branch ? view.prs.filter((p) => p.head_ref === branch && p.state === 'open') : []
     const pr = x.d?.pr_number ? view.prs.find((p) => p.number === x.d.pr_number) ?? null : prs[0] ?? null
     return { view, branch, ref: branch ? view.refs[branch] ?? null : null, pr, open_prs_for_branch: prs.length, main: view.main }
@@ -222,6 +238,12 @@ export class DeliveryIssuer {
 
   // ------------------------------------------------------------------ delivery_verifier: observations
   op_observe_main() { const v = this.reader.view(); return this.#observation({ repository: v.repository, task_id: 'repository', subject: 'ref:main', state: 'present', remote_version: v.main, details: { sha: v.main } }) }
+  /** G-MERGE-STRATEGY-VERIFIED: the repository merge settings and rulesets AS READ (facts only; the merge controller judges them against its trusted contract). Absent facts are said so, never defaulted. */
+  op_observe_merge_strategy() {
+    const v = this.reader.view(); const s = typeof this.reader.mergeSettings === 'function' ? this.reader.mergeSettings() : null // a reader without the read has no facts (absent, never defaulted)
+    if (s === undefined || s === null) return this.#observation({ repository: v.repository, task_id: 'repository', subject: 'repository:merge_strategy', state: 'absent', details: { settings: null } })
+    return this.#observation({ repository: v.repository, task_id: 'repository', subject: 'repository:merge_strategy', state: 'present', details: { settings: structuredClone(s) } })
+  }
   op_observe_intent({ intent_id }) {
     if (!idOf(intent_id)) return refuse('ISSUER.BAD_REQUEST')
     const i = this.ledger.db.prepare('SELECT * FROM action_intents WHERE intent_id=?').get(intent_id); if (!i || !i.params_json) return refuse('ISSUER.UNKNOWN_INTENT')
@@ -242,9 +264,12 @@ export class DeliveryIssuer {
     const staging = head ? stagingGate(r.view, { head_sha: head, pr_number: r.pr?.number }) : null // the SAME function the issuance and the final verification use (F1)
     const stagingRuns = r.view.runs.filter((y) => y.workflow === WORKFLOWS.staging && (y.pr_number === r.pr?.number || y.head_sha === head)).map((y) => ({ id: y.id, head_sha: y.head_sha, status: y.status, conclusion: y.conclusion, event: y.event, created_at: y.created_at, displaced: !!y.displaced, ineligible: !!y.ineligible }))
     const stagingBusy = r.view.runs.some((y) => y.workflow === WORKFLOWS.staging && ['pending', 'in_progress'].includes(y.status))
+    // S-U2/S-U3: the read NAMES the task's latest staging dispatch and the task's staging reservation at its current head binding, so a release can be bound to exactly this read (staging-binding.mjs)
+    const own = this.ledger.db.prepare("SELECT reservation_id, candidate_sha, state FROM staging_reservations WHERE kind='shared_staging' AND task_id=? AND state IN ('held','unresolved')").get(task_id)
+    const stagingBinding = { latest_staging_dispatch: latestStagingDispatch(this.ledger.db, task_id), staging_reservation: own ? { reservation_id: own.reservation_id, candidate_sha: own.candidate_sha, state: own.state } : null }
     return this.#observation({ repository: x.t.repository, task_id, subject: `delivery:${task_id}`, state: 'present', candidate_sha: head ?? undefined, remote_version: r.ref ?? 'none',
       details: { branch: r.branch, ref: r.ref, main: r.main, pr: r.pr ? { number: r.pr.number, head_sha: r.pr.head_sha, base: r.pr.base_ref, draft: r.pr.draft, author: r.pr.author, state: r.pr.state, title: r.pr.title, body_digest: r.pr.body_digest, merged: r.pr.merged === true, merge_commit_sha: r.pr.merge_commit_sha ?? null } : null,
-        owned_pr: this.#ownedPr(x, r), open_prs_for_branch: r.open_prs_for_branch, ci, staging, staging_runs: stagingRuns.slice(-10), staging_busy: stagingBusy } })
+        owned_pr: this.#ownedPr(x, r), open_prs_for_branch: r.open_prs_for_branch, ci, staging, staging_runs: stagingRuns.slice(-10), staging_busy: stagingBusy, ...stagingBinding } })
   }
   /** Bounded, REDACTED diagnoses of the failed required checks of the exact head (the controller never sees a raw log). */
   op_ci_failure_details({ task_id }) {
@@ -306,7 +331,7 @@ export class DeliveryIssuer {
   op_issue_delivery_verification({ task_id }) {
     const x = this.#task(task_id); if (!x.ok) return x; if (!x.c) return refuse('ISSUER.NO_CURRENT_CANDIDATE')
     if (!this.#candidateAgrees(x.t, x.c, x.base)) return refuse('ISSUER.CANDIDATE_FACTS_DISAGREE')
-    const need = ['task_authority', 'test_results', 'independent_review', ...(x.t.lifecycle.security_review_required || x.t.risk_class === 'security_sensitive' ? ['security_review'] : []), 'publication_receipt', 'ci_gate', 'staging_gate']
+    const need = ['task_authority', 'test_results', 'independent_review', 'security_review', 'publication_receipt', 'ci_gate', 'staging_gate'] // R-57: a security review for every task (no flag or risk class waives it)
     const now = this.clock(); const ev = []
     for (const type of need) {
       const rows = this.ledger.db.prepare('SELECT * FROM evidence WHERE task_id=? AND evidence_type=? AND invalidated_at IS NULL AND expires_at>? AND fencing_token=? AND policy_revision=? AND candidate_sha IS ? ORDER BY accepted_at DESC').all(task_id, type, now, x.t.fencing_token, this.policy.revision, type === 'task_authority' ? null : x.c.candidate_sha)

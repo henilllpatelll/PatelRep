@@ -27,11 +27,17 @@ import { ensureEffectGate } from '../effects/effect-gate.mjs'
 import { neverSentIntents, resolveUnresolvedReservations } from './reservation-disposition.mjs'
 import { envelopeOf } from '../delivery/observation.mjs'
 import { journalTransition } from '../restore/seal-inventory.mjs'
+import { artifactMatchesKept, encodeAdmissionArtifact } from './admission-artifact.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
 const hex = (s) => createHash('sha256').update(s).digest('hex')
 const TERMINAL_RELEASE = ['verified_healthy', 'recovered', 'refused', 'suspended', 'failed']
+/** P10 C2: under the P10 request-expiry fence (the admission carries `valid_until`) the dispatch carries the reader-signed admission; otherwise
+ *  (today's workflows have no such input) nothing is added. @returns {string|null|undefined} undefined = not P10, null = P10 but nothing signed to send */
+export const p10Artifact = (kept) => (kept?.document?.valid_until === undefined ? undefined : encodeAdmissionArtifact(kept))
+/** P10 C2 validator: an intent's artifact is present exactly under P10 and decodes to exactly the kept admission (digest + reader signature). */
+export const artifactBound = (p, kept) => (kept?.document?.valid_until === undefined ? p.admission_artifact === undefined : artifactMatchesKept(p.admission_artifact, kept))
 
 export class ReleaseController {
   /**
@@ -43,8 +49,8 @@ export class ReleaseController {
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => ({ ...delivery.ctx(), facts: { ...delivery.evalFacts(), release: (t) => this.releaseFacts(t), recovery: (t) => this.recoveryFacts(t) } }),
       observe: (op, p, e) => delivery.observe(op, p, e), adapter, credentials: Object.freeze({ production_release: credentials.production_release, production_recovery: credentials.production_recovery }),
       api: Object.freeze({
-        production_release: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { release_sha: p.release_sha, version_bump: p.version_bump, automation_source_run_id: p.request_id, ...(p.reentry_source_run_id ? { reentry_source_run_id: p.reentry_source_run_id } : {}), ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }),
-        production_recovery: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { target_version: p.target_version, automation_source_run_id: p.request_id, ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}) } }) }) }),
+        production_release: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { release_sha: p.release_sha, version_bump: p.version_bump, automation_source_run_id: p.request_id, ...(p.reentry_source_run_id ? { reentry_source_run_id: p.reentry_source_run_id } : {}), ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}), ...(p.admission_artifact !== undefined ? { admission_artifact: p.admission_artifact } : {}) } }) }),
+        production_recovery: Object.freeze({ op: 'dispatch_workflow', args: (p) => ({ workflow: p.workflow, ref: 'main', inputs: { target_version: p.target_version, automation_source_run_id: p.request_id, ...(p.valid_until !== undefined ? { admission_valid_until: String(p.valid_until) } : {}), ...(p.admission_artifact !== undefined ? { admission_artifact: p.admission_artifact } : {}) } }) }) }), // P10 C2: the reader-signed admission travels with the request; the workflow's first job verifies it
       validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generationToken, guard: () => this.d.sealGate?.guard?.() ?? { ok: true }, gate: () => this.effectGate })
   }
   get L() { return this.d.L }
@@ -92,6 +98,7 @@ export class ReleaseController {
         const a = this.admission(f.facts.release_id)
         if (!own || own.release_id !== f.facts.release_id) return { ok: false, code: 'RELEASE.PRODUCTION_NOT_OWNED' }
         if (p.release_sha !== f.facts.target_sha || p.request_id !== f.facts.request_id || p.workflow !== WORKFLOWS.release || p.version_bump !== a.document.version_bump || (p.reentry_source_run_id ?? null) !== a.document.reentry_source_run_id || p.admission_digest !== a.digest || (p.valid_until ?? null) !== (a.document.valid_until ?? null)) return { ok: false, code: 'RELEASE.TARGET_MISMATCH' }
+        if (!artifactBound(p, a)) return { ok: false, code: 'RELEASE.ADMISSION_ARTIFACT_MISMATCH' } // P10 C2: the artifact IS the kept, reader-signed admission (and only under the P10 fence)
         if (p.valid_until !== undefined && this.L.now() >= p.valid_until) return { ok: false, code: 'RELEASE.ADMISSION_EXPIRED' } // R-49: never dispatch an expired request (the workflow would refuse it anyway)
         const o = await this.observeProduction(t.task_id, f.facts.release_id); if (!o.ok) return { ok: false, code: o.code }
         if (o.details.busy) return { ok: false, code: 'RELEASE.PRODUCTION_BUSY' }
@@ -102,6 +109,7 @@ export class ReleaseController {
         const f = await this.recoveryFacts(t); if (!f?.ok) return { ok: false, code: f?.code ?? 'RECOVERY.NOT_PLANNED' }
         if (!own || own.release_id !== f.facts.release_id) return { ok: false, code: 'RECOVERY.PRODUCTION_NOT_OWNED' }
         if (p.target_sha !== f.facts.target_sha || p.target_version !== f.facts.target_version || p.request_id !== f.facts.request_id || p.workflow !== WORKFLOWS.rollback || p.admission_digest !== f.facts.admission_digest || (p.valid_until ?? null) !== (this.recoveryAdmission(f.facts.recovery_id)?.document?.valid_until ?? null)) return { ok: false, code: 'RECOVERY.TARGET_MISMATCH' }
+        if (!artifactBound(p, this.recoveryAdmission(f.facts.recovery_id))) return { ok: false, code: 'RECOVERY.ADMISSION_ARTIFACT_MISMATCH' } // P10 C2
         if (p.valid_until !== undefined && this.L.now() >= p.valid_until) return { ok: false, code: 'RECOVERY.ADMISSION_EXPIRED' }
         const o = await this.observeProduction(t.task_id, f.facts.release_id); if (!o.ok) return { ok: false, code: o.code }
         if (o.details.busy) return { ok: false, code: 'RECOVERY.PRODUCTION_BUSY' }
@@ -401,10 +409,11 @@ export class ReleaseController {
         if (!a.ok) { if (/RELEASE_TASKS_INCOMPLETE/.test(a.code)) await this.refreshMergeOrder(id); return this.admissionRefused(rel, a.code) }
         const v = verifyDocument(this.policy, 'release_admission', a.issued, L.db.prepare('SELECT * FROM evidence WHERE evidence_id=?').get(a.evidence_id))
         if (!v.ok || v.document.target_sha !== rel.target_sha || v.document.release_id !== rel.release_id || v.document.request_id !== this.requestOf(rel) || v.document.task_id !== id) return this.wait(id, sub, v.code ?? 'RELEASE.ADMISSION_NOT_THIS_RELEASE')
-        L.tx(() => { L.setMeta(`release_admission:${rel.release_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id })); dropKept(L, 'release_admission', `${rel.release_id}:${this.requestOf(rel)}`) })
+        L.tx(() => { L.setMeta(`release_admission:${rel.release_id}`, JSON.stringify({ document: v.document, digest: v.digest, evidence_id: a.evidence_id, document_signature: a.issued.document_signature })); dropKept(L, 'release_admission', `${rel.release_id}:${this.requestOf(rel)}`) }) // P10 C2: the reader's signature is kept with the admission
       }
       const a = this.admission(rel.release_id).document
-      const params = { repository: L.getTask(id).repository, workflow: WORKFLOWS.release, release_sha: rel.target_sha, version_bump: a.version_bump, request_id: this.requestOf(rel), reentry_source_run_id: a.reentry_source_run_id, admission_digest: this.admission(rel.release_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}) }
+      const art = p10Artifact(this.admission(rel.release_id)); if (art === null) { L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_admission:${rel.release_id}`); return this.wait(id, sub, 'RELEASE.ADMISSION_REISSUE_FOR_ARTIFACT') } // a P10 admission kept without its signature is re-admitted, never dispatched
+      const params = { repository: L.getTask(id).repository, workflow: WORKFLOWS.release, release_sha: rel.target_sha, version_bump: a.version_bump, request_id: this.requestOf(rel), reentry_source_run_id: a.reentry_source_run_id, admission_digest: this.admission(rel.release_id).digest, ...(a.valid_until !== undefined ? { valid_until: a.valid_until } : {}), ...(art !== undefined ? { admission_artifact: art } : {}) }
       const r = await this.effects.effect(id, 'production_release', `release:${rel.release_id}:${params.request_id}${params.valid_until !== undefined ? `:${params.valid_until}` : ''}`, params) // R-49: a re-admitted (new valid_until) request is a NEW intent, never a reuse of an expired one
       if (['uncertain', 'in_flight', 'succeeded'].includes(r.status)) { L.tx(() => { L.db.prepare('DELETE FROM meta WHERE key=?').run(`release_dispatch_refused_since:${rel.release_id}`); this.setState(rel, 'requested'); this.journal('releases', rel.release_id, 'requested', this.admissionBasis(rel)) }); this.status(id, 'release_requested', { release_id: rel.release_id, target_sha: rel.target_sha, request_id: params.request_id }); return P('release_requested') }
       return this.effectRefused(rel, r)

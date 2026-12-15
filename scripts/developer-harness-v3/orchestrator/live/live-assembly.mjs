@@ -1,0 +1,96 @@
+// Developer Harness V3 (V3 activation, Track C) — the LIVE ASSEMBLY. It is the one place a live controller is put together, and it is complete: it mints every port, provisions custody, admits the worker pin, builds
+// the engine adapter set (live session adapter, independent review sessions, trusted worker admission), the durable-effect transport (brokers), the owner notifier, and binds them to ONE ledger with an attestation the
+// engine re-checks. What it can NOT do is succeed against the real environment today, and that refusal now comes from the real conditions themselves, each reported:
+//   * ACTIVATION.GATES_OPEN:<n>          the activation register (activation-gates.mjs) — owner data, changed only by reviewed commit;
+//   * EXCLUSION.OS_LOCK_NOT_IMPLEMENTED  the controller's process-lifetime exclusion needs the reviewed, owner-pinned native helper (native-exclusion-contract.mjs states its result contract);
+//   * RUNTIME.NOT_VALIDATED / ...        the owner runtime + closure pin (trusted-runtime.mjs);
+//   * CUSTODY.NOT_PROVISIONED            the owner's account-provisioning record (custody.mjs);
+//   * WORKER.PIN_MISSING                 the owner worker pin (worker-admission.mjs);
+//   * LIVE.TRANSPORT_NOT_REVIEWED:<port> no reviewed transport exists for any port (each needs its broker / reader / supervisor account and a pinned, reviewed transport module);
+//   * ASSEMBLY.*                         the protected assembly decision (adapter-ports.mjs evaluateAssembly): minted ports, a trusted effect gate, no fixture option.
+// V3 activation INT-03 — test authority is OUTSIDE this module. `composeAssembly` is the pure composition (every problem under the given checks, then the adapter set) and mints nothing; the ONLY attestation an engine
+// accepts is minted by `assembleLive` against the REAL environment below (real register, real ports, reviewed transports, a non-temporary ledger). The inert end-to-end tests compose with their own environment in
+// tests/support/inert-live-assembly.mjs and run a test-only engine subclass there; nothing in this module recognizes a test environment, a synthetic register or an injected transport.
+import os from 'node:os'
+import path from 'node:path'
+import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
+import { EFFECT_GATE_BRAND } from '../effects/brands.mjs'
+import { acquireOsExclusion, checkExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { LIVE_PORTS, createLivePort, evaluateAssembly, isLivePort } from './adapter-ports.mjs'
+import { CredentialCustody, provisioningProblems, secretMaterialProblems } from './custody.mjs'
+import { createEffectTransport } from './effect-transport.mjs'
+import { createLiveEngineAdapters } from './engine-adapters.mjs'
+import { createOwnerNotifier } from './escalation.mjs'
+import { createRecoveryAdapters } from './recovery-adapters.mjs'
+import { reviewedTransportProblems } from './reviewed-transports.mjs'
+import { validateRuntime } from './trusted-runtime.mjs'
+import { workerPinProblem } from './worker-admission.mjs'
+
+/** The only option names an assembly accepts (deny by default; the launcher's FORBIDDEN_INJECTION names are refused by composeLive before this module is reached). */
+export const ASSEMBLY_PART_KEYS = Object.freeze(['mode', 'ledgerFile', 'exclusion', 'runtime', 'effectGate', 'transports', 'fence', 'containment', 'provisioning', 'workerPin', 'services'])
+const SERVICE_KEYS = Object.freeze(['hostSampler', 'subscriptionStore', 'contextPack', 'issuer', 'clock'])
+export const ASSEMBLY_ROLES = Object.freeze([...new Set(Object.values(LIVE_PORTS).map((p) => p.role))])
+const ENV_FUNCTIONS = Object.freeze(['makePort', 'transportProblems', 'ledgerProblem'])
+const V3_ROOT = decodeURIComponent(new URL('../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
+const ATTESTATIONS = new WeakMap() // engine adapter set -> frozen attestation (REAL assemblies only)
+const underTmp = (f) => { const tmp = path.resolve(os.tmpdir()).toLowerCase(); const r = path.resolve(f).toLowerCase(); return r === tmp || r.startsWith(tmp + path.sep) }
+
+/** The REAL environment: every fact is established here, from the real register and the real modules. Nothing a caller passes can make it accept a fixture. */
+const REAL_ENV = Object.freeze({
+  makePort: (id, o) => createLivePort(id, o),
+  // WP-E1: a port's transport must be one minted by the reviewed-transport registry (transports/registry.mjs) for THAT port from its owner-pinned module (reviewed-transports.mjs brand); a caller-supplied,
+  // unbranded or other-port function is LIVE.TRANSPORT_NOT_REVIEWED:<port>. No owner transport pin exists today, so every port is still refused (and each needs its account, its credential and its gates).
+  transportProblems: (transports) => reviewedTransportProblems(transports),
+  ledgerProblem: (f) => (typeof f !== 'string' || !path.isAbsolute(f) || f === ':memory:' || underTmp(f) ? 'LIVE.FIXTURE_PATH:ledgerFile' : null),
+  assemblyEnv: Object.freeze({
+    gates: () => liveExecutionAllowed(GATES),
+    // only a minted os_lock (from the reviewed native helper, acquireOsExclusion) is accepted; today none can exist, and the refusal names the missing mechanism
+    exclusion: (x) => { const c = checkExclusion(x, { simulated: false, prefix: 'ASSEMBLY' }); if (c.ok) return { ok: true }; const a = acquireOsExclusion(); return a.ok ? c : a },
+    runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: V3_ROOT }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
+    effectGate: (g) => (EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0 ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }),
+    portMinted: (p) => isLivePort(p),
+  }),
+})
+
+/**
+ * The PURE composition. `env` supplies the checks (makePort, transportProblems, ledgerProblem, assemblyEnv). Every problem is gathered first; only when there is none are the ports minted with env.makePort and the
+ * adapter set, effect transport, notifier, recovery adapters and custody built. It grants NOTHING: the result carries no attestation, so no engine runs it in live mode (only `assembleLive` attests, and only for REAL_ENV).
+ * @returns {{ok:false, problems:string[]}|{ok:true, assembly:{adapters:object, effects:object, notifier:object, recovery:object, custody:CredentialCustody, plan:string[], ledgerFile:string, credentialFor:Function}}}
+ */
+export function composeAssembly(parts, env) {
+  if (!env || typeof env !== 'object' || ENV_FUNCTIONS.some((k) => typeof env[k] !== 'function') || !env.assemblyEnv || typeof env.assemblyEnv !== 'object') return { ok: false, problems: ['ASSEMBLY.ENVIRONMENT_INCOMPLETE'] }
+  const p = parts && typeof parts === 'object' ? parts : {}; const problems = []
+  for (const k of Object.keys(p)) if (!ASSEMBLY_PART_KEYS.includes(k)) problems.push(`ASSEMBLY.UNKNOWN_OPTION:${String(k).slice(0, 40)}`)
+  if (p.mode !== 'live') problems.push('LIVE.MODE_NOT_LIVE')
+  const lp = env.ledgerProblem(p.ledgerFile); if (lp) problems.push(lp)
+  const svc = p.services && typeof p.services === 'object' ? p.services : {}
+  for (const k of SERVICE_KEYS) if (k !== 'issuer' && !(typeof svc[k] === 'function' || (k === 'subscriptionStore' && typeof svc[k]?.load === 'function' && typeof svc[k]?.save === 'function'))) problems.push(`ASSEMBLY.SERVICE_MISSING:${k}`)
+  for (const k of Object.keys(svc)) if (!SERVICE_KEYS.includes(k)) problems.push(`ASSEMBLY.UNKNOWN_SERVICE:${String(k).slice(0, 30)}`)
+  problems.push(...secretMaterialProblems({ provisioning: p.provisioning, workerPin: p.workerPin, runtime: p.runtime, ledgerFile: p.ledgerFile }))
+  problems.push(...provisioningProblems(p.provisioning, ASSEMBLY_ROLES))
+  const wp = workerPinProblem(p.workerPin); if (wp) problems.push(wp)
+  problems.push(...env.transportProblems(p.transports))
+  // the ports are minted with the env's factory; minting touches no transport (PortRuntime is constructed per call, after every check)
+  const ports = Object.fromEntries(Object.keys(LIVE_PORTS).map((id) => [id, env.makePort(id, { transport: typeof p.transports?.[id] === 'function' ? p.transports[id] : null, fence: p.fence ?? null, containment: p.containment ?? null })]))
+  const ev = evaluateAssembly({ exclusion: p.exclusion, runtime: p.runtime, ports, effectGate: p.effectGate }, env.assemblyEnv); problems.push(...ev.problems)
+  if (problems.length) return { ok: false, problems: [...new Set(problems)] }
+
+  const custody = new CredentialCustody({ record: p.provisioning, needed: ASSEMBLY_ROLES })
+  const generation = () => { const t = p.exclusion?.generationToken; if (!t || typeof t !== 'object') throw Object.assign(new Error('GENERATION.MISSING'), { code: 'GENERATION.MISSING' }); return t }
+  const notifier = createOwnerNotifier({ port: ports.owner_notifier, custody, generation })
+  const adapters = createLiveEngineAdapters({ ports, custody, generation, workerPin: p.workerPin, clock: svc.clock, hostSampler: svc.hostSampler, subscriptionStore: svc.subscriptionStore, contextPack: svc.contextPack, notifier, issuer: svc.issuer ?? null })
+  const effects = createEffectTransport({ ports })
+  const recovery = createRecoveryAdapters({ ports, custody, generation })
+  const ledgerFile = p.ledgerFile === ':memory:' ? ':memory:' : path.resolve(p.ledgerFile)
+  return { ok: true, assembly: Object.freeze({ adapters, effects, notifier, recovery, custody, plan: Object.freeze(ev.plan), ledgerFile, credentialFor: (role) => custody.credentialFor(role) }) }
+}
+
+/** THE production entry: the real environment only. Today it always refuses, and says why. On success (only once every real condition holds) it is the one place an engine attestation is minted. */
+export function assembleLive(parts) {
+  const c = composeAssembly(parts, REAL_ENV); if (!c.ok) return c
+  const attestation = Object.freeze({ register: GATES, ledgerFile: c.assembly.ledgerFile, plan: c.assembly.plan, exclusion: parts.exclusion })
+  ATTESTATIONS.set(c.assembly.adapters, attestation)
+  return { ok: true, assembly: Object.freeze({ ...c.assembly, attestation }) }
+}
+/** The attestation of an engine adapter set produced by the REAL assembly (null for anything else, including every composed-but-unattested set). The engine binds to it. */
+export const liveAssemblyAttestation = (adapters) => ATTESTATIONS.get(adapters) ?? null

@@ -9,10 +9,14 @@
 //   production-rollback.yml  workflow_dispatch {target_version, automation_source_run_id}: provenance -> target resolution (a completed Release, on main) -> compatibility (no DB
 //                            change) -> API -> web -> verify; never a reverse migration; the open incident is QUARANTINED until a re-entry release
 // Faults (scenario.deploy[sha]): ok · api_fail · web_fail · smoke_fail · stale_identity · regression · flaky · db_incompatible · infra_before_production · no_artifact (D3.9); scenario.rollbackFail; outage().
+// P10 C2 (scenario `p10Verifier`, with `readerKeys`): a V3 run is checked by the REAL workflow verifier (scripts/production-v3-request.mjs) over this run's inputs, actor,
+// attempt, the simulated workflow blob and the simulated run listing. Because every simulated reader document says `simulated: true` and the verifier checks that LAST, the
+// labelled simulation accepts a run only when the verifier's SOLE refusal is P10.SIMULATED_ADMISSION_REFUSED; any other refusal refuses the run with that code.
 import path from 'node:path'
 import { atomicWriteJson, readJsonState } from '../../lib/atomic.mjs'
 import { isAncestor } from '../release/merge-lineage.mjs'
 import { WORKFLOWS } from '../release/release-contract.mjs'
+import { verifyV3ProductionRequest } from '../../../production-v3-request.mjs'
 
 export const V3_RELEASER = 'patelrep-v3-releaser[bot]'
 export const V3_RECOVERY = 'patelrep-v3-recovery[bot]'
@@ -49,7 +53,19 @@ export class SimProduction {
     if (run.workflow === WORKFLOWS.rollback && run.actor === EXISTING_AUTOMATION && this.s.runs.some((r) => r.workflow === WORKFLOWS.auto_rollback_request && String(r.id) === String(src))) return { mode: 'automated_incident', ok: true }
     // P10 (design, labelled): a V3 identity's request is accepted only in v3Mode, only from the V3 App of THAT role, with a V3 request id
     const v3 = this.sc.v3Mode === true && /^v3-(rel|rec)-[0-9a-f]{16,}$/.test(src) && run.actor === (run.workflow === WORKFLOWS.release ? V3_RELEASER : V3_RECOVERY)
+    if (v3 && this.sc.p10Verifier === true) { const p = this.#p10(run); return { mode: 'v3_request', ok: p.ok, code: p.code } }
     return { mode: v3 ? 'v3_request' : 'automated_unverified', ok: v3 }
+  }
+  /** The simulated run name exactly as the workflows' `run-name` renders it. */
+  #title(run) { const i = run.inputs; const src = i.automation_source_run_id ? ` (automated request from run ${i.automation_source_run_id})` : ''; return run.workflow === WORKFLOWS.release ? `Production Release ${i.release_sha || 'main-tip'}${src}` : `Production Rollback ${i.target_version}${src}` }
+  /** P10 C2: the REAL verifier, labelled acceptance of exactly the simulation flag (see the header). */
+  #p10(run) {
+    const mode = run.workflow === WORKFLOWS.release ? 'release' : 'rollback'
+    const listing = this.s.runs.filter((r) => r.workflow === run.workflow).map((r) => ({ id: r.id, display_title: this.#title(r), created_at: new Date(r.created_at).toISOString() }))
+    const r = verifyV3ProductionRequest({ mode, inputs: run.inputs, actor: run.actor, triggeringActor: run.actor, runAttempt: run.attempt, runId: run.id, artifact: run.inputs.admission_artifact, readerKeys: this.sc.readerKeys ?? null,
+      now: run.started_at ?? this.clock(), workflowBlobSha: SIM_P10_BLOB, priorRuns: listing, listingComplete: true })
+    run.p10 = r.ok ? 'OK' : r.code
+    return r.ok || r.code === 'P10.SIMULATED_ADMISSION_REFUSED' ? { ok: true } : { ok: false, code: r.code }
   }
   #finish(run, conclusion, evidence) { run.status = 'completed'; run.conclusion = conclusion; run.completed_at = this.clock(); this.#artifact(run.id, run.workflow === WORKFLOWS.release ? 'production-release-evidence' : 'production-rollback-evidence', evidence) }
 
@@ -59,7 +75,7 @@ export class SimProduction {
       candidate: { eligible: false, release_sha: i.release_sha, pr_number: null, version: null }, previous_release: { tag: this.s.releases.at(-1).tag, sha: this.s.releases.at(-1).sha }, database_pending: false,
       mutations: { database: 'not_proven', api: 'not_started', web: 'not_started', release_record: 'not_created' }, production_verified: false, disposition: 'refused_before_release_eligibility' }
     run.plan = { ev }
-    if (!prov.ok) return { refuse: 'PROVENANCE_REFUSED' }
+    if (!prov.ok) return { refuse: prov.code ?? 'PROVENANCE_REFUSED' }
     if (this.#expired(run)) return { refuse: 'REQUEST_EXPIRED' } // P10 (simulated): the workflow's FIRST step refuses a request after its valid_until — before any production access
     const inc = this.#openIncident()
     if (inc && i.reentry_source_run_id !== String(inc.rollback_run_id)) return { refuse: 'REENTRY_REQUIRED' } // an open automated-rollback incident blocks every automated release without re-entry
@@ -113,7 +129,7 @@ export class SimProduction {
     const prov = this.#provenance(run); const i = run.inputs; const target = this.s.releases.find((r) => r.tag === i.target_version && !r.draft)
     const ev = { schema: 'patelrep.production-rollback-evidence.v1', simulated: true, source: { mode: prov.mode, automation_source_run_id: i.automation_source_run_id ?? null }, before_runtime: { state: 'proven', sha: this.s.runtime.sha, version: this.s.runtime.version },
       target: { requested_version: i.target_version, resolved: !!target, version: target?.tag ?? null, sha: target?.sha ?? null }, mutations: { database: 'not_mutated_by_workflow', release_record: 'not_created_by_workflow' }, after_runtime: { state: 'unproven' }, disposition: 'refused_before_production_access' }
-    if (!prov.ok) return this.#finish(run, 'failure', ev)
+    if (!prov.ok) { if (prov.code) ev.refusal = prov.code; return this.#finish(run, 'failure', ev) }
     if (this.#expired(run)) { ev.disposition = 'refused_request_expired'; return this.#finish(run, 'failure', ev) }
     if (!target || !isAncestor(this.github.s.commits, target.sha, this.github.s.main)) { ev.disposition = 'refused_before_target_resolution'; return this.#finish(run, 'failure', ev) }
     const failed = this.s.runs.filter((r) => r.workflow === WORKFLOWS.release && r.status === 'completed').at(-1); const fev = failed ? this.s.artifacts[failed.id]?.['production-release-evidence'] : null

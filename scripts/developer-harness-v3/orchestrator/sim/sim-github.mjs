@@ -9,6 +9,7 @@
 import path from 'node:path'
 import { atomicWriteJson, readJsonState } from '../../lib/atomic.mjs'
 import { sha1 } from './sim-world.mjs'
+import { SIMULATED_COMPLIANT_SETTINGS } from '../release/merge-strategy.mjs'
 
 export const ACTIONS_APP_ID = 15368
 export const CI_WORKFLOW = '.github/workflows/ci.yml'
@@ -35,6 +36,16 @@ export class SimGitHub {
   }
   attachProduction(p) { this.production = p }
   save() { atomicWriteJson(this.file, this.s) }
+  // ------------------------------------------------------------- INT-05: workflow DEFINITIONS (blob ids) and check suites, as a reader would observe them
+  /** The blob of `wf` on main now (a version counter the scenario bumps when main changes the workflow file). */
+  #mainBlob(wf) { return sha1(`workflow:${wf}:v${this.s.workflow_versions?.[wf] ?? 1}`) }
+  /** The blob a run of `head` executes: main's, unless the candidate changed the file (scenario `candidateWorkflows`: paths every PR head modifies, or `modifyCandidateWorkflow`). */
+  #runBlob(wf, head, branch) { const changed = (branch !== 'main' && (this.sc.candidateWorkflows ?? []).includes(wf)) || this.s.candidate_workflows?.[head]?.includes(wf); return changed ? sha1(`candidate:${head}:${wf}`) : this.#mainBlob(wf) }
+  /** main changes a workflow file (a trusted change): runs created before it carry the old blob, so they no longer match trusted main (they must be re-run on an updated head). */
+  changeMainWorkflow(wf) { (this.s.workflow_versions ??= {})[wf] = (this.s.workflow_versions[wf] ?? 1) + 1; this.save() }
+  /** the candidate head `head` carries its own copy of `wf` (an authorized protected change, or an attack): its CI runs execute THAT definition. */
+  modifyCandidateWorkflow(head, wf) { ((this.s.candidate_workflows ??= {})[head] ??= []).push(wf); this.save() }
+  #newRun(r) { const id = (this.s.n.run += 1); return { id, ...r, check_suite_id: 70_000_000 + id, ...(r.workflow === STAGING_WORKFLOW ? {} : { workflow_blob_sha: this.#runBlob(r.workflow, r.head_sha, r.head_branch) }) } }
   // ------------------------------------------------------------- fault injection (tests)
   inject(op, fault, times = 1) { this.s.faults[op] = { fault, times }; this.save() }
   #fault(op) { const f = this.s.faults[op]; if (!f || f.times <= 0) return null; f.times -= 1; if (f.times === 0) delete this.s.faults[op]; return f.fault }
@@ -120,7 +131,7 @@ export class SimGitHub {
       this.s.commits[sha] = { parents, tree: anc.tree, pr_number: pr.number }
       Object.assign(pr, { state: 'closed', merged: true, merge_commit_sha: sha, merged_by: a.actor ?? SCOPE_ACTOR.merge, merged_at: this.clock(), updated_at: this.clock() })
       this.s.main = sha; this.s.refLog.main = [...(this.s.refLog.main ?? []), { sha, at: this.clock() }]
-      if (!this.sc.ciDisabled) this.s.runs.push({ id: (this.s.n.run += 1), workflow: CI_WORKFLOW, event: 'push', head_sha: sha, head_branch: 'main', pr_number: null, attempt: 1, status: 'in_progress', conclusion: null, created_at: this.clock(), started_at: this.clock(), completes_at: this.clock() + this.sc.ciMs })
+      if (!this.sc.ciDisabled) this.s.runs.push(this.#newRun({ workflow: CI_WORKFLOW, event: 'push', head_sha: sha, head_branch: 'main', pr_number: null, attempt: 1, status: 'in_progress', conclusion: null, created_at: this.clock(), started_at: this.clock(), completes_at: this.clock() + this.sc.ciMs }))
       return { sha, merged: true, message: 'Pull Request successfully merged' }
     }
     if (op === 'dispatch_workflow') {
@@ -140,25 +151,32 @@ export class SimGitHub {
     if (this.sc.ciDisabled) return // a CI that never reports (the missing-check case)
     for (const r of this.s.runs) if (r.workflow === CI_WORKFLOW && r.head_branch === pr.head_ref && r.status !== 'completed') { r.status = 'completed'; r.conclusion = 'cancelled'; r.completed_at = this.clock(); this.#checksFor(r) } // ci-<ref>, cancel-in-progress
     for (const wf of [CI_WORKFLOW, MOBILE_WORKFLOW]) {
-      const run = { id: (this.s.n.run += 1), workflow: wf, event: 'pull_request', head_sha: pr.head_sha, head_branch: pr.head_ref, pr_number: pr.number, attempt: 1, status: 'in_progress', conclusion: null, created_at: this.clock(), started_at: this.clock(), completes_at: this.clock() + this.sc.ciMs }
+      const run = this.#newRun({ workflow: wf, event: 'pull_request', head_sha: pr.head_sha, head_branch: pr.head_ref, pr_number: pr.number, attempt: 1, status: 'in_progress', conclusion: null, created_at: this.clock(), started_at: this.clock(), completes_at: this.clock() + this.sc.ciMs })
       this.s.runs.push(run)
     }
   }
   #queueStaging({ pr_number, head_sha, foreign = false, dispatched = false, requested_head = null, duration = this.sc.stagingMs }) {
     for (const r of this.s.runs) if (r.workflow === STAGING_WORKFLOW && r.status === 'pending') { r.status = 'completed'; r.conclusion = 'cancelled'; r.completed_at = this.clock(); r.displaced = true } // one pending per group: the newer replaces it
-    this.s.runs.push({ id: (this.s.n.run += 1), workflow: STAGING_WORKFLOW, event: dispatched ? 'workflow_dispatch' : 'workflow_run', head_sha, pr_number, attempt: 1, status: 'pending', conclusion: null, created_at: this.clock(), foreign, duration, ...(dispatched ? { requested_head } : {}) })
+    this.s.runs.push(this.#newRun({ workflow: STAGING_WORKFLOW, event: dispatched ? 'workflow_dispatch' : 'workflow_run', head_sha, pr_number, attempt: 1, status: 'pending', conclusion: null, created_at: this.clock(), foreign, duration, ...(dispatched ? { requested_head } : {}) }))
   }
   #checksFor(run) {
     const names = run.workflow === CI_WORKFLOW ? ['CI Gate'] : run.workflow === MOBILE_WORKFLOW ? [...MOBILE_CHECKS] : ['Staging Gate']
     for (const name of names) {
       let c = this.s.checks.find((x) => x.run_id === run.id && x.name === name && x.attempt === run.attempt)
-      if (!c) { c = { id: (this.s.n.check += 1), name, head_sha: run.head_sha, app_id: ACTIONS_APP_ID, run_id: run.id, attempt: run.attempt, workflow: run.workflow, details_url: `sim://runs/${run.id}` }; this.s.checks.push(c) }
+      run.check_suite_id ??= 70_000_000 + run.id // a state persisted before INT-05
+      if (!c) { c = { id: (this.s.n.check += 1), name, head_sha: run.head_sha, app_id: ACTIONS_APP_ID, run_id: run.id, attempt: run.attempt, workflow: run.workflow, check_suite_id: run.check_suite_id, details_url: `sim://runs/${run.id}` }; this.s.checks.push(c) }
       c.status = run.status === 'completed' ? 'completed' : 'in_progress'; c.conclusion = run.conclusion; c.completed_at = run.completed_at ?? null
+      // R-38: the JOB behind the check run (its own record: a later Checks-API update of the check run does not change what the job concluded)
+      const jobs = (this.s.jobs ??= []); let j = jobs.find((x) => x.check_run_id === c.id)
+      if (!j) { j = { id: c.id, check_run_id: c.id, run_id: run.id, run_attempt: run.attempt, name, head_sha: run.head_sha }; jobs.push(j) }
+      j.status = c.status; j.conclusion = c.conclusion ?? null
     }
   }
   /** Progress every run to the current time (deterministic). */
   #tick() {
     const now = this.clock()
+    // INT-05: a run placed in the world directly (a fixture modelling another trigger of the same head) is a GitHub run like any other: it has a check suite and executed a definition (fixed on first sight)
+    for (const r of this.s.runs) { r.check_suite_id ??= 70_000_000 + r.id; if (r.workflow !== STAGING_WORKFLOW && r.workflow_blob_sha === undefined) r.workflow_blob_sha = this.#runBlob(r.workflow, r.head_sha, r.head_branch) }
     for (const p of (this.s.pending ?? []).filter((x) => x.at <= now)) { this.s.pending = this.s.pending.filter((x) => x !== p); try { this.#apply(p.op, p.args); this.s.ops.push({ op: p.op, at: p.at, delayed: true, args: { ...p.args, body: undefined } }) } catch { /* the remote rejected the late request (e.g. not fast-forward): no effect */ } }
     for (const r of this.s.runs.filter((x) => x.workflow !== STAGING_WORKFLOW && x.status === 'in_progress' && x.completes_at <= now)) {
       const o = this.#outcome(r.event === 'push' ? 'mainCi' : r.workflow === CI_WORKFLOW ? 'ci' : 'mobile', r.head_sha, r.attempt)
@@ -199,10 +217,25 @@ export class SimGitHub {
     // D3.7: the read-only production workflow listing and public endpoints join the same read (unreachable is said so, never an empty "nothing happened")
     let prod = null; let unreachable = false
     if (this.production) { try { prod = this.production.view() } catch { unreachable = true } }
-    return { simulated: true, at: now, repository: this.repository, main: refAt('main') ?? this.s.main, refs, prs: s.prs.filter((p) => vis(p.created_at)), runs: [...s.runs, ...(prod?.runs ?? [])], checks: [...s.checks, ...(this.s.spoofed ?? [])],
+    // R-38: the jobs listing of every run attempt (a workflow job's check run id is the job's own); an API-created (spoofed) check run belongs to no job and is never listed here
+    const jobs = s.jobs ?? []
+    // INT-05: what the reader's paginated per-attempt listing proves (explicitly complete, with its count), the reader-observed definition blobs on trusted main, and each run's own check suite
+    const job_listings = s.runs.flatMap((r) => Array.from({ length: r.attempt }, (_, i) => ({ run_id: r.id, run_attempt: i + 1, complete: true, total_count: jobs.filter((j) => j.run_id === r.id && j.run_attempt === i + 1).length })))
+    const trusted_workflow_blobs = Object.fromEntries([CI_WORKFLOW, MOBILE_WORKFLOW, STAGING_WORKFLOW].map((wf) => [wf, this.#mainBlob(wf)]))
+    const runs = s.runs.map((r) => ({ ...r, check_suite_id: r.check_suite_id ?? 70_000_000 + r.id }))
+    return { simulated: true, at: now, repository: this.repository, main: refAt('main') ?? this.s.main, refs, prs: s.prs.filter((p) => vis(p.created_at)), runs: [...runs, ...(prod?.runs ?? [])], checks: [...s.checks, ...(this.s.spoofed ?? [])], jobs, job_listings, trusted_workflow_blobs,
       commits: s.commits ?? {}, ...(this.production ? { production: prod, production_unreachable: unreachable } : {}) }
   }
   /** Bounded job log of a failed run (scenario text; may contain credential-shaped strings, to prove the redaction). */
   jobLog(runId, attempt) { this.#rate(); const r = this.s.runs.find((x) => x.id === runId); if (!r) return null; return (this.sc.logs?.[r.outcome] ?? `job failed (${r.outcome})`).slice(0, 65536) + `\n[attempt ${attempt}]` }
   spoofCheck(c) { this.s.spoofed = [...(this.s.spoofed ?? []), { id: (this.s.n.check += 1), status: 'completed', ...c }]; this.save() }
+  /** G-MERGE-STRATEGY-VERIFIED: the repository merge settings and rulesets as a read returns them (labelled simulated facts; scenario `mergeSettings` overrides, `null` = unreadable). Read-only. */
+  mergeSettings() {
+    this.#rate(); if (Object.hasOwn(this.sc, 'mergeSettings')) return structuredClone(this.sc.mergeSettings)
+    // by default the facts describe THIS simulated repository: its merge API accepts exactly `allowedMergeMethods` (the merge_pull handler refuses any other)
+    const s = structuredClone(SIMULATED_COMPLIANT_SETTINGS); const m = [...this.sc.allowedMergeMethods]
+    s.repository = { allow_merge_commit: m.includes('merge'), allow_squash_merge: m.includes('squash'), allow_rebase_merge: m.includes('rebase') }
+    for (const r of s.rulesets[0].rules) if (r.type === 'pull_request') r.parameters.allowed_merge_methods = m
+    return s
+  }
 }

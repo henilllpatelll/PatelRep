@@ -76,6 +76,9 @@ async function runSessionStageTracked(e, taskId, spec) {
       if (!rl.ok) { outcome = { status: 'failed', code: rl.code, fingerprint: fingerprint('lease', rl.code) }; throw outcome }
       const unit = await A.session.runUnit({ task: L.getTask(taskId), lease, route: spec.route, prompt, resume, readonly: spec.readonly === true, limits: { maxTurns: cfg.renewal.maxTurns, timeoutMs: cfg.renewal.maxMinutes * 60_000 }, stage: spec.stage })
       e.hook('after_unit', { taskId })
+      // V3 activation Track C: a unit the LIVE adapter refused (a port refusal, a malformed answer, a review that is not independent) produced no session output at all, so there is no telemetry to classify; its
+      // precise code is the failure (otherwise it would be masked as SESSION.INIT_MISSING and recovered by escalating the MODEL, the wrong remedy). Only the live adapter sets the mark; a session's own failure is unchanged.
+      if (unit?.status === 'failed' && unit.adapterRefusal === true && !(unit.lines ?? []).length) { outcome = { status: 'failed', code: unit.code ?? 'LIVE.UNIT_REFUSED', fingerprint: fingerprint('live', unit.code) }; throw outcome }
       const before = tel.assistant_messages
       for (const line of unit.lines ?? []) if (feedLine(tel, line) === 'assistant') lastUsageAt = L.now()
       turns += Math.max(isCount(unit.turns) ? unit.turns : 0, tel.assistant_messages - before) // the adapter's report can only RAISE the count above what the stream itself shows: a low or garbled number cannot weaken the ceilings

@@ -8,7 +8,11 @@ const H = 'a'.repeat(40); const BR = 'dh3/t'
 // a re-run (attempt > 1) always carries its start time (the reader supplies it); the malformed-field tests below set it explicitly
 const run = (id, o = {}) => { const r = { id, workflow: WORKFLOWS.ci, event: 'pull_request', head_sha: H, head_branch: BR, pr_number: 7, attempt: 1, status: 'completed', conclusion: 'success', created_at: id * 10, ...o }; if (r.attempt > 1 && !Object.hasOwn(o, 'started_at')) r.started_at = r.created_at + 5; return r }
 const chk = (id, runId, o = {}) => ({ id, name: 'CI Gate', head_sha: H, app_id: ACTIONS_APP_ID, run_id: runId, attempt: 1, status: 'completed', conclusion: 'success', ...o })
-const state = (runs, checks, o = {}) => checkState({ runs, checks }, { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H, head_branch: BR, ...o })
+// R-38: the reader's jobs listing: every github-actions check here is a job's own check run unless a test marks it `unbound`
+// INT-05: plus the per-attempt listing (explicitly complete), the job's head SHA, the run's check suite and the trusted definition blobs (r38-reader-facts.mjs)
+import { withReaderFacts } from './r38-reader-facts.mjs'
+const J = (v) => withReaderFacts(v)
+const state = (runs, checks, o = {}) => checkState(J({ runs, checks }), { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H, head_branch: BR, ...o })
 
 test('F1 reproduction: an OLDER run passed; a NEWER run of the same workflow and SHA is queued / running with NO reported check -> pending, never the older success', () => {
   const older = run(1); const check = chk(10, 1)
@@ -49,7 +53,7 @@ test('F1: the identity checks are PRESERVED — wrong workflow, app, event, bran
 test('F1: genuinely supported PARTIAL re-run (re-run failed jobs): an earlier-attempt SUCCESS is carried over ONLY when the run\'s latest attempt completed successfully and no later attempt reported that check', () => {
   const lint = (id, o = {}) => ({ id, name: 'Mobile / Lint', head_sha: H, app_id: ACTIONS_APP_ID, run_id: 1, attempt: 1, status: 'completed', conclusion: 'success', ...o })
   const mob = (o = {}) => run(1, { workflow: WORKFLOWS.mobile, ...o })
-  const s = (runs, checks) => checkState({ runs, checks }, { name: 'Mobile / Lint', workflow: WORKFLOWS.mobile, head_sha: H, head_branch: BR })
+  const s = (runs, checks) => checkState(J({ runs, checks }), { name: 'Mobile / Lint', workflow: WORKFLOWS.mobile, head_sha: H, head_branch: BR })
   assert.equal(s([mob({ attempt: 2 })], [lint(10), lint(11, { name: 'Mobile / Jest', attempt: 2 })]).state, 'success', 'attempt 2 completed successfully; Lint kept its attempt-1 success (partial re-run)')
   assert.equal(s([mob({ attempt: 2 })], [lint(10), lint(11, { name: 'Mobile / Jest', attempt: 2 })]).attempt, 1)
   assert.equal(s([mob({ attempt: 2 })], [lint(10), lint(11, { name: 'Mobile / Jest', attempt: 2 })]).run_attempt, 2, 'the verdict records the run attempt it was validated under')
@@ -64,16 +68,16 @@ test('F1: genuinely supported PARTIAL re-run (re-run failed jobs): an earlier-at
 test('F1: the required-CI aggregate follows the same rule per check, and an outstanding newer run makes the whole thing pending', () => {
   const names = requiredCiChecks(); const runs = []; const checks = []; let id = 0; const runOf = {}
   for (const x of names) { if (!runOf[x.workflow]) { runOf[x.workflow] = run(++id, { workflow: x.workflow }); runs.push(runOf[x.workflow]) }; checks.push({ id: 100 + checks.length, name: x.name, head_sha: H, app_id: ACTIONS_APP_ID, run_id: runOf[x.workflow].id, attempt: 1, status: 'completed', conclusion: 'success' }) }
-  assert.equal(ciState({ runs, checks }, { head_sha: H, head_branch: BR }).overall, 'success')
+  assert.equal(ciState(J({ runs, checks }), { head_sha: H, head_branch: BR }).overall, 'success')
   const ci = runs.find((r) => r.workflow === WORKFLOWS.ci)
   const newer = [...runs, run(99, { workflow: WORKFLOWS.ci, status: 'in_progress', conclusion: null, created_at: ci.created_at + 5 })]
-  const s = ciState({ runs: newer, checks }, { head_sha: H, head_branch: BR }); assert.equal(s.overall, 'pending'); assert.equal(s.checks.find((c) => c.name === 'CI Gate').run_id, 99)
+  const s = ciState(J({ runs: newer, checks }), { head_sha: H, head_branch: BR }); assert.equal(s.overall, 'pending'); assert.equal(s.checks.find((c) => c.name === 'CI Gate').run_id, 99)
 })
 
 // ---------------------------------------------------------------- staging: the same rule, plus PR association and provenance in ONE shared function
 const srun = (id, o = {}) => { const r = { id, workflow: WORKFLOWS.staging, event: 'workflow_run', head_sha: H, pr_number: 7, attempt: 1, status: 'completed', conclusion: 'success', created_at: id * 10, ...o }; if (r.attempt > 1 && !Object.hasOwn(o, 'started_at')) r.started_at = r.created_at + 5; return r }
 const sgate = (id, runId, o = {}) => ({ id, name: 'Staging Gate', head_sha: H, app_id: ACTIONS_APP_ID, run_id: runId, attempt: 1, status: 'completed', conclusion: 'success', details_url: `sim://runs/${runId}`, ...o })
-const gate = (runs, checks, o = {}) => stagingGate({ runs, checks }, { head_sha: H, pr_number: 7, ...o })
+const gate = (runs, checks, o = {}) => stagingGate(J({ runs, checks }), { head_sha: H, pr_number: 7, ...o })
 
 test('F1 staging: the latest applicable staging run decides; a newer queued / running / failed / cancelled run is never masked by an older Staging Gate success', () => {
   const older = srun(1); const g = sgate(10, 1)
@@ -110,21 +114,21 @@ test('review M3: LATEST ACTIVITY decides — a re-run of an OLDER run is newer t
 test('review O6: CI runs are scoped to the task\'s PR — a same-branch same-SHA run for ANOTHER PR neither masks nor satisfies; an unusable PR number matches nothing', () => {
   const names = requiredCiChecks(); const runs = []; const checks = []; let id = 0; const runOf = {}
   for (const x of names) { if (!runOf[x.workflow]) { runOf[x.workflow] = run(++id, { workflow: x.workflow }); runs.push(runOf[x.workflow]) }; checks.push({ id: 100 + checks.length, name: x.name, head_sha: H, app_id: ACTIONS_APP_ID, run_id: runOf[x.workflow].id, attempt: 1, status: 'completed', conclusion: 'success' }) }
-  assert.equal(ciState({ runs, checks }, { head_sha: H, head_branch: BR, pr_number: 7 }).overall, 'success')
+  assert.equal(ciState(J({ runs, checks }), { head_sha: H, head_branch: BR, pr_number: 7 }).overall, 'success')
   const foreign = [...runs, run(90, { workflow: WORKFLOWS.ci, pr_number: 999, status: 'in_progress', conclusion: null, created_at: 5000 })]
-  assert.equal(ciState({ runs: foreign, checks }, { head_sha: H, head_branch: BR, pr_number: 7 }).overall, 'success', 'another PR\'s run is not applicable')
-  assert.equal(ciState({ runs, checks }, { head_sha: H, head_branch: BR, pr_number: 8 }).overall, 'missing', 'results of another PR are never this PR\'s')
-  for (const bad of [undefined, null, NaN, '7']) assert.equal(ciState({ runs, checks }, { head_sha: H, head_branch: BR, pr_number: bad }).overall, 'missing', `unusable ${String(bad)}`)
+  assert.equal(ciState(J({ runs: foreign, checks }), { head_sha: H, head_branch: BR, pr_number: 7 }).overall, 'success', 'another PR\'s run is not applicable')
+  assert.equal(ciState(J({ runs, checks }), { head_sha: H, head_branch: BR, pr_number: 8 }).overall, 'missing', 'results of another PR are never this PR\'s')
+  for (const bad of [undefined, null, NaN, '7']) assert.equal(ciState(J({ runs, checks }), { head_sha: H, head_branch: BR, pr_number: bad }).overall, 'missing', `unusable ${String(bad)}`)
 })
 
 test('review (provenance URL): a Staging Gate whose details point at ANOTHER host is not provenance', () => {
-  const g = (url) => stagingGate({ runs: [srun(1)], checks: [sgate(10, 1, { details_url: url })] }, { head_sha: H, pr_number: 7 }).state
+  const g = (url) => stagingGate(J({ runs: [srun(1)], checks: [sgate(10, 1, { details_url: url })] }), { head_sha: H, pr_number: 7 }).state
   assert.equal(g('https://github.com/henilllpatelll/PatelRep/actions/runs/1'), 'success'); assert.equal(g('https://evil.example/actions/runs/1'), 'missing'); assert.equal(g('https://github.com.evil.example/o/r/actions/runs/1'), 'missing')
 })
 
 test('re-verification M-2: a MALFORMED ordering field (non-numeric / null / ISO started_at, a future timestamp, a missing or invalid attempt, a re-run without its start time) fails closed — it never revives a stale run\'s decision', () => {
   const young = run(2, { created_at: 20 }); const rerun = (o) => run(1, { created_at: 10, attempt: 2, status: 'in_progress', conclusion: null, started_at: 100, ...o })
-  const s = (runs, view = {}) => checkState({ runs, checks: [chk(10, 1, { attempt: 1 }), chk(11, 2)], ...view }, { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H, head_branch: BR }).state
+  const s = (runs, view = {}) => checkState(J({ runs, checks: [chk(10, 1, { attempt: 1 }), chk(11, 2)], ...view }), { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H, head_branch: BR }).state
   assert.equal(s([rerun({}), young]), 'pending', 'control: numeric started_at')
   for (const bad of ['5000', '2026-11-26T10:00:00Z', null, undefined, NaN, Infinity]) assert.equal(s([rerun({ started_at: bad }), young]), 'ambiguous', `started_at=${String(bad)} on a re-run`)
   assert.equal(s([run(1, { created_at: 10, started_at: '5000' }), young]), 'ambiguous', 'a present-but-malformed started_at, even on attempt 1')
@@ -134,7 +138,7 @@ test('re-verification M-2: a MALFORMED ordering field (non-numeric / null / ISO 
 })
 
 test('re-verification (round 3): impossible timestamps and duplicate run ids fail closed — started before created, non-positive times, mixed units, a repeated id', () => {
-  const young = run(2, { created_at: 20 }); const s = (runs) => checkState({ runs, checks: [chk(10, 1, { attempt: 1 }), chk(11, 2)] }, { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H, head_branch: BR }).state
+  const young = run(2, { created_at: 20 }); const s = (runs) => checkState(J({ runs, checks: [chk(10, 1, { attempt: 1 }), chk(11, 2)] }), { name: 'CI Gate', workflow: WORKFLOWS.ci, head_sha: H, head_branch: BR }).state
   const rerun = (o) => run(1, { created_at: 10, attempt: 2, status: 'in_progress', conclusion: null, started_at: 100, ...o })
   assert.equal(s([rerun({}), young]), 'pending', 'control')
   for (const bad of [{ started_at: 5 }, { started_at: -1e12 }, { started_at: 0 }, { created_at: -5 }, { created_at: 0 }]) assert.equal(s([rerun(bad), young]), 'ambiguous', JSON.stringify(bad))

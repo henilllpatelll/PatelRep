@@ -2,7 +2,7 @@
 // it needs) and `PortRuntime` is the ONE enforcement wrapper every live adapter must sit behind; the real transport (HTTP client, VM supervisor ...) is a separate, not-yet-written module (G-LIVE-ADAPTER). Today:
 //   * `createLivePort()` — the only factory production code may use — binds the REAL activation register: every gate is open, so every call is `ADAPTER.INACTIVE` and the transport is NEVER touched;
 //   * this module imports NO network, process or file-system module (a boundary test scans `orchestrator/live/**` for them): it cannot reach an external effect by itself;
-//   * `PortRuntime` with injected gates exists for tests of the enforcement logic with controlled doubles only (a boundary test forbids its use outside tests).
+//   * `PortRuntime` always enforces the REAL register; tests exercise the enforcement logic with a synthetic register only through a subclass in tests/support (INT-03), which can never mint a real-port admission.
 // `evaluateAssembly()` is the pure decision a future live assembly must pass (exclusion, runtime pin, gates, ports); `assembleTrusted()` runs it against the REAL environment and therefore refuses.
 import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
 import { CONTAINMENT_BRAND, EFFECT_GATE_BRAND } from '../effects/brands.mjs'
@@ -12,7 +12,14 @@ const op = (effect) => Object.freeze({ effect })
 const R = op('read'); const W = op('write')
 /** port id -> { role (the ONLY credential scope it accepts), ops, gates (activation gates that must be CLOSED before it may run) } */
 export const LIVE_PORTS = Object.freeze({
-  session_execution: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ start_session: W, renew_context: W, checkpoint: W, stop_session: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH']) }),
+  session_execution: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ start_session: W, renew_context: W, checkpoint: W, stop_session: W, run_unit: W, session_notes: R, put_prompt_chunk: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH']) }),
+  // V3 activation Track C (live assembly): the worker-side surfaces the engine's adapter contract needs, each behind its own allowlist. Independent review sessions have their OWN port and credential role
+  // (`review_supervisor`): a review unit can never be started through the implementing session's port, and the review guard (review-independence.mjs) checks freshness and read-only state on every unit.
+  review_execution: Object.freeze({ role: 'review_supervisor', ops: Object.freeze({ run_review_unit: W, terminate_review: W, put_prompt_chunk: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH']) }),
+  worker_lifecycle: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ ensure_worker: W, worker_attestation: R, worker_liveness: R, terminate_session: W, cleanup_guest: W, verify_no_worker_processes: R, stop_worker: W, verify_golden: R, rebuild_golden_candidate: W, reprovision_overlay: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-ATTESTATION']) }),
+  worker_git: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ prepare_worktree: W, worktree_state: R, worker_head: R, capture_snapshot: R, derive_candidate: R, tree_digest_after_review: R }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-TRUSTED-GIT']) }),
+  worker_tests: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ run_tests: W, verify_tests_stopped: R, test_units: R, run_test_unit: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER']) }),
+  owner_notifier: Object.freeze({ role: 'notifier', ops: Object.freeze({ send_notice: W }), gates: Object.freeze(['G-TELEGRAM-LIVE']) }),
   remote_reader: Object.freeze({ role: 'delivery_verifier', ops: Object.freeze({ read_view: R, read_job_log: R }), gates: Object.freeze(['G-REMOTE-READER', 'G-ISSUER-INDEPENDENT-FACTS', 'G-ISSUER-ACCOUNTS']) }),
   publisher: Object.freeze({ role: 'publisher', ops: Object.freeze({ push_ref: W, create_pull: W, update_pull: W, mark_ready: W, rerun_failed_jobs: W, dispatch_staging: W }), gates: Object.freeze(['G-PUBLISHER-CREDENTIAL', 'G-LIVE-ADAPTER', 'G-DELIVERY-AUTHORITY']) }),
   ci_observer: Object.freeze({ role: 'delivery_verifier', ops: Object.freeze({ read_checks: R, read_run_attempt: R, read_jobs: R }), gates: Object.freeze(['G-REMOTE-READER']) }),
@@ -32,12 +39,36 @@ const MAX_ARGS_BYTES = 64 * 1024
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const refuse = (code) => Object.assign(new Error(code), { code })
 
-/** The enforcement wrapper. `gates` defaults to the REAL register; tests inject another one to exercise the checks with doubles. */
+/**
+ * V3 activation INT-03 — the REAL-PORT ADMISSION. A reviewed transport (the only kind that can hold a real effect: it is the IPC client of the account that owns the secret) acts only when the call carries an
+ * admission minted HERE by an exact `PortRuntime` (never a subclass) bound to the REAL register, after every check passed, for that port and operation. It is single-use and cannot be constructed elsewhere: a test
+ * runtime with a synthetic register (tests/support only), an injected transport or a look-alike object never carries one, so test authority can never drive a reviewed transport.
+ */
+const REAL_ADMISSIONS = new WeakMap() // admission -> {portId, op, used}
+const mintRealAdmission = (portId, op) => { const a = Object.freeze({ kind: 'real_port_admission' }); REAL_ADMISSIONS.set(a, { portId, op, used: false }); return a }
+/** @returns {boolean} true exactly once, for an admission minted by a real-register PortRuntime for THIS port and operation */
+export function consumeRealPortAdmission(admission, portId, op) {
+  const r = admission && typeof admission === 'object' ? REAL_ADMISSIONS.get(admission) : undefined
+  if (!r || r.used || r.portId !== portId || r.op !== op) return false
+  r.used = true; return true
+}
+
+/**
+ * The enforcement wrapper. It ALWAYS reads the REAL activation register (`register()`); no register can be injected (INT-03: a synthetic register exists only in tests/support, as a subclass a boundary test confines
+ * to tests, and such a subclass never mints a real-port admission).
+ */
 export class PortRuntime {
-  constructor(portId, { transport = null, gates = GATES, fence = null, containment = null } = {}) { if (!Object.hasOwn(LIVE_PORTS, portId)) throw new Error('PORT.UNKNOWN'); Object.assign(this, { portId, port: LIVE_PORTS[portId], transport, gates, fence, containment }) }
+  constructor(portId, options = {}) {
+    if (!Object.hasOwn(LIVE_PORTS, portId)) throw new Error('PORT.UNKNOWN')
+    if (options && Object.hasOwn(options, 'gates')) throw new Error('PORT.REGISTER_NOT_INJECTABLE')
+    const { transport = null, fence = null, containment = null } = options ?? {}
+    Object.assign(this, { portId, port: LIVE_PORTS[portId], transport, fence, containment })
+  }
+  /** The activation register this runtime enforces: the REAL one. */
+  register() { return GATES }
   /** @returns {{ok:true}|{ok:false, code:string}} every check that needs NO transport; the transport is touched only after all of them pass. */
   precheck(opName, args, { credential, generation, signal } = {}) {
-    const open = this.port.gates.filter((id) => (this.gates.find((g) => g.id === id)?.status ?? 'open') !== 'closed'); const g = liveExecutionAllowed(this.gates)
+    const gates = this.register(); const open = this.port.gates.filter((id) => (gates.find((g) => g.id === id)?.status ?? 'open') !== 'closed'); const g = liveExecutionAllowed(gates)
     if (!g.allowed || open.length) return { ok: false, code: 'ADAPTER.INACTIVE' }
     if (typeof this.transport !== 'function') return { ok: false, code: 'ADAPTER.NO_TRANSPORT' }
     if (!Object.hasOwn(this.port.ops, opName)) return { ok: false, code: 'ADAPTER.OPERATION_NOT_ALLOWED' }
@@ -50,15 +81,20 @@ export class PortRuntime {
   }
   async call(opName, args, opts = {}) {
     const p = this.precheck(opName, args, opts); if (!p.ok) throw refuse(p.code)
-    let r; try { r = await this.transport(opName, structuredClone(args), { signal: opts.signal }) } catch (e) { throw Object.assign(refuse(opts.signal?.aborted ? 'ADAPTER.ABORTED_IN_FLIGHT' : 'ADAPTER.TRANSPORT_FAILED'), { reset_at: Number.isSafeInteger(e?.reset_at) ? e.reset_at : null }) } // the credential is NOT forwarded: the transport owns its own secret; a transport error is sanitized (no message, no secret) and is UNCERTAIN for the caller
+    const real = Object.getPrototypeOf(this) === PortRuntime.prototype && this.register() === GATES // INT-03: only the exact class, bound to the real register, admits a reviewed transport
+    const admission = real ? mintRealAdmission(this.portId, opName) : null
+    // the generation token (already admitted by the controller-side fence above) travels with every WRITE so the account service's OWN durable fence can refuse a stale generation too (SEC-01…04)
+    const generation = this.port.ops[opName].effect === 'write' ? opts.generation : undefined
+    let r; try { r = await this.transport(opName, structuredClone(args), { signal: opts.signal, admission, ...(generation !== undefined ? { generation } : {}) }) } catch (e) { throw Object.assign(refuse(opts.signal?.aborted ? 'ADAPTER.ABORTED_IN_FLIGHT' : 'ADAPTER.TRANSPORT_FAILED'), { reset_at: Number.isSafeInteger(e?.reset_at) ? e.reset_at : null }) } // the credential is NOT forwarded: the transport owns its own secret; a transport error is sanitized (no message, no secret) and is UNCERTAIN for the caller
     if (!plain(r) || !Number.isInteger(r.status) || r.status < 100 || r.status > 599) throw refuse('ADAPTER.RESPONSE_REJECTED')
     return r
   }
 }
 /** The ONLY factory production code may use: bound to the real register (every gate open -> every call refused, the transport is never invoked). */
-export const createLivePort = (portId, { transport = null, fence = null, containment = null } = {}) => { const p = Object.freeze({ port: LIVE_PORTS[portId] ?? null, call: (opName, args, opts) => new PortRuntime(portId, { transport, fence, containment, gates: GATES }).call(opName, args, opts) }); MINTED_PORTS.add(p); return p }
+export const createLivePort = (portId, { transport = null, fence = null, containment = null } = {}) => { const p = Object.freeze({ port: LIVE_PORTS[portId] ?? null, call: (opName, args, opts) => new PortRuntime(portId, { transport, fence, containment }).call(opName, args, opts) }); MINTED_PORTS.add(p); return p }
 /** Was this port made by createLivePort (bound to the REAL activation register)? */
 export const isLivePort = (p) => MINTED_PORTS.has(p)
+// INT-03: the former test-only port factory (an injected register) is no longer part of this module; it lives in tests/support/inert-live-assembly.mjs, outside the production closure.
 
 /**
  * The pure assembly decision. `env` supplies the checks (defaults = the REAL environment). A live assembly needs: every gate closed, a minted `os_lock` exclusion, a validated runtime + closure, no simulated / fixture

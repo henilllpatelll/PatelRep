@@ -53,8 +53,8 @@ export function durableViewClass(Base) {
 }
 export const DurableEvidenceView = durableViewClass(EvidenceLedger)
 
-/** Evidence the risk class demands even where the contract does not list it for the action: a security-sensitive or security-review-required task never ships without it. */
-export const riskRequiredEvidence = (task) => (task.lifecycle.security_review_required || task.risk_class === 'security_sensitive' ? ['security_review'] : [])
+/** Evidence every delivery action demands even where the contract does not list it: R-57 (owner-selected stronger policy) — a security review for EVERY task; neither the lifecycle flag nor the risk class can waive it. */
+export const riskRequiredEvidence = () => ['security_review']
 
 /**
  * The trusted half of an evaluator input. `facts` is the TRUSTED fact source (never the requester): candidate(task) -> {ok, facts} (D3.2 candidate facts), environment(task), targetTip(task) -> {sha}.
@@ -71,9 +71,9 @@ export async function trustedFacts(L, taskId, identity, facts) {
   if (release && !release.ok) return { ok: false, code: release.code ?? 'FACTS.RELEASE_TARGET_UNAVAILABLE' }
   if (recovery && !recovery.ok) return { ok: false, code: recovery.code ?? 'FACTS.RECOVERY_TARGET_UNAVAILABLE' }
   const ctx = L.implementerContextIds(taskId).at(-1)
-  // `security_review_required` (P7, integrated in D3.6): ALWAYS passed — the authoritative evaluator then requires a security review for every candidate-bound safeguarded action
+  // `security_review_required` (P7, integrated in D3.6): ALWAYS passed and, under R-57, ALWAYS true — the authoritative evaluator requires a security review for every candidate-bound safeguarded action anyway
   const task = { task_id: t.task_id, fencing_token: t.fencing_token, state_revision: t.state_revision, authority: authorityOf(t), ...(ctx ? { author_context_id: ctx } : {}),
-    security_review_required: riskRequiredEvidence(t).length > 0 }
+    security_review_required: true }
   // D3.7: the verified release / recovery TARGET (from a signed admission the reader issued, never from the requester); evaluators without the P8 `release_target` check ignore it
   return { ok: true, trusted: { identity, task, candidate: candidate.facts, environment, target_tip_sha: tip?.sha ?? null, ...(delivery ? { delivery } : {}), ...(release ? { release: release.facts } : {}), ...(recovery ? { recovery: recovery.facts } : {}) } }
 }

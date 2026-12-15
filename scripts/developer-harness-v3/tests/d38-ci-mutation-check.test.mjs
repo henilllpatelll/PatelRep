@@ -7,9 +7,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { MUTATIONS, idOf, parseSelection, allDetected, run } from '../ops/sim/mutation-check.mjs'
+import { EXTERNAL_CLOSURE, MUTATIONS, idOf, parseSelection, allDetected, run } from '../ops/sim/mutation-check.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); const CLI = path.join(HERE, '../ops/sim/mutation-check.mjs')
 const cli = (...args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', timeout: 420_000, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' } })
@@ -52,4 +53,26 @@ test('CLI: a valid single-mutation selection really runs it and exits 0 only bec
   const r = cli('', 'M20'); assert.equal(r.status, 0, `${r.stdout.slice(-600)}${r.stderr.slice(-400)}`)
   const art = JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))); const out = art.result; assert.equal(art.provenance.kind, 'incremental_mutation_run'); assert.deepEqual(art.provenance.mutations_run.map((l) => l.slice(0, 3)), ['M20']); assert.equal(out.total, 1); assert.equal(out.detected, 1); assert.equal(out.results[0].outcome, 'DETECTED'); assert.equal(out.results[0].baseline_exit_status, 0); assert.notEqual(out.results[0].exit_status, 0); assert.match(out.scope, /INCREMENTAL/)
   assert.ok(out.results[0].failing_tests >= 1 && out.results[0].failing_test_names.length >= 1, 'the failing evidence is recorded (explicit spec reporter: identical on every Node major)')
+})
+
+// E-10 (reconciliation 2026-12-13): the checker copies only scripts/developer-harness-v3 + docs/developer-harness-v3 (plus EXTERNAL_CLOSURE). A suite whose import graph reaches a file outside
+// them fails to LOAD in the copy, so every mutation naming it is BASELINE_RED — silently never verified (42 of 49 suites after PR-alpha's sim-production.mjs import of the P10 verifier).
+test('E-10: every mutation suite LOADS in the checker\'s copy: its static import graph leaves the two copied trees only through EXTERNAL_CLOSURE, and every EXTERNAL_CLOSURE entry exists and is reached', () => {
+  const ROOT = path.resolve(HERE, '../../..'); const rel = (p) => path.relative(ROOT, p).split(path.sep).join('/')
+  const copied = (r) => r.startsWith('scripts/developer-harness-v3/') || r.startsWith('docs/developer-harness-v3/') || EXTERNAL_CLOSURE.includes(r)
+  const SPEC = /(?:^|[\s;])(?:import|export)\s[^'"`]*?from\s*['"]([^'"]+)['"]|(?:^|[\s;(=])import\s*\(\s*['"]([^'"]+)['"]\s*\)|^\s*import\s*['"]([^'"]+)['"]/gm
+  const queue = [...new Set(MUTATIONS.map((m) => m[4]))].map((s) => path.join(HERE, `${s}.test.mjs`)); const seen = new Set(); const outside = []; const reached = new Set()
+  while (queue.length) {
+    const f = queue.pop(); if (seen.has(f)) continue; seen.add(f); assert.ok(existsSync(f), `imported file exists: ${rel(f)}`)
+    for (const m of readFileSync(f, 'utf8').matchAll(SPEC)) {
+      const spec = m[1] ?? m[2] ?? m[3]; if (!spec?.startsWith('.')) continue
+      const to = path.resolve(path.dirname(f), spec); const r = rel(to)
+      if (!copied(r)) { outside.push(`${rel(f)} -> ${r}`); continue }
+      if (EXTERNAL_CLOSURE.includes(r)) reached.add(r)
+      queue.push(to)
+    }
+  }
+  assert.deepEqual(outside, [], 'a mutation suite imports a file the checker does not copy: its mutations would be BASELINE_RED (never verified)')
+  for (const f of EXTERNAL_CLOSURE) assert.ok(existsSync(path.join(ROOT, f)), `EXTERNAL_CLOSURE entry exists: ${f}`)
+  assert.deepEqual([...reached].sort(), [...EXTERNAL_CLOSURE].sort(), 'every EXTERNAL_CLOSURE entry is reached by a mutation suite (no stale entry)')
 })

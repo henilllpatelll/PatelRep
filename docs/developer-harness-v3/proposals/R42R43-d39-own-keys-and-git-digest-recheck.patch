@@ -1,0 +1,76 @@
+diff --git a/scripts/developer-harness-v3/lib/canonical.mjs b/scripts/developer-harness-v3/lib/canonical.mjs
+--- a/scripts/developer-harness-v3/lib/canonical.mjs
++++ b/scripts/developer-harness-v3/lib/canonical.mjs
+@@ -61,11 +61,13 @@
+   if (!isPlainObject(obj)) return [`${label}: not a plain object`]
+   const problems = []
+   for (const [k, ok] of Object.entries(required)) {
+-    if (!(k in obj)) problems.push(`${label}.${k}: missing`)
++    // D3.9 R-42: OWN keys only. With `in`, an inherited name ('constructor', 'toString', ...) counted as declared, so such an own
++    // key in the input passed the unknown-key check, and a required key could be satisfied by the prototype chain.
++    if (!Object.hasOwn(obj, k)) problems.push(`${label}.${k}: missing`)
+     else if (!ok(obj[k])) problems.push(`${label}.${k}: invalid`)
+   }
+-  for (const [k, ok] of Object.entries(optional)) if (k in obj && !ok(obj[k])) problems.push(`${label}.${k}: invalid`)
+-  for (const k of Object.keys(obj)) if (!(k in required) && !(k in optional)) problems.push(`${label}.${k}: unknown key`)
++  for (const [k, ok] of Object.entries(optional)) if (Object.hasOwn(obj, k) && !ok(obj[k])) problems.push(`${label}.${k}: invalid`)
++  for (const k of Object.keys(obj)) if (!Object.hasOwn(required, k) && !Object.hasOwn(optional, k)) problems.push(`${label}.${k}: unknown key`)
+   return problems
+ }
+ 
+diff --git a/scripts/developer-harness-v3/authority/git-facts.mjs b/scripts/developer-harness-v3/authority/git-facts.mjs
+--- a/scripts/developer-harness-v3/authority/git-facts.mjs
++++ b/scripts/developer-harness-v3/authority/git-facts.mjs
+@@ -17,9 +17,11 @@
+ // HOME, GIT_* or credential variables) and every command-executing configuration key neutralised on the command line, so hostile REPOSITORY configuration cannot
+ // run code. See authority/trusted-git.mjs (moved inside the owner-only authority boundary by P1v2). The extra -c options below are the ones this module has always used.
+ const TRUSTED = new Map()
+-const gitFor = (repoDir) => { let g = TRUSTED.get(repoDir); if (!g) { g = resolveGit({ forbiddenRoots: [repoDir] }); TRUSTED.set(repoDir, g) } if (!g.ok) throw new Error(g.code); return g.exe }
++// D3.9 R-43: the digest observed at resolution is re-checked before EVERY run (trustedGit `expectSha256`), so a binary replaced after
++// resolution is refused with GIT.EXECUTABLE_CHANGED_AFTER_RESOLUTION instead of being executed.
++const gitFor = (repoDir) => { let g = TRUSTED.get(repoDir); if (!g) { g = resolveGit({ forbiddenRoots: [repoDir] }); TRUSTED.set(repoDir, g) } if (!g.ok) throw new Error(g.code); return g }
+ const EXTRA = ['-c', 'diff.context=3', '-c', 'diff.interHunkContext=0', '-c', 'diff.algorithm=default', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false']
+-const git = (repoDir, args, { maxBuffer = 64 * 1024 * 1024 } = {}) => trustedGit(gitFor(repoDir), repoDir, [...EXTRA, ...args], { maxBuffer })
++const git = (repoDir, args, { maxBuffer = 64 * 1024 * 1024 } = {}) => { const g = gitFor(repoDir); return trustedGit(g.exe, repoDir, [...EXTRA, ...args], { maxBuffer, expectSha256: g.sha256 }) }
+ 
+ /** `git diff --raw -z --no-abbrev`: ":oldmode newmode oldsha newsha STATUS\0path\0". Modes 120000 (symlink) and 160000 (gitlink) are reported separately. */
+ function parseRaw(buf) {
+diff --git a/scripts/developer-harness-v3/tests/d39-r42-r43-hardening.test.mjs b/scripts/developer-harness-v3/tests/d39-r42-r43-hardening.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/developer-harness-v3/tests/d39-r42-r43-hardening.test.mjs
+@@ -0,0 +1,34 @@
++// D3.9 pre-activation obligations R-42 (own-key shape checks) and R-43 (git executable digest re-checked on every run). Frozen candidate; inert:
++// no git process is started (the R-43 case refuses before any spawn on a stand-in file that is never executed).
++import { test } from 'node:test'
++import assert from 'node:assert/strict'
++import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import path from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { checkShape, v } from '../lib/canonical.mjs'
++import { resolveGit, trustedGit } from '../authority/trusted-git.mjs'
++
++test('R-42: an own key named like an Object.prototype member is UNKNOWN unless declared, and a required key is never satisfied by the prototype chain', () => {
++  for (const k of ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__proto__']) {
++    const o = JSON.parse(`{"id":"a","${k}":1}`)
++    assert.ok(checkShape(o, { required: { id: v.id } }, 'x').includes(`x.${k}: unknown key`), `${k} must be unknown`)
++  }
++  assert.deepEqual(checkShape({ toString: 'a' }, { required: { toString: v.str } }, 'x'), [], 'a DECLARED own key is still accepted')
++  assert.deepEqual(checkShape({}, { required: { toString: v.str } }, 'x'), ['x.toString: missing'], 'an inherited member never counts as present')
++  assert.deepEqual(checkShape({}, { optional: { constructor: v.str } }, 'x'), [], 'an absent optional key is not validated against the inherited value')
++  const bare = Object.assign(Object.create(null), { id: 'a' }); assert.deepEqual(checkShape(bare, { required: { id: v.id } }, 'x'), [])
++})
++
++test('R-43: a git executable replaced after resolution is refused before it runs (resolution digest re-checked per run)', () => {
++  const d = mkdtempSync(path.join(tmpdir(), 'dh3-r43-')); const exe = path.join(d, 'git.exe')
++  try {
++    writeFileSync(exe, 'stand-in: resolved, never executed')
++    const g = resolveGit({ candidates: [exe], forbiddenRoots: [] }); assert.equal(g.ok, true)
++    writeFileSync(exe, 'replaced after resolution')
++    assert.throws(() => trustedGit(g.exe, d, ['--version'], { expectSha256: g.sha256 }), /GIT\.EXECUTABLE_CHANGED_AFTER_RESOLUTION/)
++  } finally { rmSync(d, { recursive: true, force: true }) }
++  const src = readFileSync(fileURLToPath(new URL('../authority/git-facts.mjs', import.meta.url)), 'utf8')
++  assert.ok(src.includes('expectSha256: g.sha256'), 'git-facts passes the resolution digest to every trustedGit call')
++  assert.equal((src.match(/trustedGit\(/g) ?? []).length, 1, 'git-facts has exactly one trustedGit call site (the guarded one)')
++})
