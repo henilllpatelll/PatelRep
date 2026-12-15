@@ -127,6 +127,32 @@
           "to": "c2fc4407b6d4a5b07cff89bc3117076685d733844d76317c21ec661b4e8ee714"
         }
       ]
+    },
+    {
+      "id": "PT-0006",
+      "pull_request": 297,
+      "head_sha": "43c833479aeb8c80cfed8337e2118fc54e70d415",
+      "approved_by": "owner",
+      "approved_on": "2026-12-15",
+      "expires_on": "2026-12-22",
+      "reason": "Owner-approved corrected V3 Beta inactive integration. Independent security review passed, P-1 resolved, PUB-1 disposition complete, protected Linux CI passed, and trusted staging provenance reported exactly these three protected changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "scripts/developer-harness-v2-ci-workflow.test.mjs",
+          "from": "096dc1a776c7727d704a76363eb934de91bb289ca0ef2b766ecbd92edf2ae89a",
+          "to": "bafce638a54542491743b7abe37c5af4b33ef6f6ed7a8b8b14262289087e75ee"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "c2fc4407b6d4a5b07cff89bc3117076685d733844d76317c21ec661b4e8ee714",
+          "to": "8fb8e3308358ab79f681eab2b0525a9f3733c3907776cd8fa420ae2afb82b11f"
+        },
+        {
+          "path": "scripts/developer-harness-v2/testing/catalog.mjs",
+          "from": "2c4e8fe0f5e8a170567c2551568028af6ef74975038c74d6a0115585a2731408",
+          "to": "bf1d7951a73506af85f17101c7874f408a71321ddef5457a43135f64f2cde31e"
+        }
+      ]
     }
   ]
 }
