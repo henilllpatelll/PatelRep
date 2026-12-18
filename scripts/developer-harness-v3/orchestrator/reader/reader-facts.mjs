@@ -31,6 +31,16 @@ export const isReaderFactSource = (x) => typeof x === 'object' && x !== null && 
 export const isReaderView = (v) => typeof v === 'object' && v !== null && VIEWS.has(v)
 /** Is `x` the reader's own branded candidate derivation? */
 export const isReaderGitFacts = (x) => typeof x === 'object' && x !== null && GIT_FACTS.has(x)
+/**
+ * Gamma review C-3: the EXPLICIT provenance of a reader view — what the reader account's composition declared for the source that produced it ('live' for the reader's own remote reads, 'simulated' for a
+ * labelled simulation). Never inferred from the view's shape; a view that did not come out of a source, or a source composed without a declaration, has none (null).
+ */
+const PROVENANCE = new WeakMap()
+export const VIEW_PROVENANCES = Object.freeze(['live', 'simulated'])
+export const viewProvenance = (v) => (isReaderView(v) ? PROVENANCE.get(v) ?? null : null)
+/** Gamma C-5: the ACQUISITION a view came from (one successful remote read: {id, acquired_at}) as the reader's own read reported it; anything else is null (an acquisition is never minted at signing time). */
+const ACQ = /^acq-[0-9a-f]{16,64}$/
+export const acquisitionOf = (v) => (v && typeof v === 'object' && isPlainObject(v.acquisition) && Object.keys(v.acquisition).length === 2 && ACQ.test(v.acquisition.id ?? '') && Number.isSafeInteger(v.acquisition.acquired_at) && v.acquisition.acquired_at > 0 ? v.acquisition : null)
 
 /** The minimal shape every signed remote fact is derived from (the issuers read these listings; a view without them is not a view). */
 export function viewProblem(v, repository) {
@@ -47,8 +57,9 @@ export function viewProblem(v, repository) {
  * @param {{read:()=>object, jobLog?:(runId:number, attempt:number)=>string|null, mergeSettings?:()=>object|null, repository:string}} o  `read` = the reader account's own read (live: remote-state `view()`)
  * @returns {{view:()=>object, jobLog:(runId:number, attempt:number)=>string|null, mergeSettings?:()=>object|null}} a branded source; `view()` THROWS (fail closed) on any unreadable or malformed read
  */
-export function createReaderFactSource({ read, jobLog = null, mergeSettings = null, repository }) {
+export function createReaderFactSource({ read, jobLog = null, mergeSettings = null, repository, provenance = null }) {
   if (typeof read !== 'function' || typeof repository !== 'string' || !REPO.test(repository)) throw fail('READER.SOURCE_NOT_CONFIGURED')
+  if (provenance !== null && !VIEW_PROVENANCES.includes(provenance)) throw fail('READER.SOURCE_NOT_CONFIGURED') // Gamma C-3: declared explicitly, or not at all
   if (jobLog !== null && typeof jobLog !== 'function') throw fail('READER.SOURCE_NOT_CONFIGURED')
   if (mergeSettings !== null && typeof mergeSettings !== 'function') throw fail('READER.SOURCE_NOT_CONFIGURED')
   const source = {
@@ -56,7 +67,8 @@ export function createReaderFactSource({ read, jobLog = null, mergeSettings = nu
       let raw; try { raw = read() } catch (e) { rethrow(e, typeof e?.code === 'string' && /^READER\.[A-Z_]{1,40}$/.test(e.code) ? e.code : 'READER.VIEW_UNAVAILABLE') }
       const v = jsonCopy(raw, READER_FACT_LIMITS.maxViewBytes); if (v === null) throw fail('READER.VIEW_MALFORMED')
       const p = viewProblem(v, repository); if (p) throw fail(p)
-      deepFreeze(v); VIEWS.add(v); return v
+      if (provenance === 'live' && v.simulated === true) throw fail('READER.VIEW_SIMULATED_IN_LIVE_SOURCE') // Gamma C-3: a simulated view is never accepted as a live read
+      deepFreeze(v); VIEWS.add(v); if (provenance !== null) PROVENANCE.set(v, provenance); return v
     },
     jobLog(runId, attempt) {
       if (!jobLog || !Number.isSafeInteger(runId) || !Number.isSafeInteger(attempt) || attempt < 1) return null

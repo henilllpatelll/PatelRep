@@ -11,13 +11,16 @@ import { markDispatchedAsUncertain, requeueClaimedOutbox } from './ledger/intent
 import { checkNotRolledBack } from './ledger/disaster-recovery.mjs'
 import { Ledger } from './ledger/ledger.mjs'
 import { armHeldExclusion, checkExclusion } from './exclusion/trusted-exclusion.mjs'
+import { isPolicyAuthority } from './live/policy-authority.mjs'
+import { preserveWorkerWide } from './worker-custody.mjs'
+import { superviseOrphan } from './recovery-supervisor.mjs' // Gamma S11 (a module cycle: used only at call time)
 
 /**
  * Resolve the reasoning slot if it is held. Fail closed: on any doubt the slot stays held and NO session starts. EVIDENCE MUST BE EXPLICIT: a liveness probe that throws or reports unknown,
  * a cleanup/stop/process-verification result that is missing or is not exactly `verified: true` — none of these is ever treated as "cleaned up".
  * The dead session's uncommitted work is captured BEFORE the lease is superseded and its checkpoint commits IN THE SAME TRANSACTION as the supersession, so there is no instant at which the
  * slot is free but the work is not durable.
- * @returns {Promise<{cleared:boolean, code?:string, decision?:string, new_fencing_token?:number}>}
+ * @returns {Promise<{cleared:boolean, code?:string, decision?:string, new_fencing_token?:number, held?:boolean, problems?:string[]}>}  `held`: the stop waits on work under a durable worker hold (owner only)
  */
 export async function reconcileSlot(e, { reason = 'HOST_RESTARTED', taskId = null, lease = null } = {}) {
   const L = e.ledger; const A = e.adapters
@@ -41,19 +44,42 @@ export async function reconcileSlot(e, { reason = 'HOST_RESTARTED', taskId = nul
   // V3 activation INT-04 (R-C3): in LIVE mode a session is never abandoned (lease superseded) or replaced on a guest statement. The HOST must prove the termination: the worker VM's own job (stop) or the
   // session's own job (`terminateSession`, bound to this execution) emptied under the pinned native helper (live adapters return `host:true` only for such a proof). Simulated mode is unchanged.
   const live = e.mode === 'live'
-  let verified = false; let hostProof = false
+  let verified = false; let hostProof = false; let basis = null; let preservedBeforeStop = false
   try {
-    if (d.action === 'terminate' || d.action === 'mark_exited') { const s = await A.worker.stopWorker?.(w); verified = s?.verified === true; hostProof = verified && s?.host === true }
+    // 'terminate' / 'mark_exited': the VM is already gone or has no supervisor (recoveryDecision): stopping it destroys nothing more on the disk, and the worker's custody journal holds the NEXT boot while
+    // the work it left is not preserved (transports/supervisor/worker-custody.mjs) — isolation first, the work stays retained for the owner
+    if (d.action === 'terminate' || d.action === 'mark_exited') { const s = await A.worker.stopWorker?.(w); verified = s?.verified === true; hostProof = verified && s?.host === true; basis = 'worker_stop' }
     else {
-      if (live) { const h = await A.worker.terminateSession?.(holder); hostProof = h?.verified === true && h?.host === true }
-      // 'reattach' / 'none': the session under the OLD lease must be dead before the new lease exists — kill, then independently verify that no worker process remains
-      verified = (!live || hostProof) && (await A.worker.cleanupGuest?.(w))?.verified === true && (await A.worker.verifyNoWorkerProcesses?.(w))?.verified === true
+      let stopped = false
+      if (live) {
+        // Gamma F-1: an execution the controller's OWN ledger shows was never dispatched a unit has no process and no job proof: its termination is the supervisor's tombstone for exactly that execution
+        // (engine-adapters.mjs terminateSession `basis: 'undispatched'`), accepted ONLY with that ledger fact. A DISPATCHED execution the supervisor reports as never having spawned a unit (`unstarted`) is
+        // proven only by the HOST: the worker VM's own job emptied (stopWorker), never by that report. Anything else stays unverified (the slot stays held).
+        const undispatched = L.executionUndispatched(holder.execution_id)
+        const h = await A.worker.terminateSession?.(holder, { undispatched })
+        hostProof = h?.verified === true && (h?.host === true || (undispatched && h?.basis === 'undispatched')); basis = hostProof ? (h.host === true ? 'session_job' : 'undispatched') : null
+        // Gamma S8 (R1/C1): that host stop ends the WHOLE running VM, which every hosted task shares: every one of them is preserved and confirmed by the worker FIRST, or nothing is stopped (the slot stays held)
+        if (!hostProof && h?.unstarted === true) {
+          const pw = await preserveWorkerWide(e, { reason: 'RECONCILE_WORKER_STOP', initiator: holder.task_id })
+          // Gamma S9 (N1): a PERMANENT refusal is a durable worker hold (worker-custody.mjs) that only the owner resolves: reported as `held` (the caller blocks for the owner instead of retrying into exhaustion)
+          if (!pw.ok) { L.recordRecovery(holder.task_id, 'recovery_stop_waits_for_preservation', { code: pw.code, transient: pw.transient, affected: pw.failures.length }); return { cleared: false, code: 'RECOVERY.WORK_PRESERVATION_UNVERIFIED', decision: d.action, ...(pw.transient ? {} : { held: true, problems: [...new Set(pw.failures.map((f) => f.code))].slice(0, 3) }) } }
+          preservedBeforeStop = pw.simulated !== true
+        }
+        if (!hostProof && h?.unstarted === true) { const s = await A.worker.stopWorker?.(w); stopped = s?.verified === true && s?.host === true; hostProof = stopped; basis = stopped ? 'worker_stop' : null }
+      }
+      // 'reattach' / 'none': the session under the OLD lease must be dead before the new lease exists — kill, then independently verify that no worker process remains (a host-proven stop of the whole worker
+      // already is that proof: its guest no longer exists to be asked)
+      verified = stopped || ((!live || hostProof) && (await A.worker.cleanupGuest?.(w))?.verified === true && (await A.worker.verifyNoWorkerProcesses?.(w))?.verified === true)
     }
   } catch { verified = false }
   if (live && !hostProof) { L.recordRecovery(holder.task_id, 'recovery_host_termination_unverified', { decision: d.action, codes: ['RECOVERY.HOST_TERMINATION_UNVERIFIED'] }); return { cleared: false, code: 'RECOVERY.HOST_TERMINATION_UNVERIFIED', decision: d.action } }
   const lc = reason === 'HOST_RESTARTED' ? 'HOST_RESTARTED' : 'WORKER_TERMINATED'
   const stage = L.getExecution(holder.execution_id)?.stage ?? null
-  const cap = verified ? await captureWork(e, holder.task_id, null) : null // only a verified-dead session leaves a quiescent tree to read
+  // only a verified-dead session leaves a quiescent tree to read; work preserved worker-wide before a host stop is already in a verified checkpoint (the stopped VM cannot be read again)
+  let cap = verified && !preservedBeforeStop ? await captureWork(e, holder.task_id, null) : null
+  // the supersession below starts a new fencing epoch: the checkpoint preserved before the stop is CARRIED into it (persistCheckpoint `carry`: the worktree is gone with the stopped VM, the checkpoint holds it)
+  if (preservedBeforeStop) { const p = L.latestCheckpoint(holder.task_id, { verifiedOnly: true }); cap = { files: 0, snapshot: null, quarantined: [], workerHead: p?.payload?.worker_head_sha ?? null, worktree: 'missing', commits: null }; L.recordRecovery(holder.task_id, 'work_preserved_before_worker_stop', { basis, checkpoint: p?.checkpoint_id ?? null }) }
+  else if (live && cap?.error && basis === 'worker_stop') L.recordRecovery(holder.task_id, 'work_retained_on_worker_disk', { code: cap.error.slice(0, 60), note: 'NOT preserved by the controller: kept on the stopped worker\'s disk; the worker refuses every boot over it until it is preserved or the owner releases it' })
   e.hook('before_lease_supersede', { taskId: holder.task_id })
   const r = L.supersedeLease({ guestCleanupVerified: verified, reason: lc, leaseId: holder.lease_id, alsoOnSuperseded: () => {
     if (!cap) return null
@@ -61,7 +87,7 @@ export async function reconcileSlot(e, { reason = 'HOST_RESTARTED', taskId = nul
   } })
   if (!r.ok) return { cleared: false, code: r.code, decision: d.action }
   e.hook('after_lease_superseded', { taskId: holder.task_id })
-  L.recordRecovery(holder.task_id, 'worker_recovered', { decision: d.action, codes: d.codes, new_fencing_token: r.new_fencing_token })
+  L.recordRecovery(holder.task_id, 'worker_recovered', { decision: d.action, codes: d.codes, new_fencing_token: r.new_fencing_token, ...(live ? { termination_basis: basis } : {}) })
   return { cleared: true, decision: d.action, new_fencing_token: r.new_fencing_token }
 }
 
@@ -82,7 +108,16 @@ export function startupExclusionCheck(L, startup) {
  * D3.9-R2 (R-D38-8) — the SUPPORTED start-up open: the ledger (brand-new, never fenced, or fenced) is opened with an AUTHORIZED exclusion that arms the handle before any migration or authority write. `lock` = a HELD
  * kernel lock, `issuer` = the independent generation issuer (live: not provisioned — B-INFRA — so a live start stays impossible, fail closed). @returns {{ok:true, ledger, exclusion, disarm}|{ok:false, code}}
  */
-export function openLedgerForStart(file, { lock, issuer, holder = 'controller', clock = Date.now, generationAuthority = null }) {
+export function openLedgerForStart(file, { lock, issuer, holder = 'controller', clock = Date.now, generationAuthority = null, authority = undefined, simulated = false }) {
+  // Gamma S8 (A2): a caller-chosen generation authority exists only in an explicitly SIMULATED start; a live start takes it from the verified policy (never injected, never a fallback)
+  if (authority === undefined && simulated !== true) return { ok: false, code: 'START.AUTHORITY_REQUIRED' }
+  // Gamma E-3 (AC-4, P12.2): with a policy `authority` the generation authority is the policy's, never the caller's; the issuer must sign under exactly that key
+  if (authority !== undefined) {
+    if (!isPolicyAuthority(authority)) return { ok: false, code: 'START.AUTHORITY_NOT_POLICY' }
+    if (generationAuthority !== null) return { ok: false, code: 'START.CONSTRUCTOR_AUTHORITY_REFUSED' }
+    generationAuthority = authority.generationAuthority
+    if (issuer?.authority?.key_id !== generationAuthority.key_id || issuer?.authority?.public_key !== generationAuthority.public_key) return { ok: false, code: 'START.GENERATION_ISSUER_NOT_POLICY' }
+  }
   let armed = null; let fail = null
   const authorize = (h) => { const a = armHeldExclusion(h, lock, { holder, issuer }); if (a.ok) armed = a; else fail = a.code }
   let L; try { L = Ledger.open(file, { clock, authorize, ...(generationAuthority ? { generationAuthority } : {}) }) } catch (e) { return { ok: false, code: fail ?? String(e?.code ?? e?.message ?? 'START.OPEN_FAILED').slice(0, 60) } }
@@ -115,7 +150,8 @@ export async function recoverOnStart(e, { lockFile, isHolderAlive = (rec) => isP
   L.setMeta('last_tick_at', now)
   // regardless of lease expiry: the previous controller is gone, so EVERY live lease is an orphan; each is reconciled on its own (task-scoped), none is guessed
   const slots = []
-  for (const l of L.liveLeases()) slots.push({ task_id: l.task_id, lease_id: l.lease_id, ...(await reconcileSlot(e, { reason: 'HOST_RESTARTED', lease: l })) })
+  // Gamma S11 (Sonnet S10 F1): through the same coordinated path as the tick (recovery-supervisor.mjs superviseOrphan): a restart never re-checks a held lease before its persisted deadline or after it went to the owner
+  for (const l of L.liveLeases()) slots.push({ task_id: l.task_id, lease_id: l.lease_id, ...(await superviseOrphan(e, l, { reason: 'HOST_RESTARTED' })) })
   const slot = slots.find((x) => !x.cleared) ?? slots[0] ?? { cleared: true }
   return { ok: true, uncertain_intents: uncertain, outbox_requeued: requeued, clock_jump: !!clockJump, slot, slots, release: () => releaseLock(lockFile, { execution_id: 'controller' }) }
 }

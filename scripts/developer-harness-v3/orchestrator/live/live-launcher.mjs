@@ -5,7 +5,8 @@
 //   * every activation gate must be closed (activation-gates.mjs is data the owner changes by reviewed commit; nothing here can supply another register);
 //   * no injection point may be supplied at all (FORBIDDEN_INJECTION) — not even `undefined`-valued keys are trusted to mean "not supplied" — and every option outside LIVE_OPTION_KEYS is refused (deny by default);
 //   * no fixture configuration crosses into operational startup: an in-memory ledger, any path under the OS temp directory, a `simulated` mode or adapter, or a fixture opt-out is refused;
-//   * the exclusion comes only from acquireOsExclusion() (trusted-exclusion.mjs), which FAILS CLOSED until a reviewed kernel-lifetime mechanism exists (G-CONTROLLER-EXCLUSION).
+//   * the exclusion comes only from acquireOsExclusion() (trusted-exclusion.mjs), which returns ONLY the os_lock this process armed from the reviewed native helper under the signed policy, while it still
+//     verifies (Gamma E-3; G-CONTROLLER-EXCLUSION); otherwise EXCLUSION.OS_LOCK_NOT_HELD / EXCLUSION.OS_LOCK_LOST.
 // V3 activation Track C: after these checks the composition is handed to the LIVE ASSEMBLY (live-assembly.mjs, real environment only), which builds the live session adapter, the independent review sessions, the
 // worker admission, the custody boundary, the broker effect transport and the owner notifier — and refuses on every real condition that is not met (activation register, the OS lock from the reviewed native helper,
 // the runtime pin, the account-provisioning record, the worker pin, reviewed transports). The former unconditional LIVE.ASSEMBLY_NOT_IMPLEMENTED is replaced by those concrete refusals; nothing is relaxed. The
@@ -19,7 +20,9 @@ import { assembleLive } from './live-assembly.mjs'
 export const FORBIDDEN_INJECTION = Object.freeze(['evaluateFn', 'View', 'validateEvidence', 'exclusion', 'proposalReducer', 'ownerActionVerifier', 'testActivation', 'activate', 'authority', 'extraKeys', 'gates', 'clock'])
 const FIXTURE_PATH_KEYS = Object.freeze(['ledgerFile', 'root', 'stateDir', 'keyDir', 'issuerStoreDir', 'backupDir'])
 /** the owner-supplied assembly inputs (each validated by the assembly itself; none of them can supply an exclusion, a register, an evaluator or a fixture) */
-const ASSEMBLY_INPUT_KEYS = Object.freeze(['runtime', 'effectGate', 'transports', 'fence', 'containment', 'provisioning', 'workerPin', 'services'])
+// Gamma E-3 (AC-4): `policy` (a SIGNED policy) is the only source of the runtime pin, worker pin, provisioning record and transport pins; naming one of those directly is constructor-selected authority and is
+// refused by the assembly (ASSEMBLY.CONSTRUCTOR_AUTHORITY_REFUSED:<k>), so they stay deliberately accepted option NAMES here and are passed through to be refused there.
+const ASSEMBLY_INPUT_KEYS = Object.freeze(['policy', 'runtime', 'effectGate', 'transports', 'fence', 'containment', 'provisioning', 'workerPin', 'services'])
 /** DENY BY DEFAULT: the only option names a live configuration may carry. Anything else — including every fixture / test opt-out of the ledger or the harness — is LIVE.UNKNOWN_OPTION (never named here). */
 export const LIVE_OPTION_KEYS = Object.freeze(['mode', 'simulated', 'adapters', ...FIXTURE_PATH_KEYS, ...ASSEMBLY_INPUT_KEYS])
 

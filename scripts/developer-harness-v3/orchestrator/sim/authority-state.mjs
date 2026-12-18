@@ -24,6 +24,13 @@ export const D39_CHAIN = Object.freeze([
   Object.freeze({ id: 'P12r2c', file: 'P12r2c-d39-restore-policy-transition-contract.patch' }), // V3 activation WP-D: the P12r2 restore policy-transition loader fields (proposal, owner-reviewed); re-cut r2: APPENDED after R57T1, so every reconstruction reverses it first
   // V3 activation PR-gamma: the reviewed R-57 T1 test-expectation changes (506e4c32) in tests that P8v2 / R31r1 edit or create; no authority-state file. APPENDED, so every reconstruction reverses it first.
   Object.freeze({ id: 'R57T1t', file: 'R57T1t-d39-security-review-test-expectations.patch' }),
+  // Gamma consolidated engineering (independent review C-1): canonical Ed25519 key identity for P12r2c role separation (contract.mjs). APPENDED, so every reconstruction reverses it first.
+  Object.freeze({ id: 'P12r2c1', file: 'P12r2c1-d39-canonical-key-separation.patch' }),
+  // Gamma consolidated engineering (independent review C-7 / D-9): the lifecycle half of R-57 fail closed — no security-review waiver path in lifecycle.mjs. APPENDED, so every reconstruction reverses it first.
+  Object.freeze({ id: 'R57T2', file: 'R57T2-d39-lifecycle-no-security-review-waiver.patch' }),
+  // Gamma E-3 (AC-4, P12.1-P12.6, R-55) + the owner's P12r2c1 retention decision: the signed live authority, authenticated policy loading and explicit reader-key retention (contract.mjs). APPENDED, so every
+  // reconstruction reverses it first.
+  Object.freeze({ id: 'P12r3', file: 'P12r3-d39-signed-live-authority.patch' }),
 ])
 /** Historical proposals superseded by, or contained in, the chain: requesting them on a post-integration checkout means "on the pre-integration base", never "on top of the integrated chain". */
 export const D39_CHAIN_OR_SUPERSEDED = Object.freeze(['P8-d37-merge-release-recovery-authority.patch', ...D39_CHAIN.map((c) => c.file), 'R31-d39-publish-ready-delivery-target-after-chain.patch'])
@@ -39,10 +46,10 @@ export const AUTHORITY_STATE_PINS = Object.freeze({
     'scripts/developer-harness-v3/authority/git-facts.mjs': 'af64c854d28597cb77b5d552f8339d927c57535373df755c0490efadc342d9a4', // = its D3.6 post-chain digest (the layers join)
   }),
   post_integration: Object.freeze({
-    'scripts/developer-harness-v3/authority/contract.mjs': '9cd90c803013c1fe9a6d11b27664c0d9c3d4d922db1764b83128e4895d360c75', // P12r2c applied (was f37e5ba8... before P12r2c)
+    'scripts/developer-harness-v3/authority/contract.mjs': '67bccdbe993df948bc7779cc2c20dcbe4c2bc8670d54780dc8758a584dd9eea0', // P12r3 applied (was 8c51487d... after P12r2c1, 9cd90c80... after P12r2c, f37e5ba8... before P12r2c)
     'scripts/developer-harness-v3/authority/evaluator.mjs': 'c4947bc52390e2468fb6434501d049e3f028d81f9ac6589fa12d9a1aee6edca3', // R57T1 applied (was 89db7ba0... after R31r1)
     'scripts/developer-harness-v3/authority/evidence.mjs': '39bb7f0e352472f79f21926a37417826b98386d1ca1af7909734e8d59a798800',
-    'scripts/developer-harness-v3/lifecycle/lifecycle.mjs': '0c4935c0b7e6c29c46401ddf5bc8906a461ade29b7a60a9949194a5db14e0e57',
+    'scripts/developer-harness-v3/lifecycle/lifecycle.mjs': '8d829a0375fca524915acb6c0e3891a14a497a37b7e2dbad8c89669d5328e9c1', // R57T2 applied (was 0c4935c0... after P9)
     'docs/developer-harness-v3/authority-contract.json': '11e57f1120333bae406e31af92ea6bf2836f87640aeb8d0ac78e942609475d7b',
     'docs/developer-harness-v3/task-lifecycle.json': 'f9772831e7b1110623dd477c812c4ca34d276e0141be14722bd5acc33eecc9ac',
     'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs': 'acc6d8a3ba8f530397b02c4b989060c1d2ef9bd2bc04f5ee4b452223a5f6fe5a',

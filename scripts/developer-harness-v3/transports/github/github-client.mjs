@@ -25,19 +25,20 @@ export function repoPath(repository, ...segments) {
   return `/repos/${repository}/${segments.join('/')}`
 }
 
-/** Reads a fetch Response body with a hard byte bound (checked on content-length first, then while streaming). */
-export async function readBounded(res, max) {
+/** Reads a fetch Response body with a hard byte bound (checked on content-length first, then while streaming). Gamma E-2: `readBoundedBytes` returns the exact bytes (an artifact archive is never text). */
+export async function readBoundedBytes(res, max) {
   const len = Number(res.headers?.get?.('content-length'))
   if (Number.isFinite(len) && len > max) throw githubError('GITHUB.RESPONSE_TOO_LARGE')
-  if (!res.body) return ''
+  if (!res.body) return Buffer.alloc(0)
   const reader = res.body.getReader(); const chunks = []; let n = 0
   for (;;) {
     const { done, value } = await reader.read(); if (done) break
     n += value.byteLength; if (n > max) { reader.cancel().catch(() => {}); throw githubError('GITHUB.RESPONSE_TOO_LARGE') }
     chunks.push(value)
   }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8')
+  return Buffer.concat(chunks.map((c) => Buffer.from(c)))
 }
+export async function readBounded(res, max) { return (await readBoundedBytes(res, max)).toString('utf8') }
 
 const rateLimitReset = (res, clock) => {
   const h = (k) => res.headers?.get?.(k)
@@ -53,7 +54,7 @@ const rateLimitReset = (res, clock) => {
 export function createGitHubClient({ repository, token, fetchImpl = globalThis.fetch, clock = Date.now, timeoutMs = CLIENT_DEFAULTS.timeoutMs, maxResponseBytes = CLIENT_DEFAULTS.maxResponseBytes, maxPages = CLIENT_DEFAULTS.maxPages }) {
   if (typeof repository !== 'string' || !REPO.test(repository)) throw githubError('GITHUB.REPOSITORY_INVALID', { certain: true })
   if (typeof token !== 'function' || typeof fetchImpl !== 'function') throw githubError('GITHUB.CLIENT_NOT_CONFIGURED', { certain: true })
-  const allowedPath = (p) => p === '/graphql' || (typeof p === 'string' && p.startsWith(`/repos/${repository}/`) && !p.includes('..') && !p.includes('%') && !p.includes('\\') && !/[?#\s]/.test(p))
+  const allowedPath = (p) => p === '/graphql' || p === `/repos/${repository}` /* Gamma E-13: the repository object itself (merge settings), exactly */ || (typeof p === 'string' && p.startsWith(`/repos/${repository}/`) && !p.includes('..') && !p.includes('%') && !p.includes('\\') && !/[?#\s]/.test(p))
 
   /** One request. @returns {Promise<{status:number, json:any, headers:object}>} */
   async function request({ method = 'GET', path, query = null, body = undefined, signal = undefined, expect = [200], accept = 'application/vnd.github+json', manualRedirect = false }) {
@@ -113,13 +114,13 @@ export function createGitHubClient({ repository, token, fetchImpl = globalThis.f
   }
 
   /** A signed log download (GitHub answers a job-log request with a 302 to its own storage): https only, an allowlisted host, NO Authorization header, bounded. */
-  async function download(url, { signal = undefined, maxBytes, hosts }) {
+  async function download(url, { signal = undefined, maxBytes, hosts, binary = false }) {
     let u; try { u = new URL(url) } catch { throw githubError('GITHUB.LOG_LOCATION_REFUSED') }
     if (u.protocol !== 'https:' || u.username || u.password || !hosts.some((h) => (h.startsWith('.') ? u.hostname.endsWith(h) && u.hostname.length > h.length : u.hostname === h))) throw githubError('GITHUB.LOG_LOCATION_REFUSED')
     const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs)
     let res; try { res = await fetchImpl(u.href, { method: 'GET', redirect: 'error', signal: sig, headers: { 'user-agent': CLIENT_DEFAULTS.userAgent } }) } catch { throw githubError('GITHUB.TRANSPORT_FAILED') }
     if (res.status !== 200) throw githubError(`GITHUB.HTTP_${res.status}`, { certain: res.status >= 400 && res.status < 500 })
-    return readBounded(res, maxBytes)
+    return binary ? readBoundedBytes(res, maxBytes) : readBounded(res, maxBytes)
   }
 
   return Object.freeze({ repository, request, paginate, download })

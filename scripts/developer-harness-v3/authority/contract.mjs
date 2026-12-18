@@ -35,25 +35,112 @@ export const REQUIRED_PROHIBITED = Object.freeze(['push_to_main_directly', 'forc
 export const RESTORE_TRANSITION_DOMAIN = 'patelrep-developer-harness-v3-restore-policy-transition\n'
 const HEX64 = /^[0-9a-f]{64}$/
 const exactKeys = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
-const ed25519Spki = (b64) => { try { return typeof b64 === 'string' && createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' }).asymmetricKeyType === 'ed25519' } catch { return false } }
+/**
+ * P12r2c1 (Gamma review C-1): the IDENTITY of an Ed25519 key is its raw 32-byte public key read from the PARSED key, never the encoded string. Node's base64 decoder ignores whitespace and missing padding, so
+ * the same key has many spellings; a key is therefore accepted ONLY in its canonical form (padded standard base64 of exactly the DER SPKI the parsed key re-exports). Any other spelling, any other key type and
+ * anything unparseable is refused. @returns {string|null} the hex raw key (identity), or null
+ */
+export function ed25519KeyIdentity(b64) {
+  try {
+    if (typeof b64 !== 'string' || b64.length > 512 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null
+    const der = Buffer.from(b64, 'base64'); if (der.toString('base64') !== b64) return null
+    const k = createPublicKey({ key: der, format: 'der', type: 'spki' }); if (k.asymmetricKeyType !== 'ed25519') return null
+    if (!k.export({ type: 'spki', format: 'der' }).equals(der)) return null
+    const x = Buffer.from(k.export({ format: 'jwk' }).x, 'base64url'); return x.length === 32 ? x.toString('hex') : null
+  } catch { return null }
+}
+const ed25519Spki = (b64) => ed25519KeyIdentity(b64) !== null
 function ownerRootProblems(r) {
   if (!exactKeys(r, ['key_id', 'alg', 'public_key']) || !v.id(r.key_id) || r.alg !== 'ed25519' || !ed25519Spki(r.public_key)) return ['contract.owner_root_of_trust: must be exactly {key_id, alg: ed25519, public_key (Ed25519 SPKI)}']
   return []
 }
 function restoreTransitionProblems(t, root) {
   const bad = (m) => [`contract.restore_policy_transition: ${m}`]
-  if (!exactKeys(t, ['mode', 'from_revision', 'from_policy_sha256', 'ledger_identity', 'restore_seq', 'continuation', 'predecessor_reader_key', 'valid_until', 'owner_signature'])) return bad('wrong members')
+  const members = ['mode', 'from_revision', 'from_policy_sha256', 'ledger_identity', 'restore_seq', 'continuation', 'predecessor_reader_key', 'valid_until', 'owner_signature']
+  // P12r3 (owner decision on P12r2c1): RETAINING the predecessor reader key is an explicit, owner-signed statement (`predecessor_reader_key_retained: true`, routine mode only); it is never implied
+  if (!exactKeys(t, members) && !(exactKeys(t, [...members, 'predecessor_reader_key_retained']) && t.predecessor_reader_key_retained === true)) return bad('wrong members')
+  if (t.predecessor_reader_key_retained === true && t.mode !== 'routine') return bad('a compromise transition never retains the predecessor reader key')
   if (!['routine', 'compromise'].includes(t.mode) || !HEX64.test(t.from_revision) || !HEX64.test(t.from_policy_sha256) || typeof t.ledger_identity !== 'string' || !t.ledger_identity || t.ledger_identity.length > 200) return bad('invalid mode / revision / ledger identity')
   if (!Number.isSafeInteger(t.restore_seq) || t.restore_seq < 1 || !Number.isSafeInteger(t.valid_until) || t.valid_until <= 0) return bad('invalid restore_seq / valid_until')
   const c = t.continuation
   if (!exactKeys(c, ['enumeration_digest', 'entry_count', 'merkle_root', 'authority_log_seq', 'witness_head']) || !HEX64.test(c.enumeration_digest) || !HEX64.test(c.merkle_root) || !Number.isSafeInteger(c.entry_count) || c.entry_count < 0 || c.entry_count > 100000 || !Number.isSafeInteger(c.authority_log_seq) || c.authority_log_seq < 0) return bad('invalid continuation')
   if (!exactKeys(c.witness_head, ['count', 'head_digest']) || !Number.isSafeInteger(c.witness_head.count) || c.witness_head.count < 0 || !HEX64.test(c.witness_head.head_digest)) return bad('invalid witness_head')
-  if (!exactKeys(t.predecessor_reader_key, ['key_id', 'spki']) || !v.id(t.predecessor_reader_key.key_id) || !ed25519Spki(t.predecessor_reader_key.spki) || t.predecessor_reader_key.spki === root.public_key) return bad('invalid predecessor_reader_key')
+  if (!exactKeys(t.predecessor_reader_key, ['key_id', 'spki']) || !v.id(t.predecessor_reader_key.key_id) || !ed25519Spki(t.predecessor_reader_key.spki) || ed25519KeyIdentity(t.predecessor_reader_key.spki) === ed25519KeyIdentity(root.public_key)) return bad('invalid predecessor_reader_key') // P12r2c1: compared by key identity
   const s = t.owner_signature
   if (!exactKeys(s, ['alg', 'key_id', 'value']) || s.alg !== 'ed25519' || s.key_id !== root.key_id || typeof s.value !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(s.value)) return bad('invalid owner_signature')
   const { owner_signature: _s, ...body } = t
   let ok = false; try { ok = edVerify(null, Buffer.from(`${RESTORE_TRANSITION_DOMAIN}${canonicalize(body)}`, 'utf8'), createPublicKey({ key: Buffer.from(root.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(s.value, 'base64')) } catch { ok = false }
   return ok ? [] : bad('owner signature does not verify under owner_root_of_trust')
+}
+
+/**
+ * P12r3 (Gamma E-3, AC-4; designs P12 / P12r1 items P12.1-P12.6 and R-55; P12.7 stays deferred B-1): the SIGNED LIVE AUTHORITY. Optional as a whole (absent = every live path stays refused, as today); when
+ * present it is COMPLETE and EXACT — every member below is required, an unknown member, a missing field or an ill-typed value refuses the policy (no ambiguous live configuration). Consumers derive their live
+ * configuration from a SIGNED policy only (orchestrator/live/policy-authority.mjs), never from constructor-selected authority. Values are owner data; nothing in the repository supplies a real one.
+ */
+export const LIVE_AUTHORITY_FIELDS = Object.freeze(['revocation_authority', 'generation_authority', 'restore_admission_authority', 'issuer_keys', 'runtime', 'native_helpers', 'containment', 'transports', 'worker', 'accounts', 'derived_tasks'])
+/** the 18 live ports and the 3 shared transport modules every transport pin set names exactly (tests/v3g-signed-policy pins these lists to adapter-ports.mjs LIVE_PORTS and reviewed-transports.mjs) */
+export const LIVE_AUTHORITY_PORTS = Object.freeze(['session_execution', 'review_execution', 'worker_lifecycle', 'worker_git', 'worker_tests', 'owner_notifier', 'remote_reader', 'publisher', 'ci_observer', 'staging_observer',
+  'merger', 'release_range', 'releaser', 'recovery', 'production_reader', 'backup_restore', 'evidence_capture', 'maintenance_shutdown'])
+export const LIVE_AUTHORITY_SHARED_MODULES = Object.freeze(['transports/frame.mjs', 'transports/ipc-client.mjs', 'transports/port-table.mjs'])
+export const LIVE_AUTHORITY_WORKER_FIELDS = Object.freeze(['worker_account_sid', 'image_sha256', 'isolation_acceptance_sha256', 'egress_policy_sha256', 'managed_settings_sha256', 'native_job_helper_sha256', 'cli_version', 'setting_sources', 'strict_mcp_config'])
+/** P12.4: the evidence-issuing identities whose signing key id the live configuration names (the owner signs on its own device and is the root, not an issuer account) */
+export const LIVE_AUTHORITY_ISSUER_ROLES = Object.freeze(['task_ingress', 'orchestrator', 'independent_reviewer', 'security_reviewer', 'trusted_publisher', 'delivery_verifier'])
+const SID = /^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$/
+const absPath = (x) => typeof x === 'string' && x.length > 1 && x.length <= 400 && !x.includes('\0') && (path.win32.isAbsolute(x) || path.posix.isAbsolute(x)) && !x.split(/[\\/]+/).some((s) => s === '..' || s === '.')
+const keyRefOk = (k) => exactKeys(k, ['key_id', 'spki']) && v.id(k.key_id) && ed25519Spki(k.spki)
+const pinOk = (x) => exactKeys(x, ['path', 'sha256']) && absPath(x.path) && HEX64.test(x.sha256)
+const strList = (a, max, re) => Array.isArray(a) && a.length <= max && a.every((s) => typeof s === 'string' && re.test(s))
+function runtimePinOk(r) {
+  if (!exactKeys(r, ['node_version', 'exec_path', 'exec_sha256', 'exec_argv', 'env_allow', 'env_values', 'closure'])) return false
+  if (typeof r.node_version !== 'string' || !/^v\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(r.node_version) || !absPath(r.exec_path) || !HEX64.test(r.exec_sha256)) return false
+  if (!strList(r.exec_argv, 32, /^[ -~]{1,200}$/) || !strList(r.env_allow, 64, /^[A-Za-z_][A-Za-z0-9_]{0,63}$/)) return false
+  if (!isPlainObject(r.env_values) || !Object.entries(r.env_values).every(([k, x]) => ['PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR'].includes(k) && typeof x === 'string' && x.length <= 4096)) return false
+  return exactKeys(r.closure, ['paths', 'digest']) && HEX64.test(r.closure.digest) && Array.isArray(r.closure.paths) && r.closure.paths.length >= 1 && r.closure.paths.length <= 64 &&
+    r.closure.paths.every((x) => typeof x === 'string' && x.length > 0 && x.length <= 200 && !path.win32.isAbsolute(x) && !path.posix.isAbsolute(x) && !x.split(/[\\/]+/).includes('..'))
+}
+function accountsProblems(a, worker) {
+  const bad = (m) => [`contract.live_authority.accounts: ${m}`]
+  if (!exactKeys(a, ['controller_sid', 'roles']) || !SID.test(a.controller_sid ?? '') || !isPlainObject(a.roles) || Object.keys(a.roles).length < 1 || Object.keys(a.roles).length > 32) return bad('must be exactly {controller_sid, roles}')
+  const classOf = new Map()
+  for (const [role, r] of Object.entries(a.roles)) {
+    if (!/^[a-z][a-z0-9_]{2,40}$/.test(role) || !exactKeys(r, ['account', 'sid', 'handle_id']) || !/^dh3-[a-z0-9-]{2,30}$/.test(r.account ?? '') || !SID.test(r.sid ?? '') || !/^[a-z0-9][a-z0-9._-]{2,63}$/.test(r.handle_id ?? '')) return bad(`role ${role.slice(0, 40)} malformed`)
+    if ((r.account === 'dh3-controller') !== (r.sid === a.controller_sid)) return bad(`role ${role} and the controller account are not separated`)
+    if (classOf.has(r.sid) && classOf.get(r.sid) !== r.account) return bad(`two account classes share one account (${role})`)
+    classOf.set(r.sid, r.account)
+  }
+  const workers = Object.values(a.roles).filter((r) => r.account === 'dh3-worker'); if (workers.some((r) => r.sid !== worker.worker_account_sid) || worker.worker_account_sid === a.controller_sid) return bad('the worker account must be the pinned worker SID and never the controller')
+  return []
+}
+function liveAuthorityProblems(la) {
+  const bad = (m) => [`contract.live_authority: ${m}`]
+  if (!exactKeys(la, LIVE_AUTHORITY_FIELDS)) return bad(`must be exactly {${LIVE_AUTHORITY_FIELDS.join(', ')}} (a missing field refuses)`)
+  const ra = la.revocation_authority
+  if (!exactKeys(ra, ['keys']) || !Array.isArray(ra.keys) || ra.keys.length < 1 || ra.keys.length > 8 || !ra.keys.every(keyRefOk) || new Set(ra.keys.map((k) => k.key_id)).size !== ra.keys.length) return bad('revocation_authority must be {keys: [1..8 {key_id, spki (canonical Ed25519)}]} with distinct key ids')
+  if (!keyRefOk(la.generation_authority)) return bad('generation_authority must be {key_id, spki (canonical Ed25519)}')
+  if (!keyRefOk(la.restore_admission_authority)) return bad('restore_admission_authority must be {key_id, spki (canonical Ed25519)}')
+  if (!exactKeys(la.issuer_keys, LIVE_AUTHORITY_ISSUER_ROLES) || !Object.values(la.issuer_keys).every((x) => v.id(x)) || new Set(Object.values(la.issuer_keys)).size !== LIVE_AUTHORITY_ISSUER_ROLES.length) return bad('issuer_keys must name one distinct key id for each issuer role')
+  if (!runtimePinOk(la.runtime)) return bad('runtime must be exactly {node_version, exec_path (absolute), exec_sha256, exec_argv, env_allow, env_values, closure:{paths, digest}}')
+  const nh = la.native_helpers
+  if (!exactKeys(nh, ['job', 'exclusion', 'pipe']) || ![nh.job, nh.exclusion, nh.pipe].every(pinOk) || new Set([nh.job.path, nh.exclusion.path, nh.pipe.path].map((x) => x.toLowerCase())).size !== 3) return bad('native_helpers must be exactly {job, exclusion, pipe} each {path (absolute), sha256}, at distinct paths')
+  const ct = la.containment
+  if (!exactKeys(ct, ['location', 'ledger_identity', 'switch_authority']) || !absPath(ct.location) || typeof ct.ledger_identity !== 'string' || !ct.ledger_identity || ct.ledger_identity.length > 200 || !HEX64.test(ct.switch_authority)) return bad('containment must be exactly {location (absolute), ledger_identity, switch_authority (sha256)}')
+  const tp = la.transports
+  if (!exactKeys(tp, ['ports', 'shared']) || !exactKeys(tp.ports, LIVE_AUTHORITY_PORTS) || !exactKeys(tp.shared, LIVE_AUTHORITY_SHARED_MODULES)) return bad('transports must pin exactly the 18 live ports and the 3 shared modules')
+  for (const [id, x] of Object.entries(tp.ports)) if (!exactKeys(x, ['module', 'sha256']) || !/^(transports|ops)\/[a-z0-9][a-z0-9_-]*(\/[a-z0-9][a-z0-9_-]*)*\.mjs$/.test(x.module ?? '') || !HEX64.test(x.sha256)) return bad(`transports.ports.${id} must be {module, sha256}`)
+  if (!Object.values(tp.shared).every((x) => HEX64.test(x))) return bad('transports.shared values must be sha256 digests')
+  const w = la.worker
+  if (!exactKeys(w, LIVE_AUTHORITY_WORKER_FIELDS) || !SID.test(w.worker_account_sid ?? '') || !['image_sha256', 'isolation_acceptance_sha256', 'egress_policy_sha256', 'managed_settings_sha256', 'native_job_helper_sha256'].every((k) => HEX64.test(w[k] ?? '')) || !/^\d+\.\d+\.\d+$/.test(w.cli_version ?? '') || w.setting_sources !== '' || w.strict_mcp_config !== true) return bad('worker must be exactly the isolated worker pin')
+  if (w.native_job_helper_sha256 !== nh.job.sha256) return bad('worker.native_job_helper_sha256 must equal native_helpers.job.sha256')
+  const ap = accountsProblems(la.accounts, w); if (ap.length) return ap
+  const dt = la.derived_tasks
+  if (!exactKeys(dt, ['enabled', 'max_depth', 'max_per_incident', 'scope']) || typeof dt.enabled !== 'boolean' || !Number.isSafeInteger(dt.max_depth) || dt.max_depth < 0 || dt.max_depth > 1 || !Number.isSafeInteger(dt.max_per_incident) || dt.max_per_incident < 0 || dt.max_per_incident > 1 || dt.scope !== 'root_original_exact') return bad('derived_tasks must be {enabled, max_depth 0..1, max_per_incident 0..1, scope: root_original_exact}')
+  return []
+}
+/** P12.5: the owner's single-use release-reservation disposition action (orchestrator/release/reservation-disposition.mjs p12Integrated). */
+function ownerActionsProblems(o) {
+  if (!exactKeys(o, ['release_reservation_disposition']) || !exactKeys(o.release_reservation_disposition, ['issuer', 'single_use']) || o.release_reservation_disposition.issuer !== 'owner' || o.release_reservation_disposition.single_use !== true) return ['contract.owner_actions: must be exactly {release_reservation_disposition: {issuer: owner, single_use: true}}']
+  return []
 }
 
 export function loadContractFile(file = CONTRACT_PATH) {
@@ -151,6 +238,12 @@ export function validateContract(c) {
     if (c.owner_root_of_trust === undefined || ownerRootProblems(c.owner_root_of_trust).length) p.push('contract.restore_policy_transition: requires a valid contract.owner_root_of_trust')
     else p.push(...restoreTransitionProblems(c.restore_policy_transition, c.owner_root_of_trust))
   }
+  // P12r3 (E-3, AC-4): the signed live authority and the P12.5 owner action; a live authority needs the owner root of trust (the signer of the policy) and the owner action
+  if (c.owner_actions !== undefined) p.push(...ownerActionsProblems(c.owner_actions))
+  if (c.live_authority !== undefined) {
+    if (c.owner_root_of_trust === undefined || ownerRootProblems(c.owner_root_of_trust).length || c.owner_actions === undefined) p.push('contract.live_authority: requires a valid contract.owner_root_of_trust and contract.owner_actions')
+    else p.push(...liveAuthorityProblems(c.live_authority))
+  }
   return p
 }
 
@@ -169,7 +262,9 @@ export function validateTrustedKeys(keys, contract) {
     try {
       const pub = createPublicKey({ key: Buffer.from(k.public_key, 'base64'), format: 'der', type: 'spki' })
       if (pub.asymmetricKeyType !== 'ed25519') p.push(`key ${id}: not an Ed25519 key`)
-      const der = pub.export({ type: 'spki', format: 'der' }).toString('base64')
+      const ident = ed25519KeyIdentity(k.public_key) // P12r2c1: canonical encoding required; duplicates are found by key identity
+      if (pub.asymmetricKeyType === 'ed25519' && ident === null) p.push(`key ${id}: public key is not in canonical encoding`)
+      const der = ident ?? pub.export({ type: 'spki', format: 'der' }).toString('base64')
       if (seenKeys.has(der)) p.push(`key ${id}: the same public key is already registered as ${seenKeys.get(der)}`)
       else seenKeys.set(der, id)
     } catch { p.push(`key ${id}: public key unparseable`) }
@@ -190,6 +285,42 @@ function deepFreeze(o) {
 }
 
 /**
+ * P12r2c1 (Gamma review C-1): role separation by KEY IDENTITY (ed25519KeyIdentity), never by encoded string. The owner root of trust is never also a trusted issuer key. The predecessor reader key (verification of
+ * enumerated documents only) is never trusted in the new policy under ANOTHER identity than delivery_verifier, and in compromise mode (the outgoing key is suspected) it is not trusted at all.
+ * Every unparseable or non-canonical key is already refused by validateContract / validateTrustedKeys; here it simply matches nothing.
+ */
+function roleSeparationProblems(bundle) {
+  const p = []; const root = bundle.contract.owner_root_of_trust; const tr = bundle.contract.restore_policy_transition
+  const trusted = Object.values(bundle.trusted_keys).filter(isPlainObject).map((k) => ({ identity: k.identity, key: ed25519KeyIdentity(k.public_key) })).filter((k) => k.key !== null)
+  const rootKey = isPlainObject(root) ? ed25519KeyIdentity(root.public_key) : null
+  if (rootKey !== null && trusted.some((k) => k.key === rootKey)) p.push('contract.owner_root_of_trust: must not also be a trusted issuer key')
+  const predKey = isPlainObject(tr) && isPlainObject(tr.predecessor_reader_key) ? ed25519KeyIdentity(tr.predecessor_reader_key.spki) : null
+  if (predKey !== null) {
+    if (trusted.some((k) => k.key === predKey && k.identity !== 'delivery_verifier')) p.push('contract.restore_policy_transition: predecessor_reader_key must not be trusted under another identity')
+    if (tr.mode === 'compromise' && trusted.some((k) => k.key === predKey)) p.push('contract.restore_policy_transition: a suspected (compromise mode) predecessor_reader_key must not stay trusted')
+    // P12r3 (owner decision on P12r2c1): a routine transition may keep the reader key ONLY when the owner-signed transition says so; the statement must be true (no retention claimed for a rotated key)
+    const retained = trusted.some((k) => k.key === predKey)
+    if (retained !== (tr.predecessor_reader_key_retained === true)) p.push('contract.restore_policy_transition: predecessor_reader_key retention must be explicitly and truthfully authorized (predecessor_reader_key_retained)')
+  }
+  // P12r3 (E-3): every live AUTHORITY key (revocation, generation, restore admission) is its own role: disjoint from each other, from the owner root, from every trusted issuer key and from the predecessor reader key
+  const la = bundle.contract.live_authority
+  if (isPlainObject(la) && isPlainObject(la.revocation_authority) && Array.isArray(la.revocation_authority.keys)) {
+    const auth = [...la.revocation_authority.keys.map((k) => ['revocation_authority', k]), ['generation_authority', la.generation_authority], ['restore_admission_authority', la.restore_admission_authority]]
+      .map(([role, k]) => ({ role, key: isPlainObject(k) ? ed25519KeyIdentity(k.spki) : null }))
+    const seen = new Map()
+    for (const a of auth) {
+      if (a.key === null) continue
+      if (seen.has(a.key) && seen.get(a.key) !== a.role) p.push(`contract.live_authority: ${a.role} key is also the ${seen.get(a.key)} key (AUTHORITY.ROLE_OVERLAP)`)
+      seen.set(a.key, a.role)
+      if (a.key === rootKey || a.key === predKey || trusted.some((k) => k.key === a.key)) p.push(`contract.live_authority: ${a.role} key is also an owner, reader or issuer key (AUTHORITY.ROLE_OVERLAP)`)
+    }
+    // P12.4: each issuer role names a trusted key of exactly that identity
+    if (isPlainObject(la.issuer_keys)) for (const [role, id] of Object.entries(la.issuer_keys)) if (!isPlainObject(bundle.trusted_keys[id]) || bundle.trusted_keys[id].identity !== role) p.push(`contract.live_authority.issuer_keys.${role}: not a trusted key of identity ${role}`)
+  }
+  return [...new Set(p)]
+}
+
+/**
  * Accept a bundle only if it is structurally valid AND its recomputed revision equals the revision the caller pinned out-of-band.
  * @returns {{ok:true, policy:object}|{ok:false, problems:string[]}}
  */
@@ -201,9 +332,9 @@ export function loadPolicy(bundleIn, pinnedRevision) {
     if (shape.length) return { ok: false, problems: ['POLICY.MALFORMED', ...shape] }
     const problems = [...validateContract(bundle.contract), ...validateTrustedKeys(bundle.trusted_keys, bundle.contract)]
     // P12r2c: a transition continues EXACTLY this bundle's pinned parent, and the owner root is never also a trusted issuer key (role separation)
-    const tr = bundle.contract.restore_policy_transition; const root = bundle.contract.owner_root_of_trust
+    const tr = bundle.contract.restore_policy_transition
     if (tr !== undefined && (bundle.parent_revision === null || tr?.from_revision !== bundle.parent_revision)) problems.push('contract.restore_policy_transition: from_revision must equal the bundle parent_revision')
-    if (root !== undefined && isPlainObject(root) && Object.values(bundle.trusted_keys).some((k) => isPlainObject(k) && k.public_key === root.public_key)) problems.push('contract.owner_root_of_trust: must not also be a trusted issuer key')
+    problems.push(...roleSeparationProblems(bundle))
     if (problems.length) return { ok: false, problems: ['POLICY.INVALID', ...problems] }
     const revision = policyRevision(bundle)
     if (revision !== pinnedRevision) return { ok: false, problems: ['POLICY.REVISION_MISMATCH'] }
@@ -211,4 +342,50 @@ export function loadPolicy(bundleIn, pinnedRevision) {
     LOADED.add(policy)
     return { ok: true, policy }
   } catch { return { ok: false, problems: ['POLICY.LOAD_ERROR'] } }
+}
+
+/**
+ * P12r3 (Gamma E-3) — AUTHENTICATED POLICY LOADING. A SIGNED POLICY is `{schema, version, bundle, statement: {revision, parent_revision, sequence, issued_at}, signature: {alg: ed25519, key_id, value}}`: the owner
+ * root of trust signs the statement (domain below) on its own device (O-SIGN). The loader accepts it only when
+ *   * the TRUST ROOT the caller pinned OUT OF BAND (never read from the candidate's writable environment; on a live host it is part of the DH-01 installed pins) verifies the signature, and the bundle names exactly that
+ *     key as its own `owner_root_of_trust` (a policy cannot introduce its own root; rotating the root is an out-of-band re-pin ceremony);
+ *   * the statement's revision is the bundle's recomputed revision and its parent is the bundle's parent (REVISION BINDING), and loadPolicy accepts the bundle under that revision;
+ *   * against the last ACCEPTED signed policy (`previous = {revision, sequence}`, kept by the consumer): the same statement again, or EXACTLY the next one (sequence + 1, parent = previous revision). An older, skipped
+ *     or forked revision is refused (no rollback to a validly signed but superseded policy);
+ *   * issued_at is not in the future beyond the evidence clock skew.
+ * @param {object} envelope  @param {{trustRoot:{key_id:string, public_key:string}, previous?:{revision:string, sequence:number}|null, now?:number}} o
+ * @returns {{ok:true, policy:object}|{ok:false, problems:string[]}}  `policy` = a loaded policy (isLoadedPolicy) that is also SIGNED (isSignedPolicy), carrying `signed: {sequence, issued_at, key_id}`
+ */
+export const POLICY_SIGNATURE_DOMAIN = 'patelrep-developer-harness-v3-signed-policy\n'
+export const SIGNED_POLICY_SCHEMA = 'patelrep.developer-harness-v3.signed-policy'
+const SIGNED = new WeakSet()
+export const isSignedPolicy = (p) => typeof p === 'object' && p !== null && SIGNED.has(p) && LOADED.has(p)
+export function loadSignedPolicy(envelopeIn, { trustRoot, previous = null, now = Date.now() } = {}) {
+  const no = (...problems) => ({ ok: false, problems })
+  try {
+    const env = structuredClone(envelopeIn)
+    if (!exactKeys(trustRoot, ['key_id', 'public_key']) || !v.id(trustRoot.key_id) || ed25519KeyIdentity(trustRoot.public_key) === null) return no('POLICY.TRUST_ROOT_MISSING_OR_INVALID')
+    if (!exactKeys(env, ['schema', 'version', 'bundle', 'statement', 'signature']) || env.schema !== SIGNED_POLICY_SCHEMA || env.version !== 1) return no('POLICY.SIGNED_MALFORMED')
+    const st = env.statement; const s = env.signature
+    if (!exactKeys(st, ['revision', 'parent_revision', 'sequence', 'issued_at']) || !HEX64.test(st.revision) || !(st.parent_revision === null || HEX64.test(st.parent_revision)) || !Number.isSafeInteger(st.sequence) || st.sequence < 1 || !Number.isSafeInteger(st.issued_at) || st.issued_at <= 0) return no('POLICY.SIGNED_MALFORMED')
+    if (!exactKeys(s, ['alg', 'key_id', 'value']) || s.alg !== 'ed25519' || typeof s.value !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(s.value)) return no('POLICY.SIGNED_MALFORMED')
+    if (s.key_id !== trustRoot.key_id) return no('POLICY.SIGNER_NOT_TRUST_ROOT')
+    let ok = false; try { ok = edVerify(null, Buffer.from(`${POLICY_SIGNATURE_DOMAIN}${canonicalize(st)}`, 'utf8'), createPublicKey({ key: Buffer.from(trustRoot.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(s.value, 'base64')) } catch { ok = false }
+    if (!ok) return no('POLICY.SIGNATURE_INVALID')
+    if (!isPlainObject(env.bundle) || env.bundle.parent_revision !== st.parent_revision) return no('POLICY.SIGNED_PARENT_MISMATCH')
+    const root = env.bundle.contract?.owner_root_of_trust
+    if (!isPlainObject(root) || root.key_id !== trustRoot.key_id || ed25519KeyIdentity(root.public_key) !== ed25519KeyIdentity(trustRoot.public_key)) return no('POLICY.ROOT_NOT_PINNED')
+    const limitSkew = Number.isSafeInteger(env.bundle.contract?.limits?.evidence_clock_skew_seconds) ? env.bundle.contract.limits.evidence_clock_skew_seconds * 1000 : 0
+    if (!Number.isSafeInteger(now) || st.issued_at > now + limitSkew) return no('POLICY.SIGNED_FROM_FUTURE')
+    if (previous !== null) {
+      if (!exactKeys(previous, ['revision', 'sequence']) || !HEX64.test(previous.revision) || !Number.isSafeInteger(previous.sequence) || previous.sequence < 1) return no('POLICY.PREVIOUS_INVALID')
+      const same = st.sequence === previous.sequence && st.revision === previous.revision
+      if (!same && !(st.sequence === previous.sequence + 1 && st.parent_revision === previous.revision)) return no(st.sequence <= previous.sequence ? 'POLICY.SIGNED_ROLLBACK' : 'POLICY.SIGNED_CHAIN_BREAK')
+    }
+    const r = loadPolicy(env.bundle, st.revision); if (!r.ok) return r
+    const policy = deepFreeze({ revision: r.policy.revision, contract: structuredClone(r.policy.contract), trusted_keys: structuredClone(r.policy.trusted_keys), parent_revision: r.policy.parent_revision,
+      signed: { sequence: st.sequence, issued_at: st.issued_at, key_id: s.key_id } })
+    LOADED.add(policy); SIGNED.add(policy)
+    return { ok: true, policy }
+  } catch { return no('POLICY.LOAD_ERROR') }
 }

@@ -219,6 +219,8 @@ export class RevocationWitness {
     if (s.ledger_identity !== ledgerIdentity) return { ok: false, code: 'REVOCATION.WITNESS_WRONG_LEDGER' }
     return { ok: true, head: s.head ? { count: s.head.count, head_digest: s.head.head_digest } : null, authority: s.authority }
   }
+  /** Gamma E-3: the revocation authority the durable store is pinned to, re-read now (any ledger). @returns {{ok:true, authority:string}|{ok:false, code:string}} */
+  pinnedAuthority() { const s = this.#load(); return s.kind === 'ok' ? { ok: true, authority: s.authority } : { ok: false, code: s.kind === 'uninitialized' ? 'REVOCATION.WITNESS_UNINITIALIZED' : 'REVOCATION.WITNESS_CORRUPT' } }
   /** Verify `list` ITSELF (its own pinned keys) and advance to its head if it extends the witnessed one — under the lock, against the head RE-READ under the lock. Never lowers. @returns {{ok:true, advanced:boolean}|{ok:false, code:string}} */
   advance(list, { now, maxAgeMs, decisionKeys = [] }) {
     const release = this.#lock(); if (!release) return { ok: false, code: 'REVOCATION.WITNESS_BUSY' }
@@ -232,4 +234,17 @@ export class RevocationWitness {
       return { ok: true, advanced: true }
     } finally { release() }
   }
+}
+
+/**
+ * Gamma E-3 (AC-4, P12.1): a READ of the external revocation witness BOUND to the revocation authority of the AUTHENTICATED policy (policy-authority.mjs `revocationAuthority`, the fingerprint of the signed
+ * policy's revocation keys). Only a RevocationWitness is accepted — never a look-alike object or a caller's read function — and EVERY read re-checks that the durable store is pinned to exactly that authority (the
+ * store is re-read on each call, so a store re-initialized for another key set is refused at its next read, never trusted from construction).
+ * @param {RevocationWitness} witness  @param {string} authority  a revocationAuthorityFingerprint
+ * @returns {((ledgerIdentity:string) => ({ok:true, head:{count:number, head_digest:string}|null, authority:string}|{ok:false, code:string}))|null}  null = unusable witness or authority (the caller refuses)
+ */
+export function policyBoundWitnessRead(witness, authority) {
+  if (!(witness instanceof RevocationWitness) || typeof authority !== 'string' || !/^[0-9a-f]{64}$/.test(authority)) return null
+  if (witness.pinnedAuthority().authority !== authority) return null // pinned to another key set (or unreadable) at binding time: refused at once, not only at the first read
+  return Object.freeze((ledgerIdentity) => { const r = witness.read(ledgerIdentity); if (!r.ok) return r; return r.authority === authority ? r : { ok: false, code: 'REVOCATION.WITNESS_NOT_POLICY_AUTHORITY' } })
 }

@@ -1,0 +1,197 @@
+// Developer Harness V3 (Gamma E-6, AC-6) — the REAL backend of the supervisor handlers: the D3.3 worker VM architecture (runtime/vm-controller.mjs SSH to the guest, runtime/qemu-args.mjs, runtime/launcher.mjs
+// guest command forms) with every host process tree inside a native Job Object of the POLICY-pinned job helper (orchestrator/exclusion/native-helper-driver.mjs startNativeJob): the VM in `dh3-worker-vm`, each
+// session's SSH channel in `dh3-exec-<execution_id>`, each test unit in its own job. Guest commands are built from argv with POSIX single-quote quoting only (launcher.mjs shellQuote) and run as the guest
+// `worker` user with an environment rebuilt from nothing; guest answers are data, bounded, never authority.
+// SOURCE-LEVEL ONLY in this repository: it needs the owner-provisioned dh3-worker account, the installed and pinned native helper binaries, QEMU and a provisioned golden image (owner C-5 / C-13 ceremony and
+// the live acceptance of G-LIVE-ADAPTER / G-LIVE-RECOVERY-ADAPTERS). The hermetic tests exercise the handlers over a disposable fixture backend instead.
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, createReadStream, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { EventEmitter } from 'node:events'
+import path from 'node:path'
+import { startNativeJob } from '../../orchestrator/exclusion/native-helper-driver.mjs'
+import { isPolicyAuthority, nativeHelperPin } from '../../orchestrator/live/policy-authority.mjs'
+import { shellQuote } from '../../runtime/launcher.mjs'
+import { buildQemuArgs } from '../../runtime/qemu-args.mjs'
+import { SSH, createOverlay as createOverlayDisk, freePort, killWorkerProcesses, processFacts, sshArgs, sshExec } from '../../runtime/vm-controller.mjs'
+
+export const GUEST = Object.freeze({ home: '/home/worker', tasks: '/home/worker/tasks', dh3: '/home/worker/.dh3', mirror: '/srv/dh3/mirror.git', git: '/usr/bin/git', path: '/usr/local/bin:/usr/bin:/bin' })
+const SENTINEL = /^\{"type":"dh3_exit","code":(\d{1,3})\}$/
+const safeName = (s) => createHash('sha256').update(String(s)).digest('hex').slice(0, 32)
+const exitLine = `; printf '{"type":"dh3_exit","code":%d}\\n' "$?"`
+const taskChild = (p) => typeof p === 'string' && p.startsWith(`${GUEST.tasks}/`) && /^[0-9a-f]{32}$/.test(p.slice(GUEST.tasks.length + 1)) // a worktree path is the tasks root + safeName (32 hex)
+
+/**
+ * Gamma S8 (T5) — every guest command runs ENTIRELY in the guest `worker` user's own shell. /home/worker is the worker's 0700 home (infra/cloud-init.mjs): a `cd` into a worktree, the prompt redirect and the
+ * prompt removal done by the `ctl` login shell would be refused there. The ctl shell therefore only runs `sudo -n -u worker` with an environment rebuilt from nothing and a FIXED script whose operands are
+ * positional arguments (POSIX single-quoted): the worker's shell creates its own directories (the boot sanitizer leaves only the login files), changes directory, redirects and runs argv. No new privilege:
+ * ctl already runs exactly `sudo -u worker` (D3.3); nothing runs as root, nothing follows a worker-controlled path as another user.
+ */
+export function workerCommand(env, script, args) {
+  return `sudo -n -u worker -H /usr/bin/env -i ${Object.entries(env).map(([k, v]) => `${k}=${shellQuote(v)}`).join(' ')} /bin/sh -c ${shellQuote(script)} dh3 ${args.map((a) => shellQuote(a)).join(' ')}`.trimEnd()
+}
+export const WORKER_SCRIPTS = Object.freeze({
+  /** $1 tasks root, $2 scratch dir (created 0700 by the worker), $3 working directory, then argv */
+  inDir: 'umask 077; mkdir -p -- "$1" "$2" || exit 125; cd -- "$3" || exit 125; shift 3; exec "$@"',
+  /** $1 prompt file (the worker's own), then argv: run with the prompt on stdin, remove the prompt, keep the exit status */
+  session: 'p=$1; shift; cd /tmp || exit 125; "$@" < "$p"; s=$?; rm -f -- "$p"; exit $s',
+  /** $1 working directory, then argv */
+  test: 'cd -- "$1" || exit 125; shift; exec "$@"',
+  /** $1 byte cap, then argv: binary output as base64, cut at the cap (the cut fails the pipeline) */
+  binary: 'set -o pipefail; m=$1; shift; "$@" | head -c "$m" | base64 -w0',
+})
+const BASE_ENV = Object.freeze({ PATH: GUEST.path, HOME: GUEST.home, LC_ALL: 'C' })
+export const guestCommand = ({ cwd, env = {}, argv }) => workerCommand({ ...BASE_ENV, ...env }, WORKER_SCRIPTS.inDir, [GUEST.tasks, `${GUEST.dh3}/scratch`, cwd, ...argv])
+export const sessionCommand = ({ env, prompt, argv, timeoutS }) => `${workerCommand(env, WORKER_SCRIPTS.session, [prompt, '/usr/bin/timeout', '--kill-after=15s', `${timeoutS}s`, ...argv])}${exitLine}`
+export const testCommand = ({ env, cwd, argv, timeoutS }) => `${workerCommand(env, WORKER_SCRIPTS.test, [cwd, '/usr/bin/timeout', '--kill-after=10s', `${timeoutS}s`, ...argv])}${exitLine}`
+
+/** Gamma S8 (T3): the host-side output of a job is bounded: read incrementally (never re-read whole), at most `maxBytes` (the session stream bound with margin); beyond it the job is ended by the host. */
+export const JOB_OUTPUT = Object.freeze({ maxBytes: 16 * 1024 * 1024, readChunk: 1024 * 1024, pollMs: 200, claimCheckMs: 2_000, proofWaitMs: 1_500 })
+
+/** one job handle whose termination / emptiness operations are SERIALIZED (one helper conversation at a time) and whose first proof is kept (a later wait or terminate answers it) */
+export function serializedJob(job) {
+  let chain = Promise.resolve(); let proof = null
+  const run = (fn) => { const p = chain.then(fn, fn); chain = p.catch(() => {}); return p }
+  const keep = (r) => { if (r?.verified === true && proof === null) proof = r.proof; return r }
+  return Object.freeze({ alive: () => job.alive(), proof: () => proof, closeWithoutProof: () => job.closeWithoutProof?.(),
+    waitEmpty: (o) => run(async () => (proof ? { verified: true, proof } : keep(await job.waitEmpty(o)))),
+    terminate: (o) => run(async () => (proof ? { verified: true, proof } : keep(await job.terminate(o)))) })
+}
+
+/**
+ * A child-like view of a job whose stdout goes to a host file (the helper redirects it). Gamma S8: (T2) the guest's exit line is a CLAIM only — the channel closes when the HOST proves the job empty
+ * (wait_job_empty under the pinned helper); a false or early claim is ignored and checked again later, and a helper gone without a proof closes it UNPROVEN; (T3) the file is read incrementally and capped.
+ */
+export class JobChannel extends EventEmitter {
+  constructor(job, file, { maxBytes = JOB_OUTPUT.maxBytes, pollMs = JOB_OUTPUT.pollMs } = {}) {
+    super(); this.stdout = new EventEmitter(); this.job = job; this.file = file; this.pos = 0; this.tail = ''; this.done = false; this.code = null; this.claimed = false; this.checking = false; this.lastCheck = Date.now()
+    this.max = maxBytes; this.overflow = false; this.reason = null
+    this.timer = setInterval(() => this.poll(), pollMs); this.timer.unref?.()
+  }
+  /** at most one bounded chunk of NEW bytes per call (never the whole file again) */
+  readNew() {
+    let size = 0; try { size = statSync(this.file).size } catch { size = 0 }
+    if (size > this.max) return { overflow: true }
+    if (size <= this.pos) return { bytes: 0 }
+    const n = Math.min(size - this.pos, JOB_OUTPUT.readChunk); const buf = Buffer.alloc(n); let fd = null; let got = 0
+    try { fd = openSync(this.file, 'r'); got = readSync(fd, buf, 0, n, this.pos) } catch { got = 0 } finally { if (fd !== null) try { closeSync(fd) } catch { /* closed */ } }
+    if (got <= 0) return { bytes: 0 }
+    const chunk = buf.subarray(0, got); this.pos += got
+    const lines = (this.tail + chunk.toString('utf8')).split('\n'); this.tail = lines.pop().slice(-4096)
+    for (const l of lines) { const m = SENTINEL.exec(l.trim()); if (m) { this.code = Number(m[1]); this.claimed = true } }
+    this.stdout.emit('data', chunk); return { bytes: got }
+  }
+  poll() {
+    if (this.done || this.overflow) return
+    const r = this.readNew(); if (r.overflow) { this.overflowed(); return }
+    if (this.claimed || !this.job.alive() || Date.now() - this.lastCheck > 5 * JOB_OUTPUT.claimCheckMs) this.verifyEnd() // a claim, a gone helper, or periodically: the host decides
+  }
+  async verifyEnd() {
+    if (this.checking || this.done) return
+    if (this.job.alive() && this.lastFailed && Date.now() - this.lastFailed < JOB_OUTPUT.claimCheckMs) return // a false claim is re-checked at most every claimCheckMs
+    this.checking = true; this.lastCheck = Date.now()
+    try {
+      const w = await this.job.waitEmpty({ timeoutMs: JOB_OUTPUT.proofWaitMs })
+      if (w?.verified === true) { for (let i = 0; i < 64; i += 1) { const r = this.readNew(); if (r.overflow) { this.overflowed(); return } if (!r.bytes) break } this.finish(this.code, null); return } // complete: drain, then close
+      if (!this.job.alive()) { this.code = null; this.finish(null, 'JOB_ENDED_UNPROVEN'); return } // the helper is gone with no proof: nothing is claimed (the supervisor keeps the job tracked)
+      this.claimed = false; this.lastFailed = Date.now() // a false or early claim (the guest can write its own stdout): keep reading, check a later claim again
+    } catch { this.claimed = false; this.lastFailed = Date.now() } finally { this.checking = false }
+  }
+  overflowed() {
+    if (this.overflow) return; this.overflow = true; this.code = null
+    this.job.terminate({ timeoutMs: 10_000 }).catch(() => null).finally(() => this.finish(null, 'OUTPUT_LIMIT'))
+  }
+  finish(code, reason) { if (this.done) return; this.done = true; this.reason = reason; clearInterval(this.timer); try { rmSync(this.file, { force: true }) } catch { /* bounded garbage */ } this.emit('close', code, code === null ? (reason ?? 'JOB_ENDED') : null) }
+  kill() { this.job.terminate({ timeoutMs: 10_000 }).catch(() => {}) }
+}
+
+/**
+ * @param {{authority:object, W:object, cfg:{name:string, ram_mb:number, cpus:number, accel:string, ssh_port?:number}, L:{qemu:string, qemuImg:string}, hostDir:string, golden:{path:string, sealedFile:string},
+ *          candidateBuilder?:Function, attestationFacts:Function, plan:Function}} o
+ */
+export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candidateBuilder = null, attestationFacts, plan }) {
+  if (!isPolicyAuthority(authority)) throw Object.assign(new Error('SUPERVISOR.AUTHORITY_NOT_POLICY'), { code: 'SUPERVISOR.AUTHORITY_NOT_POLICY' })
+  const jobPin = nativeHelperPin(authority, 'job'); let vm = null // {job, record}
+  const ssh = (command, o = {}) => sshExec(W, cfg, command, o)
+  const runGuest = (cwd, env, argv, { input = null, timeoutMs = 120_000 } = {}) => ssh(guestCommand({ cwd, env, argv }), { input, timeoutMs }) // Gamma S8 (T5): cd INSIDE the worker's shell
+  async function inJob({ jobId, guestCommand }) {
+    const out = path.join(hostDir, 'jobs', `${jobId}-${randomUUID()}.out`); writeFileSync(out, '', { mode: 0o600 })
+    const job = await startNativeJob({ pin: jobPin, jobId, command: SSH, args: [...sshArgs(W, cfg, { extra: ['-T'] }), guestCommand], stdoutFile: out })
+    return job.ok ? { ok: true, job, out } : { ok: false, code: job.code }
+  }
+  return Object.freeze({
+    paths: Object.freeze({ worktree: (t) => `${GUEST.tasks}/${safeName(t)}`, tasksRoot: () => GUEST.tasks, mirror: () => GUEST.mirror, notes: (x) => `${GUEST.dh3}/notes/${safeName(x)}.md`, scratch: (n) => `${GUEST.dh3}/scratch/${n}` }),
+    async git(cwd, args, { env = {}, input = null, timeoutMs = 120_000 } = {}) { const r = runGuest(cwd, env, [GUEST.git, ...args], { input, timeoutMs }); return { code: r.code, stdout: Buffer.from(r.out, 'utf8'), stderr: '' } },
+    async stat(root, rel) { const r = runGuest(root, {}, ['/usr/bin/stat', '-c', '%F|%s|%a', '--', rel]); if (r.code !== 0) return { type: 'missing' }; const [t, s, m] = r.out.trim().split('|'); return { type: t === 'regular file' || t === 'regular empty file' ? 'file' : t === 'directory' ? 'dir' : t === 'symbolic link' ? 'link' : 'other', size: Number(s), executable: (parseInt(m, 8) & 0o111) !== 0 } },
+    async read(root, rel, max) { const r = runGuest(root, {}, ['/bin/sh', '-c', 'head -c "$1" -- "$2" | base64 -w0', 'sh', String(max + 1), rel]); return r.code === 0 ? Buffer.from(r.out.trim(), 'base64') : null },
+    async readGuest(file, max) { const r = runGuest('/', {}, ['/bin/sh', '-c', 'test -f "$2" || exit 0; head -c "$1" -- "$2" | base64 -w0', 'sh', String(max), file]); return r.code === 0 ? Buffer.from(r.out.trim(), 'base64') : null },
+    async remove(file) { runGuest('/', {}, ['/bin/rm', '-f', '--', file]) },
+    // Gamma closeout §3 (replacement restore): ONLY a direct child of the guest tasks root (the supervisor's own staging and task directories, never a path a caller names), as the guest worker user
+    async removeTree(dir) { if (!taskChild(dir)) throw Object.assign(new Error('SUPERVISOR.PATH_OUTSIDE_TASKS'), { code: 'SUPERVISOR.PATH_OUTSIDE_TASKS' }); runGuest('/', {}, ['/bin/rm', '-rf', '--', dir]) },
+    async moveTree(from, to) { if (!taskChild(from) || !taskChild(to)) return false; return runGuest('/', {}, ['/bin/sh', '-c', 'test ! -e "$2" && test ! -L "$2" && /bin/mv -T -- "$1" "$2"', 'sh', from, to]).code === 0 }, // never over an existing path
+    // a bundle needs a REF: HEAD (checked to be the candidate) minus the base; a raw sha range would be an empty bundle
+    async bundle(repo, { from, to }) { const f = `${GUEST.dh3}/scratch/${safeName(`${repo}${to}`)}.bundle`; if (runGuest(repo, {}, [GUEST.git, 'rev-parse', 'HEAD']).out.trim() !== to) return Buffer.alloc(0); runGuest(repo, {}, [GUEST.git, 'bundle', 'create', '-q', f, 'HEAD', `^${from}`]); const b = await this.readGuest(f, 512 * 1024 * 1024); await this.remove(f); return b ?? Buffer.alloc(0) },
+    // Gamma S8 (2 MiB bound, enforced early): the bundle is built in the guest and SIZED there; a bundle over `maxBytes` is removed unread (never a byte of it in this process)
+    async bundleBounded(repo, { from, to, maxBytes }) {
+      const f = `${GUEST.dh3}/scratch/${safeName(`bounded\n${repo}${to}`)}.bundle`
+      if (runGuest(repo, {}, [GUEST.git, 'rev-parse', 'HEAD']).out.trim() !== to) return { ok: false, code: 'HEAD_MOVED' }
+      if (runGuest(repo, {}, [GUEST.git, 'bundle', 'create', '-q', f, 'HEAD', `^${from}`]).code !== 0) { await this.remove(f); return { ok: false, code: 'FAILED' } }
+      const st = runGuest('/', {}, ['/usr/bin/stat', '-c', '%s', '--', f]); const size = Number(st.out.trim())
+      if (st.code !== 0 || !Number.isSafeInteger(size) || size < 0) { await this.remove(f); return { ok: false, code: 'FAILED' } }
+      if (size > maxBytes) { await this.remove(f); return { ok: false, code: 'TOO_LARGE', size } }
+      const b = await this.readGuest(f, maxBytes); await this.remove(f); return b && b.length === size ? { ok: true, bundle: b } : { ok: false, code: 'FAILED' }
+    },
+    // Gamma S8 (C3): a git command with BINARY output (object contents), base64 in transit, cut at `maxBytes` (a cut output is `tooLarge`, never a truncated answer)
+    async gitBinary(cwd, args, { input = null, maxBytes, timeoutMs = 300_000 } = {}) {
+      const r = runGuest(cwd, {}, ['/bin/bash', '-c', WORKER_SCRIPTS.binary, 'dh3', String(maxBytes + 1), GUEST.git, ...args], { input, timeoutMs })
+      const out = Buffer.from(String(r.out ?? '').trim(), 'base64'); if (out.length > maxBytes) return { code: null, tooLarge: true }
+      return { code: r.code, stdout: out }
+    },
+    async keepCandidate({ candidate_sha, bundle }) { writeFileSync(path.join(hostDir, 'candidates', `${candidate_sha}.bundle`), bundle, { mode: 0o600 }) },
+    async guestProcesses() { const r = ssh('pgrep -c -u worker; true', { timeoutMs: 60_000 }); const n = Number(r.out.trim()); return r.code === 0 && Number.isSafeInteger(n) ? { count: n } : null },
+    async killGuestProcesses() { return killWorkerProcesses(W, cfg) === true },
+    async spawnSession({ jobId, argv, env, stdin, timeoutMs }) {
+      const prompt = `${GUEST.dh3}/prompts/${safeName(jobId)}.txt`
+      const w = ssh(`sudo -n -u worker -H /bin/sh -c ${shellQuote(`umask 077; mkdir -p ${GUEST.dh3}/prompts && cat > ${prompt}`)}`, { input: stdin, timeoutMs: 60_000 }); if (w.code !== 0) return { ok: false, code: 'SUPERVISOR.PROMPT_DELIVERY_FAILED' }
+      // Gamma S8 (T5): the redirect from the prompt and its removal happen in the WORKER's shell (the prompt is in its 0700 home); ctl only prints the exit line, which is a claim (T2)
+      const cmd = sessionCommand({ env, prompt, argv, timeoutS: Math.ceil(timeoutMs / 1000) })
+      const j = await inJob({ jobId, guestCommand: cmd }); if (!j.ok) return j
+      const job = serializedJob(j.job) // Gamma S8 (T2): the channel and the handlers share ONE serialized helper conversation and its first proof
+      return { ok: true, job, child: new JobChannel(job, j.out) }
+    },
+    async runInJob({ jobId, argv, cwd, timeoutMs, env }) {
+      const j = await inJob({ jobId, guestCommand: testCommand({ env, cwd, argv, timeoutS: Math.ceil(timeoutMs / 1000) }) }); if (!j.ok) return j
+      const job = serializedJob(j.job); const ch = new JobChannel(job, j.out); let output = ''; ch.stdout.on('data', (d) => { if (output.length < 1024 * 1024) output += String(d) })
+      const timedOut = await new Promise((r) => { const t = setTimeout(() => { ch.kill(); r(true) }, timeoutMs + 20_000); ch.once('close', () => { clearTimeout(t); r(false) }) })
+      const status = ch.code; return { ok: true, job, status, signal: null, timed_out: timedOut || status === 124 || status === 137 || ch.reason === 'OUTPUT_LIMIT', output }
+    },
+    vm: Object.freeze({
+      async record() { return vm?.record ?? null },
+      async liveness(record) {
+        if (!vm || record !== vm.record) return { supervisor: false, qemu: false, qemuImage: null, reused: false }
+        const f = processFacts([record.qemu_pid]); const q = Array.isArray(f) ? f.find((p) => p.pid === record.qemu_pid) : null
+        const qOk = !!q && /^qemu-system-x86_64\.exe$/i.test(q.name ?? '') && Math.abs((q.created_ms ?? NaN) - Date.parse(record.qemu_start)) <= 10_000 && (q.cmdline ?? '').includes(`-name ${cfg.name}`)
+        return { supervisor: vm.job.alive(), qemu: f === null ? null : qOk, qemuImage: q?.name ?? null, reused: !!q && !qOk }
+      },
+      async start({ instanceId }) {
+        if (vm?.job.alive()) return { ok: false, code: 'WORKER.ALREADY_RUNNING' }
+        const port = cfg.ssh_port ?? await freePort(); cfg.ssh_port = port
+        const j = await startNativeJob({ pin: jobPin, jobId: 'dh3-worker-vm', command: L.qemu, args: buildQemuArgs({ name: cfg.name, ramMb: cfg.ram_mb, cpus: cfg.cpus, accel: cfg.accel, taskDisk: W.task, authDisk: W.auth, seedIso: null, sshPort: port }) })
+        if (!j.ok) return { ok: false, code: j.code }
+        vm = { job: j, record: Object.freeze({ schema: 'patelrep.developer-harness-v3.vm-supervisor', supervisor_pid: process.pid, qemu_pid: j.rootPid, marker: `dh3:${cfg.name}:${instanceId}`, qemu_start: new Date().toISOString(), state: 'running' }) }
+        return { ok: true }
+      },
+      async stop({ jobId }) {
+        if (!vm) return { verified: false }
+        try { sshExec(W, cfg, 'sudo -n systemctl poweroff --no-block', { timeoutMs: 30_000 }) } catch { /* the job termination below is the stop */ }
+        const r = vm.job.jobId === jobId ? await vm.job.terminate({ timeoutMs: 60_000 }) : { verified: false }; vm = null
+        return r.verified ? { verified: true, job_result: r.proof } : { verified: false }
+      },
+      async golden() { let sealed = null; try { sealed = JSON.parse(readFileSync(golden.sealedFile, 'utf8')).sha256 } catch { sealed = null } let ro = false; try { ro = (statSync(golden.path).mode & 0o222) === 0 } catch { ro = false } return { path: golden.path, sealed_sha256: sealed, read_only: ro } },
+      hashFile: (file) => new Promise((resolve) => { const h = createHash('sha256'); createReadStream(file).on('data', (d) => h.update(d)).on('error', () => resolve(null)).on('end', () => resolve(h.digest('hex'))) }),
+      async buildGoldenCandidate() { return candidateBuilder ? candidateBuilder() : { ok: false, inputs_verified: false } }, // the dh3 provision pipeline (owner-run): never writes the sealed golden
+      // a fresh task overlay on the VERIFIED golden (D3.3 createOverlay: the backing chain is the reset; the old overlay is discarded)
+      async createOverlay({ golden_sha256 }) { if (vm) return { ok: false, code: 'WORKER.ALREADY_RUNNING' }; try { createOverlayDisk(L, W.task, golden.path, cfg.disk_gb ?? 40) } catch { return { ok: false, code: 'WORKER.OVERLAY_FAILED' } } return { ok: true, golden_sha256 } },
+    }),
+    attestationFacts, plan,
+  })
+}

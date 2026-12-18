@@ -16,12 +16,18 @@ import path from 'node:path'
 import { atomicWriteJson, readJsonState } from '../../lib/atomic.mjs'
 import { isAncestor } from '../release/merge-lineage.mjs'
 import { WORKFLOWS } from '../release/release-contract.mjs'
-import { verifyV3ProductionRequest } from '../../../production-v3-request.mjs'
+import { claimDocument, verifyV3ProductionRequest } from '../../../production-v3-request.mjs'
+// Gamma C-8 (opt-in scenario `p10Claims`, with `p10Verifier`): after the REAL verifier accepted a V3 request, the simulated workflow CLAIMS it exactly as claimV3Request does — a create-only tag
+// `refs/tags/p10-claim/<request_id>` naming a one-file orphan commit whose claim.json is `claimDocument(...)` — BEFORE any production access; a second run of an already claimed request is refused before production
+// (P10.REQUEST_ALREADY_CLAIMED). Faults for the F-3 consequences: `claimDelayMs` (the tag becomes visible to reads only later: T-3), `deleteRun(id)` (the run and its artifacts vanish from listings, the claim
+// stays: T-4), `cancelBeforeClaim: {cancellingMs}` (the first V3 run is cancelled after verification and BEFORE its claim: it stays `in_progress` while cancelling, then completes `cancelled` with no artifact: T-6).
 
 export const V3_RELEASER = 'patelrep-v3-releaser[bot]'
 export const V3_RECOVERY = 'patelrep-v3-recovery[bot]'
 export const EXISTING_AUTOMATION = 'patelrep-app[bot]'
 export const SIM_P10_BLOB = 'a1'.repeat(20) // the simulated git blob id of the P10 workflow definitions (labelled; the real ids are owner-pinned in the contract)
+/** Gamma C-4: the simulated ROLLBACK definition has its own blob (two workflows, two definitions); SIM_P10_BLOB stays the release definition's id. */
+export const SIM_P10_ROLLBACK_BLOB = 'b2'.repeat(20)
 const DEFAULTS = Object.freeze({ releaseMs: 12 * 60_000, stabilizationMs: 3 * 60_000, rollbackMs: 8 * 60_000, deployHealthEveryMs: 15 * 60_000, autoRollbackEnabled: true, v3Mode: false })
 const next = (v) => { const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(v); return `v${m[1]}.${m[2]}.${Number(m[3]) + 1}` }
 
@@ -40,7 +46,7 @@ export class SimProduction {
   /** The workflow_dispatch API (called through SimGitHub.call with a production-scoped credential). Returns nothing: GitHub answers 204. */
   dispatch(workflow, inputs, { actor }) {
     if (![WORKFLOWS.release, WORKFLOWS.rollback].includes(workflow)) throw Object.assign(new Error('GITHUB.WORKFLOW_NOT_DISPATCHABLE'), { status: 404, code: 'GITHUB.WORKFLOW_NOT_DISPATCHABLE' })
-    const run = { id: (this.s.n.run += 1), workflow, event: 'workflow_dispatch', inputs: { ...inputs }, actor, attempt: 1, status: 'queued', conclusion: null, created_at: this.clock() }
+    const run = { id: (this.s.n.run += 1), workflow, event: 'workflow_dispatch', head_branch: 'main', inputs: { ...inputs }, actor, attempt: 1, status: 'queued', conclusion: null, created_at: this.clock(), head_sha: this.github.s.main } // the commit of `main` the dispatch ran on
     this.s.runs.push(run); this.s.ops.push({ op: 'dispatch', workflow, at: this.clock(), inputs: { ...inputs } }); this.save(); return run.id
   }
   /** P10 (simulated): a request carrying `admission_valid_until` is refused when the run STARTS after it. */
@@ -53,13 +59,13 @@ export class SimProduction {
     if (run.workflow === WORKFLOWS.rollback && run.actor === EXISTING_AUTOMATION && this.s.runs.some((r) => r.workflow === WORKFLOWS.auto_rollback_request && String(r.id) === String(src))) return { mode: 'automated_incident', ok: true }
     // P10 (design, labelled): a V3 identity's request is accepted only in v3Mode, only from the V3 App of THAT role, with a V3 request id
     const v3 = this.sc.v3Mode === true && /^v3-(rel|rec)-[0-9a-f]{16,}$/.test(src) && run.actor === (run.workflow === WORKFLOWS.release ? V3_RELEASER : V3_RECOVERY)
-    if (v3 && this.sc.p10Verifier === true) { const p = this.#p10(run); return { mode: 'v3_request', ok: p.ok, code: p.code } }
+    if (v3 && this.sc.p10Verifier === true) { const p = this.#p10(run); return { mode: 'v3_request', ok: p.ok, code: p.code, verified: p.verified ?? null } }
     return { mode: v3 ? 'v3_request' : 'automated_unverified', ok: v3 }
   }
   /** The simulated run name exactly as the workflows' `run-name` renders it. */
   #title(run) { const i = run.inputs; const src = i.automation_source_run_id ? ` (automated request from run ${i.automation_source_run_id})` : ''; return run.workflow === WORKFLOWS.release ? `Production Release ${i.release_sha || 'main-tip'}${src}` : `Production Rollback ${i.target_version}${src}` }
   /** W8: the git blob of the simulated P10 workflow file of `which` (release | rollback) — what the reader reads at main and what the workflow's own checkout has. `scenario.workflowBlobs` (set by the release harness from its ONE
-   *  effective contract: the owner-pinned ids of the repository contract, which on b4e9bdb3 ARE the content-addressed blobs of the two workflow files) or the labelled simulated id. */
+   *  effective contract: the owner-pinned ids of the repository contract, which on main 1d0646ee ARE the content-addressed blobs of the two workflow files) or the labelled simulated id. */
   #blob(which) { const b = this.sc.workflowBlobs?.[which]; return typeof b === 'string' ? b : SIM_P10_BLOB }
   /** P10 C2: the REAL verifier, labelled acceptance of exactly the simulation flag (see the header). */
   #p10(run) {
@@ -68,8 +74,18 @@ export class SimProduction {
     const r = verifyV3ProductionRequest({ mode, inputs: run.inputs, actor: run.actor, triggeringActor: run.actor, runAttempt: run.attempt, runId: run.id, artifact: run.inputs.admission_artifact, readerKeys: this.sc.readerKeys ?? null,
       now: run.started_at ?? this.clock(), workflowBlobSha: this.#blob(mode), priorRuns: listing, listingComplete: true })
     run.p10 = r.ok ? 'OK' : r.code
-    return r.ok || r.code === 'P10.SIMULATED_ADMISSION_REFUSED' ? { ok: true } : { ok: false, code: r.code }
+    return r.ok || r.code === 'P10.SIMULATED_ADMISSION_REFUSED' ? { ok: true, verified: r.ok ? { request_id: r.request_id, admission_digest: r.admission_digest, target_sha: r.target_sha } : null } : { ok: false, code: r.code }
   }
+  /** Gamma C-8: the create-only claim of a VERIFIED live request (only under `p10Claims`; a simulated admission is never claimed). @returns {null|string} null = claimed (or no claim in this scenario), else the refusal */
+  #claim(run, mode, prov) {
+    if (this.sc.p10Claims !== true || !prov.verified) return null
+    const req = prov.verified.request_id; const claims = (this.s.claims ??= {})
+    if (Object.hasOwn(claims, req)) return 'REQUEST_ALREADY_CLAIMED' // GitHub answers 422 "Reference already exists": the request was claimed by an earlier run
+    const now = this.clock(); claims[req] = { doc: claimDocument({ mode, requestId: req, targetSha: prov.verified.target_sha, admissionDigest: prov.verified.admission_digest, runId: run.id }), run_id: run.id, at: now, visible_at: now + (this.sc.claimDelayMs ?? 0) }
+    run.claimed = true; return null
+  }
+  /** Gamma C-8 (T-4): the run is deleted (its listing entry and its artifacts vanish; GitHub deletes a run's artifacts with it); a claim it wrote stays. */
+  deleteRun(runId) { const run = this.s.runs.find((r) => r.id === runId); if (!run) return false; run.deleted = true; delete this.s.artifacts[runId]; this.save(); return true }
   #finish(run, conclusion, evidence) { run.status = 'completed'; run.conclusion = conclusion; run.completed_at = this.clock(); this.#artifact(run.id, run.workflow === WORKFLOWS.release ? 'production-release-evidence' : 'production-rollback-evidence', evidence) }
 
   #startRelease(run) {
@@ -80,6 +96,8 @@ export class SimProduction {
     run.plan = { ev }
     if (!prov.ok) return { refuse: prov.code ?? 'PROVENANCE_REFUSED' }
     if (this.#expired(run)) return { refuse: 'REQUEST_EXPIRED' } // P10 (simulated): the workflow's FIRST step refuses a request after its valid_until — before any production access
+    if (prov.verified && this.sc.cancelBeforeClaim && !this.s.n.cancelled_before_claim) { this.s.n.cancelled_before_claim = 1; return { cancel: true } } // Gamma C-8 T-6: cancelled between verification and claim
+    { const c = this.#claim(run, 'release', prov); if (c) return { refuse: c } } // Gamma C-8: the claim, before any production access
     const inc = this.#openIncident()
     if (inc && i.reentry_source_run_id !== String(inc.rollback_run_id)) return { refuse: 'REENTRY_REQUIRED' } // an open automated-rollback incident blocks every automated release without re-entry
     const pr = g.prs.find((p) => p.merged && p.merge_commit_sha === i.release_sha)
@@ -134,6 +152,7 @@ export class SimProduction {
       target: { requested_version: i.target_version, resolved: !!target, version: target?.tag ?? null, sha: target?.sha ?? null }, mutations: { database: 'not_mutated_by_workflow', release_record: 'not_created_by_workflow' }, after_runtime: { state: 'unproven' }, disposition: 'refused_before_production_access' }
     if (!prov.ok) { if (prov.code) ev.refusal = prov.code; return this.#finish(run, 'failure', ev) }
     if (this.#expired(run)) { ev.disposition = 'refused_request_expired'; return this.#finish(run, 'failure', ev) }
+    { const c = this.#claim(run, 'rollback', prov); if (c) { ev.refusal = c; return this.#finish(run, 'failure', ev) } } // Gamma C-8: the claim, before any production access
     if (!target || !isAncestor(this.github.s.commits, target.sha, this.github.s.main)) { ev.disposition = 'refused_before_target_resolution'; return this.#finish(run, 'failure', ev) }
     const failed = this.s.runs.filter((r) => r.workflow === WORKFLOWS.release && r.status === 'completed').at(-1); const fev = failed ? this.s.artifacts[failed.id]?.['production-release-evidence'] : null
     if (fev && fev.mutations.database !== 'no_change') { ev.disposition = 'refused_before_deployment'; return this.#finish(run, 'failure', ev) } // compatibility: never a reverse migration
@@ -154,12 +173,13 @@ export class SimProduction {
       const running = this.s.runs.find((r) => [WORKFLOWS.release, WORKFLOWS.rollback].includes(r.workflow) && r.status === 'in_progress')
       if (running) {
         if (running.completes_at > now) break
+        if (running.cancelling_until != null) { running.status = 'completed'; running.conclusion = 'cancelled'; running.completed_at = running.completes_at; continue } // Gamma C-8 T-6: terminal only now; no artifact, nothing deployed
         if (running.workflow === WORKFLOWS.release) { this.#completeRelease(running); running.completed_at = running.completes_at; this.#stabilize(running) } else { this.#rollback(running); running.completed_at = running.completes_at }
         continue
       }
       const q = this.s.runs.find((r) => [WORKFLOWS.release, WORKFLOWS.rollback].includes(r.workflow) && r.status === 'queued'); if (!q) break
       q.status = 'in_progress'; q.started_at = Math.max(q.created_at, ...this.s.runs.filter((r) => r.completed_at != null && r.workflow !== WORKFLOWS.stabilization && r.workflow !== WORKFLOWS.auto_rollback_request).map((r) => r.completed_at))
-      if (q.workflow === WORKFLOWS.release) { const s = this.#startRelease(q); if (!s.ok) { q.plan.ev.refusal = s.refuse; this.#finish(q, 'failure', q.plan.ev); q.completed_at = q.started_at; this.#stabilize(q); continue } q.completes_at = q.started_at + this.sc.releaseMs }
+      if (q.workflow === WORKFLOWS.release) { const s = this.#startRelease(q); if (s.cancel) { q.cancel_requested_at = q.started_at; q.cancelling_until = q.completes_at = q.started_at + (this.sc.cancelBeforeClaim.cancellingMs ?? 0); continue } if (!s.ok) { q.plan.ev.refusal = s.refuse; this.#finish(q, 'failure', q.plan.ev); q.completed_at = q.started_at; this.#stabilize(q); continue } q.completes_at = q.started_at + this.sc.releaseMs }
       else q.completes_at = q.started_at + this.sc.rollbackMs
     }
     while (this.s.last_health_at + this.sc.deployHealthEveryMs <= now) { this.s.last_health_at += this.sc.deployHealthEveryMs; this.s.deploy_health.push({ at: this.s.last_health_at, ok: this.s.runtime.health === 'ok', sha: this.s.runtime.sha }) }
@@ -168,7 +188,7 @@ export class SimProduction {
   /** What the PUBLIC endpoints and the read-only workflow listing show (the reader's view). Throws during an outage. */
   view() {
     if (this.s.down) throw Object.assign(new Error('PRODUCTION.UNREACHABLE'), { code: 'PRODUCTION.UNREACHABLE' })
-    this.tick(); const s = structuredClone(this.s); const vis = (r) => r.workflow !== WORKFLOWS.stabilization || r.completed_at <= this.clock()
+    this.tick(); const s = structuredClone(this.s); const vis = (r) => r.deleted !== true && (r.workflow !== WORKFLOWS.stabilization || r.completed_at <= this.clock())
     const rt = s.runtime
     return { simulated: true, at: this.clock(), workflow_fence: this.sc.v3Mode === true && this.sc.requestExpiry !== false ? { release: { request_expiry: true, blob_sha: this.#blob('release') }, rollback: { request_expiry: true, blob_sha: this.#blob('rollback') } } : {}, releases: s.releases, runs: s.runs.filter(vis), artifacts: Object.fromEntries(Object.entries(s.artifacts).filter(([id]) => vis(s.runs.find((r) => String(r.id) === String(id)) ?? {}))), incidents: s.incidents, deploy_health: s.deploy_health.slice(-20),
       runtime: { api: { status: rt.health === 'ok' ? 'ok' : 'degraded', db: rt.db, environment: 'production', release_sha: rt.sha, release_version: rt.version }, ready: { status: rt.health === 'ok' ? 'ready' : 'not_ready', database: rt.schema, release_sha: rt.sha, release_version: rt.version }, web: { release_sha: rt.web_sha, release_version: rt.web_version, api_url: this.sc.apiUrlDrift ? 'https://retired-api.example.invalid' : 'https://noble-cooperation-production.up.railway.app' } } }

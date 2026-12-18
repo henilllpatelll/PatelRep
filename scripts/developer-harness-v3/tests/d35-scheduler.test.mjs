@@ -162,7 +162,9 @@ test('crash recovery with several admitted slots: one task\'s worker liveness is
     const s = new Scheduler(h.engine)
     const r = await s.round()
     assert.ok(r.stuck.includes(t1)); assert.ok(!r.ran.some((x) => x.id === t1), 'the stuck task is not scheduled')
-    await driveSched(h, s)
+    // Gamma S11 (Sonnet S10 F1): t1's unresolved termination is now re-verified on its persisted back-off and, past the bound (doc 25 §1), blocked ISOLATION_UNPROVEN for the owner. Running the clock to
+    // idle here would cross that bound; the rounds stay inside the back-off window, where the other task's progress is what this test examines
+    for (let i = 0; i < 4; i += 1) await s.round()
     // t1's session is NOT proven dead, so it still counts against the governor's single reasoning allowance: t2 recovered and is runnable, but no second session is started
     assert.equal(L.getTask(t2).state, 'planning'); assert.equal(L.db.prepare('SELECT COUNT(*) c FROM executions WHERE task_id=?').get(t2).c, 1, 'no replacement session while another may still be alive')
     assert.equal(s.capacity().ai, 0)

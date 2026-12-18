@@ -53,7 +53,7 @@ test('SEC-13: the chain order is MACHINE-ENFORCED — P8 is never a substitute f
 
 test('A10 preservation: the historical proposals stay byte-for-byte with their pinned digests (P8, R31 and the chain files); the historical P11 ordering text is preserved and superseded by d39r_chain, not rewritten', () => {
   const m = manifest()
-  for (const id of ['P8', 'P8v2', 'P9', 'P11', 'R31', 'R31r1', 'R42R43', 'R57T1', 'P12r2c', 'R57T1t']) { const p = m.proposals.find((x) => x.id === id); assert.ok(p, id); assert.equal(createHash('sha256').update(readFileSync(path.join(PROPOSALS, p.file))).digest('hex'), p.sha256, id) }
+  for (const id of ['P8', 'P8v2', 'P9', 'P11', 'R31', 'R31r1', 'R42R43', 'R57T1', 'P12r2c', 'R57T1t', 'P12r2c1', 'R57T2', 'P12r3']) { const p = m.proposals.find((x) => x.id === id); assert.ok(p, id); assert.equal(createHash('sha256').update(readFileSync(path.join(PROPOSALS, p.file))).digest('hex'), p.sha256, id) }
   assert.deepEqual(m.proposals.find((p) => p.id === 'P11').applies_after, ['P8', 'P9'], 'historical text kept'); assert.equal(m.proposals.find((p) => p.id === 'R31').sha256, 'b5b75796e1ce939e2f2c66cb017d6006309eed48bdc020c5c969b809168ce58f')
   assert.equal(m.proposals.find((p) => p.id === 'R31r1').rebases, 'R31'); assert.deepEqual(m.d39r_chain.never_substitute.P8v2, ['P8'])
 })

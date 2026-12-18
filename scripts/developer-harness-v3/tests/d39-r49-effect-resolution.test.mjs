@@ -21,23 +21,40 @@ const reservation = (h) => one(h, "SELECT state FROM release_reservations WHERE 
 const HOUR = 3_600_000
 
 // ----------------------------------------------------------------------------------------------- the pure rule
-const obs = (state, fence) => ({ state, details: fence === undefined ? {} : { fence } })
+// Gamma C-4/C-5: the fence names the admission it was read for, and the CURRENT observation attests every counted read as a distinct, fenced acquisition of that admission (`fenced_reads`)
+const AD = 'd'.repeat(64)
+const attest = (rows, fence, over = {}) => rows.filter((r) => r.state === 'absent').map((r) => ({ acquisition_id: r.read_id, acquired_at: r.observed_at, admission_digest: AD, valid_until: fence.valid_until, blob_sha: fence.blob_sha, ...over }))
+const obs = (state, fence, rows = [], over = {}) => ({ state, details: fence === undefined ? {} : { fence: { admission_digest: AD, ...fence }, fenced_reads: attest(rows, fence, over) } })
 const F = (vu, over = {}) => ({ kind: 'workflow_request_expiry', valid_until: vu, blob_sha: 'a'.repeat(40), ...over })
 const R = (state, id, at) => ({ state, read_id: id, observed_at: at })
+const PV = (vu) => ({ valid_until: vu, admission_digest: AD })
 
 test('R-49 fenceAbsenceProven: only the CURRENT absent read with the reader\'s own fence statement, every counted read taken after valid_until + grace, two distinct spaced reads, nothing ever present / conflicting', () => {
   const vu = 1_000_000; const late = vu + FENCE_DEFAULTS.graceMs; const ok = [R('absent', 'r1', late + 1), R('absent', 'r2', late + 1 + FENCE_DEFAULTS.gapMs)]
-  assert.equal(fenceAbsenceProven(ok, obs('absent', F(vu)), { valid_until: vu }).proven, true)
-  assert.equal(fenceAbsenceProven(ok, obs('absent'), { valid_until: vu }).code, 'OBSERVATION.FENCE_NOT_ATTESTED', 'no fence statement: never provable (today\'s workflows)')
-  assert.equal(fenceAbsenceProven(ok, obs('absent', F(vu + 1)), { valid_until: vu }).code, 'OBSERVATION.FENCE_NOT_ATTESTED', 'a fence for another validity')
-  assert.equal(fenceAbsenceProven(ok, obs('absent', F(vu)), {}).proven, false, 'the request itself carries no valid_until')
-  assert.equal(fenceAbsenceProven(ok, obs('present', F(vu)), { valid_until: vu }).proven, false)
-  assert.equal(fenceAbsenceProven([...ok, R('present', 'r3', late + 5)], obs('absent', F(vu)), { valid_until: vu }).code, 'OBSERVATION.PRESENT_SEEN', 'present wins forever')
-  assert.equal(fenceAbsenceProven([...ok, R('conflict', 'r3', late + 5)], obs('absent', F(vu)), { valid_until: vu }).code, 'OBSERVATION.CONFLICT_SEEN')
-  assert.equal(fenceAbsenceProven([R('absent', 'r1', vu + 1), R('absent', 'r2', vu + 100_000)], obs('absent', F(vu)), { valid_until: vu }).proven, false, 'reads before valid_until + grace do not count (a run could still start)')
-  assert.equal(fenceAbsenceProven([R('absent', 'r1', late + 1)], obs('absent', F(vu)), { valid_until: vu }).code, 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN', 'one read is not enough')
-  assert.equal(fenceAbsenceProven([R('absent', 'r1', late + 1), R('absent', 'r1', late + 1 + FENCE_DEFAULTS.gapMs)], obs('absent', F(vu)), { valid_until: vu }).code, 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN', 'the SAME read counted twice is one read')
-  assert.equal(fenceAbsenceProven([R('absent', 'r1', late + 1), R('absent', 'r2', late + 2)], obs('absent', F(vu)), { valid_until: vu }).code, 'OBSERVATION.FENCE_READS_TOO_CLOSE')
+  const run = (rows, o = obs('absent', F(vu), rows), p = PV(vu)) => fenceAbsenceProven(rows, o, p)
+  assert.equal(run(ok).proven, true)
+  assert.equal(run(ok, obs('absent')).code, 'OBSERVATION.FENCE_NOT_ATTESTED', 'no fence statement: never provable (today\'s workflows)')
+  assert.equal(run(ok, obs('absent', F(vu + 1), ok)).code, 'OBSERVATION.FENCE_NOT_ATTESTED', 'a fence for another validity')
+  assert.equal(run(ok, obs('absent', F(vu), ok), { admission_digest: AD }).proven, false, 'the request itself carries no valid_until')
+  assert.equal(run(ok, obs('present', F(vu), ok)).proven, false)
+  const pr = [...ok, R('present', 'r3', late + 5)]; assert.equal(run(pr, obs('absent', F(vu), pr)).code, 'OBSERVATION.PRESENT_SEEN', 'present wins forever')
+  const cf = [...ok, R('conflict', 'r3', late + 5)]; assert.equal(run(cf, obs('absent', F(vu), cf)).code, 'OBSERVATION.CONFLICT_SEEN')
+  const early = [R('absent', 'r1', vu + 1), R('absent', 'r2', vu + 100_000)]; assert.equal(run(early).proven, false, 'reads before valid_until + grace do not count (a run could still start)')
+  const one = [R('absent', 'r1', late + 1)]; assert.equal(run(one).code, 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN', 'one read is not enough')
+  const twice = [R('absent', 'r1', late + 1), R('absent', 'r1', late + 1 + FENCE_DEFAULTS.gapMs)]; assert.equal(run(twice, obs('absent', F(vu), [twice[0]])).code, 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN', 'the SAME read counted twice is one read')
+  const close = [R('absent', 'r1', late + 1), R('absent', 'r2', late + 2)]; assert.equal(run(close).code, 'OBSERVATION.FENCE_READS_TOO_CLOSE')
+})
+
+test('Gamma C-4/C-5 fence binding: the fence must name THIS admission, and only reads the current observation attests as distinct fenced acquisitions of exactly this admission, fence and time are counted', () => {
+  const vu = 1_000_000; const late = vu + FENCE_DEFAULTS.graceMs; const ok = [R('absent', 'acq-1', late + 1), R('absent', 'acq-2', late + 1 + FENCE_DEFAULTS.gapMs)]
+  assert.equal(fenceAbsenceProven(ok, obs('absent', F(vu), ok), PV(vu)).proven, true, 'control')
+  assert.equal(fenceAbsenceProven(ok, { state: 'absent', details: { fence: { ...F(vu), admission_digest: 'e'.repeat(64) }, fenced_reads: attest(ok, F(vu)) } }, PV(vu)).code, 'OBSERVATION.FENCE_ADMISSION_MISMATCH', 'a fence read for another admission')
+  assert.equal(fenceAbsenceProven(ok, obs('absent', F(vu), ok), { valid_until: vu }).code, 'OBSERVATION.FENCE_ADMISSION_MISMATCH', 'a request that names no admission')
+  assert.equal(fenceAbsenceProven(ok, obs('absent', F(vu), []), PV(vu)).code, 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN', 'ledger rows the reader does not attest count for nothing (a re-signed cached read, a row from another view)')
+  for (const [over, why] of [[{ admission_digest: 'e'.repeat(64) }, 'another admission'], [{ blob_sha: 'b'.repeat(40) }, 'another fence blob'], [{ valid_until: vu + 1 }, 'another validity']]) assert.equal(fenceAbsenceProven(ok, obs('absent', F(vu), ok, over), PV(vu)).proven, false, why)
+  const moved = { state: 'absent', details: { fence: { ...F(vu), admission_digest: AD }, fenced_reads: attest(ok, F(vu)).map((a, i) => (i === 1 ? { ...a, acquired_at: a.acquired_at + 1 } : a)) } }
+  assert.equal(fenceAbsenceProven(ok, moved, PV(vu)).proven, false, 'an attested time that is not the row\'s time is not that read')
+  const partial = obs('absent', F(vu), [ok[0]]); assert.equal(fenceAbsenceProven(ok, partial, PV(vu)).code, 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN', 'only attested reads count')
 })
 
 // ----------------------------------------------------------------------------------------------- (a) + (c): no fence

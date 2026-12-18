@@ -1,7 +1,7 @@
 // D3.4 wiring of the D3.3 components (trusted launcher, governors, recovery primitives) and the activation-gate register.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createD33Adapters, planSession } from '../orchestrator/d33-adapters.mjs'
@@ -14,7 +14,7 @@ import { buildPolicy, NOW, trustedFor } from './helpers.mjs'
 import { fileURLToPath } from 'node:url'
 import { loadContractFile } from '../authority/contract.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
-import { D36_CLOSED, D36_CLOSURE_RECORD, D36_EVIDENCE_IDS, D36_RESIDUALS, D36_RETAINED_PREPARED, D36_SECTIONS, D36_TRUSTED_MAIN, HISTORICAL_REGISTER, closedIds, entryDigest, entryDigestWithoutStatusAndClosure, historicalCounts } from './d36-closure-fixture.mjs'
+import { D36_CLOSED, D36_CLOSURE_RECORD, D36_EVIDENCE_IDS, D36_RESIDUALS, D36_RETAINED_PREPARED, D36_SECTIONS, D36_TRUSTED_MAIN, HISTORICAL_REGISTER, POST_CLOSURE_TEXT_AMENDMENTS, closedIds, entryDigest, entryDigestWithoutStatusAndClosure, historicalCounts } from './d36-closure-fixture.mjs'
 
 const AUTH = normalizeAuthStatus({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max', planTier: 'max_5x', loginExpiresAt: '2026-12-22T08:46:11.014Z' }, { now: NOW })
 const launch = (over = {}) => { const { env, origins } = buildWorkerEnvironment({ proxyUrl: 'http://127.0.0.1:3128', nodeHeapMb: 1024 }); return { ...buildTrustedLaunch({ env, origins, effectiveSettings: { ...MANAGED_SETTINGS }, authFacts: AUTH, extraUsage: { enabled: false, basis: 't' } }), ...over } }
@@ -70,8 +70,13 @@ test('D3.6 FORMAL CLOSURE (doc 77): exactly the five owner-approved gates are cl
   for (const [id, status, digest, digestWithoutStatus] of HISTORICAL_REGISTER.rows) {
     const g = byId(id)
     if (D36_CLOSED.includes(id)) { assert.equal(status, 'prepared', `${id} was prepared before the closure`); assert.equal(entryDigestWithoutStatusAndClosure(g), digestWithoutStatus, `${id}: nothing but status and closure changed`) }
-    else { assert.equal(entryDigest(g), digest, `${id} is byte-for-byte the historical entry`); assert.ok(!Object.hasOwn(g, 'closure'), `${id}: an unclosed gate carries no closure evidence`) }
+    else if (Object.hasOwn(POST_CLOSURE_TEXT_AMENDMENTS, id)) { // Gamma E-7: exactly ONE reviewed text field changed; restoring its historical value gives back the historical entry byte for byte
+      const a = POST_CLOSURE_TEXT_AMENDMENTS[id]; assert.equal(g[a.field], a.amended, `${id}: the amended ${a.field} is exactly the reviewed text`); assert.equal(g.status, status, `${id}: status unchanged`)
+      assert.equal(entryDigest({ ...g, [a.field]: a.historical }), digest, `${id}: nothing but ${a.field} changed`); assert.ok(!Object.hasOwn(g, 'closure'), `${id}: an unclosed gate carries no closure evidence`)
+      assert.ok(existsSync(path.join(ROOT, a.record.split(' ')[0])), `${id}: the amendment record exists`)
+    } else { assert.equal(entryDigest(g), digest, `${id} is byte-for-byte the historical entry`); assert.ok(!Object.hasOwn(g, 'closure'), `${id}: an unclosed gate carries no closure evidence`) }
   }
+  assert.deepEqual(Object.keys(POST_CLOSURE_TEXT_AMENDMENTS).filter((id) => D36_CLOSED.includes(id)), [], 'a text amendment never touches a closed gate')
   // 5. evidence binding: record section that exists, trusted main, live evidence identifiers, residuals kept OPEN and named in that section of the record
   const doc = readFileSync(path.join(ROOT, D36_CLOSURE_RECORD), 'utf8')
   for (const id of D36_CLOSED) {

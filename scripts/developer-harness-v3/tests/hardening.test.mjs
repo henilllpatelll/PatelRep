@@ -177,15 +177,15 @@ let n = 0
 const lev = (task, over = {}) => ({ event_id: `h${++n}`, idempotency_id: `hi${n}`, task_id: task.task_id, kind: 'transition', expected_revision: task.state_revision, fencing_token: task.fencing_token, ...over })
 const step = (task, to, extra = {}) => { const r = applyEvent(LC, task, lev(task, { to, ...extra })); assert.equal(r.ok, true, `${task.state} -> ${to}: ${r.problems}`); return r.task }
 const walk = (task, states) => states.reduce((t, s) => step(t, s), task)
-const TO_MERGED = ['queued', 'planning', 'implementing', 'testing', 'independent_review', 'publishing', 'ci_running', 'staging_verification', 'merge_eligible', 'merged']
-const fresh = (over = {}) => createTask({ task_id: 'task-1', security_review_required: false, ...over })
+const TO_MERGED = ['queued', 'planning', 'implementing', 'testing', 'independent_review', 'security_review', 'publishing', 'ci_running', 'staging_verification', 'merge_eligible', 'merged'] // R57T2 (D-9): the security review is never skipped
+const fresh = (over = {}) => createTask({ task_id: 'task-1', ...over })
 
 test('review #5: head and policy changes respect the task\'s EFFECTIVE state while it waits or is blocked', () => {
   const merged = walk(fresh(), TO_MERGED)
   const waiting = step(merged, 'waiting_external', { reason_code: 'GITHUB_UNAVAILABLE' })
   assert.deepEqual(applyEvent(LC, waiting, lev(waiting, { kind: 'head_changed', head_sha: HEAD })).problems, ['EVENT.HEAD_CHANGE_AFTER_MERGE'])
   assert.deepEqual(applyEvent(LC, waiting, lev(waiting, { kind: 'policy_changed', policy_revision: 'a'.repeat(64) })).problems, ['EVENT.POLICY_CHANGE_AFTER_MERGE'])
-  const ci = walk(fresh(), TO_MERGED.slice(0, 7))
+  const ci = walk(fresh(), TO_MERGED.slice(0, 8))
   const blocked = step(ci, 'blocked', { reason_code: 'OWNER_DECISION_REQUIRED' })
   const changed = applyEvent(LC, blocked, lev(blocked, { kind: 'head_changed', head_sha: HEAD }))
   assert.equal(changed.ok, true); assert.equal(changed.task.state, 'blocked'); assert.equal(changed.task.resume_to, 'testing', 'a blocked task no longer resumes into stale verification')
@@ -196,18 +196,18 @@ test('review #5: head and policy changes respect the task\'s EFFECTIVE state whi
 })
 
 test('review #11: a policy revision change invalidates all evidence and sends a verified task back to testing', () => {
-  const t = walk(fresh(), TO_MERGED.slice(0, 7))
+  const t = walk(fresh(), TO_MERGED.slice(0, 8))
   const r = applyEvent(LC, t, lev(t, { kind: 'policy_changed', policy_revision: 'b'.repeat(64) }))
   assert.equal(r.ok, true); assert.equal(r.task.state, 'testing'); assert.deepEqual(r.invalidated, ['*'])
   assert.equal(applyEvent(LC, r.task, lev(r.task, { kind: 'policy_changed', policy_revision: 'b'.repeat(64) })).invalidated.length, 0, 'same revision is a no-op')
   assert.deepEqual(applyEvent(LC, t, lev(t, { kind: 'policy_changed' })).problems, ['EVENT.POLICY_REVISION_REQUIRED'])
 })
 
-test('review #11: security review is mandatory or skipped according to the task, never optional', () => {
+test('review #11 under R57T2 (D-9): the security review is mandatory for every task, never optional and never skipped', () => {
   const req = walk(createTask({ task_id: 'task-1' }), ['queued', 'planning', 'implementing', 'testing', 'independent_review'])
   assert.deepEqual(applyEvent(LC, req, lev(req, { to: 'publishing' })).problems, ['TRANSITION.SECURITY_REVIEW_REQUIRED'])
-  const skip = walk(fresh(), ['queued', 'planning', 'implementing', 'testing', 'independent_review'])
-  assert.deepEqual(applyEvent(LC, skip, lev(skip, { to: 'security_review' })).problems, ['TRANSITION.SECURITY_REVIEW_NOT_REQUIRED'])
+  assert.equal(step(req, 'security_review').state, 'security_review')
+  assert.throws(() => createTask({ task_id: 'task-1', security_review_required: false }), /TASK.SECURITY_REVIEW_WAIVER_REFUSED/, 'the waiver cannot be constructed')
 })
 
 test('review #10: a wait that began as remediation can only return to implementing, however many waiting states it passes through', () => {

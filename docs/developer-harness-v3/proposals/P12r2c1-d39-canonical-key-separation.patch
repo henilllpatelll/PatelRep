@@ -1,0 +1,84 @@
+diff --git a/scripts/developer-harness-v3/authority/contract.mjs b/scripts/developer-harness-v3/authority/contract.mjs
+index 9221cb01eb1fbbcb08a9479fe483a6ba9707dc3d..e8e3521930f5847fdb46f0c850c89488f4644f30 100644
+--- a/scripts/developer-harness-v3/authority/contract.mjs
++++ b/scripts/developer-harness-v3/authority/contract.mjs
+@@ -35,7 +35,21 @@ export const REQUIRED_PROHIBITED = Object.freeze(['push_to_main_directly', 'forc
+ export const RESTORE_TRANSITION_DOMAIN = 'patelrep-developer-harness-v3-restore-policy-transition\n'
+ const HEX64 = /^[0-9a-f]{64}$/
+ const exactKeys = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
+-const ed25519Spki = (b64) => { try { return typeof b64 === 'string' && createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' }).asymmetricKeyType === 'ed25519' } catch { return false } }
++/**
++ * P12r2c1 (Gamma review C-1): the IDENTITY of an Ed25519 key is its raw 32-byte public key read from the PARSED key, never the encoded string. Node's base64 decoder ignores whitespace and missing padding, so
++ * the same key has many spellings; a key is therefore accepted ONLY in its canonical form (padded standard base64 of exactly the DER SPKI the parsed key re-exports). Any other spelling, any other key type and
++ * anything unparseable is refused. @returns {string|null} the hex raw key (identity), or null
++ */
++export function ed25519KeyIdentity(b64) {
++  try {
++    if (typeof b64 !== 'string' || b64.length > 512 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null
++    const der = Buffer.from(b64, 'base64'); if (der.toString('base64') !== b64) return null
++    const k = createPublicKey({ key: der, format: 'der', type: 'spki' }); if (k.asymmetricKeyType !== 'ed25519') return null
++    if (!k.export({ type: 'spki', format: 'der' }).equals(der)) return null
++    const x = Buffer.from(k.export({ format: 'jwk' }).x, 'base64url'); return x.length === 32 ? x.toString('hex') : null
++  } catch { return null }
++}
++const ed25519Spki = (b64) => ed25519KeyIdentity(b64) !== null
+ function ownerRootProblems(r) {
+   if (!exactKeys(r, ['key_id', 'alg', 'public_key']) || !v.id(r.key_id) || r.alg !== 'ed25519' || !ed25519Spki(r.public_key)) return ['contract.owner_root_of_trust: must be exactly {key_id, alg: ed25519, public_key (Ed25519 SPKI)}']
+   return []
+@@ -48,7 +62,7 @@ function restoreTransitionProblems(t, root) {
+   const c = t.continuation
+   if (!exactKeys(c, ['enumeration_digest', 'entry_count', 'merkle_root', 'authority_log_seq', 'witness_head']) || !HEX64.test(c.enumeration_digest) || !HEX64.test(c.merkle_root) || !Number.isSafeInteger(c.entry_count) || c.entry_count < 0 || c.entry_count > 100000 || !Number.isSafeInteger(c.authority_log_seq) || c.authority_log_seq < 0) return bad('invalid continuation')
+   if (!exactKeys(c.witness_head, ['count', 'head_digest']) || !Number.isSafeInteger(c.witness_head.count) || c.witness_head.count < 0 || !HEX64.test(c.witness_head.head_digest)) return bad('invalid witness_head')
+-  if (!exactKeys(t.predecessor_reader_key, ['key_id', 'spki']) || !v.id(t.predecessor_reader_key.key_id) || !ed25519Spki(t.predecessor_reader_key.spki) || t.predecessor_reader_key.spki === root.public_key) return bad('invalid predecessor_reader_key')
++  if (!exactKeys(t.predecessor_reader_key, ['key_id', 'spki']) || !v.id(t.predecessor_reader_key.key_id) || !ed25519Spki(t.predecessor_reader_key.spki) || ed25519KeyIdentity(t.predecessor_reader_key.spki) === ed25519KeyIdentity(root.public_key)) return bad('invalid predecessor_reader_key') // P12r2c1: compared by key identity
+   const s = t.owner_signature
+   if (!exactKeys(s, ['alg', 'key_id', 'value']) || s.alg !== 'ed25519' || s.key_id !== root.key_id || typeof s.value !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(s.value)) return bad('invalid owner_signature')
+   const { owner_signature: _s, ...body } = t
+@@ -169,7 +183,9 @@ export function validateTrustedKeys(keys, contract) {
+     try {
+       const pub = createPublicKey({ key: Buffer.from(k.public_key, 'base64'), format: 'der', type: 'spki' })
+       if (pub.asymmetricKeyType !== 'ed25519') p.push(`key ${id}: not an Ed25519 key`)
+-      const der = pub.export({ type: 'spki', format: 'der' }).toString('base64')
++      const ident = ed25519KeyIdentity(k.public_key) // P12r2c1: canonical encoding required; duplicates are found by key identity
++      if (pub.asymmetricKeyType === 'ed25519' && ident === null) p.push(`key ${id}: public key is not in canonical encoding`)
++      const der = ident ?? pub.export({ type: 'spki', format: 'der' }).toString('base64')
+       if (seenKeys.has(der)) p.push(`key ${id}: the same public key is already registered as ${seenKeys.get(der)}`)
+       else seenKeys.set(der, id)
+     } catch { p.push(`key ${id}: public key unparseable`) }
+@@ -189,6 +205,24 @@ function deepFreeze(o) {
+   return o
+ }
+ 
++/**
++ * P12r2c1 (Gamma review C-1): role separation by KEY IDENTITY (ed25519KeyIdentity), never by encoded string. The owner root of trust is never also a trusted issuer key. The predecessor reader key (verification of
++ * enumerated documents only) is never trusted in the new policy under ANOTHER identity than delivery_verifier, and in compromise mode (the outgoing key is suspected) it is not trusted at all.
++ * Every unparseable or non-canonical key is already refused by validateContract / validateTrustedKeys; here it simply matches nothing.
++ */
++function roleSeparationProblems(bundle) {
++  const p = []; const root = bundle.contract.owner_root_of_trust; const tr = bundle.contract.restore_policy_transition
++  const trusted = Object.values(bundle.trusted_keys).filter(isPlainObject).map((k) => ({ identity: k.identity, key: ed25519KeyIdentity(k.public_key) })).filter((k) => k.key !== null)
++  const rootKey = isPlainObject(root) ? ed25519KeyIdentity(root.public_key) : null
++  if (rootKey !== null && trusted.some((k) => k.key === rootKey)) p.push('contract.owner_root_of_trust: must not also be a trusted issuer key')
++  const predKey = isPlainObject(tr) && isPlainObject(tr.predecessor_reader_key) ? ed25519KeyIdentity(tr.predecessor_reader_key.spki) : null
++  if (predKey !== null) {
++    if (trusted.some((k) => k.key === predKey && k.identity !== 'delivery_verifier')) p.push('contract.restore_policy_transition: predecessor_reader_key must not be trusted under another identity')
++    if (tr.mode === 'compromise' && trusted.some((k) => k.key === predKey)) p.push('contract.restore_policy_transition: a suspected (compromise mode) predecessor_reader_key must not stay trusted')
++  }
++  return p
++}
++
+ /**
+  * Accept a bundle only if it is structurally valid AND its recomputed revision equals the revision the caller pinned out-of-band.
+  * @returns {{ok:true, policy:object}|{ok:false, problems:string[]}}
+@@ -201,9 +235,9 @@ export function loadPolicy(bundleIn, pinnedRevision) {
+     if (shape.length) return { ok: false, problems: ['POLICY.MALFORMED', ...shape] }
+     const problems = [...validateContract(bundle.contract), ...validateTrustedKeys(bundle.trusted_keys, bundle.contract)]
+     // P12r2c: a transition continues EXACTLY this bundle's pinned parent, and the owner root is never also a trusted issuer key (role separation)
+-    const tr = bundle.contract.restore_policy_transition; const root = bundle.contract.owner_root_of_trust
++    const tr = bundle.contract.restore_policy_transition
+     if (tr !== undefined && (bundle.parent_revision === null || tr?.from_revision !== bundle.parent_revision)) problems.push('contract.restore_policy_transition: from_revision must equal the bundle parent_revision')
+-    if (root !== undefined && isPlainObject(root) && Object.values(bundle.trusted_keys).some((k) => isPlainObject(k) && k.public_key === root.public_key)) problems.push('contract.owner_root_of_trust: must not also be a trusted issuer key')
++    problems.push(...roleSeparationProblems(bundle))
+     if (problems.length) return { ok: false, problems: ['POLICY.INVALID', ...problems] }
+     const revision = policyRevision(bundle)
+     if (revision !== pinnedRevision) return { ok: false, problems: ['POLICY.REVISION_MISMATCH'] }

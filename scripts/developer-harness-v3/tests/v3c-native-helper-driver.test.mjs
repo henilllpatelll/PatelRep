@@ -120,7 +120,7 @@ test('exclusion driver: the pinned stub acquires for THIS process; abandoned => 
   assert.equal((await excl(pin, { lockPath: 'controller.lock' })).code, 'EXCLUSION.LOCK_PATH_NOT_ABSOLUTE')
   assert.equal((await excl({ path: pin.path, sha256: '0'.repeat(64) })).code, 'NATIVE.HELPER_DIGEST_MISMATCH')
   assert.equal((await acquireNativeExclusion({ pin: null, lockPath })).code, 'NATIVE.HELPER_UNPINNED')
-  assert.deepEqual(acquireOsExclusion(), { ok: false, code: 'EXCLUSION.OS_LOCK_NOT_IMPLEMENTED' }, 'no os_lock is minted from a driver result: the trusted pin source does not exist')
+  assert.deepEqual(acquireOsExclusion(), { ok: false, code: 'EXCLUSION.OS_LOCK_NOT_HELD' }, 'no os_lock is minted from a bare driver result: only a policy lock armed with the policy generation authority (Gamma E-3) mints one')
 })
 
 test('exclusion driver refusals: another holder, foreign holder, describe mismatch, wrong lock path, predecessor not proven gone, stale or malformed results', async () => {

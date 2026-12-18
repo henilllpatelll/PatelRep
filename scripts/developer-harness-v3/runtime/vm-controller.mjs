@@ -128,8 +128,8 @@ export function identifyProcesses(record, procs, { vmName = null } = {}) {
   return { supervisor: supOk, qemu: qOk, qemuImage: q?.name ?? null, reused: (!!s && !supOk) || (!!q && !qOk) }
 }
 
-/** Host process facts for the recorded pids (CIM; read-only). */
-function processFacts(pids) {
+/** Host process facts for the recorded pids (CIM; read-only). Exported for the Gamma E-6 supervisor backend's instance identity check. */
+export function processFacts(pids) {
   const ids = pids.filter((p) => Number.isInteger(p) && p > 0)
   if (!ids.length) return []
   const r = run(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', `@(Get-CimInstance Win32_Process -Filter "${ids.map((p) => `ProcessId=${p}`).join(' OR ')}" | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; name = $_.Name; created_ms = [int64](([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()); cmdline = $_.CommandLine } }) | ConvertTo-Json -Compress -Depth 2`], { timeoutMs: 60000 })

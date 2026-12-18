@@ -1,68 +1,67 @@
-// Developer Harness V3 (D3.4) — authenticated issuer IPC (loopback-free: a Windows named pipe, or a unix socket elsewhere).
-//
-// Authentication is a per-connection challenge-response with a per-role secret (HMAC-SHA256 over the server's fresh challenge and the canonical request):
-//   * a captured request cannot be replayed (the challenge is fresh per connection and bound into the MAC),
-//   * a different role's secret does not authenticate (one secret file per issuer),
-//   * the request is a closed schema {op, params}; the server dispatches only operations that role's IssuerCore allows.
-// HONEST LIMIT: Node cannot read a named-pipe client's SID, so peer identity here is "possession of the role secret" plus the pipe/secret ACLs from
-// key-custody.aclPlan. Real OS-enforced process identity needs the dedicated accounts (gate G-ISSUER-ACCOUNTS); this layer is defence in depth, not that.
-import net from 'node:net'
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import path from 'node:path'
-import { rmSync } from 'node:fs'
-import { canonicalize } from '../../lib/canonical.mjs'
+// Developer Harness V3 (D3.4; Gamma E-4 / E-5, AC-1 / AC-3) — issuer IPC over the policy-pinned NATIVE PIPE HELPER (transports/pipe-helper.mjs). The former per-role HMAC secret is REMOVED: the controller holds
+// no issuer secret and reads no secret file (AC-3). Identity is the token-user SID the helper measures on both ends: the controller proves the server is the issuer account the signed policy names, and the
+// issuer's helper admits only the policy's controller account. Protocol: ONE request line {op, params} (closed schema, bounded), ONE reply line, then the connection ends. The server dispatches only the
+// operations its IssuerCore allows. There is no unauthenticated or shared-secret fallback.
+import { accountEndpoint } from '../../transports/ipc-client.mjs'
+import { servePipe } from '../../transports/pipe-helper.mjs'
 
 export const MAX_FRAME = 64 * 1024
-export const ipcPath = (name, dir) => (process.platform === 'win32' ? `\\\\.\\pipe\\dh3-${name}` : path.join(dir, `${name}.sock`))
-const mac = (secret, challenge, req) => createHmac('sha256', secret).update(`${challenge}\n${canonicalize(req)}`).digest('hex')
-const rmac = (secret, challenge, o) => createHmac('sha256', secret).update(`resp\n${challenge}\n${canonicalize(o)}`).digest('hex')
-const eq = (a, b) => { const x = Buffer.from(a); const y = Buffer.from(b); return x.length === y.length && timingSafeEqual(x, y) }
 const OPNAME = /^[a-z_]{3,40}$/
+const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
+const err = (code) => Object.assign(new Error(code), { code })
+/** the issuer IPC endpoint of an account handle (separate from that account's frame-protocol service endpoint) */
+export const issuerEndpoint = (handleId, o = {}) => accountEndpoint(`${handleId}-issuer`, o)
 
-export function startIssuerServer({ listenPath, secret, core, maxConnections = 8, requestTimeoutMs = 5000 }) {
-  if (!Buffer.isBuffer(secret) || secret.length < 32) throw new Error('IPC.SECRET_TOO_SHORT')
-  if (process.platform !== 'win32') rmSync(listenPath, { force: true })
-  let active = 0
-  const server = net.createServer((sock) => {
-    if (active >= maxConnections) { sock.on('error', () => {}); sock.end('{"ok":false,"code":"IPC.BUSY"}\n'); return }
-    active += 1; sock.setEncoding('utf8'); sock.setTimeout(requestTimeoutMs, () => sock.destroy())
-    const challenge = randomBytes(24).toString('hex'); let buf = ''; let done = false
-    sock.on('close', () => { active -= 1 }); sock.on('error', () => {})
-    const reply = (o) => { if (!done) { done = true; sock.end(`${JSON.stringify({ ...o, rmac: rmac(secret, challenge, o) })}\n`) } } // the SERVER proves it knows the secret too: a squatter cannot answer
-    sock.write(`${JSON.stringify({ challenge })}\n`)
-    sock.on('data', (chunk) => {
-      buf += chunk
-      if (buf.length > MAX_FRAME) return reply({ ok: false, code: 'IPC.FRAME_TOO_LARGE' })
-      const nl = buf.indexOf('\n'); if (nl < 0) return
-      let msg; try { msg = JSON.parse(buf.slice(0, nl)) } catch { return reply({ ok: false, code: 'IPC.MALFORMED' }) }
-      if (!msg || typeof msg !== 'object' || typeof msg.mac !== 'string' || typeof msg.op !== 'string' || !OPNAME.test(msg.op) || Object.keys(msg).some((k) => !['op', 'params', 'mac'].includes(k))) return reply({ ok: false, code: 'IPC.MALFORMED' })
-      const req = { op: msg.op, params: msg.params ?? {} }
-      let expected; try { expected = mac(secret, challenge, req) } catch { return reply({ ok: false, code: 'IPC.MALFORMED' }) }
-      if (!eq(expected, msg.mac)) return reply({ ok: false, code: 'IPC.AUTH_FAILED' })
-      let out; try { out = core.handle(req.op, req.params) } catch { out = { ok: false, code: 'IPC.HANDLER_ERROR' } }
-      return reply(out)
-    })
+/**
+ * @param {{authority:object, role:string, core:{handle:Function}, launcher?:string|null, endpointFor?:(handle:string)=>string, maxConnections?:number, requestTimeoutMs?:number}} o  `role` = the issuer custody role
+ * @returns {Promise<{ok:true, close:Function}|{ok:false, code:string}>}
+ */
+export async function startIssuerServer({ authority, role, core, launcher = null, endpointFor = (h) => issuerEndpoint(h), maxConnections = 8, requestTimeoutMs = 5000 }) {
+  if (!core || typeof core.handle !== 'function') return { ok: false, code: 'IPC.CORE_MISSING' }
+  const acct = authority?.provisioning?.roles?.[role]; if (!acct) return { ok: false, code: 'PIPE.ROLE_NOT_PROVISIONED' }
+  let endpoint; try { endpoint = endpointFor(acct.handle_id) } catch { return { ok: false, code: 'IPC.ENDPOINT_INVALID' } }
+  return servePipe({ authority, role, endpoint, launcher, maxInstances: Math.max(1, Math.min(16, maxConnections)), onConnection: (c) => serveOne(c, core, requestTimeoutMs) })
+}
+function serveOne(c, core, timeoutMs) {
+  let buf = Buffer.alloc(0); let done = false
+  const t = setTimeout(() => { done = true; c.destroy() }, timeoutMs); t.unref?.()
+  const reply = (o) => { if (done) return; done = true; clearTimeout(t); c.end(Buffer.from(`${JSON.stringify(plain(o) ? o : { ok: false, code: 'IPC.HANDLER_ERROR' })}\n`)) }
+  c.on('close', () => clearTimeout(t))
+  c.on('data', (d) => {
+    if (done) return
+    buf = Buffer.concat([buf, d]); if (buf.length > MAX_FRAME) return reply({ ok: false, code: 'IPC.FRAME_TOO_LARGE' })
+    const nl = buf.indexOf(0x0a); if (nl < 0) return
+    let msg; try { msg = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, nl))) } catch { return reply({ ok: false, code: 'IPC.MALFORMED' }) }
+    if (!plain(msg) || typeof msg.op !== 'string' || !OPNAME.test(msg.op) || Object.keys(msg).some((k) => k !== 'op' && k !== 'params') || (msg.params !== undefined && !plain(msg.params))) return reply({ ok: false, code: 'IPC.MALFORMED' })
+    Promise.resolve().then(() => core.handle(msg.op, msg.params ?? {})).then(reply, () => reply({ ok: false, code: 'IPC.HANDLER_ERROR' }))
   })
-  return new Promise((resolve, reject) => { server.once('error', reject); server.on('error', () => {}); server.listen(listenPath, () => resolve({ server, close: () => new Promise((r) => server.close(() => r())) })) })
 }
 
-/** One request per connection. Rejects on timeout/transport error; a refusal from the issuer is a normal `{ok:false}` result. */
-export function callIssuer({ listenPath, secret, op, params = {}, timeoutMs = 8000 }) {
+/**
+ * One request per connection. The connector is the policy-pinned pipe connector (transports/pipe-helper.mjs createPipeConnector); nothing is written before its verifier accepts the server as `expectedSid`.
+ * Rejects (a TRANSPORT failure, never a verdict) on a refused, unreachable, silent or malformed server; resolves the issuer's own answer (`{ok:false, code}` refusals included).
+ * @param {{connector:{connect:Function, peerVerifier:{verify:Function}}, endpoint:string, expectedSid:string, op:string, params?:object, timeoutMs?:number}} o
+ */
+export function callIssuer({ connector, endpoint, expectedSid, op, params = {}, timeoutMs = 8000 }) {
   return new Promise((resolve, reject) => {
-    const sock = net.connect(listenPath); sock.setEncoding('utf8'); let buf = ''; let sent = false; let ch = null
-    const timer = setTimeout(() => { sock.destroy(); reject(new Error('IPC.TIMEOUT')) }, timeoutMs)
-    sock.on('error', (e) => { clearTimeout(timer); reject(e) })
-    sock.on('data', (c) => {
-      buf += c
-      if (buf.length > 4 * MAX_FRAME) { sock.destroy(); clearTimeout(timer); return reject(new Error('IPC.RESPONSE_TOO_LARGE')) }
-      let nl = buf.indexOf('\n'); if (nl < 0) return
-      const line = buf.slice(0, nl); buf = buf.slice(nl + 1)
-      let m; try { m = JSON.parse(line) } catch { sock.destroy(); clearTimeout(timer); return reject(new Error('IPC.BAD_RESPONSE')) }
-      if (!sent && typeof m.challenge === 'string') { sent = true; ch = m.challenge; const req = { op, params }; sock.write(`${JSON.stringify({ ...req, mac: mac(secret, m.challenge, req) })}\n`); return }
-      clearTimeout(timer); sock.end()
-      const { rmac: got, ...rest } = m
-      if (!ch || typeof got !== 'string' || !eq(rmac(secret, ch, rest), got)) return reject(new Error('IPC.SERVER_NOT_AUTHENTICATED')) // an unauthenticated 'refusal' is a transport failure, never a verdict
-      resolve(rest)
+    if (!connector || typeof connector.connect !== 'function' || typeof connector.peerVerifier?.verify !== 'function') return reject(err('IPC.CONNECTOR_MISSING'))
+    const sock = connector.connect(endpoint, { expectedSid }); let buf = Buffer.alloc(0); let settled = false
+    const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); try { sock.destroy() } catch { /* gone */ } fn(v) }
+    const timer = setTimeout(() => done(reject, err('IPC.TIMEOUT')), timeoutMs)
+    sock.on('error', () => done(reject, err('IPC.UNREACHABLE')))
+    sock.on('close', () => done(reject, err('IPC.CONNECTION_LOST')))
+    sock.on('connect', async () => {
+      let v; try { v = await connector.peerVerifier.verify({ socket: sock, expectedSid }) } catch { v = null }
+      if (settled) return
+      if (v?.ok !== true) return done(reject, err('IPC.SERVER_NOT_AUTHENTICATED')) // nothing was written
+      sock.write(Buffer.from(`${JSON.stringify({ op, params })}\n`))
+    })
+    sock.on('data', (d) => {
+      if (settled) return
+      buf = Buffer.concat([buf, d]); if (buf.length > 4 * MAX_FRAME) return done(reject, err('IPC.RESPONSE_TOO_LARGE'))
+      const nl = buf.indexOf(0x0a); if (nl < 0) return
+      let m; try { m = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, nl))) } catch { return done(reject, err('IPC.BAD_RESPONSE')) }
+      return plain(m) ? done(resolve, m) : done(reject, err('IPC.BAD_RESPONSE'))
     })
   })
 }

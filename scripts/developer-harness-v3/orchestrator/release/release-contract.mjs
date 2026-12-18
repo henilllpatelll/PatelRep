@@ -23,7 +23,7 @@ export const REPOSITORY_RELEASE_CONTRACT = Object.freeze({
   // D3.9 R-49 / F-4 + R-62: the production workflows' V3 request-expiry mode (proposal P10). `request_expiry_input:false` = TODAY's workflows (no such input exists; the dispatch inputs are unchanged and an unresolved dispatch can never be
   // proven absent). `workflow_blobs` = the OWNER-PINNED git blob ids of the P10 workflow definitions; only a workflow the reader sees at a pinned blob counts as an enforced fence. Both stay empty / false until the owner integrates P10.
   // W8 (owner pin, step 2 of W8-OWNER-PIN-PROPOSAL): the blobs of production-release.yml and production-rollback.yml, in that order, as `git rev-parse <main>:<workflow>` reports them on the main that carries the P10
-  // workflows (b4e9bdb3). Any later edit of either workflow changes its blob and the reader refuses admissions (ISSUER.P10_WORKFLOW_BLOB_NOT_PINNED) until the owner re-pins (R-62).
+  // workflows (main 1d0646ee; the same blobs as at X_beta 8ef7a295). Any later edit of either workflow changes its blob and the reader refuses admissions (ISSUER.P10_WORKFLOW_BLOB_NOT_PINNED) until the owner re-pins (R-62).
   p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze(['5e3e30b26a4088415680770f4e61ecaa07b840dc', '124a732ab3b3a984d684317104fb7fe03dac742a']) }),
   automated_version_bump: 'patch', // the only bump any automation dispatches today; minor/major is an owner decision
   // Paths whose change requires a production release (API + web are deployed by production-release.yml; migrations are applied by it).
@@ -34,6 +34,11 @@ export const REPOSITORY_RELEASE_CONTRACT = Object.freeze({
   non_deployable_globs: Object.freeze(['docs/**', '*.md', 'scripts/developer-harness-v3/**', 'scripts/developer-harness-v2/**', '.wolf/**', 'design_handoff_frontend_rework/**', 'design_handoff_gm_dashboard/**', 'design_handoff_mobile/**', 'figmaDesigns/**', 'e2e/**', 'spec/**']),
 })
 
+/**
+ * Gamma review C-4: the WORKFLOW-SPECIFIC P10 pin. W8 pins the two blobs IN ORDER (production-release.yml, then production-rollback.yml; the literal above is unchanged); a fence or an admission is valid only at the
+ * pinned blob of ITS OWN workflow — a rollback definition found at the release blob (or the reverse) is no fence. A list that is not exactly two distinct blobs names no workflow-specific pin (null).
+ */
+export const p10BlobFor = (contract, mode) => { const b = contract?.p10?.workflow_blobs; if (!Array.isArray(b) || b.length !== 2 || b[0] === b[1]) return null; return mode === 'release' ? b[0] : mode === 'rollback' ? b[1] : null }
 /** The GitHub App actor of each V3 delivery role (one App per role; G-PUBLISHER-CREDENTIAL / G-MERGER-CREDENTIAL / G-RELEASER-CREDENTIAL). A merge by any other actor is "independent". */
 export const V3_APP_ACTORS = Object.freeze({ merger: 'patelrep-v3-merger[bot]', production_releaser: 'patelrep-v3-releaser[bot]', recovery: 'patelrep-v3-recovery[bot]' })
 /** The public production API URL the web build must point at (CLAUDE.md infrastructure table; deploy-check.yml drift job). */

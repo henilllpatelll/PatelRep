@@ -347,7 +347,7 @@
         "R42R43"
       ],
       "activation_prerequisite": "G-DELIVERY-AUTHORITY",
-      "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): applies with git apply -p1 to the simulated post-alpha main b4e9bdb3 (evaluator.mjs blob 2f5fa0a7 -> 3ae4290d, LF sha256 89db7ba0... -> c4947bc5...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). Lands only through the protected PR-gamma transition (PT entry + pre-merge dh3 re-pin)."
+      "verified": "V3 activation final PR-gamma (cut 2026-12-13 on the simulated post-alpha main b4e9bdb3; regenerated 2026-12-15 on the real post-alpha main 1d0646ee, scratch clones only): applies with git apply -p1 to main 1d0646ee (evaluator.mjs blob 2f5fa0a7 -> 3ae4290d, LF sha256 89db7ba0... -> c4947bc5...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). Lands only through the protected PR-gamma transition (PT entry + pre-merge dh3 re-pin)."
     },
     {
       "id": "P12r2c",
@@ -368,7 +368,7 @@
         "R31r1"
       ],
       "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
-      "verified": "V3 activation final PR-gamma, P12r2c T1 re-cut r2 (2026-12-13, scratch clones only): same contract.mjs change as the WP-D proposal cut on db887b98 (35e86ae5...), re-based on the D3.9 chain after R42R43 and R57T1; applies with git apply -p1 to the simulated post-alpha main b4e9bdb3 + R57T1 (contract.mjs LF sha256 f37e5ba8... -> 9cd90c80...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 -> P12r2c reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). See P12r2c-T1-verification-r2.json. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+      "verified": "V3 activation final PR-gamma, P12r2c T1 re-cut r2 (2026-12-13, scratch clones only): same contract.mjs change as the WP-D proposal cut on db887b98 (35e86ae5...), re-based on the D3.9 chain after R42R43 and R57T1; applies with git apply -p1 to the real post-alpha main 1d0646ee + R57T1 (regenerated 2026-12-15; first cut on the simulated main b4e9bdb3) (contract.mjs LF sha256 f37e5ba8... -> 9cd90c80...); the chain P8v2 -> P9 -> P11 -> R31r1 -> R42R43 -> R57T1 -> P12r2c reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals). See P12r2c-T1-verification-r2.json. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     },
     {
       "id": "R57T1t",
@@ -393,7 +393,85 @@
         "P12r2c"
       ],
       "activation_prerequisite": "G-DELIVERY-AUTHORITY",
-      "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): exactly git diff ca7f841b 506e4c32 over the two test files (sha256 494a6695..., 18425 bytes); on the simulated post-alpha main b4e9bdb3 + R57T1 + its follow-up + P12r2c it reverse-applies, and the whole-tree chain R57T1t -> P12r2c -> R57T1 -> R42R43 -> R31r1 -> P11 -> P9 -> P8v2 then reverses (d39r-post-integration-harness, d37-authority, d34-proposals). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+      "verified": "V3 activation final PR-gamma (2026-12-13, scratch clones only): exactly git diff ca7f841b 506e4c32 over the two test files (sha256 494a6695..., 18425 bytes; regenerated 2026-12-15 as the identical diff 91e81d2e..3ede45ac); on the real post-alpha main 1d0646ee + R57T1 + its follow-up + P12r2c (first cut on the simulated main b4e9bdb3) it reverse-applies, and the whole-tree chain R57T1t -> P12r2c -> R57T1 -> R42R43 -> R31r1 -> P11 -> P9 -> P8v2 then reverses (d39r-post-integration-harness, d37-authority, d34-proposals). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "P12r2c1",
+      "file": "P12r2c1-d39-canonical-key-separation.patch",
+      "sha256": "8ed841c1c5b772fc9aa3628b09bd6eff993587232891be74ad9fc1c5e7cce30c",
+      "size_bytes": 8196,
+      "touches": [
+        "scripts/developer-harness-v3/authority/contract.mjs"
+      ],
+      "protected_class": "V3 authority loader (owner-only; root of trust)",
+      "purpose": "Gamma independent review C-1: role separation by the PARSED Ed25519 key identity (raw 32-byte key), never by encoded string; canonical encoding required for owner_root_of_trust.public_key, restore_policy_transition.predecessor_reader_key.spki and every trusted key. The owner root is never a trusted key under any spelling; the predecessor reader key is never trusted under another identity than delivery_verifier, and not at all in compromise mode. Parent binding, owner signature, membership and transition continuity checks of P12r2c are unchanged.",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t"
+      ],
+      "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
+      "verified": "Gamma consolidated engineering (2026-12-15, scratch clone only, uncommitted): git diff of contract.mjs on the Gamma tree (base 4c11cc9a + staged G01-G06); contract.mjs LF sha256 9cd90c80... -> 8c51487d...; the chain ... -> P12r2c -> R57T1t -> P12r2c1 -> R57T2 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals); regression suite d39-p12r2c1-key-separation. NOT independently reviewed. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "R57T2",
+      "file": "R57T2-d39-lifecycle-no-security-review-waiver.patch",
+      "sha256": "14a55a64be21af8390d4866dcf9aa8f5f2f04d32232c513afbf430bafa46f7a5",
+      "size_bytes": 3582,
+      "touches": [
+        "scripts/developer-harness-v3/lifecycle/lifecycle.mjs"
+      ],
+      "protected_class": "V3 lifecycle reducer (owner-only; authority-state file)",
+      "purpose": "Gamma independent review C-7 / D-9 (the lifecycle half of R-57 fail closed, in the same change as the evaluator half R57T1 and the release / recovery binding): createTask refuses any security_review_required other than true; independent_review -> publishing is always TRANSITION.SECURITY_REVIEW_REQUIRED; an existing task that records a waiver fails safely (it may enter security_review, which clears the flag, wait, take a back-edge or be cancelled, but never moves forward from a state after security_review: TASK.SECURITY_REVIEW_WAIVER_STATE). No separate release-review authority: production_release / production_recovery keep the evaluator's candidate-bound security review plus the reader-signed exact target admission.",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1"
+      ],
+      "activation_prerequisite": "G-DELIVERY-AUTHORITY",
+      "verified": "Gamma consolidated engineering (2026-12-15, scratch clone only, uncommitted): git diff of lifecycle.mjs on the Gamma tree; lifecycle.mjs LF sha256 0c4935c0... -> 8d829a03...; the whole chain reverses (d39r-post-integration-harness, d34-proposals); suites d39-r57t2-lifecycle-and-release-binding, lifecycle, hardening, subscription. NOT independently reviewed. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "P12r3",
+      "file": "P12r3-d39-signed-live-authority.patch",
+      "sha256": "4b88825f52f3925bde101dbb0741a01dad0714a4f105754ffd3aa2f95255ee03",
+      "size_bytes": 20575,
+      "touches": [
+        "scripts/developer-harness-v3/authority/contract.mjs"
+      ],
+      "protected_class": "V3 authority loader (owner-only; root of trust)",
+      "purpose": "Gamma E-3 (AC-4; designs P12 / P12r1 items P12.1-P12.6 and R-55; P12.7 stays deferred): (1) the optional, COMPLETE and EXACT contract.live_authority (revocation, generation and restore-admission authority keys; issuer key ids per role; runtime pin; native job / exclusion / pipe helper pins; containment identity; the 18 port + 3 shared transport pins; the isolated worker pin; the account-provisioning record; derived_tasks) and contract.owner_actions.release_reservation_disposition, validated at load (a missing or unknown field refuses); (2) cross-role separation: every authority key is disjoint from the others, the owner root, the predecessor reader key and every trusted issuer key, and each issuer role names a trusted key of exactly that identity; (3) AUTHENTICATED POLICY LOADING: loadSignedPolicy verifies the owner-root signature over {revision, parent_revision, sequence, issued_at} under the out-of-band pinned trust root, requires the bundle to name exactly that root, binds the revision and parent, and refuses a rollback or chain break against the last accepted signed policy; (4) owner decision on P12r2c1: a routine transition retains the predecessor reader key ONLY with the owner-signed predecessor_reader_key_retained: true, truthfully; a compromise transition never retains it.",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2"
+      ],
+      "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
+      "verified": "Gamma remaining engineering (2026-12-15/16, scratch clone only, uncommitted): git diff of contract.mjs on the Gamma tree (contract.mjs LF sha256 8c51487d... -> 67bccdbe...); the chain ... -> P12r2c1 -> R57T2 -> P12r3 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals); regression suite v3g-signed-policy. Synthetic trust roots only. NOT independently reviewed. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -499,7 +577,10 @@
       "R42R43",
       "R57T1",
       "P12r2c",
-      "R57T1t"
+      "R57T1t",
+      "P12r2c1",
+      "R57T2",
+      "P12r3"
     ],
     "requires": {
       "P9": [
@@ -543,6 +624,39 @@
         "R42R43",
         "R57T1",
         "P12r2c"
+      ],
+      "P12r2c1": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t"
+      ],
+      "R57T2": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1"
+      ],
+      "P12r3": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2"
       ]
     },
     "never_substitute": {

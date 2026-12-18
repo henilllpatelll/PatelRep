@@ -58,6 +58,12 @@ export function failStage(e, taskId, stageKey, out) {
   const ownerCode = [out.code, ...(out.codes ?? [])].find((c) => c && classifyBlocker(c) === 'owner')
   if (ownerCode) { L.recordRecovery(taskId, 'stage_failure', { stage: stageKey, code: safeCode(ownerCode), fingerprint: `owner:${safeCode(ownerCode)}`.slice(0, 120), owner_condition: true }); e.applyWait(taskId, { kind: 'blocked', reason: 'OWNER_DECISION_REQUIRED', codes: [safeCode(ownerCode)] }); return PROGRESS('blocked_owner_condition') }
   const unverified = out.status === 'termination_unverified' // the slot stays held until recovery proves the session dead; the attempt is BUDGETED so a stuck stop cannot buy sessions forever
+  // Gamma F-1: what the session ended with is never lost behind its unverified stop. It is recorded durably, and a held recovery incident is reported (bounded per epoch, like every incident): the recovery
+  // supervisor handles it once recovery has proven the termination (the engine reconciles the held slot before any step of the task).
+  if (unverified && out.held && typeof out.held === 'object') {
+    const h = out.held; L.recordRecovery(taskId, 'outcome_held_by_unverified_termination', { stage: stageKey, status: safeCode(h.status), code: h.code ? safeCode(h.code) : null, incident: h.incident ? safeCode(h.incident) : null })
+    if (h.status === 'incident' && INCIDENT_KINDS.includes(h.incident) && recordsInEpoch(L, taskId, 'incident_reported') < MAX_INCIDENTS_PER_EPOCH) reportIncident(L, taskId, { kind: h.incident, code: h.code ? safeCode(h.code) : null, stage: stageKey, detail: h.detail ?? {} })
+  }
   // D3.5-G: resource pressure and network/provider outages are WAITS, not engineering failures (no remediation budget) — bounded per epoch so a recurring one cannot buy sessions forever
   const kind = unverified ? 'environment' : classifyFailure(out.code)
   if ((kind === 'resource_pressure' || kind === 'network') && recordsInEpoch(L, taskId, 'failure_classified_wait') < MAX_CLASSIFIED_WAITS_PER_EPOCH) {
@@ -398,7 +404,7 @@ async function finalizeReview(e, taskId, kind, reviewId) {
       if (gaps.length) { L.tx(() => { L.setReviewStatus(reviewId, 'verified_fail', payload.evidence_id); L.invalidateEvidence(payload.evidence_id) }); /* the approval just accepted must not stay live for this head */ L.recordRecovery(taskId, 'completeness_gate_failed', { review_id: reviewId, gaps })
         return enterRemediation(e, taskId, { reason: 'REVIEW_FINDINGS_OPEN', stageKey, fingerprint: `${kind}:completeness:${gaps.slice(0, 4).join('+')}`.slice(0, 120), instruction: `Completeness is not proven for the candidate: ${gaps.join(', ')}. Complete every plan step and acceptance criterion.` }) }
     }
-    const next = kind === 'independent_review' ? (task.lifecycle.security_review_required ? 'security_review' : 'publishing') : 'publishing'
+    const next = kind === 'independent_review' ? 'security_review' : 'publishing' // R-57 / D-9 (Gamma C-7): the security review is never skipped, whatever the task's flag says
     // the verdict and the lifecycle transition are ONE transaction: a crash (or a refused transition) can never leave a passed review whose task did not advance
     try { L.tx(() => { L.setReviewStatus(reviewId, 'verified_pass', payload.evidence_id); const r = L.transition(taskId, next); if (!r.ok) throw new Error(`TRANSITION:${r.problems[0]}`) }) } catch (err) { if (/^TRANSITION:/.test(err.message)) return NONE; throw err }
     return next === 'publishing' ? await handoff(e, taskId) : PROGRESS('review_passed')
@@ -465,7 +471,7 @@ export async function handoff(e, taskId) {
   const L = e.ledger; const t = L.getTask(taskId)
   if (!retryEligible(L, taskId, 'handoff')) return NONE
   if (!dependencyCurrent(L, taskId)) { noteOnce(L, taskId, 'handoff_refused_dependency_basis', {}); return NONE } // F2: no handoff while a dependency is changed, unready or cancelled
-  const need = ['test_results', 'independent_review', ...(t.lifecycle.security_review_required ? ['security_review'] : [])]
+  const need = ['test_results', 'independent_review', 'security_review'] // R-57 / D-9 (Gamma C-7): every handoff needs the security review, whatever the task's flag says
   const collect = () => need.map((type) => ({ type, ev: satisfyingEvidence(L, taskId, e.policy, type) }))
   let have = collect()
   let missing = have.filter((h) => !h.ev.length).map((h) => h.type)

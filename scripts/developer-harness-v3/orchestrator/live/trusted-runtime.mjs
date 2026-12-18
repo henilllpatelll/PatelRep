@@ -69,6 +69,9 @@ function pinProblem(pin) {
   return null
 }
 
+/** Gamma E-3: the runtime pin's shape check, for the signed-policy consumer (orchestrator/live/policy-authority.mjs). @returns {string|null} */
+export const runtimePinProblem = (pin) => pinProblem(pin)
+
 /**
  * @param {{pin:object|null, root:string, env?:object, execArgv?:string[], version?:string, execPath?:string, platform?:string}} o
  * @returns {{ok:boolean, problems:string[], assurance:'verified_at_check_time'}}

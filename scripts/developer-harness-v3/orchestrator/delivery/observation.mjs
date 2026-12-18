@@ -87,7 +87,8 @@ export function verifyRemoteObservation(envelopeIn, { policy, now, expect = {}, 
 /**
  * D3.9 R-49 — absence of a production dispatch by the WORKFLOW-ENFORCED request expiry fence. Never from time alone: the CURRENT verified `absent` observation must carry the reader's own fence statement
  * (`details.fence`: kind workflow_request_expiry, the request's own `valid_until`, a pinned workflow blob), and every counted read must be taken at least `graceMs` AFTER `valid_until` (a run that starts later is
- * refused by the workflow's first step before it can touch production), at least `minReads` distinct reads spaced `gapMs`, with no `present` or `conflict` ever seen.
+ * refused by the workflow's first step before it can touch production), at least `minReads` distinct reads spaced `gapMs`, with no `present` or `conflict` ever seen. Gamma C-4/C-5: the fence names the admission it was
+ * read for, and only reads the CURRENT observation attests as distinct, fenced acquisitions of exactly this admission are counted (`details.fenced_reads`).
  * @param {{state:string, read_id:string, observed_at:number}[]} rows  @param {{state:string, details?:object}} observation  @param {{valid_until?:number}} params
  * @returns {{proven:boolean, code:string}}
  */
@@ -95,9 +96,15 @@ export function fenceAbsenceProven(rows, observation, params, rule = FENCE_RULE)
   if (observation?.state !== 'absent') return { proven: false, code: 'OBSERVATION.FENCE_NEEDS_ABSENT_READ' }
   const f = observation.details?.fence; const vu = params?.valid_until
   if (!f || f.kind !== 'workflow_request_expiry' || !Number.isSafeInteger(vu) || f.valid_until !== vu || typeof f.blob_sha !== 'string') return { proven: false, code: 'OBSERVATION.FENCE_NOT_ATTESTED' }
+  if (typeof params?.admission_digest !== 'string' || f?.admission_digest !== params.admission_digest) return { proven: false, code: 'OBSERVATION.FENCE_ADMISSION_MISMATCH' } // Gamma C-4: the fence was read for THIS admission
   if (rows.some((r) => r.state === 'present')) return { proven: false, code: 'OBSERVATION.PRESENT_SEEN' }
   if (rows.some((r) => r.state === 'conflict')) return { proven: false, code: 'OBSERVATION.CONFLICT_SEEN' }
-  const reads = new Map(); for (const r of rows) if (r.state === 'absent' && r.observed_at >= vu + rule.graceMs && !reads.has(r.read_id)) reads.set(r.read_id, r.observed_at)
+  // Gamma C-5: a counted read is a DISTINCT ACQUISITION (one successful remote read; its read_id IS the acquisition id) that the reader attests, in THIS signed observation, to have seen the request absent under exactly
+  // this admission and fence. Re-signing a cached view is the same acquisition; a ledger row the reader does not attest (another admission, another fence, a time that is not the read's) counts for nothing.
+  const att = Array.isArray(observation.details?.fenced_reads) ? observation.details.fenced_reads : []
+  const attested = new Map(att.filter((a) => a && typeof a === 'object' && a.admission_digest === params.admission_digest && a.valid_until === vu && a.blob_sha === f.blob_sha && typeof a.acquisition_id === 'string' && Number.isSafeInteger(a.acquired_at)).map((a) => [a.acquisition_id, a.acquired_at]))
+  const bound = rows.filter((r) => attested.has(r.read_id) && attested.get(r.read_id) === r.observed_at)
+  const reads = new Map(); for (const r of bound) if (r.state === 'absent' && r.observed_at >= vu + rule.graceMs && !reads.has(r.read_id)) reads.set(r.read_id, r.observed_at)
   if (reads.size < rule.minReads) return { proven: false, code: 'OBSERVATION.FENCE_ABSENCE_NOT_YET_PROVEN' }
   const t = [...reads.values()].sort((a, b) => a - b); if (t.at(-1) - t[0] < rule.gapMs) return { proven: false, code: 'OBSERVATION.FENCE_READS_TOO_CLOSE' }
   return { proven: true, code: 'OBSERVATION.FENCE_ABSENCE_PROVEN' }

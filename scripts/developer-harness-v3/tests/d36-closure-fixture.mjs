@@ -68,6 +68,24 @@ export const HISTORICAL_REGISTER = Object.freeze({
   ].map((r) => Object.freeze(r))),
 })
 
+/**
+ * V3 activation Gamma E-7: reviewed TEXT-ONLY amendments of UNCLOSED gates after the D3.6 closure (AC-7 notifier custody, AC-8 per-account root). Each names its record, the ONE field that changed, the
+ * historical value (so a test restores it and re-checks the pinned historical digest byte for byte) and the exact amended value. Status, every other field and the closed set are unchanged; nothing here closes,
+ * opens or approves a gate.
+ */
+export const POST_CLOSURE_TEXT_AMENDMENTS = Object.freeze({
+  'G-WORKER-ACCOUNT': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1 (AC-8)', field: 'owner_step',
+    historical: 'create `dh3-worker`, grant it only %LOCALAPPDATA%\\PatelRep\\dh3\\workers, launch the supervisor through a scheduled task as that user',
+    amended: 'create `dh3-worker`; its D3.3 root is %LOCALAPPDATA%\\PatelRep\\dh3 resolved in ITS OWN profile (infra/layout.mjs, bin/dh3.mjs) and it owns that whole root (runtime/QEMU, images, workers, state, evidence) and nothing of another account; launch the supervisor through a scheduled task as that user' }),
+  'G-TELEGRAM-LIVE': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1, §8 (AC-7)', field: 'owner_step',
+    historical: 'owner creates the bot, supplies the token to the controller account only, records the numeric owner id, approves the single outbound host, then a live acceptance run',
+    amended: 'owner creates the bot, puts the token ONLY in the key file of the `dh3-notifier` account (never the controller, which holds only the `notifier` scope token: orchestrator/live/custody.mjs), records the numeric owner id in that account\'s configuration, approves the single outbound host api.telegram.org:443 for `dh3-notifier` only, then a live acceptance run' }),
+  // Gamma C-9 (AC-7 / AC-8 with E-4 / E-5): the issuer custody classes and the pending protected ACL change
+  'G-ISSUER-ACCOUNTS': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1, §13 (C-9)', field: 'owner_step',
+    historical: 'create per-role accounts, apply aclPlan(), run each issuer as its own account, verify with icacls',
+    amended: 'create the issuer accounts of orchestrator/live/custody.mjs ISSUER_CUSTODY_ROLES (six custody classes, one account each; delivery verification stays with dh3-reader); each issuer generates its own key in its own directory; apply an ACL that grants that account (SYSTEM, owner admin) and NO controller access — the controller grant still listed by key-custody.mjs aclPlan() is removed only by a separately reviewed protected owner proposal (not integrated), so aclPlan() output is not applied as is; run each issuer as its own account behind the policy-pinned native pipe helper (no shared IPC secret); verify with icacls' }),
+})
+
 export const closedIds = (gates) => gates.filter((g) => g.status === 'closed').map((g) => g.id)
 export const historicalCounts = () => { const by = (s) => HISTORICAL_REGISTER.rows.filter((r) => r[1] === s).length; return { total: HISTORICAL_REGISTER.rows.length, open: by('open'), prepared: by('prepared'), closed: by('closed') } }
 export const entryDigest = (g) => digestOf({ ...g })

@@ -20,7 +20,7 @@ import { ReleaseController } from '../release/release-controller.mjs'
 import { RELEASE_ACTIONS } from '../release/release-contract.mjs'
 import { DELIVERY_ACTIONS, ROOT, createDeliveryHarness, disposableCopy, preD39Reducer, proposalReducer, reverseD39Chain, testActivationAuthority } from './delivery-harness.mjs'
 import { requireKnownAuthorityState } from './authority-state.mjs'
-import { SIM_P10_BLOB, SimProduction } from './sim-production.mjs'
+import { SIM_P10_BLOB, SIM_P10_ROLLBACK_BLOB, SimProduction } from './sim-production.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from '../release/release-contract.mjs'
 import { FixtureClock } from './harness.mjs'
 
@@ -92,7 +92,7 @@ export async function createReleaseHarness({ root, config = 'p8', p9 = false, pr
   // W8: ONE source for every P10 pin of the harness — the EFFECTIVE contract (an explicit `contract`, else the REPOSITORY contract with the owner's pins; `p10` replaces only its p10 block by the simulated pin). The reader
   // extension, the issuer's fence pin (DeliveryIssuer refuses two pins that disagree: ISSUER.P10_PIN_INCONSISTENT) and the controllers all receive exactly this contract.
   const base = contractIn ?? REPOSITORY_RELEASE_CONTRACT
-  const contract = p10 ? Object.freeze({ ...base, p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([SIM_P10_BLOB]) }) }) : base
+  const contract = p10 ? Object.freeze({ ...base, p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([SIM_P10_BLOB, SIM_P10_ROLLBACK_BLOB]) }) }) : base // Gamma C-4: one pin PER workflow (release, rollback)
   const pins = contract.p10?.workflow_blobs ?? []
   // the simulated P10 workflows (v3Mode) are the definitions the effective contract pins, in its (release, rollback) order; one pin covers both; no pin = the labelled simulated id (an unpinned blob, refused under P10)
   const workflowBlobs = Object.freeze({ release: pins[0] ?? SIM_P10_BLOB, rollback: pins[1] ?? pins[0] ?? SIM_P10_BLOB })

@@ -5,27 +5,61 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { OPS } from '../orchestrator/issuer/issuer-core.mjs'
-import { ipcPath } from '../orchestrator/issuer/ipc.mjs'
+import { issuerEndpoint } from '../orchestrator/issuer/ipc.mjs'
+import { createIssuerClient } from '../orchestrator/issuer/issuer-client.mjs'
+import { generateIssuerKey } from '../orchestrator/issuer/key-custody.mjs'
+import { ISSUER_ROLE_OF_IDENTITY } from '../orchestrator/live/custody.mjs'
+import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
+import { SIGNED_POLICY_SCHEMA, buildPolicyBundle, loadSignedPolicy, policyRevision } from '../authority/contract.mjs'
+import { makeTestPolicy } from '../orchestrator/sim/harness.mjs'
+import { SYNTH_ACCOUNTS, keyPair, liveAuthorityFixture, signStatement } from './support/signed-policy.mjs'
+import { kernelPipeStub } from './support/pipe-stub.mjs'
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const ORCH = path.join(HERE, '..', 'orchestrator')
 export const tmp = (p = 'dh34-') => mkdtempSync(path.join(os.tmpdir(), p))
 export const CHILD_ENV = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' }
 
-/** Start REAL issuer processes (one per identity, own key, own IPC secret) for a harness root. Returns endpoints for createIssuerClient. */
-export async function startIssuers(h) {
-  const secrets = {}; const endpoints = {}; const procs = []
-  writeFileSync(path.join(h.dirs.root, 'bundle.json'), JSON.stringify(h.pol.bundle))
+/**
+ * Gamma E-5: the SIGNED test policy of a harness root (created once, reloaded on restart): the D3.4 test issuer keys (plus test keys for the two identities the sim policy lacks), a synthetic owner root, and a
+ * live authority whose provisioning record carries every custody class with per-root handles and whose pipe-helper pin is the kernel-simulation stub. Pass `makePolicy` to createHarness.
+ */
+export function signedTestPolicy(root) {
+  const keyDir = path.join(root, 'keys-outside-repo'); mkdirSync(keyDir, { recursive: true }); const file = path.join(root, 'signed-policy.json')
+  if (!existsSync(file)) {
+    const base = makeTestPolicy({ keyDir }); const trusted_keys = structuredClone(base.bundle.trusted_keys); const keyIds = { ...base.keyIds }
+    for (const identity of ['task_ingress', 'trusted_publisher']) { const g = generateIssuerKey({ identity, keyId: `test-${identity.replace(/_/g, '-')}`, keyDir, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(g.code); const { key_id, ...rest } = g.entry; trusted_keys[key_id] = rest; keyIds[identity] = key_id }
+    const tag = randomBytes(3).toString('hex'); const accounts = structuredClone(SYNTH_ACCOUNTS); for (const r of Object.values(accounts.roles)) r.handle_id = `${r.handle_id}-${tag}`
+    const stub = kernelPipeStub(root, { sids: Object.fromEntries(Object.values(accounts.roles).map((r) => [r.handle_id, r.sid])), controllerSid: accounts.controller_sid })
+    const contract = structuredClone(base.bundle.contract); const ownerRoot = keyPair()
+    contract.owner_root_of_trust = { key_id: 'owner-root-1', alg: 'ed25519', public_key: ownerRoot.spki }; contract.owner_actions = { release_reservation_disposition: { issuer: 'owner', single_use: true } }
+    contract.live_authority = liveAuthorityFixture({ trusted_keys, accounts }).liveAuthority; contract.live_authority.native_helpers.pipe = { ...stub }
+    const bundle = buildPolicyBundle({ contract, trusted_keys, parent_revision: null }); const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: Date.parse('2026-12-01T00:00:00Z') }
+    const envelope = { schema: SIGNED_POLICY_SCHEMA, version: 1, bundle, statement, signature: signStatement(statement, ownerRoot) }
+    writeFileSync(file, JSON.stringify({ envelope, trustRoot: { key_id: 'owner-root-1', public_key: ownerRoot.spki }, keyIds }))
+  }
+  const saved = JSON.parse(readFileSync(file, 'utf8')); const sp = loadSignedPolicy(saved.envelope, { trustRoot: saved.trustRoot }); if (!sp.ok) throw new Error(`signed test policy: ${sp.problems.join()}`)
+  const la = liveAuthorityFromPolicy(sp.policy, { roles: ['issuer_tests', 'issuer_independent_review', 'issuer_security_review', 'delivery_verifier'] }); if (!la.ok) throw new Error(la.problems.join())
+  const envelopeFile = path.join(root, 'signed-envelope.json'); writeFileSync(envelopeFile, JSON.stringify(saved.envelope))
+  const endpointFor = (h) => issuerEndpoint(h, { baseDir: root })
+  return { policy: sp.policy, revision: sp.policy.revision, keyIds: saved.keyIds, trustRoot: saved.trustRoot, envelopeFile, authority: la.authority, endpointFor, launcher: process.execPath, endpointDir: root,
+    makePolicy: () => ({ policy: sp.policy, bundle: saved.envelope.bundle, revision: sp.policy.revision, keyIds: saved.keyIds }),
+    client: () => createIssuerClient({ authority: la.authority, launcher: process.execPath, endpointFor }),
+    controllerConfig: () => ({ signed_policy_file: envelopeFile, policy_state_file: path.join(root, 'controller-policy-state.json'), policy_bootstrap: { revision: sp.policy.revision, sequence: sp.policy.signed.sequence }, trust_root: saved.trustRoot, key_ids: saved.keyIds, helper_launcher: process.execPath, endpoint_dir: root }) }
+}
+/** The issuer-main configuration of one identity for a harness on a signed test policy (no secret: the custody account is authenticated by the pipe helper). */
+export const issuerConfig = (h, sp, role, over = {}) => ({ identity: role, key_id: h.pol.keyIds[role], key_dir: h.dirs.keys, ledger_file: h.dirs.ledger, store_file: path.join(h.dirs.issuer, `p-${role}-${randomBytes(2).toString('hex')}.sqlite`), signed_policy_file: sp.envelopeFile, trust_root: sp.trustRoot,
+  policy_pin: sp.revision, policy_state_file: path.join(h.dirs.issuer, `policy-state-${role}-${randomBytes(3).toString('hex')}.json`), policy_bootstrap: { revision: sp.revision, sequence: sp.policy.signed.sequence }, custody_role: ISSUER_ROLE_OF_IDENTITY[role], allow_test_keys: true, helper_launcher: process.execPath, endpoint_dir: sp.endpointDir, facts_module: path.join(ORCH, 'sim', 'facts-sim.mjs'), sim_world_dir: h.dirs.world, ...over })
+/** Start REAL issuer processes (one per identity, own key, own custody account served through the pipe helper) for a harness on `sp` (signedTestPolicy). */
+export async function startIssuers(h, sp) {
+  const procs = []
   for (const role of Object.keys(OPS)) {
-    const secretFile = path.join(h.dirs.root, `${role}.secret`); secrets[role] = randomBytes(32); writeFileSync(secretFile, secrets[role], { mode: 0o600 })
-    const listenPath = ipcPath(`d34-${role}-${randomBytes(4).toString('hex')}`, h.dirs.root); endpoints[role] = { listenPath, secretFile }
-    const cfg = { identity: role, key_id: h.pol.keyIds[role], key_dir: h.dirs.keys, ledger_file: h.dirs.ledger, store_file: path.join(h.dirs.issuer, `p-${role}.sqlite`), policy_bundle_file: path.join(h.dirs.root, 'bundle.json'), policy_pin: h.pol.revision, ipc_path: listenPath, ipc_secret_file: secretFile, allow_test_keys: true,
-      facts_module: path.join(ORCH, 'sim', 'facts-sim.mjs'), sim_world_dir: h.dirs.world }
-    const cfgFile = path.join(h.dirs.root, `${role}.json`); writeFileSync(cfgFile, JSON.stringify(cfg))
-    const p = spawn(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { stdio: ['ignore', 'pipe', 'pipe'], env: CHILD_ENV })
-    await new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('issuer start timeout')), 20000); p.stdout.on('data', (d) => { if (String(d).includes('READY')) { clearTimeout(t); res() } }); p.on('exit', (c) => rej(new Error(`issuer exited ${c}`))) })
+    const cfgFile = path.join(h.dirs.root, `${role}.json`); writeFileSync(cfgFile, JSON.stringify(issuerConfig(h, sp, role)))
+    const p = spawn(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { stdio: ['pipe', 'pipe', 'pipe'], env: CHILD_ENV })
+    await new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('issuer start timeout')), 20000); let err = ''; p.stderr.on('data', (d) => { err += d }); p.stdout.on('data', (d) => { if (String(d).includes('READY')) { clearTimeout(t); res() } }); p.on('exit', (c) => rej(new Error(`issuer exited ${c} ${err.trim()}`))) })
     procs.push(p)
   }
-  return { secrets, endpoints, stop: () => procs.forEach((p) => p.kill()) }
+  return { client: sp.client(), stop: () => procs.forEach((p) => { try { p.stdin.end() } catch { /* gone */ } p.kill() }) }
 }

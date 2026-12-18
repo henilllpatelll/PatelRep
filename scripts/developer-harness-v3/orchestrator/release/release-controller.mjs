@@ -28,6 +28,7 @@ import { neverSentIntents, resolveUnresolvedReservations } from './reservation-d
 import { envelopeOf } from '../delivery/observation.mjs'
 import { journalTransition } from '../restore/seal-inventory.mjs'
 import { artifactMatchesKept, encodeAdmissionArtifact } from './admission-artifact.mjs'
+import { releaseAuthority } from '../live/policy-authority.mjs'
 
 const P = (action) => ({ progressed: true, action })
 const NONE = { progressed: false }
@@ -43,9 +44,16 @@ export class ReleaseController {
   /**
    * @param {{delivery:object, adapter:{call:Function}, credentials:{production_release:object, production_recovery:object}, exclusion:{kind:string, verify:Function}, cfg?:object, forwardFix?:{derivedTasks:boolean}}} o
    */
-  constructor({ delivery, adapter, credentials, exclusion, cfg = {}, forwardFix = { derivedTasks: false }, contract = REPOSITORY_RELEASE_CONTRACT, effectGate = null }) {
+  constructor({ delivery, adapter, credentials, exclusion, cfg = {}, forwardFix = { derivedTasks: false }, contract = REPOSITORY_RELEASE_CONTRACT, effectGate = null, authority = undefined }) {
     this.effectGate = effectGate // D3.9-R A1: MANDATORY (createEffectGate bound to THIS controller's exclusion); absent = the tick is blocked and every dispatch refused
     this.d = delivery; this.cfg = { ...RELEASE_DEFAULTS, networkDeadlineMs: 120_000, maxEffectAttempts: 2, ...cfg }; this.exclusion = exclusion; this.forwardFix = forwardFix; this.contract = contract; this.busy = false; this.started = false
+    // Gamma E-3 (R-55, G-DERIVED-TASK-AUTHORITY): derived-task authority is POLICY. With a policy `authority` it is read from the signed policy (and a constructor grant next to it is refused); without one, a
+    // controller whose effect gate is LIVE (not simulated) never holds it — the constructor flag stays a labelled-simulation configuration only.
+    if (authority !== undefined) {
+      const ra = releaseAuthority(authority); if (!ra) throw Object.assign(new Error('RELEASE.AUTHORITY_NOT_POLICY'), { code: 'RELEASE.AUTHORITY_NOT_POLICY' })
+      if (forwardFix?.derivedTasks === true) throw Object.assign(new Error('RELEASE.CONSTRUCTOR_AUTHORITY_REFUSED'), { code: 'RELEASE.CONSTRUCTOR_AUTHORITY_REFUSED' })
+      this.forwardFix = ra.forwardFix; this.cfg = { ...this.cfg, ...ra.cfg }
+    } else if (effectGate && effectGate.simulated === false) this.forwardFix = Object.freeze({ derivedTasks: false })
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => ({ ...delivery.ctx(), facts: { ...delivery.evalFacts(), release: (t) => this.releaseFacts(t), recovery: (t) => this.recoveryFacts(t) } }),
       observe: (op, p, e) => delivery.observe(op, p, e), adapter, credentials: Object.freeze({ production_release: credentials.production_release, production_recovery: credentials.production_recovery }),
       api: Object.freeze({

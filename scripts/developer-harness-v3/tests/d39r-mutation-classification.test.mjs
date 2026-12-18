@@ -64,12 +64,21 @@ test('A8: the D3.9-R set is contiguous after M201, every entry names an existing
 
 test('D3.9-R2: the new set is contiguous after the D3.9-R set, appended after the amendment layers, applies exactly once to the CURRENT tree, changes it, and every entry has a signature declared before any run', async () => {
   const { D39R2_MUTATIONS, D39R2_SIGNATURES } = await import('../ops/sim/mutations-d39r2.mjs'); const start = 202 + D39R_MUTATIONS.length
-  assert.deepEqual(D39R2_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: D39R2_MUTATIONS.length }, (_, i) => `M${start + i}`)); assert.deepEqual(MUTATIONS.slice(201 + D39R_MUTATIONS.length).map(([l]) => l), D39R2_MUTATIONS.map(([l]) => l))
+  assert.deepEqual(D39R2_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: D39R2_MUTATIONS.length }, (_, i) => `M${start + i}`)); assert.deepEqual(MUTATIONS.slice(201 + D39R_MUTATIONS.length, 201 + D39R_MUTATIONS.length + D39R2_MUTATIONS.length).map(([l]) => l), D39R2_MUTATIONS.map(([l]) => l)) // Gamma: the D3.9-R2 set is followed by the Gamma set (below)
   for (const [label, rel, find, repl, suite] of D39R2_MUTATIONS) {
     assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), label); const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: once in ${rel}`); assert.notEqual(find, repl)
     assert.ok(D39R2_SIGNATURES[idOf(label)]?.length > 0, label); assert.equal(expectedFor(idOf(label)), D39R2_SIGNATURES[idOf(label)])
   }
   assert.equal(new Set(MUTATIONS.map(([l]) => idOf(l))).size, MUTATIONS.length, 'ids are unique across the whole effective registry')
+})
+
+test('Gamma C-10: the Gamma set is contiguous after the D3.9-R2 set, appended last, applies exactly once to the CURRENT tree, changes it, and every entry has a signature declared before any run (M126 and every historical entry untouched)', async () => {
+  const { D39R2_MUTATIONS } = await import('../ops/sim/mutations-d39r2.mjs'); const { GAMMA_MUTATIONS, GAMMA_SIGNATURES } = await import('../ops/sim/mutations-gamma.mjs'); const start = 202 + D39R_MUTATIONS.length + D39R2_MUTATIONS.length
+  assert.equal(start, 319); assert.deepEqual(GAMMA_MUTATIONS.map(([l]) => idOf(l)), Array.from({ length: GAMMA_MUTATIONS.length }, (_, i) => `M${start + i}`)); assert.deepEqual(MUTATIONS.slice(start - 1).map(([l]) => l), GAMMA_MUTATIONS.map(([l]) => l))
+  for (const [label, rel, find, repl, suite] of GAMMA_MUTATIONS) {
+    assert.ok(existsSync(path.join(V3, 'tests', `${suite}.test.mjs`)), label); const src = readFileSync(path.join(V3, rel), 'utf8'); assert.equal(src.split(find).length - 1, 1, `${label}: once in ${rel}`); assert.notEqual(find, repl)
+    assert.ok(GAMMA_SIGNATURES[idOf(label)]?.length > 0, label); assert.equal(expectedFor(idOf(label)), GAMMA_SIGNATURES[idOf(label)])
+  }
 })
 
 test('A8 EVD-4: every sealed artifact states the scope of its hash — integrity relative to the recorded digest, not independent authenticity', () => {

@@ -28,6 +28,7 @@ import { RestoreSealGate } from '../orchestrator/restore/restore-seal.mjs'
 import { Maintenance, standardJobs } from '../ops/maintenance.mjs'
 import { createMaintenanceShutdownTransport, maintenanceShutdownHandlers } from '../ops/live-maintenance-transport.mjs'
 import { InertAssemblyEngine, RegisterBoundPortRuntime, assembleInert, createInertTestEnv, createInertTestPort } from './support/inert-live-assembly.mjs'
+import { simPrepareWorktree } from './support/sim-in-place-restore.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = (p = 'v3f-') => mkdtempSync(path.join(os.tmpdir(), p))
@@ -228,7 +229,7 @@ async function inertAssembly(h, { contextPack, mode = 'honest', ran, chunkPorts 
       verify_golden: async () => ({ read_only: true, sha256: '5'.repeat(64), sealed_sha256: '5'.repeat(64) }), rebuild_golden_candidate: async () => ({ ok: false, candidate_sha256: null, inputs_verified: false }), reprovision_overlay: async () => ({ ok: true }),
     },
     worker_git: {
-      prepare_worktree: async (a) => { const r = await S.git.prepareWorktree(L.getTask(a.task_id), { snapshotDir: a.snapshot_ref, readonly: a.readonly }); return r.ok ? { ok: true, head_sha: r.head_sha, base_sha: r.base_sha, tree_digest: r.tree_digest, snapshot_digest: r.snapshot_digest } : { ok: false, code: r.code } },
+      prepare_worktree: async (a) => simPrepareWorktree({ adapters: S, ledger: L, worldDir: h.dirs.world }, a), // Gamma recovery continuity: a checkpoint reference is restored in place (tests/support)
       worktree_state: async (a) => ({ state: await S.git.worktreeState(L.getTask(a.task_id)) }), worker_head: async (a) => ({ head_sha: (await S.git.workerHead(L.getTask(a.task_id))).head_sha }),
       capture_snapshot: async (a) => ({ files: (await S.git.captureSnapshot(L.getTask(a.task_id))).map((f) => ({ path: f.path, mode: f.mode, content_b64: Buffer.from(f.content).toString('base64') })) }),
       derive_candidate: async (a) => S.git.deriveCandidate(L.getTask(a.task_id)), tree_digest_after_review: async (a) => ({ tree_digest: await S.git.treeDigestAfterReview(L.getTask(a.task_id)) }),
