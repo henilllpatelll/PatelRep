@@ -174,6 +174,27 @@
           "to": "1681c915ff74b7285c9b1b58a481d16cb4608bdac90259f568caed4398408b85"
         }
       ]
+    },
+    {
+      "id": "PT-0008",
+      "pull_request": 302,
+      "head_sha": "df6410001852c3330bc4f8cc712f880f0216ea7d",
+      "approved_by": "owner",
+      "approved_on": "2026-12-18",
+      "expires_on": "2026-12-25",
+      "reason": "Owner-approved V3 Gamma S12 inactive integration. The dh3-d33 dh3-cli closure is re-pinned to reviewed source 570568cd (S12 implementation 8fd9b424 plus a text-only secret-scan reword of one gate string) with the matching enforcement-set digest of bypass-scopes.json. CI Gate passed on this exact head and trusted staging provenance reported exactly these two protected changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "d2cbf16ca1f91aab5d1b391caee8e31ab47f48c5c2f4a7f40612d10b6ed81473",
+          "to": "35b03f469351d7c31d922f2f7cd7cc60f952040048766b1d4858bfe4af6c98f3"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "1681c915ff74b7285c9b1b58a481d16cb4608bdac90259f568caed4398408b85",
+          "to": "4f8d1f3ff2f7b0d25760c324437e83b5b549ef07b170d50071ddfb67dd917edb"
+        }
+      ]
     }
   ]
 }
