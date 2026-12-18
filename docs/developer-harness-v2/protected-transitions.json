@@ -195,6 +195,27 @@
           "to": "4f8d1f3ff2f7b0d25760c324437e83b5b549ef07b170d50071ddfb67dd917edb"
         }
       ]
+    },
+    {
+      "id": "PT-0009",
+      "pull_request": 305,
+      "head_sha": "525e3846b746256e7ad2604eaeade1622a39baa9",
+      "approved_by": "owner",
+      "approved_on": "2026-12-18",
+      "expires_on": "2026-12-25",
+      "reason": "Owner-approved dh3-d33 re-pin after the owner reviewed and merged PR 304 (G-WORKER-ACCOUNT stage 1): reviewed source 78333ef8 (main tree equal), closure 249 files with infra/worker-code.mjs added and ci/run-v3-suites.mjs changed, plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "35b03f469351d7c31d922f2f7cd7cc60f952040048766b1d4858bfe4af6c98f3",
+          "to": "479d3661fdb05be0f870bd6ff7c683262594d27f6ffef035881718fa1ef57a79"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "4f8d1f3ff2f7b0d25760c324437e83b5b549ef07b170d50071ddfb67dd917edb",
+          "to": "aebf502955af31dc70bc976cdc65765c0937a72a6ad629133f3011404c45cb8f"
+        }
+      ]
     }
   ]
 }
