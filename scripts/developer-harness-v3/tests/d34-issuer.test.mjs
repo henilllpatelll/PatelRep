@@ -11,11 +11,13 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { createHarness, FixtureClock } from '../orchestrator/sim/harness.mjs'
-import { startIssuers } from './d34-helpers.mjs'
+import { issuerConfig, signedTestPolicy, startIssuers } from './d34-helpers.mjs'
+import { keyPair } from './support/signed-policy.mjs'
 import { OPS } from '../orchestrator/issuer/issuer-core.mjs'
 import { aclPlan, assertOutside, emergencyDeactivate, generateIssuerKey, loadSigningKey, proposeKeyRegistration, proposeKeyRevocation, proposeKeyRotation } from '../orchestrator/issuer/key-custody.mjs'
-import { callIssuer, ipcPath, startIssuerServer } from '../orchestrator/issuer/ipc.mjs'
+import { callIssuer } from '../orchestrator/issuer/ipc.mjs'
 import { createIssuerClient } from '../orchestrator/issuer/issuer-client.mjs'
+import { createPipeConnector } from '../transports/pipe-helper.mjs'
 import { DEFAULT_GIT_CANDIDATES, minimalEnv, resolveGit, trustedGit } from '../authority/trusted-git.mjs'
 import { createFacts as createGitFacts } from '../orchestrator/issuer/facts-git.mjs'
 import { gatherCandidateFacts } from '../authority/git-facts.mjs'
@@ -148,6 +150,7 @@ test('ACL plan: separate issuer and controller accounts, the controller denied o
   const p = aclPlan({ keyDir: 'D:\\dh3\\keys\\orchestrator', ipcDir: 'D:\\dh3\\ipc', issuerAccount: 'dh3-iss-orch', controllerAccount: 'dh3-controller' }); assert.ok(p.ok)
   const text = p.commands.map((c) => c.join(' ')).join('\n'); assert.match(text, /\/inheritance:r/); assert.match(text, /\/deny dh3-controller:\(OI\)\(CI\)\(R,W,X\)/); assert.match(text, /dh3-iss-orch:\(OI\)\(CI\)F/)
   assert.equal(aclPlan({ keyDir: 'a', ipcDir: 'b', issuerAccount: 'same', controllerAccount: 'same' }).code, 'ACL.ISSUER_AND_CONTROLLER_MUST_DIFFER'); assert.equal(aclPlan({ keyDir: 'a', ipcDir: 'b', issuerAccount: 'x"; calc', controllerAccount: 'y' }).code, 'ACL.BAD_ACCOUNT')
+  // Gamma E-5 (AC-3): key-custody.mjs is a PROTECTED authority file; dropping the ipcDir / controller grant is the owner proposal out/owner-proposal/E5-ACL-no-controller-grant.patch (not applied here)
   assert.match(p.note, /cannot prove Windows enforced/)
 })
 
@@ -165,38 +168,39 @@ test('STATIC: the controller/orchestrator code cannot reach key material — it 
     assert.ok(!/import\s*\(\s*['"][^'"]*(issuer-core|key-custody)/.test(src), `${path.basename(f)} dynamically imports an issuer module`)
     assert.ok(!/\.pem['"`]|BEGIN [A-Z ]*PRIVATE KEY/.test(src.replace(/\/\/.*$/gm, '')) || /snapshot\.mjs/.test(f), `${path.basename(f)} references key files`)
   }
-  const client = readFileSync(path.join(ORCH, 'issuer', 'issuer-client.mjs'), 'utf8').replace(/\/\/.*$/gm, ''); assert.ok(!/createPrivateKey|key-custody|issuer-core/.test(client) && /readFileSync\(endpoints\[role\]\.secretFile\)/.test(client), 'the client holds only an IPC secret, never a signing key')
+  const client = readFileSync(path.join(ORCH, 'issuer', 'issuer-client.mjs'), 'utf8').replace(/\/\/.*$/gm, ''); assert.ok(!/createPrivateKey|key-custody|issuer-core|readFileSync|createHmac|secret/i.test(client), 'Gamma E-5 (AC-3): the client reads no file and holds no secret or signing key')
+  const ipcSrc = readFileSync(path.join(ORCH, 'issuer', 'ipc.mjs'), 'utf8').replace(/\/\/.*$/gm, ''); assert.ok(!/createHmac|timingSafeEqual|secret|readFileSync/i.test(ipcSrc), 'Gamma E-5: no shared-secret authentication (or fallback) anywhere in the issuer IPC')
   const main = readFileSync(path.join(ORCH, 'issuer', 'issuer-main.mjs'), 'utf8'); assert.ok(/Ledger\.openReadOnly/.test(main), 'issuer processes open the controller ledger READ-ONLY')
 })
 
 // ------------------------------------------------------------------ IPC against real issuer subprocesses
 
-test('authenticated IPC with REAL issuer processes: wrong secret, replayed MAC, malformed/oversized frames and unknown operations are refused; the right secret works end to end', async () => {
-  // fixture only (no assertion changed): REAL issuer processes read the WALL clock, so the ledger's fixture clock starts at the wall clock — with the fixed 2026-11-25 default the run would be > 24 h old and the issuer's re-attestation bound would refuse it once a day had passed (a time bomb found 2026-11-26 on the unchanged D3.5 code)
-  const { h, id } = await runUntil('after_test_run_recorded', {}, { clock: new FixtureClock(Date.now()) }); const run = h.ledger.latestTestRun(id); const iss = await startIssuers(h)
+test('Gamma E-5: REAL issuer processes behind the policy-pinned pipe helper — each identity is reached only at its OWN custody account (role-specific refusal); malformed / oversized lines and unknown operations are refused; end to end works and nothing holds a secret', async () => {
+  // fixture only: REAL issuer processes read the WALL clock, so the ledger's fixture clock starts at the wall clock (the issuer's re-attestation bound would otherwise refuse a run > 24 h old)
+  const root = tmp(); const sp = signedTestPolicy(root)
+  const { h, id } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy, clock: new FixtureClock(Date.now()) }); const run = h.ledger.latestTestRun(id); const iss = await startIssuers(h, sp)
   try {
-    const ep = iss.endpoints.orchestrator
-    const ok = await callIssuer({ listenPath: ep.listenPath, secret: iss.secrets.orchestrator, op: 'issue_test_results', params: { task_id: id, run_id: run.run_id } }); assert.ok(ok.ok); assert.equal(ok.envelope.payload.evidence_type, 'test_results')
-    await assert.rejects(callIssuer({ listenPath: ep.listenPath, secret: randomBytes(32), op: 'issue_test_results', params: { task_id: id, run_id: run.run_id } }), /IPC\.SERVER_NOT_AUTHENTICATED/)
-    await assert.rejects(callIssuer({ listenPath: ep.listenPath, secret: iss.secrets.independent_reviewer, op: 'status' }), /IPC\.SERVER_NOT_AUTHENTICATED/, 'another role\'s secret does not authenticate')
-    assert.equal((await callIssuer({ listenPath: ep.listenPath, secret: iss.secrets.orchestrator, op: 'sign_anything', params: { payload: {} } })).code, 'ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
-    // replay: a MAC captured on one connection is useless on another (fresh challenge per connection)
-    const captured = await new Promise((resolve) => { const s = net.connect(ep.listenPath); s.setEncoding('utf8'); let buf = ''; s.on('data', (d) => { buf += d; const m = JSON.parse(buf.split('\n')[0]); import('node:crypto').then(({ createHmac }) => { const req = { op: 'status', params: {} }; resolve({ ...req, mac: createHmac('sha256', iss.secrets.orchestrator).update(`${m.challenge}\n{"op":"status","params":{}}`).digest('hex') }); s.destroy() }) }) })
-    const replay = await new Promise((resolve) => { const s = net.connect(ep.listenPath); s.setEncoding('utf8'); let buf = ''; s.on('data', (d) => { buf += d; const lines = buf.split('\n'); if (lines.length > 1 && lines[0].includes('challenge') && !buf.includes('"ok"')) s.write(`${JSON.stringify(captured)}\n`); if (buf.includes('"ok"')) { resolve(JSON.parse(lines.find((l) => l.includes('"ok"')))); s.destroy() } }) }); assert.equal(replay.code, 'IPC.AUTH_FAILED')
-    const raw = (frame) => new Promise((resolve) => { const s = net.connect(ep.listenPath); s.setEncoding('utf8'); let buf = ''; let sent = false; s.on('data', (d) => { buf += d; if (!sent) { sent = true; s.write(frame); return } if (buf.includes('"ok"')) { resolve(JSON.parse(buf.split('\n').find((l) => l.includes('"ok"')))); s.destroy() } }); s.on('error', () => resolve({ code: 'SOCKET_ERROR' })); s.on('close', () => resolve({ code: 'CLOSED' })) })
-    assert.equal((await raw('not json\n')).code, 'IPC.MALFORMED'); assert.equal((await raw(`${JSON.stringify({ op: 'status', mac: 'x', extra: 1 })}\n`)).code, 'IPC.MALFORMED'); assert.equal((await raw(`${JSON.stringify({ op: 'BAD OP!', mac: 'x' })}\n`)).code, 'IPC.MALFORMED')
+    const ok = await iss.client.testResults(id, run.run_id); assert.ok(ok.ok, JSON.stringify(ok)); assert.equal(ok.envelope.payload.evidence_type, 'test_results')
+    assert.ok((await iss.client.testResults(id, run.run_id)).duplicate, 'idempotent through the real process boundary')
+    const R = sp.authority.provisioning.roles; const connector = createPipeConnector({ authority: sp.authority, launcher: process.execPath })
+    await assert.rejects(callIssuer({ connector, endpoint: sp.endpointFor(R.issuer_independent_review.handle_id), expectedSid: R.issuer_tests.sid, op: 'issue_test_results', params: { task_id: id, run_id: run.run_id } }), /IPC\.SERVER_NOT_AUTHENTICATED/, 'the review custody account is never taken for the tests issuer')
+    const at = (op, params) => callIssuer({ connector, endpoint: sp.endpointFor(R.issuer_tests.handle_id), expectedSid: R.issuer_tests.sid, op, params })
+    assert.equal((await at('sign_anything', { payload: {} })).code, 'ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
+    const raw = (line) => new Promise((resolve, reject) => { const s = connector.connect(sp.endpointFor(R.issuer_tests.handle_id), { expectedSid: R.issuer_tests.sid }); let b = ''; s.on('error', reject); s.on('connect', () => s.write(Buffer.from(line))); s.on('data', (d) => { b += d; const nl = b.indexOf('\n'); if (nl >= 0) { resolve(JSON.parse(b.slice(0, nl))); s.destroy() } }) })
+    assert.equal((await raw('not json\n')).code, 'IPC.MALFORMED'); assert.equal((await raw(`${JSON.stringify({ op: 'status', mac: 'x' })}\n`)).code, 'IPC.MALFORMED', 'the retired MAC field is not a member'); assert.equal((await raw(`${JSON.stringify({ op: 'BAD OP!' })}\n`)).code, 'IPC.MALFORMED')
     assert.equal((await raw(`${'x'.repeat(70_000)}\n`)).code, 'IPC.FRAME_TOO_LARGE')
-    const client = createIssuerClient({ orchestrator: ep }); assert.ok((await client.testResults(id, run.run_id)).duplicate, 'idempotent through the real process boundary')
-    assert.equal((await createIssuerClient({ orchestrator: { listenPath: ep.listenPath, secretFile: iss.endpoints.independent_reviewer.secretFile } }).testResults(id, run.run_id)).code, 'CLIENT.ISSUER_UNREACHABLE')
-    assert.equal((await createIssuerClient({}).testResults(id, run.run_id)).code, 'CLIENT.UNKNOWN_ROLE_OR_OPERATION'); assert.equal((await createIssuerClient({ orchestrator: { listenPath: ipcPath('d34-nobody', h.dirs.root), secretFile: ep.secretFile } }).testResults(id, run.run_id)).code, 'CLIENT.ISSUER_UNREACHABLE')
+    assert.throws(() => createIssuerClient({ authority: { ...sp.authority } }), /PIPE\.AUTHORITY_NOT_POLICY/, 'a client needs a signed-policy authority; no endpoint or secret configuration exists')
+    assert.equal((await createIssuerClient({ authority: sp.authority, launcher: process.execPath, endpointFor: (x) => sp.endpointFor(`${x}-nobody`) }).testResults(id, run.run_id)).code, 'CLIENT.ISSUER_UNREACHABLE')
   } finally { iss.stop(); h.close() }
 })
 
-test('the issuer process refuses to start with a policy that does not match its out-of-band pin, and cannot write the controller ledger', async () => {
-  const { h } = await runUntil('after_test_run_recorded'); writeFileSync(path.join(h.dirs.root, 'bundle.json'), JSON.stringify(h.pol.bundle)); writeFileSync(path.join(h.dirs.root, 's.secret'), randomBytes(32))
-  const cfg = { identity: 'orchestrator', key_id: h.pol.keyIds.orchestrator, key_dir: h.dirs.keys, ledger_file: h.dirs.ledger, store_file: path.join(h.dirs.issuer, 'x.sqlite'), policy_bundle_file: path.join(h.dirs.root, 'bundle.json'), policy_pin: 'f'.repeat(64), ipc_path: ipcPath('d34-pin', h.dirs.root), ipc_secret_file: path.join(h.dirs.root, 's.secret'), allow_test_keys: true, facts_module: path.join(ORCH, 'sim', 'facts-sim.mjs'), sim_world_dir: h.dirs.world }
-  writeFileSync(path.join(h.dirs.root, 'c.json'), JSON.stringify(cfg)); const r = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'c.json')], { encoding: 'utf8', timeout: 20000 })
-  assert.equal(r.status, 2); assert.match(r.stderr, /ISSUER\.POLICY_REJECTED:POLICY\.REVISION_MISMATCH/)
+test('the issuer process refuses to start with a policy that does not match its out-of-band pin or trust root, a retired secret / endpoint / unsigned-policy field, or another identity\'s custody role, and cannot write the controller ledger', async () => {
+  const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
+  const start = (over) => { writeFileSync(path.join(h.dirs.root, 'c.json'), JSON.stringify(issuerConfig(h, sp, 'orchestrator', over))); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'c.json')], { encoding: 'utf8', timeout: 20000 }) }
+  for (const [over, re] of [[{ key_id: 'test-not-the-policy-key' }, /ISSUER\.KEY_NOT_THE_POLICY_KEY/], [{ policy_bootstrap: null }, /ISSUER\.POLICY_REJECTED:POLICY\.STATE_MISSING/], [{ policy_pin: 'f'.repeat(64) }, /ISSUER\.POLICY_REJECTED:POLICY\.REVISION_MISMATCH/], [{ ipc_secret_file: 'x' }, /ISSUER\.CONFIG_RETIRED:ipc_secret_file/], [{ ipc_path: 'x' }, /ISSUER\.CONFIG_RETIRED:ipc_path/],
+    [{ policy_bundle_file: 'x' }, /ISSUER\.CONFIG_RETIRED:policy_bundle_file/], [{ custody_role: 'issuer_independent_review' }, /ISSUER\.CUSTODY_ROLE_MISMATCH/], [{ trust_root: { key_id: 'owner-root-1', public_key: keyPair().spki } }, /ISSUER\.POLICY_REJECTED:POLICY\.SIGNATURE_INVALID/]]) {
+    const r = start(over); assert.equal(r.status, 2, JSON.stringify(over)); assert.match(r.stderr, re)
+  }
   const rel = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'c.json'), 'extra'], { encoding: 'utf8', timeout: 20000 }); assert.equal(rel.status, 2); assert.match(rel.stderr, /ISSUER\.USAGE/)
   h.close()
 })
@@ -245,17 +249,18 @@ test('policy loading for issuers: a bundle whose revision does not match the pin
 })
 
 // ---------------------------------------------------------------- security-review regressions
-test('a server that cannot prove it knows the secret (a pipe squatter) is a TRANSPORT failure, not a verdict; a connection flood cannot crash an issuer', async () => {
-  const { h, id } = await runUntil('after_test_run_recorded'); const run = h.ledger.latestTestRun(id); const iss = await startIssuers(h)
+test('a server that is not the issuer account the policy names (a pipe squatter) is a TRANSPORT failure, not a verdict; a connection flood cannot crash an issuer', async () => {
+  const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy }); const iss = await startIssuers(h, sp)
   try {
-    const sq = path.join(h.dirs.root, 'squat'); const lp = ipcPath('d34-squat', h.dirs.root)
-    const server = net.createServer((s) => { s.write('{"challenge":"abc"}\n'); s.on('data', () => { s.end(JSON.stringify({ ok: false, code: 'ISSUER.CONTEXT_NOT_INDEPENDENT', rmac: 'f'.repeat(64) }) + '\n') }) }); await new Promise((r) => server.listen(lp, r))
-    await assert.rejects(callIssuer({ listenPath: lp, secret: iss.secrets.orchestrator, op: 'status' }), /IPC\.SERVER_NOT_AUTHENTICATED/); server.close(); void sq
-    const ep = iss.endpoints.orchestrator; const held = []
-    for (let i = 0; i < 12; i += 1) held.push(net.connect(ep.listenPath).on('error', () => {}))
-    await new Promise((r) => setTimeout(r, 150)); for (let i = 0; i < 40; i += 1) net.connect(ep.listenPath).on('error', () => {}).destroy()
+    const R = sp.authority.provisioning.roles; const connector = createPipeConnector({ authority: sp.authority, launcher: process.execPath })
+    // a plain listener at ANOTHER account's endpoint answers with a verdict-shaped line: the server is measured as that account, so nothing is written and nothing is believed
+    const squat = sp.endpointFor(R.publisher.handle_id); const server = net.createServer((s) => { s.on('error', () => {}); s.end(`${JSON.stringify({ ok: false, code: 'ISSUER.CONTEXT_NOT_INDEPENDENT' })}\n`) }); await new Promise((r) => server.listen(squat, r))
+    try { await assert.rejects(callIssuer({ connector, endpoint: squat, expectedSid: R.issuer_tests.sid, op: 'status' }), /IPC\.SERVER_NOT_AUTHENTICATED/) } finally { server.close() } // closed even when the assertion fails (an open listener would keep the test process alive)
+    const ep = sp.endpointFor(R.issuer_tests.handle_id); const held = []
+    for (let i = 0; i < 12; i += 1) held.push(net.connect(ep).on('error', () => {}))
+    await new Promise((r) => setTimeout(r, 150)); for (let i = 0; i < 40; i += 1) net.connect(ep).on('error', () => {}).destroy()
     await new Promise((r) => setTimeout(r, 200)); held.forEach((s) => s.destroy()); await new Promise((r) => setTimeout(r, 200))
-    assert.ok((await callIssuer({ listenPath: ep.listenPath, secret: iss.secrets.orchestrator, op: 'status' })).ok, 'the issuer survived the flood')
+    assert.ok((await callIssuer({ connector, endpoint: ep, expectedSid: R.issuer_tests.sid, op: 'status' })).ok, 'the issuer survived the flood')
   } finally { iss.stop(); h.close() }
 })
 
@@ -267,8 +272,10 @@ test('routing denylist hardening: bypass spellings, case, permission modes and a
 })
 
 test('a test-keyed issuer refuses to start without the explicit test flag; the gate register entries cannot be mutated; a replaced git binary is detected', async () => {
-  const h = createHarness({ root: tmp() }); writeFileSync(path.join(h.dirs.root, 'bundle.json'), JSON.stringify(h.pol.bundle)); writeFileSync(path.join(h.dirs.root, 's.secret'), randomBytes(32))
-  const cfg = { identity: 'orchestrator', key_id: h.pol.keyIds.orchestrator, key_dir: h.dirs.keys, ledger_file: h.dirs.ledger, store_file: path.join(h.dirs.issuer, 'y.sqlite'), policy_bundle_file: path.join(h.dirs.root, 'bundle.json'), policy_pin: h.pol.revision, ipc_path: ipcPath('d34-tk', h.dirs.root), ipc_secret_file: path.join(h.dirs.root, 's.secret'), facts_module: path.join(ORCH, 'sim', 'facts-sim.mjs'), sim_world_dir: h.dirs.world }
+  const root = tmp(); const sp = signedTestPolicy(root); const h = createHarness({ root, makePolicy: sp.makePolicy })
+  const opt = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), (() => { const f = path.join(root, 'opt.json'); writeFileSync(f, JSON.stringify(issuerConfig(h, sp, 'orchestrator', { key_id: 'real-orchestrator', allow_test_keys: false }))); return f })()], { encoding: 'utf8', timeout: 20000 })
+  assert.equal(opt.status, 2); assert.match(opt.stderr, /ISSUER\.TEST_OPTION_REFUSED/, 'the test launcher / endpoint directory never reach a non-test issuer')
+  const { allow_test_keys: _t, helper_launcher: _l, endpoint_dir: _d, ...cfg } = issuerConfig(h, sp, 'orchestrator')
   writeFileSync(path.join(h.dirs.root, 'tk.json'), JSON.stringify(cfg)); const r = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'tk.json')], { encoding: 'utf8', timeout: 20000 }); assert.equal(r.status, 2); assert.match(r.stderr, /ISSUER\.TEST_KEY_REFUSED/); h.close()
   const { GATES, liveExecutionAllowed } = await import('../orchestrator/activation-gates.mjs'); assert.throws(() => { 'use strict'; GATES[0].status = 'closed' }, TypeError); assert.equal(liveExecutionAllowed().allowed, false)
   const g = gitOf(); const res = resolveGit({ candidates: [g] }); assert.ok(res.ok)

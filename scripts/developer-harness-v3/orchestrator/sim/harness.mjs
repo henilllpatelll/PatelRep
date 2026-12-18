@@ -2,7 +2,6 @@
 // the Engine, on a fixture clock. Used by the tests and by the subprocess controller. Everything it produces is labelled simulated; no production key exists here.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { createIssuerClient } from '../issuer/issuer-client.mjs'
 import { buildPolicyBundle, loadContractFile, loadPolicy, policyRevision } from '../../authority/contract.mjs'
 import { Engine } from '../engine.mjs'
 import { Ledger } from '../ledger/ledger.mjs'
@@ -54,10 +53,10 @@ export function loadOrMakePolicy(dirs) {
 }
 
 /**
- * @param {{root:string, scenario?:object, clock?:FixtureClock, cfg?:object, hook?:Function, isolation?:object, issuerEndpoints?:object|null}} o
- *   issuerEndpoints: when given, the engine talks to REAL issuer processes over authenticated IPC; otherwise IssuerCore instances run in-process (tests only).
+ * @param {{root:string, scenario?:object, clock?:FixtureClock, cfg?:object, hook?:Function, isolation?:object, issuerClient?:object|null}} o
+ *   issuerClient: when given (issuer-client.mjs createIssuerClient over the policy-pinned pipe helper; Gamma E-5), the engine talks to REAL issuer processes; otherwise IssuerCore instances run in-process (tests only).
  */
-export function createHarness({ root, scenario = {}, clock = new FixtureClock(), cfg = {}, hook = null, isolation = null, issuerEndpoints = null, ledgerOptions = {}, makePolicy = null }) {
+export function createHarness({ root, scenario = {}, clock = new FixtureClock(), cfg = {}, hook = null, isolation = null, issuerClient = null, ledgerOptions = {}, makePolicy = null }) {
   const dirs = { root, keys: path.join(root, 'keys-outside-repo'), world: path.join(root, 'world'), snapshots: path.join(root, 'snapshots'), issuer: path.join(root, 'issuer'), ledger: path.join(root, 'ledger.sqlite') }
   for (const d of Object.values(dirs)) if (!d.endsWith('.sqlite')) mkdirSync(d, { recursive: true })
   const pol = makePolicy ? makePolicy(dirs) : loadOrMakePolicy(dirs) // D3.6: the delivery harness supplies its own (test-key) policy builder
@@ -66,7 +65,7 @@ export function createHarness({ root, scenario = {}, clock = new FixtureClock(),
   const adapters = createSimAdapters({ dir: dirs.world, clock: clock.now, scenario, ledger })
   const facts = createFacts({ sim_world_dir: dirs.world, sim_isolation: isolation })
   const cores = {}
-  if (issuerEndpoints) adapters.issuer = createIssuerClient(issuerEndpoints)
+  if (issuerClient) adapters.issuer = issuerClient
   else {
     for (const role of ROLES) {
       const ro = Ledger.openReadOnly(dirs.ledger, { clock: clock.now })

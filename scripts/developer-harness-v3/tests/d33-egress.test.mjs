@@ -14,6 +14,10 @@ export function clientHello(host) {
 }
 function u16(n) { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b }
 import { startEgressProxy } from '../runtime/egress-proxy.mjs'
+import { closeChild, MAX_PROTOCOL_LINE, takeLines } from '../runtime/egress-proxy-process.mjs'
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 test('host normalization: case, one trailing dot; IP literals in every form are refused', () => {
   assert.deepEqual(normalizeHost('API.Anthropic.COM.'), { ok: true, host: 'api.anthropic.com' })
@@ -133,4 +137,112 @@ test('security S7: SNI must equal the allow-listed CONNECT host; fronting, non-T
     assert.equal(s.destroyed || s.readyState === 'closed', true, 'open tunnel closed on profile switch')
     assert.ok(decisions.some((d) => d.allow && d.code === 'EGRESS.CLOSED'))
   })
+})
+
+// ---- Gamma E-12 (independent review, second test group): proxy backpressure, bounded buffering, pause/resume and reliable termination.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+/** Waits for `cond`; the CALLER asserts the result, so a missed condition fails by an assertion (never a bare timeout error). */
+async function until(cond, ms = 10000, what = 'condition') { const end = Date.now() + ms; while (!cond()) { if (Date.now() > end) { assert.fail(`timeout waiting for ${what}`) } await sleep(10) } }
+const PAYLOAD_BYTES = 32 * 1024 * 1024
+const BOUND = 1024 * 1024 // proxy-side buffering must stay near one socket buffer (plus one chunk), far below the traffic
+/** A tunnel through a real proxy to a controllable local upstream; `sides` are the PROXY's own sockets (client side and upstream side). */
+async function openTunnel(upstreamHandler) {
+  const up = net.createServer(upstreamHandler); await new Promise((r) => up.listen(0, '127.0.0.1', r))
+  const sides = { up: null, client: null }; const decisions = []
+  const proxy = await startEgressProxy({ profile: 'runtime', lookup: (h, cb) => cb(null, [{ address: '160.79.104.10', family: 4 }]), connect: () => (sides.up = net.connect({ host: '127.0.0.1', port: up.address().port })), onDecision: (d) => decisions.push(d), limits: { maxTunnelBytes: 256 * 1024 * 1024 } })
+  proxy.server.on('connection', (s) => { sides.client = s })
+  const s = net.connect(proxy.port, '127.0.0.1'); s.on('error', () => {}); await new Promise((r) => s.once('connect', r))
+  let head = ''; const onHead = (d) => { head += d }; s.on('data', onHead)
+  s.write('CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n')
+  await until(() => head.includes('\r\n\r\n'), 5000, '200'); s.off('data', onHead); s.pause()
+  assert.match(head, /^HTTP\/1\.1 200 Connection Established\r\n\r\n$/)
+  return { s, sides, decisions, close: async () => { s.destroy(); await proxy.close(); up.close() } }
+}
+const chunked = (n, size = 64 * 1024) => { const out = []; for (let i = 0; i < n; i += size) out.push(Buffer.alloc(Math.min(size, n - i), (i / size) & 255)); return out }
+const digest = (bufs) => { const h = createHash('sha256'); for (const b of bufs) h.update(b); return h.digest('hex') }
+
+test('Gamma E-12 proxy backpressure, client to upstream: a non-reading upstream pauses the client, buffering stays bounded, resume delivers every byte once', async () => {
+  let upSock = null
+  const t = await openTunnel((sock) => { upSock = sock; sock.pause() }) // the upstream reads nothing until resumed
+  try {
+    const hello = clientHello('api.anthropic.com'); const payload = chunked(PAYLOAD_BYTES)
+    t.s.write(hello); for (const c of payload) t.s.write(c)
+    await until(() => t.sides.client?.isPaused() === true || (t.sides.up?.writableLength ?? 0) > BOUND, 15000, 'the proxy to pause its client side')
+    let peak = 0; for (let i = 0; i < 30; i += 1) { peak = Math.max(peak, t.sides.up.writableLength, t.sides.client.readableLength); await sleep(10) }
+    assert.ok(peak <= BOUND, `proxy-side buffering ${peak} B exceeds ${BOUND} B while the upstream is not reading`)
+    assert.equal(t.sides.client.isPaused(), true, 'still paused while the upstream does not drain')
+    const h = createHash('sha256'); let got = 0
+    upSock.on('data', (c) => { h.update(c); got += c.length }); upSock.resume()
+    await until(() => got === hello.length + PAYLOAD_BYTES, 30000, 'every byte upstream')
+    assert.equal(h.digest('hex'), digest([hello, ...payload]), 'resumed stream is exact: nothing lost, duplicated or reordered')
+    assert.ok(!t.decisions.some((d) => /BUDGET|TIMEOUT/.test(d.code)), JSON.stringify(t.decisions))
+  } finally { await t.close() }
+})
+
+test('Gamma E-12 proxy backpressure, upstream to client: a non-reading client pauses the upstream, buffering stays bounded, resume delivers every byte once', async () => {
+  const payload = chunked(PAYLOAD_BYTES)
+  const t = await openTunnel((sock) => { sock.on('error', () => {}); sock.on('data', () => {}); for (const c of payload) sock.write(c) })
+  try {
+    t.s.write(clientHello('api.anthropic.com')) // the test client itself stays paused: it reads nothing
+    await until(() => t.sides.up?.isPaused() === true || (t.sides.client?.writableLength ?? 0) > BOUND, 15000, 'the proxy to pause its upstream side')
+    let peak = 0; for (let i = 0; i < 30; i += 1) { peak = Math.max(peak, t.sides.client.writableLength, t.sides.up.readableLength); await sleep(10) }
+    assert.ok(peak <= BOUND, `proxy-side buffering ${peak} B exceeds ${BOUND} B while the client is not reading`)
+    const h = createHash('sha256'); let got = 0
+    t.s.on('data', (c) => { h.update(c); got += c.length }); t.s.resume()
+    await until(() => got === PAYLOAD_BYTES, 30000, 'every byte to the client')
+    assert.equal(h.digest('hex'), digest(payload), 'resumed stream is exact')
+  } finally { await t.close() }
+})
+
+test('Gamma E-12 proxy termination: a client gone in the header, resolution or SNI phase leaves no timer, slot or later decision; close() dials and records nothing more', () => {
+  // Runs in its own process WITHOUT process.exit: the process must end by itself promptly once everything is closed (a leftover timer of a gone client keeps it alive).
+  const script = `
+import net from 'node:net'
+const { startEgressProxy } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../runtime/egress-proxy.mjs', import.meta.url))).href)})
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const ADDR = [{ address: '160.79.104.10', family: 4 }]
+const up = net.createServer((s) => { s.on('error', () => {}) }); await new Promise((r) => up.listen(0, '127.0.0.1', r))
+let n = 0; let late = null; let closed = false; let dialsAfterClose = 0; const decisions = []
+const lookup = (h, cb) => { n += 1; if (n === 2) cb(null, ADDR); if (n === 3) late = cb } // the 1st lookup is never answered; the 3rd only after close()
+const proxy = await startEgressProxy({ profile: 'runtime', lookup, connect: () => { if (closed) dialsAfterClose += 1; return net.connect({ host: '127.0.0.1', port: up.address().port }) }, onDecision: (d) => decisions.push(d.code), limits: { headerTimeoutMs: 6000, connectTimeoutMs: 6000 } })
+const open = async () => { const s = net.connect(proxy.port, '127.0.0.1'); s.on('error', () => {}); await new Promise((r) => s.once('connect', r)); return s }
+const a = await open(); a.write('CONNECT api.anthropic.com:443 HTTP/1.1\\r\\n')
+const b = await open(); b.write('CONNECT api.anthropic.com:443 HTTP/1.1\\r\\n\\r\\n'); await sleep(100)
+const c = await open(); let got = ''; c.on('data', (d) => { got += d }); c.write('CONNECT api.anthropic.com:443 HTTP/1.1\\r\\n\\r\\n')
+while (!got.includes(' 200 ')) await sleep(10)
+const e = await open(); e.write('CONNECT api.anthropic.com:443 HTTP/1.1\\r\\n\\r\\n'); await sleep(100)
+const before = proxy.stats().tunnels
+for (const s of [a, b, c]) s.destroy()
+await sleep(200)
+const afterGone = proxy.stats().tunnels; const atClose = decisions.length
+closed = true; await proxy.close(); if (late) late(null, ADDR); await sleep(100); up.close()
+process.stdout.write(JSON.stringify({ before, afterGone, dialsAfterClose, decisionsAfterClose: decisions.slice(atClose), decisions, late: late !== null }))
+`
+  const started = Date.now()
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 4000, windowsHide: true })
+  const out = JSON.parse(r.stdout || '{}')
+  assert.equal(out.before, 3, `slots reserved for the resolving, tunnelled and late clients: ${r.stdout}`)
+  assert.equal(out.afterGone, 1, 'a client gone during resolution frees its slot at once (only the late client still holds one)')
+  assert.equal(out.late, true)
+  assert.equal(out.dialsAfterClose, 0, 'an answer arriving after close() is never dialled')
+  assert.deepEqual(out.decisionsAfterClose, [], 'nothing is recorded after close()')
+  for (const code of ['EGRESS.HEADER_TIMEOUT', 'EGRESS.RESOLUTION_TIMEOUT', 'EGRESS.SNI_TIMEOUT']) assert.ok(!out.decisions.includes(code), `${code} recorded for a client that had already left`)
+  assert.equal(r.status, 0, `the process did not end by itself within 4 s (status ${r.status}, signal ${r.signal}, ${Date.now() - started} ms): a timer of a gone client outlived it`)
+})
+
+test('Gamma E-12 proxy process: protocol lines are bounded; close() resolves at once for an exited child and leaves no timer behind', async () => {
+  const st = { buf: '' }; const lines = []
+  assert.equal(takeLines(st, '{"a":1}\n{"b"', (l) => lines.push(l)), true); assert.deepEqual(lines, ['{"a":1}']); assert.equal(st.buf, '{"b"')
+  assert.equal(takeLines(st, ':2}\n' + 'x'.repeat(MAX_PROTOCOL_LINE + 1) + '\n', (l) => lines.push(l)), true)
+  assert.deepEqual(lines, ['{"a":1}', '{"b":2}'], 'an over-long complete line is dropped, never delivered')
+  assert.equal(takeLines(st, 'y'.repeat(MAX_PROTOCOL_LINE + 1), (l) => lines.push(l)), false, 'an unterminated over-long remainder is a protocol fault')
+  assert.equal(st.buf, '', 'and is never retained')
+  const t0 = Date.now(); await closeChild({ exitCode: 0, signalCode: null }); assert.ok(Date.now() - t0 < 100, 'an exited child resolves at once')
+  // a real proxy process: close() must end it and leave the parent free to exit by itself (the 5 s fallback timer is cleared on exit)
+  const script = `
+const { startEgressProxyProcess } = await import(${JSON.stringify(pathToFileURL(fileURLToPath(new URL('../runtime/egress-proxy-process.mjs', import.meta.url))).href)})
+const p = await startEgressProxyProcess({ profile: 'runtime' }); await p.close(); process.stdout.write(JSON.stringify({ pid: p.pid }))
+`
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 4500, windowsHide: true })
+  assert.ok(Number.isInteger(JSON.parse(r.stdout || '{}').pid), `proxy process started: ${r.stdout}`)
+  assert.equal(r.status, 0, `the parent did not end by itself after close() (status ${r.status}, signal ${r.signal}): the fallback timer outlived the child`)
 })

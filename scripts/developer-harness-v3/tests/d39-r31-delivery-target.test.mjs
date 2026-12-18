@@ -23,7 +23,7 @@ const exactPublish = () => ({ repository: REPO, branch: DELIVERY_BRANCH, head_sh
 const exactReady = () => ({ repository: REPO, branch: DELIVERY_BRANCH, pr_number: DELIVERY_PR, head_sha: HEAD })
 const asked = (action, delivery) => ({ action, task_id: 'task-1', ...(delivery === undefined ? {} : { params: { delivery } }) })
 const trusted = (over = {}) => trustedFor('trusted_publisher', over)
-const publishEvidence = () => [ev('task_authority'), ev('test_results'), ev('independent_review')]
+const publishEvidence = () => [ev('task_authority'), ev('test_results'), ev('independent_review'), ev('security_review')] // R-57 T1 (chain entry R57T1): both actions are candidate-bound safeguarded, so a security review is always required
 const readyEvidence = () => [...publishEvidence(), ev('publication_receipt'), ev('ci_gate')]
 const publish = (delivery, t = trusted(), evd = publishEvidence()) => run(asked(PUBLISH, delivery), t, evd)
 const ready = (delivery, t = trusted(), evd = readyEvidence()) => run(asked(READY, delivery), t, evd)
@@ -52,11 +52,11 @@ test('R31 differential: the exactly-bound publish and mark-ready requests that w
   const p = publish(exactPublish())
   assert.equal(p.decision, 'allow', JSON.stringify(p))
   assert.deepEqual(codes(p), ['SAFEGUARDED_VERIFIED'])
-  assert.equal(p.accepted_evidence.length, 3)
+  assert.equal(p.accepted_evidence.length, 4) // R-57 T1: + security_review (was 3)
   const r = ready(exactReady())
   assert.equal(r.decision, 'allow', JSON.stringify(r))
   assert.deepEqual(codes(r), ['SAFEGUARDED_VERIFIED'])
-  assert.equal(r.accepted_evidence.length, 5)
+  assert.equal(r.accepted_evidence.length, 6) // R-57 T1: + security_review (was 5)
   // an optional extra the delivery shape allows (a base) that is correct does not change the outcome; a wrong one is refused with its existing code
   assert.equal(publish({ ...exactPublish(), base: 'main' }).decision, 'allow')
   assert.deepEqual(codes(publish({ ...exactPublish(), base: 'develop' })), ['DELIVERY.BASE_NOT_MAIN'])
@@ -107,15 +107,17 @@ test('R31 publish: only the task-owned branch of the candidate repository is a t
 })
 
 test('R31 publish: the independent review is contract evidence — a valid target does not replace it, and the author cannot review themselves', () => {
-  const noReview = publish(exactPublish(), trusted(), [ev('task_authority'), ev('test_results')])
+  const noReview = publish(exactPublish(), trusted(), [ev('task_authority'), ev('test_results'), ev('security_review')]) // R-57 T1: + security_review, so only the independent review is missing
   assert.equal(noReview.decision, 'deny')
   assert.deepEqual(codes(noReview), ['EVIDENCE.MISSING:independent_review'])
-  const self = publish(exactPublish(), trusted(), [ev('task_authority'), ev('test_results'), ev('independent_review', { over: { context_id: 'ctx-author' } })])
+  const self = publish(exactPublish(), trusted(), [ev('task_authority'), ev('test_results'), ev('security_review'), ev('independent_review', { over: { context_id: 'ctx-author' } })])
   assert.equal(self.decision, 'deny')
   assert.ok(self.rejected_evidence.some((r) => r.codes.includes('EVIDENCE.NOT_INDEPENDENT')))
   // both gates are independent: a missing review AND a wrong target are each reported
-  const bad = publish({ ...exactPublish(), head_sha: 'a'.repeat(40) }, trusted(), [ev('task_authority'), ev('test_results')])
+  const bad = publish({ ...exactPublish(), head_sha: 'a'.repeat(40) }, trusted(), [ev('task_authority'), ev('test_results'), ev('security_review')])
   assert.deepEqual(codes(bad).sort(), ['DELIVERY.HEAD_NOT_CANDIDATE', 'EVIDENCE.MISSING:independent_review'])
+  // R-57 T1: a valid target and an independent review do not replace the security review either, whatever the trusted flag says
+  for (const flag of [false, true, undefined]) { const t = trusted(); if (flag === undefined) delete t.task.security_review_required; else t.task.security_review_required = flag; assert.deepEqual(codes(publish(exactPublish(), t, [ev('task_authority'), ev('test_results'), ev('independent_review')])), ['EVIDENCE.MISSING:security_review'], `flag=${flag}`) }
 })
 
 test('R31 mark-ready: the PR and the exact head are mandatory; a PR the task does not own is refused (DELIVERY.TARGET_FIELD_MISSING:*, DELIVERY.PR_NOT_OWNED)', () => {
@@ -142,7 +144,7 @@ test('R31 mark-ready: the PR and the exact head are mandatory; a PR the task doe
 })
 
 test('R31 mark-ready: every piece of evidence it required before is still required', () => {
-  for (const missing of ['task_authority', 'test_results', 'independent_review', 'publication_receipt', 'ci_gate']) {
+  for (const missing of ['task_authority', 'test_results', 'independent_review', 'publication_receipt', 'ci_gate', 'security_review']) { // R-57 T1: + security_review
     const evd = readyEvidence().filter((e) => e.payload.evidence_type !== missing)
     const d = ready(exactReady(), trusted(), evd)
     assert.equal(d.decision, 'deny', missing)

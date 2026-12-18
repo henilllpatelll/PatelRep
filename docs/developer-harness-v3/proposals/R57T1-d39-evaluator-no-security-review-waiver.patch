@@ -1,0 +1,26 @@
+diff --git a/scripts/developer-harness-v3/authority/evaluator.mjs b/scripts/developer-harness-v3/authority/evaluator.mjs
+index 2f5fa0a790b3f32eb978f958b80bcfd18c496cfb..3ae4290dcfd263f6c61c704a23263ca70f3c7faf 100644
+--- a/scripts/developer-harness-v3/authority/evaluator.mjs
++++ b/scripts/developer-harness-v3/authority/evaluator.mjs
+@@ -67,7 +67,7 @@ const CANDIDATE_SPEC = { required: { source: v.oneOf('git'), repository: v.repo,
+ const TRUSTED_LAUNCH_SPEC = { required: { env_names: v.arrayOf((x) => typeof x === 'string', 2000), settings: isPlainObject },
+   optional: { auth: (x) => x === null || isPlainObject(x), env_value_origins: (x) => isPlainObject(x) && Object.values(x).every((o) => typeof o === 'string') } }
+ const RESOURCE_SPEC = (r) => isPlainObject(r) && v.id(r.owner_task_id) && v.oneOf('process', 'container', 'cache', 'migration')(r.kind) && v.oneOf('idle', 'stale', 'exited', 'running')(r.lifecycle)
+-const TASK_SPEC = { required: { task_id: v.id, fencing_token: v.int, state_revision: v.int, authority: isPlainObject }, optional: { author_context_id: v.id, security_review_required: v.bool } } // P8: R-40 — an ABSENT flag now means `true` (below)
++const TASK_SPEC = { required: { task_id: v.id, fencing_token: v.int, state_revision: v.int, authority: isPlainObject }, optional: { author_context_id: v.id, security_review_required: v.bool } } // R-57: the flag no longer waives anything (below); kept in the shape so existing trusted inputs still validate
+ 
+ const deny = (codes, extra = {}) => decision('deny', codes, extra)
+ function decision(kind, codes, extra = {}) {
+@@ -304,9 +304,9 @@ function evaluateInner({ policy, request, trusted, evidence = [], now, ledger =
+       default: codes.push('CHECK.UNKNOWN')
+     }
+   }
+-  // A task whose risk class requires a security review never has a candidate-bound safeguarded action authorized without one (in addition to the per-check rules above).
+-  // P8, R-40: ABSENT means required (fail closed): only an explicit `false` from the trusted controller waives the risk-specific security review
+-  if (trusted.task.security_review_required !== false && action.class === 'safeguarded' && (action.checks ?? []).includes('candidate_binding')) extraEvidence.add('security_review')
++  // R-57 (owner-selected stronger policy, doc 77 §8 item 2): EVERY candidate-bound safeguarded action requires a security review, whatever the task says. The former waiver (an explicit
++  // `security_review_required:false` from the controller, P8 R-40) is gone: the flag is still accepted in the trusted shape for compatibility but it can no longer remove the requirement.
++  if (action.class === 'safeguarded' && (action.checks ?? []).includes('candidate_binding')) extraEvidence.add('security_review')
+ 
+   // ── evidence ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   const required = [...new Set([...(action.required_evidence ?? []), ...extraEvidence])]

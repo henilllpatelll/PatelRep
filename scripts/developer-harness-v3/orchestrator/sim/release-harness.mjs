@@ -20,7 +20,7 @@ import { ReleaseController } from '../release/release-controller.mjs'
 import { RELEASE_ACTIONS } from '../release/release-contract.mjs'
 import { DELIVERY_ACTIONS, ROOT, createDeliveryHarness, disposableCopy, preD39Reducer, proposalReducer, reverseD39Chain, testActivationAuthority } from './delivery-harness.mjs'
 import { requireKnownAuthorityState } from './authority-state.mjs'
-import { SIM_P10_BLOB, SimProduction } from './sim-production.mjs'
+import { SIM_P10_BLOB, SIM_P10_ROLLBACK_BLOB, SimProduction } from './sim-production.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from '../release/release-contract.mjs'
 import { FixtureClock } from './harness.mjs'
 
@@ -74,6 +74,12 @@ export const p9Reducer = async () => (P9_RED ??= await proposalReducer([P9]))
 let PRE_D39_RED = null
 const preD39ReducerCached = async () => (PRE_D39_RED ??= await preD39Reducer()) // D3.9-F1: the labelled pre-P9 lifecycle (temp-only), only for config `pre_integration`
 
+/**
+ * W8 (HISTORICAL, labelled): the repository release contract BEFORE the owner pin of the P10 workflow blobs — no request-expiry input, no pinned blob (the pre-P10 workflows). Never a default: a suite that models the
+ * pre-P10 world (today's workflows refusing every V3 request, no fence, an unresolved dispatch that can never be proven absent) passes it explicitly as `contract`.
+ */
+export const PRE_W8_RELEASE_CONTRACT = Object.freeze({ ...REPOSITORY_RELEASE_CONTRACT, p10: Object.freeze({ request_expiry_input: false, workflow_blobs: Object.freeze([]) }) })
+
 /** R-32: a SIMULATED single-controller exclusion. It is NOT OS-enforced and is accepted only by a controller configured `simulated: true`. */
 export const simulatedExclusion = () => mintSimulatedExclusion() // D3.9 R-56: minted by the trusted exclusion module (a look-alike object is refused even in simulation)
 
@@ -82,22 +88,28 @@ export const simulatedExclusion = () => mintSimulatedExclusion() // D3.9 R-56: m
  *   clock?:FixtureClock, forwardFix?:object, exclusion?:object, allowedMergeMethods?:string[]}} o
  */
 export async function createReleaseHarness({ root, config = 'p8', p9 = false, prod = {}, gh = {}, scenario = {}, facts = {}, cfg = {}, dcfg = {}, mcfg = {}, rcfg = {}, clock = new FixtureClock(), forwardFix = { derivedTasks: false }, exclusion = simulatedExclusion(), contract: contractIn = undefined, p10 = false, extraKeys = [], ledgerOptions = {} }) {
-  // D3.9 R-49: `p10` = the SIMULATED P10 request-expiry mode: the contract declares the input and pins the simulated workflow blob (the repository contract declares neither)
-  const contract = p10 ? Object.freeze({ ...(contractIn ?? REPOSITORY_RELEASE_CONTRACT), p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([SIM_P10_BLOB]) }) }) : contractIn
+  // D3.9 R-49: `p10` = the SIMULATED P10 request-expiry mode: the contract declares the input and pins the simulated workflow blob (instead of the owner's W8 pins of the repository contract)
+  // W8: ONE source for every P10 pin of the harness — the EFFECTIVE contract (an explicit `contract`, else the REPOSITORY contract with the owner's pins; `p10` replaces only its p10 block by the simulated pin). The reader
+  // extension, the issuer's fence pin (DeliveryIssuer refuses two pins that disagree: ISSUER.P10_PIN_INCONSISTENT) and the controllers all receive exactly this contract.
+  const base = contractIn ?? REPOSITORY_RELEASE_CONTRACT
+  const contract = p10 ? Object.freeze({ ...base, p10: Object.freeze({ request_expiry_input: true, workflow_blobs: Object.freeze([SIM_P10_BLOB, SIM_P10_ROLLBACK_BLOB]) }) }) : base // Gamma C-4: one pin PER workflow (release, rollback)
+  const pins = contract.p10?.workflow_blobs ?? []
+  // the simulated P10 workflows (v3Mode) are the definitions the effective contract pins, in its (release, rollback) order; one pin covers both; no pin = the labelled simulated id (an unpinned blob, refused under P10)
+  const workflowBlobs = Object.freeze({ release: pins[0] ?? SIM_P10_BLOB, rollback: pins[1] ?? pins[0] ?? SIM_P10_BLOB })
   if (config !== 'authoritative' && !Ledger.isTempLedgerPath(path.join(root, 'ledger.sqlite'))) throw new Error('RELEASE_HARNESS.ACTIVATED_POLICY_OUTSIDE_TEMP')
   const authority = config === 'p8' || config === 'p8_pre_p9' ? await p8Authority() : config === 'p8v2' ? await p8v2Authority() : config === 'p11' ? await p11Authority() : config === 'p8p11' ? await p8p11Authority() : config === 'pre_integration' ? await preIntegrationAuthority() : config === 'authoritative_test' ? await testActivationAuthority() : null
   const activate = config === 'authoritative' ? [] : [...DELIVERY_ACTIONS, ...RELEASE_ACTIONS]
   let L = null
   const ancestry = (sha) => { const r = L?.db.prepare('SELECT base_sha, tree_digest FROM candidates WHERE candidate_sha=? ORDER BY candidate_id DESC LIMIT 1').get(sha); return r ? { base: r.base_sha, tree: r.tree_digest } : null }
-  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension(contract ? { contract } : {})], p10WorkflowBlobs: contract?.p10?.workflow_blobs ?? [],
+  const h = await createDeliveryHarness({ root, testActivation: config !== 'authoritative', activate, extraKeys, ...(authority ? { authority } : {}), gh, facts, cfg, dcfg, clock, scenario, ancestry, issuerExtensions: [createReleaseReaderExtension({ contract })], p10WorkflowBlobs: pins,
     ...(p9 ? { proposalLifecycle: await p9Reducer() } : config === 'pre_integration' || config === 'p8_pre_p9' ? { proposalLifecycle: await preD39ReducerCached() } : {}), ledgerOptions })
   L = h.ledger
   // P10 C2: with `prod.p10Verifier` the simulated workflows run the REAL verifier under the reader keys an owner would pin in V3_READER_PUBLIC_KEYS (the delivery_verifier keys of the policy)
   const readerKeys = prod.p10Verifier === true && prod.readerKeys === undefined ? Object.fromEntries(Object.entries(h.delivery.policy.trusted_keys).filter(([, k]) => k.identity === 'delivery_verifier').map(([id, k]) => [id, k.public_key])) : prod.readerKeys
-  const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: { ...prod, ...(readerKeys !== undefined ? { readerKeys } : {}) } }); h.github.attachProduction(production)
+  const production = new SimProduction({ dir: h.dirs.world, clock: clock.now, github: h.github, scenario: { workflowBlobs, ...prod, ...(readerKeys !== undefined ? { readerKeys } : {}) } }); h.github.attachProduction(production)
   const credentials = Object.freeze({ merge: Object.freeze({ scope: 'merge', simulated: true }), production_release: Object.freeze({ scope: 'production_release', simulated: true }), production_recovery: Object.freeze({ scope: 'production_recovery', simulated: true }) })
-  const merge = new MergeController({ delivery: h.delivery, merger: h.github, credential: credentials.merge, exclusion, cfg: { simulated: true, ...mcfg }, ...(contract ? { contract } : {}), effectGate: h.trust.gateFor(() => merge.exclusion) })
-  const release = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials, exclusion, cfg: { simulated: true, ...rcfg }, forwardFix, ...(contract ? { contract } : {}), effectGate: h.trust.gateFor(() => release.exclusion) })
+  const merge = new MergeController({ delivery: h.delivery, merger: h.github, credential: credentials.merge, exclusion, cfg: { simulated: true, ...mcfg }, contract, effectGate: h.trust.gateFor(() => merge.exclusion) })
+  const release = new ReleaseController({ delivery: h.delivery, adapter: h.github, credentials, exclusion, cfg: { simulated: true, ...rcfg }, forwardFix, contract, effectGate: h.trust.gateFor(() => release.exclusion) })
   h.delivery.exclusion = exclusion // one controller process, one exclusion (D3.9-R A1: the delivery gate is bound to it)
   /** engine -> delivery -> merge -> release, deterministically; the fixture clock jumps to the next persisted wake-up when nothing is runnable. */
   async function drive({ until = () => false, maxRounds = 600, stepMs = 60_000, onRound = null } = {}) {

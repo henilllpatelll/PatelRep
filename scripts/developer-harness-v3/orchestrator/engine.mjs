@@ -19,7 +19,7 @@ import { isLiveEngineAdapters } from './live/engine-adapters.mjs'
 import * as stages from './stages.mjs'
 import { reconcileSlot } from './recovery.mjs'
 import { unitFloorReady } from './test-units.mjs'
-import { pendingIncident, superviseIncident } from './recovery-supervisor.mjs'
+import { pendingIncident, resetTermination, superviseIncident, superviseOrphan } from './recovery-supervisor.mjs'
 import { dependencyStep, sweepDependencyBasis } from './dependency-basis.mjs'
 import { TECH_DEFAULTS, budgetExceeded, classifyBlocker, resumeSuspended, sessionsUsed, suspendTechnically, suspensionAllowsRun } from './suspension.mjs'
 
@@ -36,23 +36,31 @@ export function extraUsageStaleButOff(gov, now, ttl = GOVERNOR_DEFAULTS.extra_us
   return !!x && x.enabled === false && Number.isFinite(x.verified_at) && x.verified_at <= now && now - x.verified_at >= ttl
 }
 
+/** The real live admission (module-private: nothing outside this module can replace it). */
+function admitRealLive({ adapters, ledger, mode }) {
+  const g = liveExecutionAllowed()
+  if (mode !== 'live' || !g.allowed) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${g.open.length} activation gates open`)
+  const att = liveAssemblyAttestation(adapters)
+  if (!att || !isLiveEngineAdapters(adapters) || adapters.simulated !== false) throw new Error('ENGINE.LIVE_ADAPTERS_NOT_ASSEMBLED')
+  const lf = ledger?.file ?? null
+  if (Ledger.isTempLedgerPath(lf)) throw new Error('ENGINE.LIVE_LEDGER_IS_FIXTURE')
+  if (att.ledgerFile !== path.resolve(String(lf))) throw new Error('ENGINE.ASSEMBLY_NOT_FOR_THIS_LEDGER')
+}
+
 export class Engine {
   /**
    * V3 activation (Track C, INT-03) — live admission. A live engine runs ONLY the adapter set of the REAL live assembly (live/live-assembly.mjs `assembleLive`), bound to THIS ledger, under the REAL activation
    * register; there is no test branch, no register taken from an attestation and no temporary-ledger exception here. Order matters: the real gates refuse first, whatever was passed. (The inert end-to-end tests
    * use a subclass in tests/support/inert-live-assembly.mjs that replaces this static method; a boundary test confines Engine subclasses to tests.)
    */
-  static admitLive({ adapters, ledger, mode }) {
-    const g = liveExecutionAllowed()
-    if (mode !== 'live' || !g.allowed) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${g.open.length} activation gates open`)
-    const att = liveAssemblyAttestation(adapters)
-    if (!att || !isLiveEngineAdapters(adapters) || adapters.simulated !== false) throw new Error('ENGINE.LIVE_ADAPTERS_NOT_ASSEMBLED')
-    const lf = ledger?.file ?? null
-    if (Ledger.isTempLedgerPath(lf)) throw new Error('ENGINE.LIVE_LEDGER_IS_FIXTURE')
-    if (att.ledgerFile !== path.resolve(String(lf))) throw new Error('ENGINE.ASSEMBLY_NOT_FOR_THIS_LEDGER')
-  }
+  static admitLive(o) { return admitRealLive(o) }
   constructor({ ledger, policy, adapters, cfg = {}, rng = Math.random, hook = null, snapshotRoot, mode = 'simulated' }) {
-    if (mode !== 'simulated') new.target.admitLive({ adapters, ledger, mode })
+    // Gamma C-2 (A-14 engine half): the PRODUCTION admission is not overridable. The exact Engine always runs the module-private real admission (a reassigned static changes nothing); a subclass (tests/support only,
+    // boundary-confined) may bring its own admission but can never run a REAL live assembly — those adapters are refused before its admission is consulted, so test admission never reaches a real port.
+    if (mode !== 'simulated') {
+      if (new.target === Engine) admitRealLive({ adapters, ledger, mode })
+      else { if (liveAssemblyAttestation(adapters) !== null) throw new Error('ENGINE.REAL_ASSEMBLY_REQUIRES_EXACT_ENGINE'); new.target.admitLive({ adapters, ledger, mode }) }
+    }
     else if (adapters?.simulated !== true) throw new Error('ENGINE.SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS')
     Object.assign(this, { ledger, policy, adapters, rng, hookFn: hook, snapshotRoot, mode, cfg: { ...ENGINE_DEFAULTS, ...cfg, renewal: { ...RENEWAL_DEFAULTS, ...(cfg.renewal ?? {}) }, retry: { ...RETRY_DEFAULTS, ...(cfg.retry ?? {}) }, technical: { ...TECH_DEFAULTS, ...(cfg.technical ?? {}) } } })
   }
@@ -73,8 +81,9 @@ export class Engine {
     const stuck = []
     for (const l of this.ledger.liveLeases()) {
       if (this.inflight.has(l.lease_id) || this.detached.has(l.task_id)) continue // a detached step's lease is live work of THIS process, not an orphan
-      const r = await reconcileSlot(this, { reason, lease: l })
-      if (!r.cleared) stuck.push({ task_id: l.task_id, lease_id: l.lease_id, code: r.code })
+      // Gamma S11 (Sonnet S10 F1): the ONE coordinated retry path of a held lease (persisted back-off, the unverified_termination incident once per lease, held work to the owner, the bound to ISOLATION_UNPROVEN)
+      const r = await superviseOrphan(this, l, { reason })
+      if (!r.cleared) stuck.push({ task_id: l.task_id, lease_id: l.lease_id, code: r.code, next_at: r.next_at ?? null })
     }
     return stuck
   }
@@ -209,7 +218,8 @@ export class Engine {
     // recovery of an unverified/orphaned slot comes first: no new session may start while the old one is not proven dead. Since D3.5 this is task-scoped (every live lease this
     // controller is not itself running is an orphan, reconciled on its own); the sequential engine keeps the D3.4 rule that nothing else advances while any slot is stuck.
     const stuck = await this.reconcileOrphans({ reason: 'WORKER_TERMINATED' })
-    if (stuck.length) return { progressed: false, held: true, code: stuck[0].code, next_wakeup: now + 5000 }
+    // Gamma S11: a held lease is due again at its PERSISTED deadline (the earliest of them); one only an owner decision re-opens keeps the existing 5 s poll (no worker call is made by it)
+    if (stuck.length) { const due = stuck.map((s) => s.next_at).filter(Number.isFinite); return { progressed: false, held: true, code: stuck[0].code, next_wakeup: due.length ? Math.min(...due) : now + 5000 } }
     this.checkDependencyBasis()
     for (const row of L.listTasks("cancelled=0 AND handoff_ready=0 AND state<>'completed'")) {
       const r = await this.advance(row.task_id)
@@ -314,7 +324,7 @@ export class Engine {
     // `blocked` — or still HELD by the sticky owner hold after the task moved to another recoverable state (paused, waiting_*): the lifecycle's own exit for both is this owner-authenticated transition back to the recorded state (C-L7)
     if (t.state !== 'blocked' && t.lifecycle.owner_hold !== true) return { ok: false, problems: ['TASK.NOT_BLOCKED'] }
     const r = L.transition(taskId, L.resumeTarget(taskId), { owner_action_id: ownerActionId })
-    if (r.ok) { L.clearWait(taskId); L.db.prepare('DELETE FROM retry_budgets WHERE task_id=?').run(taskId) } // a fresh owner decision starts a fresh retry epoch
+    if (r.ok) { L.clearWait(taskId); L.db.prepare('DELETE FROM retry_budgets WHERE task_id=?').run(taskId); resetTermination(L, taskId) } // a fresh owner decision starts a fresh retry epoch (Gamma S11: and a fresh termination epoch for a held lease)
     return r
   }
 

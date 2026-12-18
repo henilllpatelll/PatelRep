@@ -143,7 +143,7 @@ test('context renewal is recorded as a D3.4 design requirement: 70% default, con
 })
 
 test('the reducer carries a context-renewal wait and resumes to the recorded state, never to a blocker', () => {
-  let t = createTask({ task_id: 'task-1', security_review_required: false })
+  let t = createTask({ task_id: 'task-1' }) // R57T2 (D-9): no waiver can be constructed
   let n = 0
   const step = (to, extra = {}) => { const r = applyEvent(LC, t, { event_id: `c${++n}`, idempotency_id: `ci${n}`, task_id: 'task-1', kind: 'transition', expected_revision: t.state_revision, fencing_token: t.fencing_token, to, ...extra }); assert.equal(r.ok, true, `${t.state}->${to}: ${r.problems}`); t = r.task }
   for (const s of ['queued', 'planning', 'implementing']) step(s)

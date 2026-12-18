@@ -2,7 +2,8 @@
 // the engine adapter set (live session adapter, independent review sessions, trusted worker admission), the durable-effect transport (brokers), the owner notifier, and binds them to ONE ledger with an attestation the
 // engine re-checks. What it can NOT do is succeed against the real environment today, and that refusal now comes from the real conditions themselves, each reported:
 //   * ACTIVATION.GATES_OPEN:<n>          the activation register (activation-gates.mjs) — owner data, changed only by reviewed commit;
-//   * EXCLUSION.OS_LOCK_NOT_IMPLEMENTED  the controller's process-lifetime exclusion needs the reviewed, owner-pinned native helper (native-exclusion-contract.mjs states its result contract);
+//   * EXCLUSION.OS_LOCK_NOT_HELD / _LOST the controller's process-lifetime os_lock, minted only from the reviewed native helper under the SIGNED policy's pin, controller account and generation authority
+//                                        (trusted-exclusion.mjs acquirePolicyExclusionLock + armHeldExclusion; Gamma E-3) — no owner-built, owner-pinned helper exists yet;
 //   * RUNTIME.NOT_VALIDATED / ...        the owner runtime + closure pin (trusted-runtime.mjs);
 //   * CUSTODY.NOT_PROVISIONED            the owner's account-provisioning record (custody.mjs);
 //   * WORKER.PIN_MISSING                 the owner worker pin (worker-admission.mjs);
@@ -17,12 +18,13 @@ import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
 import { EFFECT_GATE_BRAND } from '../effects/brands.mjs'
 import { acquireOsExclusion, checkExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { LIVE_PORTS, createLivePort, evaluateAssembly, isLivePort } from './adapter-ports.mjs'
-import { CredentialCustody, provisioningProblems, secretMaterialProblems } from './custody.mjs'
+import { CredentialCustody, ISSUER_CUSTODY_ROLES, provisioningProblems, secretMaterialProblems } from './custody.mjs'
 import { createEffectTransport } from './effect-transport.mjs'
 import { createLiveEngineAdapters } from './engine-adapters.mjs'
 import { createOwnerNotifier } from './escalation.mjs'
 import { createRecoveryAdapters } from './recovery-adapters.mjs'
-import { reviewedTransportProblems } from './reviewed-transports.mjs'
+import { liveAuthorityFromPolicy } from './policy-authority.mjs'
+import { reviewedTransportIdentity, reviewedTransportProblems } from './reviewed-transports.mjs'
 import { validateRuntime } from './trusted-runtime.mjs'
 import { workerPinProblem } from './worker-admission.mjs'
 
@@ -44,7 +46,7 @@ const REAL_ENV = Object.freeze({
   ledgerProblem: (f) => (typeof f !== 'string' || !path.isAbsolute(f) || f === ':memory:' || underTmp(f) ? 'LIVE.FIXTURE_PATH:ledgerFile' : null),
   assemblyEnv: Object.freeze({
     gates: () => liveExecutionAllowed(GATES),
-    // only a minted os_lock (from the reviewed native helper, acquireOsExclusion) is accepted; today none can exist, and the refusal names the missing mechanism
+    // only a minted os_lock (from the reviewed native helper under the signed policy) is accepted; without one the refusal names why (not held / lost)
     exclusion: (x) => { const c = checkExclusion(x, { simulated: false, prefix: 'ASSEMBLY' }); if (c.ok) return { ok: true }; const a = acquireOsExclusion(); return a.ok ? c : a },
     runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: V3_ROOT }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
     effectGate: (g) => (EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0 ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }),
@@ -85,12 +87,43 @@ export function composeAssembly(parts, env) {
   return { ok: true, assembly: Object.freeze({ adapters, effects, notifier, recovery, custody, plan: Object.freeze(ev.plan), ledgerFile, credentialFor: (role) => custody.credentialFor(role) }) }
 }
 
-/** THE production entry: the real environment only. Today it always refuses, and says why. On success (only once every real condition holds) it is the one place an engine attestation is minted. */
+/** Gamma E-3: authority the REAL assembly never takes from its caller — it derives each from the signed policy (policy-authority.mjs). */
+export const CONSTRUCTOR_AUTHORITY_KEYS = Object.freeze(['runtime', 'workerPin', 'provisioning', 'transportPins'])
+/**
+ * Gamma E-3: the bindings between the policy authority and the live objects the caller supplies: every port transport was minted by the registry FROM THIS POLICY's pins (module, digest and revision), and the
+ * containment switch is bound to the policy's containment identity. @returns {string[]}
+ */
+function policyBindingProblems(auth, p) {
+  const out = []
+  for (const id of Object.keys(LIVE_PORTS)) {
+    const t = reviewedTransportIdentity(p.transports?.[id]); if (!t) continue // unreviewed: already LIVE.TRANSPORT_NOT_REVIEWED
+    const pin = auth.transportPins.ports[id]; if (t.policy_revision !== auth.revision || t.module !== pin.module || t.sha256 !== pin.sha256) out.push(`LIVE.TRANSPORT_NOT_POLICY_BOUND:${id}`)
+  }
+  const e = p.containment?.expected
+  if (!e || p.containment.identityBound !== true || e.location !== auth.containment.location || e.ledger_identity !== auth.containment.ledger_identity || e.authority !== auth.containment.authority) out.push('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND')
+  // Gamma E-3 (P12.2): a supplied exclusion must be the os_lock minted under THIS signed policy (its helper pin, controller account and generation authority); an absent one is already refused by the assembly decision
+  if (p.exclusion !== undefined && p.exclusion?.policy_revision !== auth.revision) out.push('ASSEMBLY.EXCLUSION_NOT_POLICY_BOUND')
+  return out
+}
+
+/**
+ * THE production entry: the real environment only. Today it always refuses, and says why. On success (only once every real condition holds) it is the one place an engine attestation is minted.
+ * Gamma E-3 (AC-4): the runtime pin, the worker pin, the provisioning record and the transport pins come ONLY from `parts.policy` (a signed policy, policy-authority.mjs); a caller that names any of them is
+ * refused (ASSEMBLY.CONSTRUCTOR_AUTHORITY_REFUSED:<k>), and the supplied transports and containment must be bound to that same policy.
+ */
 export function assembleLive(parts) {
-  const c = composeAssembly(parts, REAL_ENV); if (!c.ok) return c
-  const attestation = Object.freeze({ register: GATES, ledgerFile: c.assembly.ledgerFile, plan: c.assembly.plan, exclusion: parts.exclusion })
+  const p = parts && typeof parts === 'object' ? parts : {}; const problems = []
+  for (const k of CONSTRUCTOR_AUTHORITY_KEYS) if (Object.hasOwn(p, k)) problems.push(`ASSEMBLY.CONSTRUCTOR_AUTHORITY_REFUSED:${k}`)
+  // Gamma E-5 (AC-2): the provisioning record must also list the six independent issuer custody classes (distinct accounts, never the controller)
+  const a = liveAuthorityFromPolicy(p.policy, { roles: [...ASSEMBLY_ROLES, ...ISSUER_CUSTODY_ROLES] }); if (!a.ok) problems.push(...a.problems)
+  const auth = a.ok ? a.authority : null
+  const rest = Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'policy' && !CONSTRUCTOR_AUTHORITY_KEYS.includes(k)))
+  const c = composeAssembly({ ...rest, ...(auth ? { runtime: auth.runtimePin, workerPin: auth.workerPin, provisioning: auth.provisioning } : {}) }, REAL_ENV)
+  if (auth) problems.push(...policyBindingProblems(auth, rest))
+  if (!c.ok || problems.length) return { ok: false, problems: [...new Set([...problems, ...(c.ok ? [] : c.problems)])] }
+  const attestation = Object.freeze({ register: GATES, ledgerFile: c.assembly.ledgerFile, plan: c.assembly.plan, exclusion: parts.exclusion, policy_revision: auth.revision })
   ATTESTATIONS.set(c.assembly.adapters, attestation)
-  return { ok: true, assembly: Object.freeze({ ...c.assembly, attestation }) }
+  return { ok: true, assembly: Object.freeze({ ...c.assembly, attestation, authority: auth }) }
 }
 /** The attestation of an engine adapter set produced by the REAL assembly (null for anything else, including every composed-but-unattested set). The engine binds to it. */
 export const liveAssemblyAttestation = (adapters) => ATTESTATIONS.get(adapters) ?? null

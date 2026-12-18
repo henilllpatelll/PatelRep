@@ -2,17 +2,21 @@
 // fake GitHub (injected fetch returning real Response objects), runtime-generated RSA keys in a temp directory, synthetic ids. No network, account, App or credential exists anywhere in this file.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, verify } from 'node:crypto'
+import { createHash, generateKeyPairSync, verify } from 'node:crypto'
+import { digestOf } from '../lib/canonical.mjs'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { ROLE_TOKEN_PERMISSIONS, createInstallationTokenProvider } from '../transports/github/app-token.mjs'
 import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
-import { READER_WORKFLOWS, createReaderHandlers } from '../transports/github/reader-handlers.mjs'
+import { PRODUCTION_MODES, READER_DEFAULTS, READER_WORKFLOWS, createReaderHandlers, parseClaimDocument } from '../transports/github/reader-handlers.mjs'
 import { createRemoteStateReader } from '../orchestrator/live/remote-state.mjs'
 import { completeListing, jobFactsProblems } from '../orchestrator/live/reader-jobs.mjs'
-import { confirmResponse } from '../orchestrator/delivery/effect-subjects.mjs'
+import { confirmResponse, observeEffect } from '../orchestrator/delivery/effect-subjects.mjs'
+import { fenceAbsenceProven } from '../orchestrator/delivery/observation.mjs'
+import { REPOSITORY_RELEASE_CONTRACT } from '../orchestrator/release/release-contract.mjs'
+import { claimDocument } from '../../production-v3-request.mjs'
 
 const REPO = 'acme/widgets'
 const SHA = (c) => c.repeat(40)
@@ -166,7 +170,7 @@ test('releaser / recovery: the exact P10 V3 intent is validated (own workflow, m
 })
 
 // ---------------------------------------------------------------- reader
-function readerWorld({ jobsTotalLie = false, runsTotalShift = false } = {}) {
+function readerWorld({ jobsTotalLie = false, runsTotalShift = false, production = {} } = {}) {
   const main = SHA('a'); const head = SHA('b'); const blob = SHA('f')
   const ci = { id: 101, path: READER_WORKFLOWS.ci, event: 'pull_request', head_sha: head, head_branch: 'dh3/task-1', pull_requests: [{ number: 7 }], run_attempt: 2, status: 'completed', conclusion: 'success', created_at: '2030-01-01T00:00:00Z', run_started_at: '2030-01-01T00:05:00Z', check_suite_id: 9001 }
   const mainCi = { ...ci, id: 99, head_branch: 'main', event: 'push', pull_requests: [], run_attempt: 1 } // a main push run: not a V3 candidate run, not read further
@@ -176,9 +180,20 @@ function readerWorld({ jobsTotalLie = false, runsTotalShift = false } = {}) {
     const q = r.path.replace(`/repos/${REPO}/`, '')
     if (q === 'git/ref/heads/main') return reply(200, { object: { sha: main } })
     if (q === 'git/matching-refs/heads/dh3') return reply(200, [{ ref: 'refs/heads/dh3/task-1', object: { sha: head } }, { ref: 'refs/heads/dh3/../evil', object: { sha: head } }])
+    if (q === 'commits' && r.query.sha === main) return reply(200, Number(r.query.page) === 1 ? [{ sha: main, parents: [], commit: { tree: { sha: SHA('d') } } }] : []) // Gamma C-8: the release ancestry of main (one root commit here)
     if (q === 'pulls') return reply(200, [pull(7, { head: { ref: 'dh3/task-1', sha: head, repo: { full_name: REPO } }, created_at: '2030-01-01T00:00:00Z', updated_at: '2030-01-01T00:00:00Z', user: { login: 'patelrep-v3-publisher[bot]' } }), pull(3, { head: { ref: 'feature/x', sha: SHA('c'), repo: { full_name: REPO } } })])
     if (q === 'actions/workflows/ci.yml/runs') { runsCalls += 1; return runsTotalShift ? reply(200, { total_count: 100 + runsCalls, workflow_runs: Array.from({ length: 100 }, (_, i) => ({ ...mainCi, id: runsCalls * 1000 + i })) }) : reply(200, { total_count: 2, workflow_runs: [ci, mainCi] }) } // shift: a run appears between pages
     if (q === 'actions/workflows/mobile-ci.yml/runs' || q === 'actions/workflows/staging-candidate.yml/runs') return reply(200, { total_count: 0, workflow_runs: [] })
+    // Gamma E-2: the production part of the view (both production workflows' runs, the p10-claim tags and their objects, the production workflow blobs at main); empty unless a test supplies it
+    if (q === 'actions/workflows/production-release.yml/runs' || q === 'actions/workflows/production-rollback.yml/runs') { const l = production[q.includes('release') ? 'release' : 'rollback'] ?? []; return reply(200, { total_count: l.length, workflow_runs: l }) }
+    if (q === 'git/matching-refs/tags/p10-claim') throw new Error('Gamma C-4: the reader never lists claim refs (no paging semantics are assumed)')
+    if (q.startsWith('git/ref/tags/p10-claim/')) { // Gamma C-4: ONE exact ref (200 = the ref, 404 = no such ref)
+      if (production.claimsStatus) return reply(production.claimsStatus, { message: 'x' })
+      const name = `refs/tags/${q.slice('git/ref/tags/'.length)}`; const refs = production.claimRefsFn ? production.claimRefsFn(r) : production.claimRefs ?? []
+      const hit = refs.find((x) => x.ref === name); return hit ? reply(200, hit) : reply(404, { message: 'Not Found' })
+    }
+    if (q.startsWith('git/commits/') || q.startsWith('git/trees/') || q.startsWith('git/blobs/')) return production.objects?.[q] ? reply(200, production.objects[q]) : null
+    if (q.startsWith('contents/.github/workflows/production-') && production.blobs) return reply(200, { type: 'file', sha: production.blobs[q.includes('release') ? 'release' : 'rollback'] })
     if (q.startsWith('contents/.github/workflows/')) return reply(200, { type: 'file', sha: blob })
     if (q === 'actions/runs/101/attempts/1/jobs') return reply(200, { total_count: jobsTotalLie ? 3 : 1, jobs: [job(1, 1, 'CI Gate', 'failure')] })
     if (q === 'actions/runs/101/attempts/2/jobs') return reply(200, { total_count: 1, jobs: [job(2, 2, 'CI Gate', 'success')] })
@@ -207,6 +222,125 @@ test('reader view: built by the reader itself — this repository, dh3/* refs an
   await rejectsCode(createReaderHandlers({ client: client(readerWorld({ runsTotalShift: true })).c }).buildView(), 'GITHUB.LISTING_INCOMPLETE')
   await rejectsCode(rd.handlers.remote_reader.read_view({ since: 1 }, {}), 'READER.ARGS_REFUSED:READ_VIEW', { certain: true })
   await rejectsCode(rd.handlers.ci_observer.read_checks({ head_sha: SHA('b'), extra: 1 }, {}), 'READER.ARGS_REFUSED:READ_CHECKS', { certain: true })
+})
+
+// ---------------------------------------------------------------- Gamma E-2: the live reader's production EFFECT facts (R-49 reader side; F-3 T-3, T-4, T-6; B-A2, B-A4) — corrected by Gamma review C-3..C-6
+const REQ = 'v3-rel-0123456789abcdef01234567'; const REC = 'v3-rec-0123456789abcdef01234567'; const TARGET = SHA('c')
+const T0 = Date.UTC(2030, 0, 1, 0, 0); const MIN = 60_000; const DISPATCHED = T0 + 19 * MIN; const VU = T0 + 30 * MIN
+const PINNED = REPOSITORY_RELEASE_CONTRACT.p10.workflow_blobs; const BY_MODE = Object.freeze({ release: PINNED[0], rollback: PINNED[1] })
+/** C-3: the reader's OWN retained admission for the request (its digest is what the controller dispatches and the claim names) */
+const ADOC = Object.freeze({ schema: 'patelrep.developer-harness-v3.release-admission', version: 1, kind: 'release_admission', task_id: 'task-1', repository: REPO, request_id: REQ, workflow: '.github/workflows/production-release.yml', target_sha: TARGET, version_bump: 'patch', reentry_source_run_id: null, valid_until: VU, workflow_blob_sha: PINNED[0] })
+const AD = digestOf(ADOC)
+const iso = (t) => new Date(t).toISOString()
+const gitId = (type, bytes) => createHash('sha1').update(Buffer.concat([Buffer.from(`${type} ${bytes.length}\0`, 'utf8'), bytes])).digest('hex')
+const prodRun = (o = {}) => ({ id: 501, path: '.github/workflows/production-release.yml', event: 'workflow_dispatch', head_sha: SHA('a'), head_branch: 'main', pull_requests: [], run_attempt: 1, status: 'completed', conclusion: 'success',
+  created_at: iso(T0 + 20 * MIN), run_started_at: iso(T0 + 20 * MIN), check_suite_id: 9501, display_title: `Production Release ${TARGET} (automated request from run ${REQ})`, actor: { login: 'patelrep-v3-releaser[bot]' }, triggering_actor: { login: 'patelrep-v3-releaser[bot]' }, ...o })
+/** one claim tag with its orphan commit, tree and blob exactly as claimV3Request writes them — REAL git object ids for the blob and tree (Gamma C-4) — or a tampered document / shape */
+function claimObjects({ requestId = REQ, doc = claimDocument({ mode: 'release', requestId, targetSha: TARGET, admissionDigest: AD, runId: 501 }), parents = [], type = 'commit', n = '1', lieTree = false, lieBlob = false } = {}) {
+  const bytes = Buffer.from(doc); const B = lieBlob ? SHA('7') : gitId('blob', bytes); const T = lieTree ? SHA('6') : gitId('tree', Buffer.concat([Buffer.from('100644 claim.json\0', 'utf8'), Buffer.from(B, 'hex')])); const C = n.repeat(40) // the tree is consistent with whatever blob id it names (a lying BLOB is caught by the blob check alone)
+  return { ref: { ref: `refs/tags/p10-claim/${requestId}`, object: { type, sha: C } },
+    objects: { [`git/commits/${C}`]: { sha: C, parents, tree: { sha: T } }, [`git/trees/${T}`]: { sha: T, truncated: false, tree: [{ path: 'claim.json', mode: '100644', type: 'blob', sha: B }] }, [`git/blobs/${B}`]: { sha: B, encoding: 'base64', content: bytes.toString('base64') } } }
+}
+const prodWorld = ({ release = [prodRun()], rollback = [], claims = [claimObjects()], blobs = { release: PINNED[0], rollback: 'e'.repeat(40) }, claimsStatus = null, claimRefsFn = null } = {}) =>
+  readerWorld({ production: { release, rollback, claimRefs: claims.map((c) => c.ref), objects: Object.assign({}, ...claims.map((c) => c.objects)), blobs, claimsStatus, claimRefsFn } })
+const viewAt = async (world, at, ids = [REQ]) => (await createReaderHandlers({ client: client(world, { clock: () => at }).c, clock: () => at, claimRequestIds: () => ids }).handlers.remote_reader.read_view({}, {})).body.view
+const P = Object.freeze({ repository: REPO, release_id: 'rel-1', request_id: REQ, release_sha: TARGET, workflow: '.github/workflows/production-release.yml', version_bump: 'patch', admission_digest: AD, valid_until: VU })
+const LIVE = Object.freeze({ provenance: 'live', admission: { document: ADOC, digest: AD }, taskId: 'task-1', p10BlobByMode: BY_MODE })
+const obs = (view, over = {}, o = {}) => observeEffect('production_release', { ...P, ...over }, view, { dispatchedAt: DISPATCHED, p10WorkflowBlobs: PINNED, ...LIVE, ...o })
+/** what the reader issuer attests in the signed observation (C-5): every absent fenced read row as its own acquisition of THIS admission */
+const attested = (o, rows) => ({ ...o, details: { ...o.details, fenced_reads: rows.filter((r) => r.state === 'absent').map((r) => ({ acquisition_id: r.read_id, acquired_at: r.observed_at, admission_digest: AD, valid_until: VU, blob_sha: PINNED[0] })) } })
+const PV = { valid_until: VU, admission_digest: AD }
+
+test('Gamma E-2 reader: one view carries both production workflows\' runs (request id, admitted target, actor, triggering actor, attempt and the blob of the definition that ran), the EXACT claim refs of the admitted and named requests (identity-checked), per-workflow coverage and fence, and its acquisition; the controller-side reader accepts it', async () => {
+  const at = T0 + 40 * MIN; const tampered = claimObjects({ requestId: 'v3-rel-ffffffffffffffffffffffff', n: '4', doc: `${claimDocument({ mode: 'release', requestId: 'v3-rel-ffffffffffffffffffffffff', targetSha: TARGET, admissionDigest: AD, runId: 9 }).trimEnd()} \n` })
+  const annotated = claimObjects({ requestId: 'v3-rel-eeeeeeeeeeeeeeeeeeeeeeee', n: '7', type: 'tag' }); const notOrphan = claimObjects({ requestId: 'v3-rel-dddddddddddddddddddddddd', n: '2', parents: [{ sha: SHA('a') }] })
+  const lyingTree = claimObjects({ requestId: 'v3-rel-cccccccccccccccccccccccc', n: '3', lieTree: true }); const lyingBlob = claimObjects({ requestId: 'v3-rel-bbbbbbbbbbbbbbbbbbbbbbbb', n: '5', lieBlob: true })
+  const foreign = { ref: { ref: 'refs/tags/p10-claim/not-a-v3-request', object: { type: 'commit', sha: SHA('9') } }, objects: {} }
+  const spoof = prodRun({ id: 777, path: '.github/workflows/production-rollback.yml', display_title: `Production Rollback v1.2.3 (automated request from run ${REC})`, actor: { login: 'someone' }, triggering_actor: { login: 'someone' } })
+  const ids = [REQ, 'v3-rel-ffffffffffffffffffffffff', 'v3-rel-eeeeeeeeeeeeeeeeeeeeeeee', 'v3-rel-dddddddddddddddddddddddd', 'v3-rel-cccccccccccccccccccccccc', 'v3-rel-bbbbbbbbbbbbbbbbbbbbbbbb', 'v3-rel-aaaaaaaaaaaaaaaaaaaaaaaa', 'not-a-v3-request']
+  const world = prodWorld({ rollback: [spoof], claims: [claimObjects(), tampered, annotated, notOrphan, lyingTree, lyingBlob, foreign] }); const { f, c } = client(world, { clock: () => at })
+  const view = (await createReaderHandlers({ client: c, clock: () => at, claimRequestIds: () => ids }).handlers.remote_reader.read_view({}, {})).body.view
+  const r = view.runs.find((x) => x.id === 501); assert.equal(r.request_id, REQ); assert.equal(r.title_target, TARGET); assert.equal(r.actor, 'patelrep-v3-releaser[bot]'); assert.equal(r.inputs, undefined, 'a live run has no inputs'); assert.equal(r.workflow_blob_sha, PINNED[0], 'the definition that ran')
+  const s = view.runs.find((x) => x.id === 777); assert.equal(s.request_id, REC, 'the name parses'); assert.equal(s.actor, 'someone', 'and the actor that dispatched it is kept, so the rule can refuse it')
+  assert.deepEqual(view.runs.map((x) => x.id), [101, 501, 777], 'delivery runs first, then the production runs')
+  assert.ok(!f.calls.some((x) => /actions\/runs\/(501|777)\//.test(x.path)) && !f.calls.some((x) => x.path.includes(`commits/${SHA('a')}/check-runs`)), 'production runs get no job, log or check reads')
+  assert.ok(!f.calls.some((x) => x.path.includes('matching-refs/tags')), 'Gamma C-4: no claim LISTING (no paging semantics assumed)')
+  assert.match(view.acquisition.id, /^acq-[0-9a-f]{32}$/); assert.equal(view.acquisition.acquired_at, at, 'Gamma C-5: the view states the read it is')
+  assert.equal(view.production.effects_listing_complete, true); assert.equal(view.production.runs_since, at - READER_DEFAULTS.windowMs); assert.equal(view.production_unreachable, true, 'never the full production view without the production model: explicitly unreachable (Gamma E-2: production-view.mjs, G-PRODUCTION-READER)')
+  assert.deepEqual(view.production.coverage, { release: { since: at - READER_DEFAULTS.windowMs, complete: true }, rollback: { since: at - READER_DEFAULTS.windowMs, complete: true } })
+  assert.deepEqual(view.production.workflow_fence, { release: { request_expiry: true, blob_sha: PINNED[0] }, rollback: { request_expiry: false, blob_sha: 'e'.repeat(40) } }, 'request_expiry only at THIS workflow\'s own pinned P10 blob')
+  assert.deepEqual(view.production.claims[REQ], JSON.parse(claimDocument({ mode: 'release', requestId: REQ, targetSha: TARGET, admissionDigest: AD, runId: 501 })))
+  for (const id of ['v3-rel-ffffffffffffffffffffffff', 'v3-rel-eeeeeeeeeeeeeeeeeeeeeeee', 'v3-rel-dddddddddddddddddddddddd', 'v3-rel-cccccccccccccccccccccccc', 'v3-rel-bbbbbbbbbbbbbbbbbbbbbbbb']) assert.deepEqual(view.production.claims[id], { invalid: true }, `${id}: not exactly a claim (or an object whose bytes are not its id) -> invalid, never ignored`)
+  assert.equal(Object.hasOwn(view.production.claims, 'v3-rel-aaaaaaaaaaaaaaaaaaaaaaaa'), false, '404: no such ref'); assert.ok(view.production.claims_checked.includes('v3-rel-aaaaaaaaaaaaaaaaaaaaaaaa'), 'but it WAS checked (coverage is demonstrated, not assumed)')
+  assert.ok(view.production.claims_checked.includes(REC), 'a request a production run names is checked too'); assert.equal(view.production.claims_checked.includes('not-a-v3-request'), false, 'a name that cannot be a V3 request is never read')
+  const remote = createRemoteStateReader({ port: { call: async () => ({ status: 200, body: { observed_at: at, view } }) }, custody: { credentialFor: () => ({ scope: 'delivery_verifier' }) }, clock: () => at + 1, repository: REPO })
+  assert.deepEqual(await remote.refresh(), { ok: true, observed_at: at }); assert.deepEqual(remote.view().acquisition, view.acquisition, 'the acquisition crosses the reader\'s own remote state unchanged')
+  assert.ok(f.calls.every((x) => x.method === 'GET' && x.redirect === 'error'), 'read-only')
+  // all-or-nothing: a claim ref that cannot be read refuses the WHOLE view (never a fence without the claims), and so does a claim object that cannot be read
+  await assert.rejects(viewAt(prodWorld({ claimsStatus: 500 }), at)); await assert.rejects(viewAt(prodWorld({ claims: [{ ...claimObjects(), objects: {} }] }), at))
+  const doc = claimDocument({ mode: 'rollback', requestId: REC, targetSha: TARGET, admissionDigest: AD, runId: 12 }); assert.equal(parseClaimDocument(doc, REC).request_id, REC)
+  for (const [bad, why] of [[doc, 'another request id', REQ], [doc.trimEnd(), 'no newline'], [doc.replace('"version":1', '"version":2'), 'version'], [doc.replace('production-rollback', 'production-release'), 'workflow of another mode'], [`${doc.trimEnd().slice(0, -1)},"x":1}\n`, 'extra key'], [doc.replace('{', '{ '), 'not canonical']].map(([t, w, id]) => [[t, id ?? REC], w])) assert.equal(parseClaimDocument(...bad), null, why)
+  assert.equal(PRODUCTION_MODES.release.runName.test(`Production Release ${TARGET} (automated request from run ${REQ}) (automated request from run ${REQ})`), false, 'one request id, at the end, exactly')
+})
+
+test('Gamma E-2 effect rule + F-3 cross-component: T-3 (claim long after expiry: PRESENT at every counted read, never absence), T-4 (run deleted: the claim prevents replacement but proves no completion), T-6 (cancelled before the claim: present and terminal); spoofed, mismatched and invalid claims are conflicts; a true absence is still provable; an unlisted dispatch is never absent', async () => {
+  const inProgress = prodWorld({ release: [prodRun({ status: 'in_progress', conclusion: null })], claims: [] })
+  const rows = []; let n = 0
+  for (const [at, world] of [[VU + 5 * MIN, inProgress], [VU + 6 * MIN, inProgress], [VU + 30 * MIN, prodWorld()]]) { const o = obs(await viewAt(world, at)); assert.equal(o.state, 'present', `read at VU+${(at - VU) / MIN}min`); assert.ok(o.details.fence, 'the fence is attested'); rows.push({ state: o.state, read_id: `r${n += 1}`, observed_at: at }) }
+  assert.deepEqual(fenceAbsenceProven(rows, { state: 'absent', details: { fence: { kind: 'workflow_request_expiry', valid_until: VU, blob_sha: PINNED[0], admission_digest: AD } } }, PV), { proven: false, code: 'OBSERVATION.PRESENT_SEEN' }, 'T-3: exactly one production effect, no rotation')
+  const last = obs(await viewAt(prodWorld(), VU + 30 * MIN)); assert.deepEqual(last.details.claim, { exact: true, run_id: '501' }); assert.equal(last.remote_version, '501.1'); assert.equal(last.details.run_id, '501', 'lossless string run id')
+  // T-4 (C-6): the run was DELETED; the exact claim is held — it prevents replacement but proves neither success nor completion; without an established exclusive claim authority (C-17) it is a conflict
+  const deleted = await viewAt(prodWorld({ release: [] }), VU + 60 * MIN); const t4 = obs(deleted)
+  assert.equal(t4.state, 'conflict'); assert.equal(t4.details.claim_only, true); assert.equal(t4.details.completion_unproven, true); assert.equal(t4.details.claim_provenance_unverified, true); assert.equal(t4.details.run_id, '501')
+  const t4x = obs(deleted, {}, { claimProvenanceExclusive: true }); assert.equal(t4x.state, 'present'); assert.equal(t4x.remote_version, 'claim.501'); assert.equal(t4x.details.completion_unproven, true, 'presence of the dispatch only, never completion')
+  const withoutClaims = structuredClone(deleted); withoutClaims.production.claims = {}
+  assert.equal(obs(withoutClaims).state, 'absent', 'without the claim the same deleted run would read absent: the gap E-2 closes')
+  // T-6: cancelled BEFORE the claim: present and terminal
+  const t6 = obs(await viewAt(prodWorld({ release: [prodRun({ status: 'completed', conclusion: 'cancelled' })], claims: [] }), VU + 10 * MIN))
+  assert.equal(t6.state, 'present'); assert.equal(t6.details.status, 'completed'); assert.equal(t6.details.conclusion, 'cancelled'); assert.equal(t6.details.claim, undefined)
+  // C-3: every identity field of a live run must agree with the retained admission
+  for (const [over, why] of [[{ actor: { login: 'owner' } }, 'another actor'], [{ triggering_actor: { login: 'owner' } }, 'a re-run triggered by someone else'], [{ run_attempt: 2 }, 'another attempt'], [{ head_branch: 'feature' }, 'another ref'],
+    [{ event: 'push' }, 'another event'], [{ display_title: `Production Release ${SHA('e')} (automated request from run ${REQ})` }, 'our id, another target']]) assert.equal(obs(await viewAt(prodWorld({ release: [prodRun(over)], claims: [] }), VU + 10 * MIN)).state, 'conflict', why)
+  assert.equal(obs(await viewAt(prodWorld({ release: [prodRun()], claims: [], blobs: { release: SHA('9'), rollback: 'e'.repeat(40) } }), VU + 10 * MIN)).state, 'conflict', 'another definition ran')
+  assert.equal(obs(await viewAt(prodWorld({ release: [], rollback: [prodRun({ id: 888, path: '.github/workflows/production-rollback.yml' })], claims: [] }), VU + 10 * MIN)).state, 'conflict', 'our id named by a run of the OTHER production workflow')
+  // C-3: no retained admission, or one that disagrees with the request, authenticates nothing (never presence, never absence)
+  const v10 = await viewAt(prodWorld({ release: [], claims: [] }), VU + 10 * MIN)
+  for (const [o, why] of [[{ admission: null }, 'no retained admission'], [{ admission: { document: { ...ADOC, target_sha: SHA('e') }, digest: AD } }, 'a document that is not the digest'], [{ admission: { document: { ...ADOC, task_id: 'task-2' }, digest: digestOf({ ...ADOC, task_id: 'task-2' }) } }, 'another task'],
+    [{ taskId: 'task-2' }, 'the intent of another task'], [{ provenance: undefined }, 'no stated provenance'], [{ p10BlobByMode: { release: PINNED[1], rollback: PINNED[0] } }, 'the admitted blob is not THIS workflow\'s pin']]) assert.equal(obs(v10, {}, o).state, 'conflict', why)
+  assert.equal(obs(v10, { valid_until: VU + 1 }).state, 'conflict', 'another validity'); assert.equal(obs(v10, { version_bump: 'minor' }).state, 'conflict', 'another bump')
+  // claims that are not exactly ours: another admission, another run, an invalid tag
+  assert.equal(obs(await viewAt(prodWorld(), VU + 10 * MIN), { admission_digest: 'f'.repeat(64) }).state, 'conflict', 'another admission')
+  assert.equal(obs(await viewAt(prodWorld({ claims: [claimObjects({ doc: claimDocument({ mode: 'release', requestId: REQ, targetSha: TARGET, admissionDigest: AD, runId: 999 }) })] }), VU + 10 * MIN)).state, 'conflict', 'the claim names another run')
+  const inv = obs(await viewAt(prodWorld({ release: [], claims: [claimObjects({ type: 'tag' })] }), VU + 10 * MIN)); assert.equal(inv.state, 'conflict', 'an invalid claim tag of our id is never absence'); assert.deepEqual(inv.details.claim, { exact: false, run_id: null })
+  // a TRUE absence (no run, no claim ref, coverage reaching back to the dispatch) is still provable under the fence, from attested acquisitions
+  const abs = []; for (const at of [VU + 5 * MIN, VU + 7 * MIN]) { const o = obs(await viewAt(prodWorld({ release: [], claims: [] }), at)); assert.equal(o.state, 'absent'); abs.push({ state: o.state, read_id: `acq-${at}`, observed_at: at, o }) }
+  assert.deepEqual(fenceAbsenceProven(abs, attested(abs.at(-1).o, abs), PV), { proven: true, code: 'OBSERVATION.FENCE_ABSENCE_PROVEN' }, 'control: nothing happened, and the reader can prove it')
+  // C-4: our claim ref NOT checked (the reader did not look it up) is never absence; a dispatch older than the listing window is not absence
+  assert.equal(obs(await viewAt(prodWorld({ release: [], claims: [] }), VU + 10 * MIN, [])).state, 'conflict', 'a request this reader did not admit and no run names is never looked up: never absent')
+  const unchecked = structuredClone(v10); unchecked.production.claims_checked = []; const u = obs(unchecked); assert.equal(u.state, 'conflict'); assert.equal(u.details.claim_not_checked, true)
+  const incomplete = structuredClone(v10); incomplete.production.coverage.release.complete = false; assert.equal(obs(incomplete).state, 'conflict', 'incomplete coverage of THIS workflow')
+  const far = obs(await viewAt(prodWorld({ release: [], claims: [] }), DISPATCHED + READER_DEFAULTS.windowMs + MIN)); assert.equal(far.state, 'conflict'); assert.equal(far.details.outside_listing_window, true)
+})
+
+test('Gamma E-2 pre-review fixes + C-4/C-6: H1 a run created in the SAME second as the dispatch, or under clock skew, is never dropped (no false absence); M1 a run naming our id without being exactly ours is a conflict; exact claim lookups (no listing), a MOVED claim is invalid; L2 window margin', async () => {
+  const queued = prodWorld({ release: [prodRun({ status: 'queued', conclusion: null, created_at: iso(DISPATCHED), run_started_at: undefined })], claims: [] })
+  const rows = []
+  for (const [at, dispatchedAt] of [[VU + 6 * MIN, DISPATCHED + 700], [VU + 8 * MIN, DISPATCHED + 3000]]) { const o = obs(await viewAt(queued, at), {}, { dispatchedAt }); assert.equal(o.state, 'present', `dispatch ${dispatchedAt - DISPATCHED} ms after the run's whole-second created_at`); rows.push({ state: o.state, read_id: `h${at}`, observed_at: at }) }
+  assert.equal(fenceAbsenceProven(rows, { state: 'absent', details: { fence: { kind: 'workflow_request_expiry', valid_until: VU, blob_sha: PINNED[0], admission_digest: AD } } }, PV).proven, false, 'the false-absence path the pre-review found is closed')
+  const odd = obs(await viewAt(prodWorld({ release: [prodRun({ display_title: `Production Release ${TARGET} (automated request from run ${REQ}) again` })], claims: [] }), VU + 10 * MIN))
+  assert.equal(odd.state, 'conflict'); assert.deepEqual(odd.details.runs_naming_request, [501])
+  await assert.rejects(viewAt(prodWorld({ release: [prodRun({ display_title: `Production Release ${TARGET} (automated request from run ${REQ})${' '.repeat(5000)}` })] }), VU), /RUN_MALFORMED/, 'a name too long to read whole refuses the view')
+  // C-4: 120 OTHER claim refs exist; only the exact refs that matter are read (one request), nothing is listed or paged
+  const many = [...Array.from({ length: 120 }, (_, i) => ({ ref: `refs/tags/p10-claim/v3-rel-${String(i).padStart(24, '0')}`, object: { type: 'commit', sha: SHA('9') } })), claimObjects().ref]
+  const v = await viewAt(prodWorld({ claimRefsFn: () => many }), VU + 10 * MIN); assert.equal(v.production.claims[REQ].run_id, '501'); assert.deepEqual(Object.keys(v.production.claims), [REQ])
+  // C-6: the SAME reader sees our claim ref move to another commit between two reads -> invalid (moved), a conflict, never ours
+  let calls = 0; const other = claimObjects({ n: '8' }); const moving = () => ((calls += 1) === 1 ? [claimObjects().ref] : [other.ref]) // the moved ref points at ANOTHER valid claim commit
+  const world = prodWorld({ claims: [claimObjects(), other], claimRefsFn: moving }); const at = VU + 10 * MIN; const h = createReaderHandlers({ client: client(world, { clock: () => at }).c, clock: () => at, claimRequestIds: () => [REQ] })
+  const first = (await h.handlers.remote_reader.read_view({}, {})).body.view; assert.equal(first.production.claims[REQ].run_id, '501')
+  const second = (await h.handlers.remote_reader.read_view({}, {})).body.view; assert.deepEqual(second.production.claims[REQ], { invalid: true, moved: true }); const mv = obs(second); assert.equal(mv.state, 'conflict'); assert.equal(mv.details.claim.moved, true)
+  assert.notEqual(first.acquisition.id, second.acquisition.id, 'two reads, two acquisitions')
+  // L2: a dispatch within the skew margin of the listing start is not "reached back to"
+  const at2 = DISPATCHED + READER_DEFAULTS.windowMs - 5 * MIN; const edge = obs(await viewAt(prodWorld({ release: [], claims: [] }), at2)); assert.equal(edge.state, 'conflict'); assert.equal(edge.details.outside_listing_window, true)
 })
 
 test('reader job logs: GitHub\'s signed download from an allowlisted host WITHOUT the Authorization header; another host is refused; an oversized log keeps its tail, marked', async () => {

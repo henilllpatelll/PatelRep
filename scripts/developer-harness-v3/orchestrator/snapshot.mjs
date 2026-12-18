@@ -68,9 +68,31 @@ export const manifestDigest = (m) => digestOf(stripDigest(m))
  * @returns {{ok:true, dir:string, digest:string, files:number}|{ok:false, problems:string[]}}
  */
 export function createSnapshot({ dir, base_sha, head_sha, files, scope }) {
-  const problems = []
   if (!Array.isArray(files) || files.length > LIMITS.max_files) return { ok: false, problems: ['SNAPSHOT.TOO_MANY_FILES'] }
   if (existsSync(dir)) return { ok: false, problems: ['SNAPSHOT.EXISTS'] }
+  const built = manifestOf({ base_sha, head_sha, files, scope }); if (!built.ok) return built
+  const { manifest, digest } = built
+  mkdirSync(path.join(dir, 'blobs'), { recursive: true })
+  try {
+    for (const f of files) if (f.mode !== 'deleted') { const h = sha256Buf(f.content); const p = path.join(dir, 'blobs', h); if (!existsSync(p)) writeExclusive(p, f.content) }
+    atomicWrite(path.join(dir, 'manifest.json'), Buffer.from(`${canonicalize({ ...manifest, digest })}\n`)) // LAST: its presence marks a complete snapshot
+  } catch (e) { rmSync(dir, { recursive: true, force: true }); return { ok: false, problems: [`SNAPSHOT.WRITE_FAILED:${e.code ?? 'ERR'}`] } }
+  return { ok: true, dir, digest, files: manifest.files.length }
+}
+
+/**
+ * Gamma recovery continuity (restore by verification in place): the digest a snapshot of exactly these files WOULD have — the manifest createSnapshot writes (same validation, normalization, order and digest),
+ * computed without writing anything. The worker supervisor (over the guest worktree it holds) and the controller (independently, over a re-capture) judge an in-place restore by it: one normalization, never two.
+ * @returns {{ok:true, digest:string, files:number}|{ok:false, problems:string[]}}
+ */
+export function snapshotDigestOf({ base_sha, head_sha, files, scope }) {
+  if (!Array.isArray(files) || files.length > LIMITS.max_files) return { ok: false, problems: ['SNAPSHOT.TOO_MANY_FILES'] }
+  const built = manifestOf({ base_sha, head_sha, files, scope }); return built.ok ? { ok: true, digest: built.digest, files: built.manifest.files.length } : built
+}
+
+/** The validated, normalized, sorted manifest of `files` and its digest (shared by createSnapshot and snapshotDigestOf). */
+function manifestOf({ base_sha, head_sha, files, scope }) {
+  const problems = []
   const seen = new Set(); let total = 0; const entries = []
   for (const f of files) {
     problems.push(...checkEntry(f, scope))
@@ -88,13 +110,7 @@ export function createSnapshot({ dir, base_sha, head_sha, files, scope }) {
   if (problems.length) return { ok: false, problems: [...new Set(problems)] }
   entries.sort((a, b) => (a.path < b.path ? -1 : 1))
   const manifest = { schema: SNAPSHOT_SCHEMA, version: 1, base_sha, head_sha, files: entries }
-  const digest = digestOf(manifest)
-  mkdirSync(path.join(dir, 'blobs'), { recursive: true })
-  try {
-    for (const f of files) if (f.mode !== 'deleted') { const h = sha256Buf(f.content); const p = path.join(dir, 'blobs', h); if (!existsSync(p)) writeExclusive(p, f.content) }
-    atomicWrite(path.join(dir, 'manifest.json'), Buffer.from(`${canonicalize({ ...manifest, digest })}\n`)) // LAST: its presence marks a complete snapshot
-  } catch (e) { rmSync(dir, { recursive: true, force: true }); return { ok: false, problems: [`SNAPSHOT.WRITE_FAILED:${e.code ?? 'ERR'}`] } }
-  return { ok: true, dir, digest, files: entries.length }
+  return { ok: true, manifest, digest: digestOf(manifest) }
 }
 
 /** Full re-verification from disk. Never trusts the manifest's own `digest` field without recomputing it. */
@@ -161,4 +177,36 @@ export function restoreSnapshot(dir, worktree, { scope, expectedDigest = null })
     written.push(e.path)
   }
   return { ok: true, digest: v.digest, written, removed }
+}
+
+/**
+ * Gamma closeout §3 (replacement restore): the files of a VERIFIED snapshot as the controller sends them to a replaced worker — re-verified from disk first (digest, scope, blobs, credential scan); only regular
+ * files (a live capture never records a deletion). @returns {{ok:true, files:{path:string, mode:string, content:Buffer}[]}|{ok:false, problems:string[]}}
+ */
+export function readSnapshotFiles(dir, { scope, expectedDigest }) {
+  const v = verifySnapshot(dir, { scope, expectedDigest }); if (!v.ok) return v
+  if (v.manifest.files.some((e) => e.mode === 'deleted')) return { ok: false, problems: ['SNAPSHOT.DELETION_NOT_RESTORABLE'] }
+  try { return { ok: true, files: v.manifest.files.map((e) => ({ path: e.path, mode: e.mode, content: readFileSync(path.join(dir, 'blobs', e.sha256)) })) } } catch { return { ok: false, problems: ['SNAPSHOT.UNREADABLE'] } }
+}
+
+/**
+ * Gamma closeout §3: the UNPUBLISHED GUEST COMMITS of a checkpoint (a git bundle base..worker head) in the controller's own store, beside the snapshots, addressed by their sha256 (`commits-<sha256>`, resolved by
+ * the same resolver as a snapshot ref). Written exclusively then renamed (a partial file is never the artifact); an existing artifact with the same address is the same bytes (re-hashed, never overwritten).
+ */
+export const commitsRef = (sha) => `commits-${sha}`
+export function storeCommits(resolve, buf) {
+  const sha = sha256Buf(buf); const file = resolve(commitsRef(sha)); if (!file) return { ok: false, problems: ['CHECKPOINT.COMMITS_REF_UNSAFE'] }
+  try {
+    if (existsSync(file)) { const st = lstatSync(file); return st.isFile() && !st.isSymbolicLink() && sha256Buf(readFileSync(file)) === sha ? { ok: true, sha256: sha, bytes: buf.length } : { ok: false, problems: ['CHECKPOINT.COMMITS_CONFLICT'] } }
+    mkdirSync(path.dirname(file), { recursive: true }); atomicWrite(file, buf); return { ok: true, sha256: sha, bytes: buf.length }
+  } catch (e) { return { ok: false, problems: [`CHECKPOINT.COMMITS_WRITE_FAILED:${e.code ?? 'ERR'}`] } }
+}
+/** The stored commits of a checkpoint, re-hashed: exactly `bytes` long with exactly `sha256`, a regular file (never a link). @returns {{ok:true, bundle:Buffer}|{ok:false, problems:string[]}} */
+export function readCommits(resolve, { sha256, bytes }) {
+  const file = /^[0-9a-f]{64}$/.test(sha256 ?? '') ? resolve(commitsRef(sha256)) : null; if (!file) return { ok: false, problems: ['CHECKPOINT.COMMITS_REF_UNSAFE'] }
+  try {
+    if (!existsSync(file)) return { ok: false, problems: ['CHECKPOINT.COMMITS_MISSING'] }
+    const st = lstatSync(file); if (!st.isFile() || st.isSymbolicLink() || st.size !== bytes) return { ok: false, problems: ['CHECKPOINT.COMMITS_CORRUPT'] }
+    const b = readFileSync(file); return sha256Buf(b) === sha256 ? { ok: true, bundle: b } : { ok: false, problems: ['CHECKPOINT.COMMITS_CORRUPT'] }
+  } catch { return { ok: false, problems: ['CHECKPOINT.COMMITS_UNREADABLE'] } }
 }

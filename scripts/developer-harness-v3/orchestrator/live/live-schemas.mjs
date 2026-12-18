@@ -36,16 +36,25 @@ const verified = (b) => only(b, ['verified']) && bool(b.verified)
 const chunkReceipt = (b) => only(b, ['received', 'artifact_sha256', 'index']) && b.received === true && hex(b.artifact_sha256, 64) && uint(b.index)
 const snapshot = (b) => { if (!only(b, ['files']) || !Array.isArray(b.files) || b.files.length > LIMITS.maxSnapshotFiles) return false; let n = 0; for (const f of b.files) { if (!only(f, ['path', 'mode', 'content_b64']) || !relPath(f.path) || !['100644', '100755'].includes(f.mode) || typeof f.content_b64 !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(f.content_b64)) return false; n += f.content_b64.length * 0.75 } return n <= LIMITS.maxSnapshotBytes }
 const counts = (r) => only(r, ['passed', 'failed', 'skipped']) && uint(r.passed) && uint(r.failed) && uint(r.skipped)
+/** Gamma E-6: the session block of the explicit session lifecycle operations (the same shape a unit reports) */
+const sessionBlock = (s) => only(s, ['execution_id', 'context_id', 'fresh', 'readonly']) && str(s.execution_id, 100) && s.execution_id.length > 0 && str(s.context_id, 100) && s.context_id.length > 0 && bool(s.fresh) && bool(s.readonly)
+const jobAnswer = (b) => only(b, ['verified', 'job_result']) && bool(b.verified) && (b.job_result === undefined || (plain(b.job_result) && jsonBytes(b.job_result) <= 4096))
 
 /** port id -> op -> body predicate. An operation not listed here has no accepted response at all. */
 export const RESPONSE_SCHEMAS = Object.freeze({
-  session_execution: Object.freeze({ run_unit: unitBody, session_notes: (b) => only(b, ['notes']) && str(b.notes, LIMITS.maxNotesBytes), put_prompt_chunk: chunkReceipt }),
+  session_execution: Object.freeze({ run_unit: unitBody, session_notes: (b) => only(b, ['notes']) && str(b.notes, LIMITS.maxNotesBytes), put_prompt_chunk: chunkReceipt,
+    // Gamma E-6: the explicit session lifecycle (a stop answers like a termination: verified only with the execution job's native proof, judged by the controller's terminationProof)
+    start_session: (b) => only(b, ['session']) && sessionBlock(b.session), renew_context: (b) => only(b, ['session']) && sessionBlock(b.session) && b.session.fresh === true,
+    checkpoint: (b) => only(b, ['checkpoint']) && only(b.checkpoint, ['execution_id', 'context_id', 'head_sha', 'tree_digest', 'at']) && str(b.checkpoint.execution_id, 100) && str(b.checkpoint.context_id, 100) && sha(b.checkpoint.head_sha) && sha(b.checkpoint.tree_digest) && uint(b.checkpoint.at),
+    stop_session: jobAnswer }),
   review_execution: Object.freeze({ run_review_unit: unitBody, terminate_review: verified, put_prompt_chunk: chunkReceipt }),
   worker_lifecycle: Object.freeze({
     ensure_worker: (b) => only(b, ['ok', 'code', 'incident', 'detail']) && bool(b.ok) && ncode(b.code) && (b.incident === undefined || b.incident === null || code(b.incident)) && (b.detail === undefined || (plain(b.detail) && jsonBytes(b.detail) <= 4096)),
     worker_attestation: (b) => only(b, ['attestation']) && plain(b.attestation) && jsonBytes(b.attestation) <= 8192,
     worker_liveness: (b) => only(b, ['record', 'liveness']) && plain(b.record) && plain(b.liveness) && jsonBytes(b) <= 8192,
-    terminate_session: (b) => only(b, ['verified', 'job_result']) && bool(b.verified) && (b.job_result === undefined || (plain(b.job_result) && jsonBytes(b.job_result) <= 4096)),
+    // Gamma F-1: the supervisor also NAMES the execution it ended and how many units it ever spawned for it (optional: the controller judges them, engine-adapters.mjs terminateSession)
+    terminate_session: (b) => only(b, ['verified', 'job_result', 'execution_id', 'units', 'ended']) && bool(b.verified) && (b.job_result === undefined || (plain(b.job_result) && jsonBytes(b.job_result) <= 4096))
+      && (b.execution_id === undefined || (str(b.execution_id, 100) && /^[A-Za-z0-9._:-]{1,100}$/.test(b.execution_id))) && (b.units === undefined || uint(b.units)) && (b.ended === undefined || b.ended === true),
     stop_worker: (b) => only(b, ['verified', 'job_result']) && bool(b.verified) && (b.job_result === undefined || (plain(b.job_result) && jsonBytes(b.job_result) <= 4096)),
     cleanup_guest: verified, verify_no_worker_processes: verified,
     verify_golden: (b) => only(b, ['read_only', 'sha256', 'sealed_sha256']) && bool(b.read_only) && hex(b.sha256, 64) && hex(b.sealed_sha256, 64),
@@ -53,10 +62,22 @@ export const RESPONSE_SCHEMAS = Object.freeze({
     reprovision_overlay: (b) => only(b, ['ok', 'code']) && bool(b.ok) && (b.ok ? b.code === undefined || b.code === null : code(b.code)),
   }),
   worker_git: Object.freeze({
-    prepare_worktree: (b) => only(b, ['ok', 'code', 'head_sha', 'base_sha', 'tree_digest', 'snapshot_digest']) && bool(b.ok) && ncode(b.code) && (b.ok ? nsha(b.head_sha) && nsha(b.base_sha) && nsha(b.tree_digest) && nhex(b.snapshot_digest) : true),
+    // Gamma recovery continuity: an in-place restore also echoes the checkpoint digest it was asked to verify (the adapter compares the echo with what it sent)
+    prepare_worktree: (b) => only(b, ['ok', 'code', 'head_sha', 'base_sha', 'tree_digest', 'snapshot_digest', 'checkpoint_digest']) && bool(b.ok) && ncode(b.code) && (b.ok ? nsha(b.head_sha) && nsha(b.base_sha) && nsha(b.tree_digest) && nhex(b.snapshot_digest) && (b.checkpoint_digest === undefined || hex(b.checkpoint_digest, 64)) : b.checkpoint_digest === undefined),
     worktree_state: (b) => only(b, ['state']) && ['present', 'missing'].includes(b.state),
     worker_head: (b) => only(b, ['head_sha']) && nsha(b.head_sha),
     capture_snapshot: snapshot,
+    // Gamma closeout §3: the unpublished commits (null head = none of its own); a restore chunk receipt echoes what was received; a replacement restore answers exactly as an in-place restore does
+    capture_commits: (b) => (b?.refused === true ? only(b, ['refused', 'code']) && code(b.code) : only(b, ['base_sha', 'head_sha', 'bundle_b64']) && sha(b.base_sha) && nsha(b.head_sha) && (b.head_sha === null ? b.bundle_b64 === null
+      : (typeof b.bundle_b64 === 'string' && b.bundle_b64.length > 0 && b.bundle_b64.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(b.bundle_b64) && b.bundle_b64.length * 0.75 <= 2 * 1024 * 1024 + 3))),
+    // Gamma S8 (R1/C1): the worker's re-measured confirmation of a preservation, and its custody inventory (ids and states only)
+    confirm_preserved: (b) => only(b, ['preserved', 'code', 'fingerprint', 'quarantined']) && bool(b.preserved) && (b.preserved ? hex(b.fingerprint, 64) && uint(b.quarantined) && b.code === undefined : code(b.code) && b.fingerprint === undefined),
+    hosted_worktrees: (b) => only(b, ['instance_id', 'tasks', 'prior']) && (b.instance_id === null || (typeof b.instance_id === 'string' && /^[A-Za-z0-9._:-]{1,100}$/.test(b.instance_id))) && Array.isArray(b.tasks) && b.tasks.length <= 200
+      && b.tasks.every((x) => only(x, ['task_id', 'state', 'checkpoint_digest', 'disposable']) && /^[A-Za-z0-9._:-]{1,100}$/.test(x.task_id ?? '') && ['dirty', 'preserved'].includes(x.state) && nhex(x.checkpoint_digest) && bool(x.disposable))
+      && (b.prior === null || (only(b.prior, ['instance_id', 'reason', 'ended_at', 'unpreserved']) && typeof b.prior.instance_id === 'string' && typeof b.prior.reason === 'string' && uint(b.prior.ended_at) && Array.isArray(b.prior.unpreserved) && b.prior.unpreserved.length <= 200 && b.prior.unpreserved.every((t) => /^[A-Za-z0-9._:-]{1,100}$/.test(t ?? '')))),
+    put_restore_chunk: (b) => only(b, ['received', 'package_sha256', 'index']) && b.received === true && hex(b.package_sha256, 64) && uint(b.index),
+    restore_replacement: (b) => only(b, ['ok', 'code', 'head_sha', 'base_sha', 'tree_digest', 'snapshot_digest', 'checkpoint_digest']) && bool(b.ok) && ncode(b.code)
+      && (b.ok ? nsha(b.head_sha) && sha(b.base_sha) && nsha(b.tree_digest) && nhex(b.snapshot_digest) && hex(b.checkpoint_digest, 64) : b.checkpoint_digest === undefined),
     derive_candidate: (b) => only(b, ['ok', 'code', 'base_sha', 'candidate_sha', 'tree_digest', 'patch_digest', 'changed_paths', 'changes']) && bool(b.ok) && (b.ok
       ? sha(b.base_sha) && sha(b.candidate_sha) && sha(b.tree_digest) && hex(b.patch_digest, 64) && Array.isArray(b.changed_paths) && b.changed_paths.length <= LIMITS.maxPaths && b.changed_paths.every(relPath)
         && Array.isArray(b.changes) && b.changes.length <= LIMITS.maxPaths && b.changes.every((c) => only(c, ['status', 'path', 'from']) && ['A', 'M', 'D', 'R', 'C', 'T'].includes(c.status) && relPath(c.path) && (c.from === undefined || relPath(c.from)))

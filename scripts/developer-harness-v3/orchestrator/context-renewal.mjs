@@ -8,7 +8,8 @@
 // bounded work unit (turns / minutes). A bounded-unit renewal is NEVER presented as a measured percentage (`utilization` stays null, `measured:false`).
 import { digestOf } from '../lib/canonical.mjs'
 import { MODEL_FAMILIES } from './routing.mjs'
-import { verifySnapshot } from './snapshot.mjs'
+import { readCommits, verifySnapshot } from './snapshot.mjs'
+import { commitsBundleProblem } from './live/restore-artifact.mjs'
 import path from 'node:path'
 
 // maxTurns/maxMinutes = the bounded work UNIT used when exact utilization is unavailable. hardMaxTurns/hardMaxMinutes = ceilings that apply ALWAYS, even to valid below-threshold telemetry.
@@ -68,7 +69,7 @@ export const maxSafeTokensPerTurn = (windowTokens, cfg = RENEWAL_DEFAULTS) => Ma
 export const sanitizeNotes = (s) => String(s ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').slice(0, MAX_NOTES_CHARS)
 
 /** Build and persist an UNVERIFIED checkpoint from ledger facts. `snapshot` = {ref, digest} (already created and verified by the caller) or null for a clean tree. */
-export function buildCheckpoint(ledger, taskId, { reason, snapshot = null, notes = '', workerHead = null, stage = null, quarantined = [] }) {
+export function buildCheckpoint(ledger, taskId, { reason, snapshot = null, notes = '', workerHead = null, stage = null, quarantined = [], commits = null }) {
   const t = ledger.getTask(taskId)
   const plan = ledger.currentPlan(taskId)
   const evidenceRows = ledger.db.prepare('SELECT evidence_id, evidence_type, payload_digest FROM evidence WHERE task_id=? AND invalidated_at IS NULL ORDER BY accepted_at').all(taskId)
@@ -82,6 +83,8 @@ export function buildCheckpoint(ledger, taskId, { reason, snapshot = null, notes
     evidence_refs: evidenceRows.map((r) => ({ evidence_id: r.evidence_id, type: r.evidence_type, digest: r.payload_digest })),
     candidate: ledger.currentCandidate(taskId) ? (({ candidate_sha, tree_digest, patch_digest }) => ({ candidate_sha, tree_digest, patch_digest }))(ledger.currentCandidate(taskId)) : null,
     snapshot: snapshot ? { ref: snapshot.ref, digest: snapshot.digest } : null,
+    // Gamma closeout §3: the UNPUBLISHED guest commits that reproduce `worker_head_sha` (a bundle in the controller store), bound into this payload's digest; present only when captured (before an overlay is replaced)
+    ...(commits ? { commits: { sha256: commits.sha256, bytes: commits.bytes, head_sha: commits.head_sha } } : {}),
     // unsafe artifacts that were NOT preserved (path + problem codes only: never content). Recorded so the loss is explicit, never silent.
     quarantined: quarantined.slice(0, 200).map((q) => ({ path: String(q.path).slice(0, 300), problems: q.problems.slice(0, 5) })),
     untrusted_notes: sanitizeNotes(notes),
@@ -127,6 +130,10 @@ function verifyCheckpointUnsafe(ledger, checkpointId, { snapshotDir, stage = nul
       if (!dir) problems.push('CHECKPOINT.SNAPSHOT_REF_UNSAFE')
       else { const v = verifySnapshot(dir, { expectedDigest: p.snapshot.digest, scope: t.scope }); if (!v.ok) problems.push(...v.problems) }
     }
+  }
+  if (p.commits !== undefined) { // Gamma closeout §3: the stored bundle is exactly the bound one (size, digest) and reproduces exactly the checkpoint's worker head from the task base
+    const c = p.commits; const got = c && typeof c === 'object' && p.worker_head_sha && c.head_sha === p.worker_head_sha ? readCommits(snapshotDir, { sha256: c.sha256, bytes: c.bytes }) : { ok: false, problems: ['CHECKPOINT.COMMITS_MALFORMED'] }
+    if (!got.ok) problems.push(...got.problems); else { const b = commitsBundleProblem(got.bundle, { base_sha: p.base_sha, head_sha: p.worker_head_sha }); if (b) problems.push(`CHECKPOINT.COMMITS_${b.replace(/^BUNDLE\./, '')}`) }
   }
   if (typeof p.untrusted_notes !== 'string' || p.untrusted_notes.length > MAX_NOTES_CHARS) problems.push('CHECKPOINT.NOTES_INVALID')
   return problems.length ? { ok: false, problems: [...new Set(problems)] } : { ok: true }

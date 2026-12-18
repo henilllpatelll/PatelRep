@@ -6,6 +6,7 @@
 // run REPLACES the older one; a Staging Gate check bound to the head SHA; foreign staging runs of other PRs; re-runs of failed jobs; workflow_dispatch of staging by PR number.
 // Faults: lost responses after the effect, rejections before it, hangs (cancellable only through the AbortSignal), crashes after the effect, rate limits, eventual-consistency read
 // lag, spoofed check runs from another app. State is a persistent JSON file, so a restarted controller sees what really happened while it was down.
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { atomicWriteJson, readJsonState } from '../../lib/atomic.mjs'
 import { sha1 } from './sim-world.mjs'
@@ -26,6 +27,7 @@ export const WORKFLOW_SCOPE = Object.freeze({ '.github/workflows/production-rele
 export const SCOPE_ACTOR = Object.freeze({ merge: 'patelrep-v3-merger[bot]', production_release: 'patelrep-v3-releaser[bot]', production_recovery: 'patelrep-v3-recovery[bot]' })
 
 export class SimGitHub {
+  #acq = 0
   /** `ancestry(sha)` -> {base, tree}|null: the simulator's model of git ancestry for candidate heads (what the git graph would show); `attachProduction(p)`: a SimProduction (D3.7). */
   constructor({ dir, clock, repository = 'henilllpatelll/PatelRep', mainSha, scenario = {}, ancestry = null }) {
     this.file = path.join(dir, 'github.json'); this.clock = clock; this.repository = repository; this.sc = { ...DEFAULTS, ...scenario }; this.ancestry = ancestry; this.production = null
@@ -223,7 +225,8 @@ export class SimGitHub {
     const job_listings = s.runs.flatMap((r) => Array.from({ length: r.attempt }, (_, i) => ({ run_id: r.id, run_attempt: i + 1, complete: true, total_count: jobs.filter((j) => j.run_id === r.id && j.run_attempt === i + 1).length })))
     const trusted_workflow_blobs = Object.fromEntries([CI_WORKFLOW, MOBILE_WORKFLOW, STAGING_WORKFLOW].map((wf) => [wf, this.#mainBlob(wf)]))
     const runs = s.runs.map((r) => ({ ...r, check_suite_id: r.check_suite_id ?? 70_000_000 + r.id }))
-    return { simulated: true, at: now, repository: this.repository, main: refAt('main') ?? this.s.main, refs, prs: s.prs.filter((p) => vis(p.created_at)), runs: [...runs, ...(prod?.runs ?? [])], checks: [...s.checks, ...(this.s.spoofed ?? [])], jobs, job_listings, trusted_workflow_blobs,
+    this.#acq += 1; const acquisition = { id: `acq-${createHash('sha256').update(`${this.repository}\n${now}\n${this.#acq}`).digest('hex').slice(0, 32)}`, acquired_at: now } // Gamma C-5: every simulated read is one acquisition
+    return { simulated: true, at: now, acquisition, repository: this.repository, main: refAt('main') ?? this.s.main, refs, prs: s.prs.filter((p) => vis(p.created_at)), runs: [...runs, ...(prod?.runs ?? [])], checks: [...s.checks, ...(this.s.spoofed ?? [])], jobs, job_listings, trusted_workflow_blobs,
       commits: s.commits ?? {}, ...(this.production ? { production: prod, production_unreachable: unreachable } : {}) }
   }
   /** Bounded job log of a failed run (scenario text; may contain credential-shaped strings, to prove the redaction). */

@@ -19,6 +19,7 @@ import { OWNER_ENFORCEMENT_KEY } from '../../orchestrator/ledger/ledger.mjs'
 import { RevocationWitness, revocationAuthorityFingerprint, revocationContinuity, revocationRoleProblem, verifyRevocationAuthorityChain } from '../../orchestrator/restore/witness.mjs'
 import { recordObservation } from '../observer.mjs'
 import { RestoreSealGate, restoreHistory } from '../../orchestrator/restore/restore-seal.mjs'
+import { isSignedPolicy } from '../../authority/contract.mjs'
 
 class Refuse extends Error { constructor(code, more = []) { super(code); this.code = code; this.more = more } }
 const ID = /^oa-[0-9a-f]{40}$/
@@ -76,8 +77,13 @@ export class OwnerDecisions {
       if (Object.hasOwn(rc, 'ownerKeys')) why.push('LEGACY_OWNER_KEYED_CHAIN')
       const role = revocationRoleProblem(k, this.#decisionKeys()); if (role) why.push(role)
       if (!(rc.witness instanceof RevocationWitness)) why.push('NO_WITNESS')
+      // Gamma E-3 (AC-4, P12.1): a SIGNED policy names the revocation authority; a chain configured with any other key set is misconfigured (every decision refused)
+      const pla = isSignedPolicy(policy) ? policy.contract.live_authority : undefined
+      if (pla && revocationAuthorityFingerprint(k) !== revocationAuthorityFingerprint(Object.fromEntries(pla.revocation_authority.keys.map((x) => [x.key_id, { public_key: x.spki }])))) why.push('NOT_THE_POLICY_REVOCATION_AUTHORITY')
       this.#chain = Object.freeze({ read: typeof rc.read === 'function' ? rc.read : null, revocationKeys: role ? null : Object.freeze({ ...k }), authority: role ? null : revocationAuthorityFingerprint(k), witness: rc.witness instanceof RevocationWitness ? rc.witness : null,
         maxAgeMs: Number.isSafeInteger(rc.maxAgeMs) && rc.maxAgeMs > 0 ? rc.maxAgeMs : revocationMaxAgeMs, bad: why.length > 0, why: Object.freeze(why) })
+    } else if (isSignedPolicy(policy) && policy.contract.live_authority) { // Gamma E-3: a signed live policy never falls back to the self-asserted revocation source
+      this.#chain = Object.freeze({ read: null, revocationKeys: null, authority: null, witness: null, maxAgeMs: revocationMaxAgeMs, bad: true, why: Object.freeze(['POLICY_REQUIRES_REVOCATION_CHAIN']) })
     }
   }
 

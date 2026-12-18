@@ -6,6 +6,7 @@
 // `evaluateAssembly()` is the pure decision a future live assembly must pass (exclusion, runtime pin, gates, ports); `assembleTrusted()` runs it against the REAL environment and therefore refuses.
 import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
 import { CONTAINMENT_BRAND, EFFECT_GATE_BRAND } from '../effects/brands.mjs'
+import { digestOf } from '../../lib/canonical.mjs'
 import { validateRuntime } from './trusted-runtime.mjs'
 
 const op = (effect) => Object.freeze({ effect })
@@ -17,7 +18,9 @@ export const LIVE_PORTS = Object.freeze({
   // (`review_supervisor`): a review unit can never be started through the implementing session's port, and the review guard (review-independence.mjs) checks freshness and read-only state on every unit.
   review_execution: Object.freeze({ role: 'review_supervisor', ops: Object.freeze({ run_review_unit: W, terminate_review: W, put_prompt_chunk: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH']) }),
   worker_lifecycle: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ ensure_worker: W, worker_attestation: R, worker_liveness: R, terminate_session: W, cleanup_guest: W, verify_no_worker_processes: R, stop_worker: W, verify_golden: R, rebuild_golden_candidate: W, reprovision_overlay: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-ATTESTATION']) }),
-  worker_git: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ prepare_worktree: W, worktree_state: R, worker_head: R, capture_snapshot: R, derive_candidate: R, tree_digest_after_review: R }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-TRUSTED-GIT']) }),
+  // Gamma closeout §3: capture_commits (the unpublished guest commits, bundled before an overlay is replaced), put_restore_chunk + restore_replacement (a checkpoint's own artifacts into a REPLACED worker only)
+  // Gamma S8 (R1/C1): confirm_preserved (the worker re-measures a worktree against the checkpoint the controller holds and records it preserved in its custody journal) and hosted_worktrees (that journal's inventory)
+  worker_git: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ prepare_worktree: W, worktree_state: R, worker_head: R, capture_snapshot: R, capture_commits: R, confirm_preserved: W, hosted_worktrees: R, put_restore_chunk: W, restore_replacement: W, derive_candidate: R, tree_digest_after_review: R }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-TRUSTED-GIT']) }),
   worker_tests: Object.freeze({ role: 'worker_supervisor', ops: Object.freeze({ run_tests: W, verify_tests_stopped: R, test_units: R, run_test_unit: W }), gates: Object.freeze(['G-LIVE-ADAPTER', 'G-WORKER-ACCOUNT', 'G-FULL-WORKER']) }),
   owner_notifier: Object.freeze({ role: 'notifier', ops: Object.freeze({ send_notice: W }), gates: Object.freeze(['G-TELEGRAM-LIVE']) }),
   remote_reader: Object.freeze({ role: 'delivery_verifier', ops: Object.freeze({ read_view: R, read_job_log: R }), gates: Object.freeze(['G-REMOTE-READER', 'G-ISSUER-INDEPENDENT-FACTS', 'G-ISSUER-ACCOUNTS']) }),
@@ -44,31 +47,51 @@ const refuse = (code) => Object.assign(new Error(code), { code })
  * admission minted HERE by an exact `PortRuntime` (never a subclass) bound to the REAL register, after every check passed, for that port and operation. It is single-use and cannot be constructed elsewhere: a test
  * runtime with a synthetic register (tests/support only), an injected transport or a look-alike object never carries one, so test authority can never drive a reviewed transport.
  */
-const REAL_ADMISSIONS = new WeakMap() // admission -> {portId, op, used}
-const mintRealAdmission = (portId, op) => { const a = Object.freeze({ kind: 'real_port_admission' }); REAL_ADMISSIONS.set(a, { portId, op, used: false }); return a }
-/** @returns {boolean} true exactly once, for an admission minted by a real-register PortRuntime for THIS port and operation */
-export function consumeRealPortAdmission(admission, portId, op) {
+const REAL_ADMISSIONS = new WeakMap() // admission -> the frozen binding (below) + {used}
+/**
+ * Gamma review C-2: ONE immutable, validated representation of the admitted call. The admission is bound to the port and operation, the EXACT arguments (canonical digest of the structured clone the transport
+ * receives), the credential scope, the admitted generation (canonical digest; null for a read) and the INTENDED RECEIVING transport (the function this runtime hands it to). A missing or non-canonical value never binds.
+ * @returns {{portId:string, op:string, args:string, scope:string, generation:string|null}|null}
+ */
+export function callBinding(portId, op, args, generation) {
+  try { return Object.freeze({ portId, op, args: digestOf(args), scope: LIVE_PORTS[portId].role, generation: generation === undefined || generation === null ? null : digestOf(generation) }) } catch { return null }
+}
+const sameBinding = (a, b) => !!a && !!b && a.portId === b.portId && a.op === b.op && a.args === b.args && a.scope === b.scope && a.generation === b.generation
+const mintRealAdmission = (binding, receiver) => { const a = Object.freeze({ kind: 'real_port_admission' }); REAL_ADMISSIONS.set(a, { binding, receiver, used: false }); return a }
+/**
+ * @param {object} admission  @param {string} portId  @param {string} op  @param {{args?:object, generation?:object, receiver?:Function}} call  what the CONSUMER actually received, and itself
+ * @returns {boolean} true exactly once, for a live admission minted by the exact real-register PortRuntime for THIS port, operation, arguments, scope and generation, presented at the transport it was handed to
+ */
+export function consumeRealPortAdmission(admission, portId, op, { args, generation, receiver } = {}) {
   const r = admission && typeof admission === 'object' ? REAL_ADMISSIONS.get(admission) : undefined
-  if (!r || r.used || r.portId !== portId || r.op !== op) return false
+  if (!r || r.used || typeof receiver !== 'function' || r.receiver !== receiver || !sameBinding(r.binding, callBinding(portId, op, args, generation))) return false
   r.used = true; return true
 }
+/** Gamma C-2: an admission lives only for its call — on return, cancellation or failure it is gone, used or not. */
+const expireRealAdmission = (admission) => { if (admission) REAL_ADMISSIONS.delete(admission) }
 
 /**
  * The enforcement wrapper. It ALWAYS reads the REAL activation register (`register()`); no register can be injected (INT-03: a synthetic register exists only in tests/support, as a subclass a boundary test confines
  * to tests, and such a subclass never mints a real-port admission).
  */
+const RUNTIME_KEYS = Object.freeze(['portId', 'port', 'transport', 'fence', 'containment'])
+/** INT-03 + Gamma C-2: only the EXACT class, frozen at construction with exactly its own fields (no instance override of anything), bound to the REAL register and the reviewed port table, may admit a reviewed transport. */
+const isRealRuntime = (rt, gates) => Object.getPrototypeOf(rt) === PortRuntime.prototype && Object.isFrozen(rt) && Reflect.ownKeys(rt).length === RUNTIME_KEYS.length && RUNTIME_KEYS.every((k) => Object.hasOwn(rt, k))
+  && gates === GATES && rt.port === LIVE_PORTS[rt.portId]
+
 export class PortRuntime {
   constructor(portId, options = {}) {
     if (!Object.hasOwn(LIVE_PORTS, portId)) throw new Error('PORT.UNKNOWN')
     if (options && Object.hasOwn(options, 'gates')) throw new Error('PORT.REGISTER_NOT_INJECTABLE')
     const { transport = null, fence = null, containment = null } = options ?? {}
     Object.assign(this, { portId, port: LIVE_PORTS[portId], transport, fence, containment })
+    if (new.target === PortRuntime) Object.freeze(this) // Gamma C-2: the exact runtime cannot be re-pointed or have a method shadowed after construction (a test subclass stays extensible for its private register)
   }
   /** The activation register this runtime enforces: the REAL one. */
   register() { return GATES }
   /** @returns {{ok:true}|{ok:false, code:string}} every check that needs NO transport; the transport is touched only after all of them pass. */
-  precheck(opName, args, { credential, generation, signal } = {}) {
-    const gates = this.register(); const open = this.port.gates.filter((id) => (gates.find((g) => g.id === id)?.status ?? 'open') !== 'closed'); const g = liveExecutionAllowed(gates)
+  precheck(opName, args, { credential, generation, signal } = {}, gates = this.register()) {
+    const open = this.port.gates.filter((id) => (gates.find((g) => g.id === id)?.status ?? 'open') !== 'closed'); const g = liveExecutionAllowed(gates)
     if (!g.allowed || open.length) return { ok: false, code: 'ADAPTER.INACTIVE' }
     if (typeof this.transport !== 'function') return { ok: false, code: 'ADAPTER.NO_TRANSPORT' }
     if (!Object.hasOwn(this.port.ops, opName)) return { ok: false, code: 'ADAPTER.OPERATION_NOT_ALLOWED' }
@@ -80,16 +103,22 @@ export class PortRuntime {
     return { ok: true }
   }
   async call(opName, args, opts = {}) {
-    const p = this.precheck(opName, args, opts); if (!p.ok) throw refuse(p.code)
-    const real = Object.getPrototypeOf(this) === PortRuntime.prototype && this.register() === GATES // INT-03: only the exact class, bound to the real register, admits a reviewed transport
-    const admission = real ? mintRealAdmission(this.portId, opName) : null
+    // Gamma (pre-review L1): the register is read ONCE and the same value decides the precheck and the admission, so no instance-level `register` can answer one thing to the gates and another to INT-03
+    const gates = this.register(); const real = isRealRuntime(this, gates)
+    const p = this.precheck(opName, args, opts, gates); if (!p.ok) throw refuse(p.code) // the exact runtime and PortRuntime.prototype are frozen: for a real runtime this IS the reviewed method (Gamma C-2)
     // the generation token (already admitted by the controller-side fence above) travels with every WRITE so the account service's OWN durable fence can refuse a stale generation too (SEC-01…04)
     const generation = this.port.ops[opName].effect === 'write' ? opts.generation : undefined
-    let r; try { r = await this.transport(opName, structuredClone(args), { signal: opts.signal, admission, ...(generation !== undefined ? { generation } : {}) }) } catch (e) { throw Object.assign(refuse(opts.signal?.aborted ? 'ADAPTER.ABORTED_IN_FLIGHT' : 'ADAPTER.TRANSPORT_FAILED'), { reset_at: Number.isSafeInteger(e?.reset_at) ? e.reset_at : null }) } // the credential is NOT forwarded: the transport owns its own secret; a transport error is sanitized (no message, no secret) and is UNCERTAIN for the caller
+    const sent = structuredClone(args) // the ONE representation: the admission binds exactly what the transport receives
+    let admission = null
+    if (real) { const b = callBinding(this.portId, opName, sent, generation); if (!b) throw refuse('ADAPTER.BAD_ARGUMENTS'); admission = mintRealAdmission(b, this.transport) }
+    let r
+    try { r = await this.transport(opName, sent, { signal: opts.signal, admission, ...(generation !== undefined ? { generation } : {}) }) } catch (e) { throw Object.assign(refuse(opts.signal?.aborted ? 'ADAPTER.ABORTED_IN_FLIGHT' : 'ADAPTER.TRANSPORT_FAILED'), { reset_at: Number.isSafeInteger(e?.reset_at) ? e.reset_at : null }) } // the credential is NOT forwarded: the transport owns its own secret; a transport error is sanitized (no message, no secret) and is UNCERTAIN for the caller
+    finally { expireRealAdmission(admission) } // Gamma C-2: used or not, the admission never outlives this call (return, cancellation, failure)
     if (!plain(r) || !Number.isInteger(r.status) || r.status < 100 || r.status > 599) throw refuse('ADAPTER.RESPONSE_REJECTED')
     return r
   }
 }
+Object.freeze(PortRuntime.prototype); Object.freeze(PortRuntime) // Gamma C-2: no prototype or static patch can change a real decision (subclasses define their own members)
 /** The ONLY factory production code may use: bound to the real register (every gate open -> every call refused, the transport is never invoked). */
 export const createLivePort = (portId, { transport = null, fence = null, containment = null } = {}) => { const p = Object.freeze({ port: LIVE_PORTS[portId] ?? null, call: (opName, args, opts) => new PortRuntime(portId, { transport, fence, containment }).call(opName, args, opts) }); MINTED_PORTS.add(p); return p }
 /** Was this port made by createLivePort (bound to the REAL activation register)? */
@@ -113,7 +142,7 @@ export function evaluateAssembly(parts, env) {
 }
 // D3.9-R A5 (TRU-9 / SEC-15): the REAL environment establishes every fact ITSELF — it validates the runtime PIN (never a caller-authored `{ok:true}`), accepts only minted ports and a minted, NON-simulated effect gate.
 const V3_ROOT = new URL('../../', import.meta.url)
-const realEnv = { gates: () => liveExecutionAllowed(GATES), exclusion: () => ({ ok: false, code: 'EXCLUSION.OS_LOCK_NOT_IMPLEMENTED' }),
+const realEnv = { gates: () => liveExecutionAllowed(GATES), exclusion: () => ({ ok: false, code: 'EXCLUSION.OS_LOCK_NOT_HELD' }), // the D3.9 pure decision never accepts an exclusion; the live path is live-assembly.mjs (Gamma E-3)
   runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: decodeURIComponent(V3_ROOT.pathname.replace(/^\/([A-Za-z]:)/, '$1')) }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
   effectGate: (g) => (EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0 ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }), portMinted: (a) => MINTED_PORTS.has(a) }
 export const assembleTrusted = (parts) => evaluateAssembly(parts, realEnv)

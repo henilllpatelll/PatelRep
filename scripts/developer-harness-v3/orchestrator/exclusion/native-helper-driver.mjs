@@ -3,9 +3,9 @@
 // reads its stdout as bounded, strictly parsed JSON lines, and judges every result with the existing pure contracts (evaluateJobResult / evaluateExclusionResult) under THAT pin. The
 // running helper also reports the digest of its own image, which must equal the pin (a file swapped between the hash and the spawn is caught there).
 // What this module does NOT do (kept explicit):
-//   * it holds no pin and supplies none: the pin is owner data from the signed policy (a protected field that does not exist yet) — without it every call refuses
-//     (NATIVE.HELPER_UNPINNED), and no caller-computed digest can turn a stub into a trusted helper anywhere else (trusted-exclusion.mjs still mints no os_lock: acquireOsExclusion()
-//     stays EXCLUSION.OS_LOCK_NOT_IMPLEMENTED until the owner-pinned policy field and its loader exist);
+//   * it holds no pin and supplies none: the pin is owner data from the SIGNED policy (contract.live_authority.native_helpers, chain entry P12r3) — without it every call refuses
+//     (NATIVE.HELPER_UNPINNED). Only trusted-exclusion.mjs acquirePolicyExclusionLock (Gamma E-3) turns a driver result into a lock for an os_lock, and only under a policy authority's pin and
+//     controller account; a caller-computed digest never does;
 //   * `launcher` exists for the hermetic tests only: it may be exactly this Node executable (process.execPath), running a pinned SCRIPT whose bytes the pin still binds.
 // Exclusion lifetime: the helper DUPLICATES the share-mode-0 lock-file handle INTO THIS PROCESS, so the exclusion lasts exactly as long as this process and the kernel releases it when this
 // process dies. `release()` releases the mutex and the holder record (a CLEAN end); the lock file itself is released only when this process exits. A refused acquisition (after the

@@ -13,7 +13,7 @@
 import { createTelemetry, feedLine, verifyInit } from '../runtime/session-telemetry.mjs'
 import { classifyObservation, lifecycleFor, nextGovernorState } from '../runtime/subscription-governor.mjs'
 import { renewalDecision, verifyCheckpoint, composeRestorePrompt, verifyRestoredState, snapshotDirResolver } from './context-renewal.mjs'
-import { captureWork, persistCheckpoint, preserveOnExit } from './preserve.mjs'
+import { captureWork, persistCheckpoint, preserveOnExit, restoreArtifacts } from './preserve.mjs'
 import { safeCode } from './suspension.mjs'
 import { MODEL_FAMILIES, verifyActualModel } from './routing.mjs'
 import { normalizeFingerprint } from './engineering-recovery.mjs'
@@ -134,7 +134,7 @@ async function runSessionStageTracked(e, taskId, spec) {
     if (outcome.status === 'done') e.hook('after_review_deliverable_persisted', { taskId })
   }
   // Termination is verified INDEPENDENTLY of the adapter's session result, and the slot is released only on a verified stop.
-  const term = await safeTerminate(A, lease)
+  const term = await safeTerminate(e, lease)
   e.hook('after_session_terminated', { taskId })
   // The stop is VERIFIED, so the worker tree is quiescent: preserve whatever uncommitted scoped work a non-completing exit leaves behind BEFORE the slot is released (a crash in between is
   // found by recovery, which captures it atomically with the supersession). An unverified stop captures nothing now — recovery does, once cleanup is verified.
@@ -142,14 +142,16 @@ async function runSessionStageTracked(e, taskId, spec) {
   const closed = L.closeLease(lease, { terminationVerified: term.verified, endReason: outcome.status === 'done' ? 'completed' : safeCode(outcome.code ?? outcome.status) })
   e.hook('after_lease_closed', { taskId })
   if (!closed.ok) return { status: 'failed', code: closed.code, fingerprint: fingerprint('close', closed.code), executions }
-  if (!term.verified) return { status: 'termination_unverified', executions, lease }
+  // Gamma F-1: the outcome the stop could not be proven for (an incident above all — a refused restore, a contaminated worker) is HELD with it: the stage handler records it durably (stages.mjs failStage)
+  if (!term.verified) return { status: 'termination_unverified', executions, lease, held: outcome }
   return { ...outcome, executions, last_lease: lease }
 }
 
 const summarize = (t) => ({ lines: t.lines, malformed: t.malformed, models: [...t.models], compactions: t.compactions, usage: t.last_usage, window: t.context_window, init: t.init && { model: t.init.model, permissionMode: t.init.permissionMode, version: t.init.claude_code_version, apiKeySource: t.init.apiKeySource } })
 
-async function safeTerminate(A, lease) {
-  try { const r = await A.worker.terminateSession(lease); return { verified: r?.verified === true } } catch { return { verified: false } }
+/** Gamma F-1: the controller's OWN durable fact whether a unit was ever dispatched for this execution travels with the termination request (an undispatched execution has no process and no job proof). */
+async function safeTerminate(e, lease) {
+  try { const r = await e.adapters.worker.terminateSession(lease, { undispatched: e.ledger.executionUndispatched(lease.execution_id) }); return { verified: r?.verified === true } } catch { return { verified: false } }
 }
 
 /**
@@ -162,12 +164,19 @@ async function buildPrompt(e, taskId, spec) {
   let checkpoint = null
   if (!spec.readonly) {
     const newest = L.latestCheckpoint(taskId, { verifiedOnly: true })
-    const liveHead = (await e.adapters.git.workerHead?.(L.getTask(taskId), null))?.head_sha ?? null
+    // Gamma S8 (R2): the live worker head must be KNOWN; a refused or failed read is never "the base" (that would restore or reset onto the wrong tree)
+    let wh; try { wh = await e.adapters.git.workerHead?.(L.getTask(taskId), null) } catch { wh = undefined }
+    if (!wh || typeof wh !== 'object' || wh.code !== undefined || !(wh.head_sha === null || /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(wh.head_sha ?? ''))) return { ok: false, code: 'WORKER.HEAD_UNKNOWN' }
+    const liveHead = wh.head_sha
     if (newest) {
       const v = verifyCheckpoint(L, newest.checkpoint_id, { snapshotDir: resolve, stage: spec.stage })
       // A checkpoint is a snapshot of uncommitted work ON a worker head. If the worker has COMMITTED since (the ledger head only moves when a candidate is recorded), restoring it would overlay
-      // an older tree on newer committed work: it is SUPERSEDED, never restored.
-      if (v.ok && (newest.payload.worker_head_sha ?? null) !== liveHead) { v.ok = false; v.problems = ['CHECKPOINT.SUPERSEDED_BY_WORKER_COMMIT'] }
+      // an older tree on newer committed work: it is SUPERSEDED, never restored. Gamma closeout §3: a REPLACED worker has no worktree and therefore no head; a checkpoint whose preserved commits reproduce
+      // its own worker head is exactly what restores it (nothing newer exists to overlay). Gamma S8: a GONE worktree whose checkpoint names unpublished commits it never preserved is NOT "superseded" — those
+      // commits were never durably captured (CHECKPOINT.UNPUBLISHED_COMMITS_NOT_PRESERVED), and the snapshot (taken on that lost head) is never restored onto another tree.
+      const gone = liveHead === null && (await e.adapters.git.worktreeState?.(L.getTask(taskId), null)) === 'missing'
+      const reproducible = !!newest.payload.commits && newest.payload.commits.head_sha === newest.payload.worker_head_sha && gone
+      if (v.ok && (newest.payload.worker_head_sha ?? null) !== liveHead && !reproducible) { v.ok = false; v.problems = [gone ? 'CHECKPOINT.UNPUBLISHED_COMMITS_NOT_PRESERVED' : 'CHECKPOINT.SUPERSEDED_BY_WORKER_COMMIT'] }
       if (v.ok) checkpoint = newest
       else if (!L.meta(`cp_unusable:${newest.checkpoint_id}`)) { L.setMeta(`cp_unusable:${newest.checkpoint_id}`, '1'); L.recordRecovery(taskId, 'checkpoint_unusable', { checkpoint_id: newest.checkpoint_id, problems: v.problems, held_snapshot: !!newest.snapshot_ref }) }
     }
@@ -181,7 +190,14 @@ async function buildPrompt(e, taskId, spec) {
     }
   }
   const task = L.getTask(taskId)
-  const observed = await e.adapters.git.prepareWorktree(task, { snapshotDir: checkpoint?.snapshot_ref ? resolve(checkpoint.snapshot_ref) : null, readonly: spec.readonly === true })
+  // Gamma recovery continuity: the checkpoint's IDENTITY travels with it (payload digest = requirements, stage, plan, fencing, worker head and snapshot bound together; the snapshot digest; the manifest's
+  // base / head; the worker head it was taken on), so a live worker can restore it BY VERIFICATION IN PLACE; the simulated worker restores from the store as before
+  const restore = checkpoint?.snapshot_ref ? { checkpoint_digest: checkpoint.payload_digest, snapshot_digest: checkpoint.payload.snapshot.digest, base_sha: checkpoint.payload.base_sha, head_sha: checkpoint.payload.head_sha ?? null, worker_head_sha: checkpoint.payload.worker_head_sha ?? null } : null
+  // Gamma closeout §3: the identity also names the checkpoint's preserved COMMITS (a checkpoint may hold only those: its snapshot digest is then null), and the checkpoint's own artifacts are offered — read and
+  // re-verified from the controller store only if the live worker turns out to be a REPLACED one (in-place verification stays first)
+  const commits = checkpoint?.payload?.commits ? { sha256: checkpoint.payload.commits.sha256, bytes: checkpoint.payload.commits.bytes } : null
+  const identity = restore || commits ? { ...(restore ?? { checkpoint_digest: checkpoint.payload_digest, snapshot_digest: null, base_sha: checkpoint.payload.base_sha, head_sha: checkpoint.payload.head_sha ?? null, worker_head_sha: checkpoint.payload.worker_head_sha ?? null }), commits } : null
+  const observed = await e.adapters.git.prepareWorktree(task, { snapshotDir: checkpoint?.snapshot_ref ? resolve(checkpoint.snapshot_ref) : null, readonly: spec.readonly === true, restore: identity, artifacts: identity ? () => restoreArtifacts(e, checkpoint) : null })
   // a checkpoint whose snapshot cannot be restored is a RESTORE incident (the supervisor de-verifies it and falls back to an older one), not a retry of the same failing restore
   if (!observed?.ok) return { ok: false, code: observed?.code ?? 'WORKTREE.PREPARE_FAILED', incident: checkpoint && /^(SNAPSHOT|CHECKPOINT)\./.test(observed?.code ?? '') ? { kind: 'restore_failed', checkpoint_id: checkpoint.checkpoint_id } : null }
   if (checkpoint) {
@@ -209,7 +225,7 @@ async function renew(e, taskId, spec, lease, dec) {
   if (!p.ok) { L.transition(taskId, resumeTo); return { status: 'failed', code: p.problems?.[0] ?? 'CHECKPOINT.NOT_VERIFIED', fingerprint: fingerprint('checkpoint', p.problems?.[0]) } }
   e.hook('after_checkpoint_verified', { taskId })
   // 6-7. graceful stop, then INDEPENDENT verification of the stop before the slot is released
-  const term = await safeTerminate(A, lease)
+  const term = await safeTerminate(e, lease)
   const closed = L.closeLease(lease, { terminationVerified: term.verified, endReason: 'CONTEXT_RENEWAL' })
   if (!closed.ok || !term.verified) return { status: 'termination_unverified', code: 'RENEWAL.OLD_SESSION_NOT_VERIFIED_STOPPED' }
   e.hook('after_renewal_old_stopped', { taskId })
@@ -223,9 +239,14 @@ async function renew(e, taskId, spec, lease, dec) {
   spec.track?.(next.lease)
   e.hook('after_renewal_new_lease', { taskId })
   const back = L.transition(taskId, resumeTo)
-  if (!back.ok) { L.closeLease(next.lease, { terminationVerified: (await safeTerminate(A, next.lease)).verified, endReason: 'RENEWAL_ABORTED' }); return { status: 'failed', code: back.problems[0], fingerprint: fingerprint('renew-resume', back.problems[0]) } }
+  if (!back.ok) { L.closeLease(next.lease, { terminationVerified: (await safeTerminate(e, next.lease)).verified, endReason: 'RENEWAL_ABORTED' }); return { status: 'failed', code: back.problems[0], fingerprint: fingerprint('renew-resume', back.problems[0]) } }
   const pr = await buildPrompt(e, taskId, spec)
-  if (!pr.ok) { L.closeLease(next.lease, { terminationVerified: (await safeTerminate(A, next.lease)).verified, endReason: 'RENEWAL_RESTORE_FAILED' }); return { status: 'failed', code: pr.code, fingerprint: fingerprint('renew-restore', pr.code) } }
+  // Gamma F-1: the fresh execution ends before its first unit: its termination rests on the ledger's undispatched fact; a restore incident is reported as one (it was a plain failure, never de-verified)
+  if (!pr.ok) {
+    const t2 = await safeTerminate(e, next.lease); L.closeLease(next.lease, { terminationVerified: t2.verified, endReason: 'RENEWAL_RESTORE_FAILED' })
+    const failed = pr.incident ? { status: 'incident', incident: pr.incident.kind, code: pr.code, detail: pr.incident } : { status: 'failed', code: pr.code, fingerprint: fingerprint('renew-restore', pr.code) }
+    return t2.verified ? failed : { status: 'termination_unverified', lease: next.lease, held: failed }
+  }
   L.markExecutionRunning(next.lease.execution_id)
   L.recordRecovery(taskId, 'context_renewed', { basis: dec.basis, measured: dec.measured, utilization: dec.utilization, checkpoint: p.id, from: lease.execution_id, to: next.lease.execution_id })
   return { status: 'renewed', lease: next.lease, prompt: pr.prompt }

@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { staticNotice } from '../orchestrator/live/escalation.mjs'
@@ -21,6 +21,10 @@ import { ROLE_TOKEN_PERMISSIONS } from '../transports/github/app-token.mjs'
 import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
 import { createNotifierHandlers, isStaticNotice } from '../transports/notifier/telegram-notifier.mjs'
 import { assembleReader } from '../transports/reader/reader-assembly.mjs'
+import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
+import { RevocationWitness, policyBoundWitnessRead } from '../orchestrator/restore/witness.mjs'
+import { makeKeys } from './helpers.mjs'
+import { makeSignedPolicy } from './support/signed-policy.mjs'
 
 const REPO = 'acme/widgets'
 const SHA = (c) => c.repeat(40)
@@ -73,6 +77,8 @@ function readerGitHub() {
     const q = u.pathname.replace(`/repos/${REPO}/`, '')
     if (q === 'git/ref/heads/main') return reply(200, { object: { sha: main } })
     if (q === 'git/matching-refs/heads/dh3') return reply(200, [{ ref: 'refs/heads/dh3/task-1', object: { sha: head } }])
+    if (q === 'git/matching-refs/tags/p10-claim') return reply(200, []) // Gamma E-2: the view also lists the production claim tags (none here)
+    if (q === 'commits') return reply(200, [{ sha: main, parents: [], commit: { tree: { sha: SHA('d') } } }]) // Gamma C-8: the release ancestry of main (one root commit here)
     if (q === 'pulls') return reply(200, [])
     if (q.endsWith('/runs')) return reply(200, { total_count: 0, workflow_runs: [] })
     if (q.startsWith('contents/.github/workflows/')) return reply(200, { type: 'file', sha: SHA('f') })
@@ -100,7 +106,28 @@ test('reader assembly: fails closed on every missing owner input at once; compos
   assert.throws(() => a.createIssuer({ policy: { revision: 'd'.repeat(64) }, gitFacts }), /READER\.POLICY_NOT_PINNED/)
   assert.throws(() => a.createIssuer({ policy: { revision: 'c'.repeat(64) }, gitFacts: { candidate: () => null } }), /READER\.GIT_FACTS_NOT_INDEPENDENT/)
   assert.throws(() => a.createIssuer({ policy: { revision: 'c'.repeat(64) }, gitFacts, keyId: 'someone-else' }), /READER\.KEY_NOT_THIS_ACCOUNT/)
-  assert.throws(() => a.createIssuer({ policy: { revision: 'c'.repeat(64) }, gitFacts, reader: { view: () => ({}) } }), /ISSUER\.INDEPENDENCE_OVERRIDE_REFUSED:reader/, 'composed through the independent factory: a controller-supplied reader is refused')
+  // Gamma E-3 (AC-4, P12.3 / P12.4): the issuer's restore authority and key id come from a SIGNED policy (synthetic root); an unsigned policy, a caller-chosen restore authority or another key refuse
+  assert.throws(() => a.createIssuer({ policy: { revision: 'c'.repeat(64) }, gitFacts }), /READER\.LIVE_AUTHORITY_REFUSED:POLICY\.NOT_SIGNED/, 'a merely pinned (unsigned) policy grants no live authority')
+  const keys = makeKeys(); keys.trusted_keys['reader-key-1'] = keys.trusted_keys['k-delivery_verifier']; delete keys.trusted_keys['k-delivery_verifier']
+  const sp = makeSignedPolicy({ keys }); assert.ok(sp.policy, sp.problems?.join())
+  const a2 = assembleReader({ ...fx, config: { ...fx.config, policyPin: sp.policy.revision }, clientVerifier: OK, fetchImpl: gh.fetchImpl }); assert.equal(a2.ok, true)
+  // Gamma E-3 (AC-4, P12.1): the reader's revocation witness is the external RevocationWitness pinned to the SIGNED policy's revocation authority; anything else refuses before the issuer exists
+  const polRev = Object.fromEntries(sp.envelope.bundle.contract.live_authority.revocation_authority.keys.map((k) => [k.key_id, { public_key: k.spki }]))
+  const witnessFor = (keys) => RevocationWitness.initialize(path.join(tmp('dh3e2-w-'), 'w.json'), { ledgerIdentity: 'ledger-1', revocationKeys: keys })
+  const witness = witnessFor(polRev)
+  assert.throws(() => a2.createIssuer({ policy: sp.policy, gitFacts }), /READER\.REVOCATION_WITNESS_NOT_POLICY_BOUND/, 'no witness: no restore seal could be bound to the revocation authority')
+  assert.throws(() => a2.createIssuer({ policy: sp.policy, gitFacts, revocationWitness: () => ({ ok: true, head: null, authority: 'f'.repeat(64) }) }), /READER\.REVOCATION_WITNESS_NOT_POLICY_BOUND/, 'a caller\'s read function is constructor authority')
+  const foreign = { [Object.keys(polRev)[0]]: { public_key: generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'der' }).toString('base64') } }
+  assert.throws(() => a2.createIssuer({ policy: sp.policy, gitFacts, revocationWitness: witnessFor(foreign) }), /READER\.REVOCATION_WITNESS_NOT_POLICY_BOUND/, 'a witness pinned to another key set (same key id)')
+  assert.throws(() => a2.createIssuer({ policy: sp.policy, gitFacts, revocationWitness: witness, reader: { view: () => ({}) } }), /ISSUER\.INDEPENDENCE_OVERRIDE_REFUSED:reader/, 'composed through the independent factory: a controller-supplied reader is refused')
+  assert.throws(() => a2.createIssuer({ policy: sp.policy, gitFacts, revocationWitness: witness, restoreAuthorities: [{ key_id: 'x', public_key: 'y' }] }), /READER\.CONSTRUCTOR_AUTHORITY_REFUSED:restoreAuthorities/)
+  // every READ re-checks the store: a store re-pinned to another authority after binding is refused at its next read
+  const fp = liveAuthorityFromPolicy(sp.policy, { roles: ['delivery_verifier'] }).authority.revocationAuthority; const read = policyBoundWitnessRead(witness, fp)
+  assert.equal(read('ledger-1').ok, true); assert.equal(policyBoundWitnessRead({ read: () => ({ ok: true, authority: fp }), pinnedAuthority: () => ({ ok: true, authority: fp }) }, fp), null, 'a look-alike witness')
+  const wfile = path.join(tmp('dh3e2-w2-'), 'w.json'); const w2 = RevocationWitness.initialize(wfile, { ledgerIdentity: 'ledger-1', revocationKeys: polRev }); const read2 = policyBoundWitnessRead(w2, fp); assert.equal(read2('ledger-1').ok, true)
+  writeFileSync(wfile, readFileSync(witnessFor(foreign).file)); assert.deepEqual(read2('ledger-1'), { ok: false, code: 'REVOCATION.WITNESS_NOT_POLICY_AUTHORITY' })
+  const other = makeSignedPolicy(); const a3 = assembleReader({ ...fx, config: { ...fx.config, policyPin: other.policy.revision }, clientVerifier: OK, fetchImpl: gh.fetchImpl })
+  assert.throws(() => a3.createIssuer({ policy: other.policy, gitFacts }), /READER\.KEY_NOT_THE_POLICY_KEY/, 'the policy names another delivery_verifier key than this account holds')
 })
 
 test('END TO END (inert): controller IPC client -> loopback account services -> GitHub / Telegram handlers with an injected fetch; the controller side accepts exactly the normalized answers, and no secret crosses', async () => {

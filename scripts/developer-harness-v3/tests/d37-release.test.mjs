@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { classifyChange, planRelease } from '../orchestrator/release/release-planner.mjs'
 import { RELEASE_DEFAULTS, WORKFLOWS } from '../orchestrator/release/release-contract.mjs'
 import { rh, api, docs, st, until, prodDispatches, ownerActions, intentsOf, tmp, AUTHORITY_CONFIG } from './d37-helpers.mjs'
+import { PRE_W8_RELEASE_CONTRACT } from '../orchestrator/sim/release-harness.mjs'
 
 test('planner (pure): docs/harness/tests need no release, API/web/migrations/unknown do, mobile is an owner decision; it waits for in-flight merges, busy or unknown production, and never re-uses a release identity', () => {
   assert.equal(classifyChange(['docs/x.md', 'scripts/developer-harness-v3/tests/a.test.mjs', 'README.md']).decision, 'no_release_required')
@@ -27,7 +28,10 @@ test('golden release: the exact target through the EXISTING production-release.y
   const rel = h.ledger.db.prepare('SELECT * FROM releases').all(); assert.equal(rel.length, 1); assert.equal(rel[0].state, 'verified_healthy')
   const rc = h.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=?').get(a); assert.equal(rel[0].target_sha, rc.merge_commit_sha)
   const d = prodDispatches(h, 'production-release.yml'); assert.equal(d.length, 1, 'exactly one release request')
-  assert.deepEqual(d[0].inputs, { release_sha: rc.merge_commit_sha, version_bump: 'patch', automation_source_run_id: rel[0].request_id })
+  // W8: under the owner-pinned P10 contract the request ALSO carries the reader-signed admission (artifact) and its validity bound (R-49); nothing else
+  const { admission_valid_until: vu, admission_artifact: art, ...core } = d[0].inputs
+  assert.deepEqual(core, { release_sha: rc.merge_commit_sha, version_bump: 'patch', automation_source_run_id: rel[0].request_id })
+  assert.ok(/^\d+$/.test(vu) && typeof art === 'string' && art.length > 0, 'the P10 inputs are present'); assert.equal(JSON.parse(Buffer.from(art, 'base64').toString('utf8')).document.valid_until, Number(vu), 'the validity bound is the signed admission\'s')
   const run = h.production.s.runs.find((x) => x.workflow === WORKFLOWS.release); assert.equal(run.actor, 'patelrep-v3-releaser[bot]', 'dispatched with the releaser identity, not the publisher or merger')
   const pv = h.ledger.db.prepare("SELECT * FROM evidence WHERE evidence_type='production_verification'").get(); assert.ok(pv); assert.ok(pv.accepted_at - run.completed_at >= RELEASE_DEFAULTS.stabilizationWindowMs, 'never healthy from one request right after the deploy')
   for (const t of ['release_admission', 'release_receipt', 'release_decision', 'merge_receipt']) assert.equal(h.ledger.db.prepare('SELECT issuer_identity FROM evidence WHERE evidence_type=?').get(t)?.issuer_identity, 'delivery_verifier', t)
@@ -58,7 +62,8 @@ test('no-release outcome [HISTORICAL p8_pre_p9, labelled]: under the PRE-P9 life
 })
 
 test('the CURRENT production workflow refuses a V3 request (no P10): refused before eligibility, production untouched, a terminal technical suspension — never another deployment path', async () => {
-  const h = await rh({ prod: { v3Mode: false } }); const a = api(h); const before = h.production.s.runtime.sha
+  const h = await rh({ prod: { v3Mode: false }, contract: PRE_W8_RELEASE_CONTRACT }); const a = api(h); // W8: the pre-P10 workflows are modelled with the pre-W8 contract, explicitly
+  const before = h.production.s.runtime.sha
   await h.drive({ until: () => !!h.ledger.getSuspension(a) || st(h, a) === 'completed', maxRounds: 900 })
   const ev = Object.values(h.production.s.artifacts).map((x) => x['production-release-evidence']).find(Boolean)
   assert.equal(ev.disposition, 'refused_before_release_eligibility'); assert.equal(ev.refusal, 'PROVENANCE_REFUSED'); assert.equal(h.production.s.runtime.sha, before, 'production unchanged')
@@ -84,7 +89,7 @@ test('two merged tasks -> ONE coherent release; a competing foreign production r
 })
 
 test('an uncertain production dispatch is NEVER concluded absent by time: it is retained, production stays owned (unresolved), nothing is re-dispatched', async () => {
-  const h = await rh(); const a = api(h); h.github.inject('dispatch_workflow', 'timeout_before') // the request never reached the remote, but the client cannot know that
+  const h = await rh({ contract: PRE_W8_RELEASE_CONTRACT }); const a = api(h); h.github.inject('dispatch_workflow', 'timeout_before') // W8: without the P10 fence (pre-W8 contract, explicit); the request never reached the remote, but the client cannot know that
   await h.drive({ until: () => intentsOf(h, 'production_release').some((i) => i.status === 'uncertain'), maxRounds: 900 })
   h.clock.advance(RELEASE_DEFAULTS.unresolvedEffectAfterMs + 3600_000); await h.drive({ maxRounds: 40 })
   const i = intentsOf(h, 'production_release'); assert.equal(i.length, 1); assert.equal(i[0].status, 'uncertain', 'still uncertain after 7 h: no conclusive non-execution signal exists')

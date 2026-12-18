@@ -15,7 +15,7 @@ import { sampleWindowsHost } from '../runtime/host-sampler.mjs'
 import { admit, D33_THRESHOLDS } from '../runtime/resource-governor.mjs'
 import { POWERSHELL, liveness, readVmConfig, readVmRecord, run, sshArgs, sshExec, stopVm, sysEnv } from '../runtime/vm-controller.mjs'
 import { GOVERNOR_DEFAULTS, normalizeAuthStatus } from '../runtime/subscription-governor.mjs'
-import { sanitizeTerminal, loginOutputProblems } from '../runtime/login-relay.mjs'
+import { createLoginRelay } from '../runtime/login-relay.mjs'
 import { loadContractFile } from '../authority/contract.mjs'
 
 const argv = process.argv.slice(2)
@@ -167,26 +167,12 @@ async function cmdLogin() {
   await new Promise((r) => setTimeout(r, 3000))
   out('Opening the official Claude login inside the worker VM. Follow the prompts; open the printed URL in your own browser.')
   const loginCmd = 'sudo -n -u worker -H /usr/bin/env -i HOME=/home/worker USER=worker LOGNAME=worker PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 TERM=dumb HTTPS_PROXY=http://127.0.0.1:3128 HTTP_PROXY=http://127.0.0.1:3128 /opt/patelrep-claude/bin/claude auth login'
-  let aborted = null; let seen = ''
+  let aborted = null
   await new Promise((r) => {
     const c = spawn(`${process.env.SYSTEMROOT}\\System32\\OpenSSH\\ssh.exe`, [...sshArgs(W, cfg, { extra: ['-tt'] }), loginCmd], { stdio: ['inherit', 'pipe', 'pipe'], env: sysEnv(), windowsHide: false })
-    // Only COMPLETE lines are shown, each after the URL check (a URL split across chunks is never partly displayed); any relay error aborts
-    // and kills ssh, so a crash can never leave ssh reading the owner's keystrokes unseen (security re-review N1/N2).
-    let pending = ''
-    const abort = (p) => { if (!aborted) { aborted = p; process.stdout.write(`\n[dh3] login aborted: ${p.join(', ')}\n`) } try { c.kill() } catch { /* gone */ } }
-    const show = (text) => { seen = (seen + text).slice(-8192); const p = loginOutputProblems(seen); if (p.length) { abort(p); return } process.stdout.write(text) }
-    const relay = (d) => {
-      if (aborted) return
-      try {
-        pending += sanitizeTerminal(d.toString('utf8'))
-        const i = pending.lastIndexOf('\n')
-        if (i >= 0) { const lines = pending.slice(0, i + 1); pending = pending.slice(i + 1); show(lines) }
-        // Prompts without a newline (e.g. "Paste code here:") are shown once they contain no URL fragment.
-        if (pending && !/[a-z]+:\/\/|https?:?\/?\/?$/i.test(pending) && pending.length < 512) { const t = pending; pending = ''; show(t) }
-        if (pending.length > 8192) abort(['LOGIN.LINE_TOO_LONG'])
-      } catch { abort(['LOGIN.RELAY_ERROR']) }
-    }
-    c.stdout.on('data', relay); c.stderr.on('data', relay); c.on('close', () => { if (!aborted && pending) { try { show(pending) } catch { /* ignore */ } } r() }); c.on('error', r)
+    // Only COMPLETE lines are shown, each checked in full (runtime/login-relay.mjs createLoginRelay, Gamma E-12); any relay error aborts and kills ssh, so a crash can never leave ssh reading the owner's keystrokes unseen
+    const relay = createLoginRelay({ write: (t) => process.stdout.write(t), kill: () => c.kill(), onAbort: (p) => { aborted = p; process.stdout.write(`\n[dh3] login aborted: ${p.join(', ')}\n`) } })
+    c.stdout.on('data', relay.push); c.stderr.on('data', relay.push); c.on('close', () => { relay.end(); r() }); c.on('error', r)
   })
   ch.kill(); await proxy.close()
   atomicWriteJson(path.join(L.evidence, 'login-egress.json'), { schema: 'patelrep.developer-harness-v3.login-egress', at: new Date().toISOString(), aborted, decisions })

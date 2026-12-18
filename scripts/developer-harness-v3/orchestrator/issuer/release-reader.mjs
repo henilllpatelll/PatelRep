@@ -5,11 +5,13 @@
 // emission below is refused (ISSUER.NOT_AN_ISSUER_OF_TYPE / ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY) — nothing here can produce merge or release authority today.
 import { digestOf } from '../../lib/canonical.mjs'
 import { firstParentChain, isAncestor, releaseRange, verifyMergeLineage } from '../release/merge-lineage.mjs'
-import { DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, MERGE_ORDER_LIMITS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
+import { p10BlobFor, DOCUMENT_DOMAIN, DOCUMENT_PREFIX, EXPECTED_API_URL, FENCE_DEFAULTS, MERGE_ORDER_LIMITS, RELEASE_DEFAULTS, REPOSITORY_RELEASE_CONTRACT, V3_APP_ACTORS, WORKFLOWS } from '../release/release-contract.mjs'
 import { classifyChange } from '../release/release-planner.mjs'
 import { SEAL_REPOSITORY_TASK, SEAL_SUBJECT, buildSealDetails, restoreHistory } from '../restore/restore-seal.mjs'
 import { verifyRestoreEpoch } from '../restore/restore-admission.mjs'
 import { CHECKPOINT_SUBJECT, buildCheckpoint } from '../restore/witness.mjs'
+import { viewProvenance } from '../reader/reader-facts.mjs'
+import { checkState, WORKFLOWS as CHECK_WORKFLOWS } from '../delivery/required-checks.mjs'
 
 const refuse = (code, ...more) => ({ ok: false, code, more })
 const ADMISSION_KINDS = Object.freeze(['release_admission', 'recovery_admission'])
@@ -20,17 +22,24 @@ const prodOf = (view) => (view.production_unreachable === false && view.producti
 const runtimeOf = (p) => { const a = p.runtime.api; const w = p.runtime.web; const r = p.runtime.ready
   return { sha: a.release_sha, version: a.release_version, web_sha: w.release_sha, web_version: w.release_version, consistent: a.release_sha === w.release_sha && a.release_version === w.release_version,
     healthy: a.status === 'ok' && a.db === 'ok' && a.environment === 'production' && r.status === 'ready' && r.database === 'compatible' && r.release_sha === a.release_sha, api_url_ok: (w.api_url ?? EXPECTED_API_URL) === EXPECTED_API_URL } }
-const busyOf = (p) => p.runs.some((r) => [WORKFLOWS.release, WORKFLOWS.rollback].includes(r.workflow) && ['queued', 'in_progress'].includes(r.status))
+// Gamma S8 (D2): EVERY nonterminal state (queued, in_progress, waiting, pending, requested, and any state GitHub adds) is busy: a dispatch into the shared production group would cancel or displace it.
+// Any release / rollback run counts, trusted or not (an unrelated pending run is never cancelled by an automatic dispatch either).
+const busyOf = (p) => p.runs.some((r) => [WORKFLOWS.release, WORKFLOWS.rollback].includes(r.workflow) && r.status !== 'completed')
+/** Gamma S8 (D3): only a run whose C-3 identity the production model established (production-view.mjs `trusted`) is release, stabilization or incident EVIDENCE */
+const evidenceRuns = (p) => p.runs.filter((r) => r.trusted !== false) // the live model (production-view.mjs) tags EVERY run; an untagged run is the simulator's own record
 const artifact = (p, runId, name) => p.artifacts?.[runId]?.[name] ?? null
 /** Review M1: the CURRENT request id of a release = the latest retry_release recovery row, else the first request id (the same function the controller uses: currentRequestId). */
 export const currentRequestId = (ledger, rel) => ledger.db.prepare("SELECT json_extract(detail_json,'$.request_id') r FROM production_recoveries WHERE release_id=? AND strategy='retry_release' ORDER BY attempt DESC LIMIT 1").get(rel.release_id)?.r ?? rel.request_id
-const releaseRunOf = (p, rel, cap) => { const req = currentRequestId(cap.ledger, rel); return (rel.run_id ? p.runs.find((r) => r.id === rel.run_id && r.inputs?.automation_source_run_id === req) : p.runs.filter((r) => r.workflow === WORKFLOWS.release && r.inputs?.automation_source_run_id === req && r.inputs?.release_sha === rel.target_sha).sort((a, b) => b.id - a.id)[0]) ?? null }
-const stabilizationOf = (p, runId) => { const st = p.runs.filter((r) => r.workflow === WORKFLOWS.stabilization && r.source_run_id === runId).sort((a, b) => b.id - a.id)[0]; return st ? { run: st, art: artifact(p, st.id, 'production-release-stabilization') } : null }
+const releaseRunOf = (p, rel, cap) => { const req = currentRequestId(cap.ledger, rel); return (rel.run_id ? evidenceRuns(p).find((r) => r.id === rel.run_id && r.inputs?.automation_source_run_id === req) : evidenceRuns(p).filter((r) => r.workflow === WORKFLOWS.release && r.inputs?.automation_source_run_id === req && r.inputs?.release_sha === rel.target_sha).sort((a, b) => b.id - a.id)[0]) ?? null }
+const stabilizationOf = (p, runId) => { const st = evidenceRuns(p).filter((r) => r.workflow === WORKFLOWS.stabilization && r.source_run_id === runId).sort((a, b) => b.id - a.id)[0]; return st ? { run: st, art: artifact(p, st.id, 'production-release-stabilization') } : null }
 const incidentOf = (p, runId) => p.incidents.find((i) => i.release_run_id === runId) ?? null
 const openIncident = (p) => p.incidents.find((i) => i.state === 'open') ?? null
 
 async function document(cap, kind, fields, x, subjectKey, extra = {}) {
-  const doc = { schema: `patelrep.developer-harness-v3.${kind.replace(/_/g, '-')}`, version: 1, simulated: true, kind, task_id: x.t.task_id, repository: x.t.repository, policy_revision: cap.policy.revision, observed_at: cap.clock(), ...fields }
+  // Gamma E-2: the label states the PROVENANCE of the reader's read the document is derived from — `simulated: false` ONLY for a branded LIVE reader view (reader-facts viewProvenance); anything else stays
+  // `simulated: true`, which the P10 workflow verifier refuses (scripts/production-v3-request.mjs P10.SIMULATED_ADMISSION_REFUSED): simulation rejection is unchanged
+  let live = false; try { live = viewProvenance(cap.remote(x).view) === 'live' } catch { live = false }
+  const doc = { schema: `patelrep.developer-harness-v3.${kind.replace(/_/g, '-')}`, version: 1, simulated: !live, kind, task_id: x.t.task_id, repository: x.t.repository, policy_revision: cap.policy.revision, observed_at: cap.clock(), ...fields }
   const s = cap.signDocument(DOCUMENT_DOMAIN[kind], doc); if (!s.ok) return s
   const digest = digestOf(doc)
   // D3.9 R-51: under a contract that declares admission_binding (proposal P8v2) an admission's signed evidence ALSO names the request id it admits and the admitted document's digest, which the P8v2 evaluator binds to
@@ -53,6 +62,8 @@ export function p10AdmissionFields(cap, contract, p, which) {
   if (contract.p10?.request_expiry_input !== true) return { ok: true, fields: {} }
   const blob = p.workflow_fence?.[which]?.blob_sha
   if (typeof blob !== 'string' || !(contract.p10?.workflow_blobs ?? []).includes(blob)) return refuse('ISSUER.P10_WORKFLOW_BLOB_NOT_PINNED')
+  // Gamma R-G-4: the admission binds the blob pinned for THIS workflow (release-contract.mjs p10BlobFor); the other workflow's pinned blob is a cross-workflow substitution, never admitted
+  if (blob !== p10BlobFor(contract, which)) return refuse('ISSUER.P10_WORKFLOW_BLOB_OTHER_WORKFLOW')
   return { ok: true, fields: { valid_until: cap.clock() + FENCE_DEFAULTS.requestValidityMs, workflow_blob_sha: blob } }
 }
 const releaseRow = (cap, id) => (idOf(id) ? cap.ledger.db.prepare('SELECT * FROM releases WHERE release_id=?').get(id) ?? null : null)
@@ -202,7 +213,8 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         const anchor = cap.ledger.db.prepare('SELECT * FROM merge_receipts WHERE task_id=? AND merge_commit_sha=?').get(x.t.task_id, rel.target_sha); if (!anchor) return refuse('ISSUER.TARGET_NOT_A_VERIFIED_MERGE')
         if (!cap.ownIssued('merge_receipt', `merge_receipt:${anchor.task_id}:${anchor.candidate_sha}:${anchor.merge_commit_sha}`)) return refuse('ISSUER.TARGET_RECEIPT_NOT_ISSUED_BY_READER') // D3.9 R-53: the anchor's receipt row is not proof by itself
         if (!isAncestor(r.view.commits, rel.target_sha, r.view.main)) return refuse('ISSUER.TARGET_NOT_ON_MAIN')
-        if (!r.view.checks.some((k) => k.name === 'CI Gate' && k.head_sha === rel.target_sha && k.conclusion === 'success')) return refuse('ISSUER.TARGET_CI_NOT_GREEN')
+        // Gamma S8 (D1, R-38/C-3): the CI Gate of the exact target counts only as the job's own check run of the newest push run of the TRUSTED ci.yml on main (github-actions app, complete job listing) — never a check by name and sha
+        if (checkState(r.view, { name: 'CI Gate', workflow: CHECK_WORKFLOWS.ci, head_sha: rel.target_sha, head_branch: 'main', events: ['push'] }).state !== 'success') return refuse('ISSUER.TARGET_CI_NOT_GREEN')
         if (busyOf(p)) return refuse('ISSUER.PRODUCTION_BUSY')
         const rt = runtimeOf(p); if (!rt.consistent) return refuse('ISSUER.RUNTIME_INCONSISTENT')
         const inc = openIncident(p)

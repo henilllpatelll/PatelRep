@@ -13,6 +13,11 @@ import { applyEvent, createTask, loadLifecycle } from '../../lifecycle/lifecycle
 import { LEDGER_APPLICATION_ID, MIGRATIONS, SCHEMA_VERSION } from './schema.mjs'
 import { GENERATION_KIND, authorityFingerprint, readGenerationLog, tokenDigest, verifyGenerationToken } from '../exclusion/generation.mjs'
 import { fencingCredentialOf } from '../exclusion/fencing-registry.mjs'
+/**
+ * Gamma S9 (Q4): the ACCEPTANCE namespace — every id the worker classifies as an owner-run, DISPOSABLE acceptance task (transports/acceptance-scope.mjs ACCEPTANCE_TASK, which the worker custody journal never
+ * preserves) starts with this prefix. Stated here, not imported: the controller's closure carries no acceptance code (Gamma E-13 boundary); tests/v3t-custody-s9 ties the two together.
+ */
+const ACCEPTANCE_NAMESPACE = 'dh3-acceptance-'
 
 // D3.9-R A2 (review SEC-03, TRU-1/2/3): THE LEDGER WRITE BOUNDARY. Every writable handle exposes `ledger.db` as a FAÇADE over the private SQLite connection, and the connection carries an SQLite AUTHORIZER that refuses to
 // COMPILE any write (INSERT / UPDATE / DELETE / DDL / ATTACH / a pragma assignment) unless the handle is inside a transaction that was VALIDATED AFTER `BEGIN IMMEDIATE` took the write lock. A standalone write
@@ -309,6 +314,8 @@ export class Ledger {
     const problems = checkShape(input, SUBMIT_SPEC, 'task')
     if (problems.length) return { ok: false, problems: ['TASK.MALFORMED', ...problems] }
     if (input.security_review_required === false) return { ok: false, problems: ['TASK.SECURITY_REVIEW_WAIVER_REFUSED'] } // R-57: no task is created without the security review stage
+    // Gamma S9 (Q4): the acceptance namespace is the owner-run, DISPOSABLE work the worker never preserves (worker-custody.mjs): a production task never takes an id in it (the whole prefix is reserved)
+    if (typeof input.task_id === 'string' && input.task_id.startsWith(ACCEPTANCE_NAMESPACE)) return { ok: false, problems: ['TASK.ID_RESERVED_FOR_ACCEPTANCE'] }
     const identity = { repository: input.repository, base_sha: input.base_sha, requirements: input.requirements, scope: input.scope, acceptance: input.acceptance, risk_class: input.risk_class }
     let submitKey; try { submitKey = digestOf(identity); json(identity) } catch { return { ok: false, problems: ['TASK.UNCANONICAL_OR_TOO_LARGE'] } }
     return this.tx(() => {
@@ -553,6 +560,12 @@ export class Ledger {
     this.db.prepare('UPDATE executions SET model_actual=?, cli_version=?, context_window=?, turns=?, telemetry_json=? WHERE execution_id=?').run(model_actual, cli_version, context_window, turns, json(telemetry), executionId)
   }
   getExecution(executionId) { return plain(this.db.prepare('SELECT * FROM executions WHERE execution_id=?').get(executionId)) }
+  /**
+   * Gamma F-1: was NO unit ever dispatched for this execution? True only on the controller's OWN durable evidence: the execution never left `starting` (a unit is dispatched only after markExecutionRunning
+   * committed), or it was closed unverified while still `starting` (closeLease records that fact before it overwrites the status). An unknown execution, and every row without that evidence (including all rows
+   * written before this record existed), counts as DISPATCHED: fail closed.
+   */
+  executionUndispatched(executionId) { const x = this.getExecution(executionId); return !!x && (x.status === 'starting' || this.meta(`undispatched:${executionId}`) === '1') }
   /** Close a lease. The slot is released ONLY when termination was independently verified; otherwise the lease holds the slot (no second session). */
   closeLease(presented, { terminationVerified, endReason, alsoOnVerified = null }) {
     return this.tx(() => {
@@ -566,6 +579,8 @@ export class Ledger {
         this.db.prepare("UPDATE executions SET status='terminated_verified', end_reason=?, ended_at=? WHERE execution_id=?").run(endReason, now, l.execution_id)
         if (alsoOnVerified) alsoOnVerified() // same transaction: the release and whatever must be durable WITH it either both happen or neither does
       } else {
+        // Gamma F-1: an execution closed before any unit was dispatched keeps that fact (same transaction), so recovery can still establish its termination once the status below no longer says `starting`
+        if (this.db.prepare('SELECT status FROM executions WHERE execution_id=?').get(l.execution_id)?.status === 'starting') this.setMeta(`undispatched:${l.execution_id}`, '1')
         this.db.prepare("UPDATE leases SET state='termination_unverified' WHERE lease_id=?").run(l.lease_id)
         this.db.prepare("UPDATE executions SET status='termination_unverified', end_reason=?, ended_at=? WHERE execution_id=?").run(endReason, now, l.execution_id)
       }

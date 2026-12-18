@@ -22,7 +22,8 @@ import { diagnose } from '../delivery/diagnostics.mjs'
 import { latestStagingDispatch } from '../delivery/staging-binding.mjs'
 import { observeEffect } from '../delivery/effect-subjects.mjs'
 import { branchFor } from '../delivery/state.mjs'
-import { checkIssuerParams, isReaderFactSource, isReaderGitFacts, isReaderView } from '../reader/reader-facts.mjs'
+import { acquisitionOf, checkIssuerParams, isReaderFactSource, isReaderGitFacts, isReaderView, viewProvenance } from '../reader/reader-facts.mjs'
+import { p10BlobFor } from '../release/release-contract.mjs'
 
 export const DELIVERY_OPS = Object.freeze({
   delivery_verifier: Object.freeze(['observe_intent', 'observe_delivery', 'observe_main', 'observe_merge_strategy', 'ci_failure_details', 'staging_failure_details', 'issue_ci_gate', 'issue_ci_failure_diagnosis', 'issue_staging_admission', 'issue_staging_gate', 'issue_delivery_verification']),
@@ -94,6 +95,9 @@ export class DeliveryIssuer {
     this.store.exec('CREATE TABLE IF NOT EXISTS restore_seal_inventories (epoch TEXT PRIMARY KEY, inventory_json TEXT NOT NULL) STRICT')
     // D3.9: the reader's freshness-witness checkpoints (strictly increasing checkpoint_seq; the reader never signs a ledger whose authority position went backwards)
     this.store.exec('CREATE TABLE IF NOT EXISTS ledger_checkpoints (checkpoint_seq INTEGER PRIMARY KEY, authority_seq INTEGER NOT NULL, ledger_identity TEXT NOT NULL, envelope_json TEXT NOT NULL) STRICT')
+    // Gamma review C-5: every production-effect read this reader signed, ONE row per (intent, acquisition) — the acquisition is the successful remote read the view came from, never the signing. Absence is attested
+    // only from these rows: each counted read keeps the exact admission and fence it saw; re-signing a cached view adds no row; a present / conflict ever seen withdraws every attestation for the intent.
+    this.store.exec('CREATE TABLE IF NOT EXISTS production_reads (intent_id TEXT NOT NULL, acquisition_id TEXT NOT NULL, acquired_at INTEGER NOT NULL, state TEXT NOT NULL, admission_digest TEXT, valid_until INTEGER, blob_sha TEXT, workflow TEXT, PRIMARY KEY (intent_id, acquisition_id)) STRICT')
   }
   close() { this.store.close() }
 
@@ -164,7 +168,7 @@ export class DeliveryIssuer {
   /** A signed observation (verifier only). */
   #observation(fields) {
     const payload = { observation_id: `obs-${randomBytes(12).toString('hex')}`, reader_identity: 'delivery_verifier', repository: fields.repository, task_id: fields.task_id, subject: fields.subject, state: fields.state,
-      observed_at: this.clock(), read_id: `read-${randomBytes(8).toString('hex')}`, policy_revision: this.policy.revision,
+      observed_at: fields.acquisition ? fields.acquisition.acquired_at : this.clock(), read_id: fields.acquisition ? fields.acquisition.id : `read-${randomBytes(8).toString('hex')}`, policy_revision: this.policy.revision, // Gamma C-5: a read IS its acquisition
       ...(fields.intent_id ? { intent_id: fields.intent_id } : {}), ...(fields.params_digest ? { params_digest: fields.params_digest } : {}), ...(fields.candidate_sha ? { candidate_sha: fields.candidate_sha } : {}),
       ...(fields.remote_version != null ? { remote_version: String(fields.remote_version).slice(0, 80) } : {}), details: fields.details ?? {} }
     const s = this.#sign(observationMessage(payload)); if (!s.ok) return s
@@ -225,6 +229,19 @@ export class DeliveryIssuer {
     } catch { /* an unreadable store proves nothing */ }
     return false
   }
+  /** Gamma C-3: the admission document this reader ITSELF issued and still holds for exactly these params (found by the admitted digest, re-verified as its own), or null. */
+  #ownAdmission(action, params) {
+    const kind = action === 'production_release' ? 'release_admission' : action === 'production_recovery' ? 'recovery_admission' : null; if (!kind || typeof params?.admission_digest !== 'string') return null
+    try {
+      for (const r of this.store.prepare("SELECT d.document_json, i.subject_key FROM issued_documents d JOIN issued i ON i.evidence_id=d.evidence_id WHERE json_extract(d.document_json,'$.document_digest')=?").all(params.admission_digest)) {
+        const doc = JSON.parse(r.document_json)?.document; if (!doc || doc.kind !== kind || digestOf(doc) !== params.admission_digest) continue
+        if (this.#ownIssued(kind, r.subject_key)) return { document: doc, digest: params.admission_digest }
+      }
+    } catch { /* an unreadable store proves nothing */ }
+    return null
+  }
+  /** Gamma C-4: the request ids of every admission this reader issued (its claim lookups cover exactly these, plus the ids production runs name). Bounded, newest first. */
+  retainedRequestIds() { try { return [...new Set(this.store.prepare("SELECT json_extract(d.document_json,'$.document.request_id') r FROM issued_documents d JOIN issued i ON i.evidence_id=d.evidence_id WHERE json_extract(d.document_json,'$.document.kind') IN ('release_admission','recovery_admission') ORDER BY i.issued_at DESC LIMIT 5000").all().map((x) => x.r).filter((x) => typeof x === 'string'))] } catch { throw Object.assign(new Error('READER.ADMISSION_STORE_UNREADABLE'), { code: 'READER.ADMISSION_STORE_UNREADABLE' }) } }
   #binds(x) { return { base_sha: x.base, candidate_sha: x.c.candidate_sha, tree_digest: x.c.tree_digest, patch_digest: x.c.patch_digest } }
   /** The remote facts of the task's delivery, from ONE read. */
   #remote(x) {
@@ -250,12 +267,33 @@ export class DeliveryIssuer {
     let pd = null; try { pd = digestOf(JSON.parse(i.params_json)) } catch { pd = null }
     if (pd !== i.params_digest) return refuse('ISSUER.INTENT_PARAMS_INCONSISTENT') // security review OPT-6: the reader never signs a digest it did not recompute
     const t = this.ledger.getTask(i.task_id); const view = this.reader.view()
-    if (['production_release', 'production_recovery'].includes(i.action) && view.production_unreachable !== false) return refuse('READER.PRODUCTION_UNREACHABLE') // never sign an 'absent' we could not see
+    // never sign an 'absent' we could not see: the full production view (simulation) or, Gamma E-2, the live reader's complete production EFFECT listing (both workflows' runs from `runs_since`, every claim tag, the fence)
+    if (['production_release', 'production_recovery'].includes(i.action) && view.production_unreachable !== false && view.production?.effects_listing_complete !== true) return refuse('READER.PRODUCTION_UNREACHABLE')
     // D3.9-R A9 (REL-9): the fence's `valid_until` must be the one the READER ITSELF admitted for this request (its own issued admission document, found by the admitted digest), never only the controller's
     // params — a request whose params disagree with the reader's own admission gets no fence (absence stays unprovable: fail closed)
     const params = JSON.parse(i.params_json); const admitted = params.valid_until === undefined || this.#ownAdmissionAgrees(i.action, params)
-    const o = observeEffect(i.action, params, view, { dispatchedAt: i.dispatched_at, p10WorkflowBlobs: admitted ? this.p10WorkflowBlobs : [] })
-    return this.#observation({ repository: t.repository, task_id: i.task_id, intent_id, params_digest: i.params_digest, candidate_sha: i.candidate_sha, ...o })
+    const production = ['production_release', 'production_recovery'].includes(i.action)
+    // Gamma C-3: EXPLICIT provenance (the reader source declares it; an unbranded view is simulated only when it says so) and the reader's OWN retained admission; C-5: the read IS one acquisition
+    const provenance = isReaderView(view) ? viewProvenance(view) : view?.simulated === true ? 'simulated' : null
+    const acquisition = acquisitionOf(view); if (production && acquisition === null) return refuse('READER.ACQUISITION_UNKNOWN') // never a production read without the read it came from
+    // Gamma C-8: a read acquired at or before the dispatch (e.g. a cached snapshot re-served while the remote is unreadable; the same millisecond cannot be ordered) carries no information about the effect: it is
+    // refused, never signed as absence (or as anything else)
+    if (production && Number.isSafeInteger(i.dispatched_at) && acquisition.acquired_at <= i.dispatched_at) return refuse('READER.VIEW_PREDATES_EFFECT')
+    const byMode = { release: p10BlobFor({ p10: { workflow_blobs: this.p10WorkflowBlobs } }, 'release'), rollback: p10BlobFor({ p10: { workflow_blobs: this.p10WorkflowBlobs } }, 'rollback') }
+    const o = observeEffect(i.action, params, view, { dispatchedAt: i.dispatched_at, p10WorkflowBlobs: admitted ? this.p10WorkflowBlobs : [], provenance, admission: production ? this.#ownAdmission(i.action, params) : null, taskId: i.task_id, p10BlobByMode: admitted ? byMode : {}, claimProvenanceExclusive: false }) // C-6: no established exclusive claim authority (C-17) — claim-only is held
+    if (production) o.details = { ...(o.details ?? {}), fenced_reads: this.#productionReads(intent_id, acquisition, o, params) }
+    return this.#observation({ repository: t.repository, task_id: i.task_id, intent_id, params_digest: i.params_digest, candidate_sha: i.candidate_sha, ...(acquisition ? { acquisition } : {}), ...o })
+  }
+  /**
+   * Gamma C-5: record THIS acquisition's verdict for the intent (once per acquisition: re-signing the same read adds nothing) and return the reader's attestation of every fenced ABSENT read it ever made for the
+   * intent under exactly this admission and fence — empty as soon as any read of the intent saw presence or a conflict (ownership is preserved while an effect may exist).
+   */
+  #productionReads(intentId, acquisition, o, params) {
+    const f = o.details?.fence ?? null
+    this.store.prepare('INSERT OR IGNORE INTO production_reads(intent_id,acquisition_id,acquired_at,state,admission_digest,valid_until,blob_sha,workflow) VALUES (?,?,?,?,?,?,?,?)').run(intentId, acquisition.id, acquisition.acquired_at, o.state, f?.admission_digest ?? null, f?.valid_until ?? null, f?.blob_sha ?? null, f?.workflow ?? params.workflow ?? null)
+    const rows = this.store.prepare('SELECT * FROM production_reads WHERE intent_id=? ORDER BY acquired_at, acquisition_id').all(intentId)
+    if (!f || rows.some((r) => r.state !== 'absent')) return []
+    return rows.filter((r) => r.admission_digest === (f.admission_digest ?? null) && r.valid_until === f.valid_until && r.blob_sha === f.blob_sha).map((r) => ({ acquisition_id: r.acquisition_id, acquired_at: r.acquired_at, admission_digest: r.admission_digest, valid_until: r.valid_until, blob_sha: r.blob_sha })).slice(-20)
   }
   op_observe_delivery({ task_id }) {
     const x = this.#task(task_id, { observeOnly: true }); if (!x.ok) return x

@@ -11,7 +11,7 @@ import { acceptEvidence } from '../orchestrator/ledger/evidence-store.mjs'
 import { acquireLock } from '../lib/atomic.mjs'
 import { commitDir, loadWorld } from '../orchestrator/sim/sim-world.mjs'
 import { buildPolicy, evidence, BASE, ENV_ID, HEAD, PATCH, REPO, TREE, NOW } from './helpers.mjs'
-import { CHILD_ENV, HERE, ORCH, startIssuers, tmp } from './d34-helpers.mjs'
+import { CHILD_ENV, HERE, ORCH, signedTestPolicy, startIssuers, tmp } from './d34-helpers.mjs'
 
 const MAIN = path.join(ORCH, 'sim', 'controller-main.mjs')
 const SCENARIO = { baseContext: 20_000, growthPerUnit: 40_000, contextWindow: 200_000, stages: { implementing: [{ units: 5 }] }, tests: [{ passed: true }] }
@@ -90,9 +90,9 @@ test('TRUE parallel evidence consumption: N OS processes racing through their ow
 })
 
 test('MULTI-PROCESS end to end: controller process + four REAL issuer processes over authenticated IPC; the controller is killed after an evidence issuance and restarted — one submission, no owner involvement', async () => {
-  const root = tmp('dh34-mp-'); const h = createHarness({ root, scenario: SCENARIO }); const id = h.submit(); const iss = await startIssuers(h); h.close()
+  const root = tmp('dh34-mp-'); const sp = signedTestPolicy(root); const h = createHarness({ root, scenario: SCENARIO, makePolicy: sp.makePolicy }); const id = h.submit(); const iss = await startIssuers(h, sp); h.close() // Gamma E-5: issuer IPC over the policy-pinned pipe helper (no secret)
   try {
-    const run = (over) => new Promise((resolve) => { const f = path.join(root, `mp-${Math.random().toString(36).slice(2)}.json`); writeFileSync(f, JSON.stringify({ root, scenario: SCENARIO, issuer_endpoints: iss.endpoints, ...over })); const p = spawn(process.execPath, [MAIN, f], { env: CHILD_ENV }); let out = ''; let err = ''; p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', (d) => { err += d }); p.on('exit', (code) => resolve({ code, out, err })) })
+    const run = (over) => new Promise((resolve) => { const f = path.join(root, `mp-${Math.random().toString(36).slice(2)}.json`); writeFileSync(f, JSON.stringify({ root, scenario: SCENARIO, issuer: sp.controllerConfig(), ...over })); const p = spawn(process.execPath, [MAIN, f], { env: CHILD_ENV }); let out = ''; let err = ''; p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', (d) => { err += d }); p.on('exit', (code) => resolve({ code, out, err })) })
     const a = await run({ crash_at: 'after_evidence_issued:2' }); assert.ok(existsSync(path.join(root, 'crashed-at.txt')), a.err); const b = await run({}); assert.equal(b.code, 0, b.err)
     assertConsistent(root, id); const L = Ledger.open(path.join(root, 'ledger.sqlite')); const store = L.db.prepare("SELECT evidence_type, issuer_identity FROM evidence WHERE task_id=? ORDER BY evidence_type").all(id).map((r) => `${r.evidence_type}:${r.issuer_identity}`)
     assert.deepEqual(store, ['independent_review:independent_reviewer', 'security_review:security_reviewer', 'test_results:orchestrator'], 'each approval was signed by its OWN issuer process'); L.close()

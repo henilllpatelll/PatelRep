@@ -14,6 +14,7 @@ import { Engine } from '../orchestrator/engine.mjs'
 import { LIVE_PORTS, PortRuntime, consumeRealPortAdmission, createLivePort } from '../orchestrator/live/adapter-ports.mjs'
 import { ASSEMBLY_ROLES, assembleLive, composeAssembly, liveAssemblyAttestation } from '../orchestrator/live/live-assembly.mjs'
 import { InertAssemblyEngine, RegisterBoundPortRuntime, assembleInert, createInertTestEnv, createInertTestPort, inertAttestation } from './support/inert-live-assembly.mjs'
+import { simPrepareWorktree } from './support/sim-in-place-restore.mjs'
 import { composeLive } from '../orchestrator/live/live-launcher.mjs'
 import { CredentialCustody, isCustodyToken, provisioningProblems, secretMaterialProblems } from '../orchestrator/live/custody.mjs'
 import { evaluateWorkerAttestation, WORKER_PIN_FIELDS } from '../orchestrator/live/worker-admission.mjs'
@@ -32,6 +33,7 @@ import { EmergencyContainment, containmentIdentity } from '../orchestrator/conta
 import { createEffectGate } from '../orchestrator/effects/effect-gate.mjs'
 import { RestoreSealGate } from '../orchestrator/restore/restore-seal.mjs'
 import { usableEvidence } from '../orchestrator/ledger/evidence-store.mjs'
+import { makeSignedPolicy } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'v3c-live-'))
@@ -73,7 +75,8 @@ function simTransports(h, { onCall = () => {}, attestation = null, termination =
       verify_golden: async () => ({ read_only: true, sha256: '5'.repeat(64), sealed_sha256: '5'.repeat(64) }), rebuild_golden_candidate: async () => ({ ok: false, candidate_sha256: null, inputs_verified: false }),
     },
     worker_git: {
-      prepare_worktree: async (a) => { const r = await A.git.prepareWorktree(L.getTask(a.task_id), { snapshotDir: a.snapshot_ref, readonly: a.readonly }); return r.ok ? { ok: true, head_sha: r.head_sha, base_sha: r.base_sha, tree_digest: r.tree_digest, snapshot_digest: r.snapshot_digest } : { ok: false, code: r.code } },
+      prepare_worktree: async (a) => simPrepareWorktree({ adapters: A, ledger: L, worldDir: h.dirs.world }, a), // Gamma recovery continuity: a checkpoint reference is restored in place (tests/support)
+      hosted_worktrees: async () => ({ instance_id: null, tasks: [], prior: null }), // Gamma S8: this stub worker hosts nothing the custody journal would hold
       worktree_state: async (a) => ({ state: await A.git.worktreeState(L.getTask(a.task_id)) }), worker_head: async (a) => ({ head_sha: (await A.git.workerHead(L.getTask(a.task_id))).head_sha }),
       capture_snapshot: async (a) => ({ files: (await A.git.captureSnapshot(L.getTask(a.task_id))).map((f) => ({ path: f.path, mode: f.mode, content_b64: Buffer.from(f.content).toString('base64') })) }),
       derive_candidate: async (a) => A.git.deriveCandidate(L.getTask(a.task_id)), tree_digest_after_review: async (a) => ({ tree_digest: await A.git.treeDigestAfterReview(L.getTask(a.task_id)) }),
@@ -106,13 +109,18 @@ async function drive(h, engine, { rounds = 80, bounded = false } = {}) {
 
 test('REAL environment: composeLive / assembleLive refuse on every unmet real condition (no stub code); no transport is ever called; the engine refuses live mode for anything but an assembly', async () => {
   const calls = []; const spyT = Object.fromEntries(Object.keys(LIVE_PORTS).map((id) => [id, async () => { calls.push(id); return { status: 200, body: {} } }]))
-  const r = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spyT, provisioning: PROVISIONING, workerPin: WORKER_PIN })
+  // Gamma E-3 (AC-4): the provisioning record, worker pin and runtime pin come from a SIGNED policy (synthetic root here); naming them directly is constructor authority
+  const sp = makeSignedPolicy(); assert.ok(sp.policy, sp.problems?.join())
+  const r = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spyT, policy: sp.policy })
   assert.equal(r.ok, false); assert.ok(!r.problems.includes('LIVE.ASSEMBLY_NOT_IMPLEMENTED'), 'the stub refusal is gone; concrete reasons replace it')
-  for (const p of ['ACTIVATION.GATES_OPEN:38', 'EXCLUSION.OS_LOCK_NOT_IMPLEMENTED', 'RUNTIME.NOT_VALIDATED', 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED']) assert.ok(r.problems.includes(p), p)
+  for (const p of ['ACTIVATION.GATES_OPEN:38', 'EXCLUSION.OS_LOCK_NOT_HELD', 'RUNTIME.NOT_VALIDATED', 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED', 'ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND']) assert.ok(r.problems.includes(p), p)
   for (const id of Object.keys(LIVE_PORTS)) assert.ok(r.problems.includes(`LIVE.TRANSPORT_NOT_REVIEWED:${id}`), `a caller-supplied function is never a reviewed transport: ${id}`)
-  assert.ok(!r.problems.some((p) => p.startsWith('CUSTODY.')) && !r.problems.some((p) => p.startsWith('WORKER.')), 'a well-formed provisioning record and worker pin are not themselves refused')
+  assert.ok(!r.problems.some((p) => p.startsWith('CUSTODY.')) && !r.problems.some((p) => p.startsWith('WORKER.')) && !r.problems.some((p) => p.startsWith('POLICY.')), 'the signed policy\'s provisioning record and worker pin are not themselves refused')
+  const ctor = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spyT, policy: sp.policy, provisioning: PROVISIONING, workerPin: WORKER_PIN, runtime: runtimePin() })
+  for (const k of ['provisioning', 'workerPin', 'runtime']) assert.ok(ctor.problems.includes(`ASSEMBLY.CONSTRUCTOR_AUTHORITY_REFUSED:${k}`), `constructor-selected ${k} is refused next to the policy`)
+  const h0 = createHarness({ root: tmp() }); try { assert.ok(composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: h0.policy }).problems.includes('POLICY.NOT_SIGNED'), 'a loaded but UNSIGNED policy grants no live authority') } finally { h0.close() }
   assert.equal(calls.length, 0, 'no transport invoked')
-  const bare = assembleLive({}); for (const p of ['LIVE.MODE_NOT_LIVE', 'LIVE.FIXTURE_PATH:ledgerFile', 'CUSTODY.NOT_PROVISIONED', 'WORKER.PIN_MISSING']) assert.ok(bare.problems.includes(p), p)
+  const bare = assembleLive({}); for (const p of ['LIVE.MODE_NOT_LIVE', 'LIVE.FIXTURE_PATH:ledgerFile', 'CUSTODY.NOT_PROVISIONED', 'WORKER.PIN_MISSING', 'POLICY.NOT_SIGNED']) assert.ok(bare.problems.includes(p), p)
   assert.ok(assembleLive({ mode: 'live', ledgerFile: path.join(os.tmpdir(), 'x.sqlite') }).problems.includes('LIVE.FIXTURE_PATH:ledgerFile'), 'the real assembly never binds a temp (fixture) ledger')
   assert.ok(assembleLive({ mode: 'live', testRegister: CLOSED }).problems.includes('ASSEMBLY.UNKNOWN_OPTION:testRegister'), 'no register / test option can be named')
   assert.deepEqual(composeAssembly({}, { register: CLOSED }).problems, ['ASSEMBLY.ENVIRONMENT_INCOMPLETE'], 'a look-alike environment composes nothing')
@@ -308,4 +316,16 @@ test('INT-03: an injected transport under a synthetic register never receives a 
   assert.deepEqual(seen, [null], 'a test runtime passes NO admission: a reviewed transport would refuse it')
   const real = createLivePort('production_reader', { transport }); await assert.rejects(() => real.call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), /ADAPTER\.INACTIVE/)
   assert.equal(seen.length, 1, 'the real register (gates open) never reaches the transport')
+})
+
+test('Gamma C-2 (A-14 engine half): the production live admission is not overridable — reassigning Engine.admitLive changes nothing for the exact Engine (the module-private real admission still refuses), and a subclass that admits everything still cannot run the REAL assembly path', () => {
+  const ledger = { file: path.join(os.tmpdir(), `dh3g-a14-${randomBytes(4).toString('hex')}.sqlite`) }; const adapters = Object.freeze({ simulated: false })
+  const original = Object.getOwnPropertyDescriptor(Engine, 'admitLive')
+  try {
+    Engine.admitLive = () => {} // a patched static: the exact Engine does not consult it
+    assert.throws(() => new Engine({ ledger, policy: null, adapters, mode: 'live' }), /ENGINE\.LIVE_EXECUTION_DISABLED/)
+  } finally { Object.defineProperty(Engine, 'admitLive', original) }
+  class Permissive extends Engine { static admitLive() {} } // (boundary-confined to tests) its own admission is consulted only for NON-real assemblies
+  const e = new Permissive({ ledger, policy: null, adapters, mode: 'live' }); assert.equal(e.mode, 'live', 'a test subclass with an unattested (inert) adapter set is its own business: it holds no real port')
+  assert.equal(liveAssemblyAttestation(adapters), null, 'no real assembly exists while the register is open (assembleLive refuses), so the exact-Engine rule for real assemblies is a standing guard')
 })

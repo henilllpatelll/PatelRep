@@ -9,14 +9,17 @@
 import { statSync } from 'node:fs'
 import path from 'node:path'
 import { secretMaterialProblems } from '../../orchestrator/live/custody.mjs'
+import { liveAuthorityFromPolicy } from '../../orchestrator/live/policy-authority.mjs'
 import { createRemoteStateReader } from '../../orchestrator/live/remote-state.mjs'
 import { createReaderFactSource, isReaderGitFacts } from '../../orchestrator/reader/reader-facts.mjs'
 import { CheckpointStore, isAccountKeyHandle } from '../../orchestrator/issuer/checkpoint-signer.mjs'
 import { createIndependentDeliveryIssuer } from '../../orchestrator/issuer/independent-issuer.mjs'
+import { policyBoundWitnessRead } from '../../orchestrator/restore/witness.mjs'
 import { createAccountService } from '../account-service.mjs'
 import { REPO, createGitHubClient } from '../github/github-client.mjs'
 import { createInstallationTokenProvider } from '../github/app-token.mjs'
 import { createReaderHandlers } from '../github/reader-handlers.mjs'
+import { createProductionModel, fileHealthStore } from '../github/production-view.mjs'
 
 export const READER_CONFIG_KEYS = Object.freeze(['repository', 'appId', 'installationId', 'privateKeyFile', 'policyPin', 'account', 'runtimeEndpoints', 'windowMs', 'maxViewAgeMs'])
 const fail = (code) => Object.assign(new Error(code), { code })
@@ -53,16 +56,24 @@ export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch
   const repository = config.repository
   const tokens = createInstallationTokenProvider({ role: 'delivery_verifier', appId: config.appId, installationId: config.installationId, privateKeyFile: config.privateKeyFile, repository, fetchImpl, clock })
   const client = createGitHubClient({ repository, token: tokens.get, fetchImpl, clock })
-  const reader = createReaderHandlers({ client, clock, fetchImpl, ...(config.windowMs ? { windowMs: config.windowMs } : {}), runtimeEndpoints: config.runtimeEndpoints ?? [] })
+  const retained = { requestIds: () => [] } // Gamma C-4: the request ids whose claim refs the reader looks up EXACTLY (its own retained admissions), bound to the issuer below
+  // Gamma E-2: the full production model only when the owner configured the three public identity endpoints (api / ready / web); otherwise production stays unreachable (fail closed). Health reads are the
+  // reader's own, retained in its own state directory.
+  const named = new Set((Array.isArray(config.runtimeEndpoints) ? config.runtimeEndpoints : []).map((e) => e?.name))
+  let productionModel = null
+  if (['api', 'ready', 'web'].every((n) => named.has(n))) { try { productionModel = createProductionModel({ client, fetchImpl, endpoints: config.runtimeEndpoints, healthStore: fileHealthStore(path.join(stateDir, 'production-health.jsonl')), clock }) } catch (e) { return { ok: false, problems: [String(e?.code ?? 'PRODUCTION.MODEL_INVALID')] } } }
+  const reader = createReaderHandlers({ client, clock, fetchImpl, ...(config.windowMs ? { windowMs: config.windowMs } : {}), runtimeEndpoints: config.runtimeEndpoints ?? [], claimRequestIds: () => retained.requestIds(), productionModel })
   const service = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', handlers: reader.handlers, clientVerifier, clock })
   // the issuer's remote state: the reader's own handlers, read in-process (no controller, no IPC), through remote-state's validation
   const localPort = Object.freeze({ call: async (op, args) => { const h = reader.handlers.remote_reader?.[op]; if (typeof h !== 'function') throw fail('READER.OPERATION_NOT_ALLOWED'); return h(args, {}) } })
   const own = Object.freeze({ credentialFor: (role) => { if (role !== 'delivery_verifier') throw fail('READER.ROLE_REFUSED'); return Object.freeze({ scope: 'delivery_verifier' }) } })
   const remote = createRemoteStateReader({ port: localPort, custody: own, clock, repository, ...(config.maxViewAgeMs ? { maxAgeMs: config.maxViewAgeMs } : {}) })
-  const readerSource = createReaderFactSource({ read: () => remote.view(), jobLog: (r, a) => remote.jobLog(r, a), repository })
+  const readerSource = createReaderFactSource({ read: () => remote.view(), jobLog: (r, a) => remote.jobLog(r, a), repository, provenance: 'live' }) // Gamma C-3: the reader's own remote reads are declared LIVE
   const checkpointStore = new CheckpointStore(stateDir)
   return Object.freeze({
     ok: true, service, handlers: reader.handlers, readerSource, checkpointStore,
+    /** the repository merge settings + rulesets as THIS reader reads them (Gamma E-13: the acceptance-only read of G-MERGE-STRATEGY-VERIFIED, served only by reader-service.mjs's acceptance surface) */
+    mergeSettings: reader.mergeSettings,
     /** the reader loop: refresh the view (and the logs the issuer will need) BEFORE serving an issuer request */
     async refresh({ logs = [] } = {}) { const r = await remote.refresh(); if (!r.ok) return r; for (const [run, attempt] of logs) { const l = await remote.loadJobLog(run, attempt); if (!l.ok) return l } return r },
     /** the reader's DeliveryIssuer: independent facts only, the pinned policy only, this account's key handle only */
@@ -71,8 +82,18 @@ export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch
       if (deps.policy?.revision !== config.policyPin) throw fail('READER.POLICY_NOT_PINNED')
       if (!isReaderGitFacts(deps.gitFacts)) throw fail('READER.GIT_FACTS_NOT_INDEPENDENT')
       if (deps.keyId !== undefined && deps.keyId !== keyHandle.keyId) throw fail('READER.KEY_NOT_THIS_ACCOUNT')
-      const { gitFacts, ...rest } = deps
-      return createIndependentDeliveryIssuer({ ...rest, identity: 'delivery_verifier', keyId: keyHandle.keyId, readerSource, gitFacts, checkpointStore })
+      // Gamma E-3 (AC-4, P12.3 / P12.4): the restore admission authority and the reader's signing key id come from the SIGNED policy only; a caller-chosen restore authority is constructor authority
+      if (Object.hasOwn(deps, 'restoreAuthorities')) throw fail('READER.CONSTRUCTOR_AUTHORITY_REFUSED:restoreAuthorities')
+      const la = liveAuthorityFromPolicy(deps.policy, { roles: ['delivery_verifier'] }); if (!la.ok) throw fail(`READER.LIVE_AUTHORITY_REFUSED:${la.problems[0]}`)
+      if (la.authority.issuerKeyIds.delivery_verifier !== keyHandle.keyId) throw fail('READER.KEY_NOT_THE_POLICY_KEY')
+      if (la.authority.provisioning.roles.delivery_verifier?.account !== 'dh3-reader') throw fail('READER.ACCOUNT_NOT_THE_POLICY_READER')
+      // Gamma E-3 (AC-4, P12.1): the revocation witness every restore seal records is the EXTERNAL RevocationWitness pinned to the SIGNED policy's revocation authority, re-checked on every read; a caller's read
+      // function, a look-alike or a witness pinned to another key set is refused (no seal could otherwise record a head of an authority the policy never named)
+      const revocationWitness = policyBoundWitnessRead(deps.revocationWitness, la.authority.revocationAuthority); if (!revocationWitness) throw fail('READER.REVOCATION_WITNESS_NOT_POLICY_BOUND')
+      const { gitFacts, revocationWitness: _supplied, ...rest } = deps
+      const issuer = createIndependentDeliveryIssuer({ ...rest, revocationWitness, restoreAuthorities: la.authority.restoreAuthorities, identity: 'delivery_verifier', keyId: keyHandle.keyId, readerSource, gitFacts, checkpointStore })
+      if (typeof issuer?.retainedRequestIds === 'function') retained.requestIds = () => issuer.retainedRequestIds() // Gamma C-4: claim refs are looked up for exactly the requests this reader admitted
+      return issuer
     },
   })
 }

@@ -7,7 +7,7 @@ import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { buildQemuArgs, quoteWindowsArg, validateQemuArgs } from '../runtime/qemu-args.mjs'
 import { buildProvisionScript, buildUserData, SANITIZER_PY, SSH_REQUIRES_SANITIZER, SSHD_CONFIG } from '../infra/cloud-init.mjs'
-import { loginOutputProblems, sanitizeTerminal } from '../runtime/login-relay.mjs'
+import { createLoginRelay, loginOutputProblems, sanitizeTerminal } from '../runtime/login-relay.mjs'
 import { checkBundleBytes, importBundle } from '../runtime/artifact-transfer.mjs'
 import { resolveGit } from '../authority/trusted-git.mjs'
 import { spawnSync } from 'node:child_process'
@@ -124,6 +124,18 @@ test('security S6: login relay strips terminal escapes and refuses non-login hos
   assert.ok(loginOutputProblems('https://claude.ai/oauth/authorize?scope=org%3Acreate_api_key').includes('LOGIN.API_KEY_SCOPE_REQUESTED'))
   assert.ok(loginOutputProblems('http://claude.ai/x').includes('LOGIN.URL_NOT_HTTPS'))
   assert.ok(loginOutputProblems('https://user:pw@claude.ai/x').includes('LOGIN.URL_USERINFO'))
+})
+
+test('Gamma E-12 login relay: malformed URL spellings, URLs split across chunks, oversized complete lines and termination — nothing unchecked is shown, and after an abort nothing at all', () => {
+  const run = (chunks, { end = true } = {}) => { const out = []; let killed = 0; let ab = null; const r = createLoginRelay({ write: (t) => out.push(t), kill: () => { killed += 1 }, onAbort: (p) => { ab = p } }); for (const c of chunks) r.push(c); if (end) r.end(); return { text: out.join(''), killed, ab } }
+  for (const u of ['https:\\\\evil.example/login', 'https:/evil.example/login', 'HTTPS://evil.example/x', 'https:evil.example']) { const r = run([`Open ${u}\n`]); assert.ok(r.ab?.some((p) => p.startsWith('LOGIN.URL_HOST_NOT_ALLOWED')), u); assert.ok(!r.text.includes('evil'), `${u} never shown`); assert.equal(r.killed, 1) }
+  const split = run(['Open htt', 'ps://ev', 'il.example/', 'x\nmore\n']); assert.ok(split.ab, 'a URL split across chunks is re-joined and checked'); assert.ok(!split.text.includes('evil') && !split.text.includes('ev'), split.text)
+  const ok = run(['Visit https://claude.ai/oauth/authorize?scope=user:inference\n', 'Paste code here:']); assert.equal(ok.ab, null); assert.match(ok.text, /claude\.ai/); assert.match(ok.text, /Paste code here:$/, 'a prompt without a newline is shown')
+  const long = run([`https://evil.example/${'a'.repeat(9000)}\n`]); assert.deepEqual(long.ab, ['LOGIN.LINE_TOO_LONG'], 'an oversized COMPLETE line is refused, never cut to a window that hides its URL'); assert.equal(long.text, '')
+  const hidden = run([`${'x'.repeat(8100)} https://evil.example/x ${'y'.repeat(100)}\n`]); assert.ok(hidden.ab, 'a URL inside a long line is still checked'); assert.equal(hidden.text, '')
+  const after = run(['https://evil.example/\n', 'harmless\n']); assert.ok(after.ab); assert.equal(after.text, '', 'nothing more after an abort'); assert.equal(after.killed, 1)
+  const tail = run(['done; see https://evil.example/x'], { end: true }); assert.ok(tail.ab, 'the remaining fragment at the end of the session is checked too'); assert.equal(tail.text, '')
+  const relayErr = createLoginRelay({ write: () => { throw new Error('tty gone') }, kill: () => {}, onAbort: () => {} }); relayErr.push('plain line\n'); assert.deepEqual(relayErr.aborted(), ['LOGIN.RELAY_ERROR'], 'a relay error aborts (ssh is killed)')
 })
 
 test('security S2: bundle import refuses gitdir redirects and bad headers, and recomputes the tree with host git', () => {

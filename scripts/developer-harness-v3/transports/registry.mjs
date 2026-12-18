@@ -13,9 +13,11 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { provisioningProblems } from '../orchestrator/live/custody.mjs'
+import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { SHARED_TRANSPORT_MODULES, mintReviewedTransport, sha256Of, transportPinProblem } from '../orchestrator/live/reviewed-transports.mjs'
 import { PORT_TRANSPORT_TABLE } from './port-table.mjs'
 import { accountEndpoint, createIpcClient, isIpcClient } from './ipc-client.mjs'
+import { createPipeConnector } from './pipe-helper.mjs'
 
 export const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const HEX = /^[0-9a-f]{64}$/
@@ -35,7 +37,25 @@ function readModule(root, rel, tag) {
  * @param {{transportPins:object, provisioning:object, peerVerifier:{verify:Function}, moduleRoot?:string, ipcFactory?:Function, endpointFor?:(handleId:string)=>string, localDeps?:Record<string,object>}} o
  * @returns {Promise<{ok:true, transports:Record<string,Function>}|{ok:false, problems:string[]}>}
  */
-export async function mintReviewedTransports({ transportPins, provisioning, peerVerifier, moduleRoot = V3_ROOT, ipcFactory = createIpcClient, endpointFor = (h) => accountEndpoint(h), localDeps = {} } = {}) {
+export async function mintReviewedTransports(opts = {}) {
+  // Gamma E-3 (AC-4): with `policy` (a SIGNED policy) the pins AND the accounts come from its live authority, and every minted transport records that policy's revision (the REAL assembly accepts only
+  // those: live-assembly.mjs LIVE.TRANSPORT_NOT_POLICY_BOUND). Naming pins or accounts next to a policy is refused; pins named WITHOUT a policy still mint (registry mechanics) but bind to no policy.
+  const o = opts && typeof opts === 'object' ? opts : {}
+  if (Object.hasOwn(o, 'policy')) {
+    if (Object.hasOwn(o, 'transportPins') || Object.hasOwn(o, 'provisioning')) return { ok: false, problems: ['TRANSPORT.CONSTRUCTOR_AUTHORITY_REFUSED', ...notReviewed()] }
+    // Gamma E-4 (AC-1): under a signed policy the peer verification is the policy-pinned native pipe helper's (transports/pipe-helper.mjs); a caller-supplied verifier is constructor authority
+    if (Object.hasOwn(o, 'peerVerifier')) return { ok: false, problems: ['TRANSPORT.CONSTRUCTOR_AUTHORITY_REFUSED:peerVerifier', ...notReviewed()] }
+    if (plain(o.localDeps?.backup_restore) && (Object.hasOwn(o.localDeps.backup_restore, 'authority') || Object.hasOwn(o.localDeps.backup_restore, 'simulated'))) return { ok: false, problems: ['TRANSPORT.CONSTRUCTOR_AUTHORITY_REFUSED:backup_restore', ...notReviewed()] } // Gamma S8 (A2)
+    const a = liveAuthorityFromPolicy(o.policy); if (!a.ok) return { ok: false, problems: [...a.problems, ...notReviewed()] }
+    let pipe; try { pipe = createPipeConnector({ authority: a.authority, launcher: o.helperLauncher ?? null }) } catch (e) { return { ok: false, problems: [String(e?.code ?? 'PIPE.CONNECTOR_FAILED'), ...notReviewed()] } }
+    // Gamma S8 (A2): the ledger-recovery transport's restore authority is the VERIFIED POLICY's, injected here; a caller-supplied authority or simulation flag is constructor authority
+    const ld = plain(o.localDeps) ? { ...o.localDeps } : {}
+    if (plain(ld.backup_restore)) ld.backup_restore = { ...ld.backup_restore, authority: a.authority }
+    return mintFrom({ ...o, localDeps: ld, transportPins: a.authority.transportPins, provisioning: a.authority.provisioning, policyRevision: a.authority.revision, peerVerifier: pipe.peerVerifier, connectFor: (sid) => (ep) => pipe.connect(ep, { expectedSid: sid }) })
+  }
+  return mintFrom({ ...o, policyRevision: null })
+}
+async function mintFrom({ transportPins, provisioning, peerVerifier, moduleRoot = V3_ROOT, ipcFactory = createIpcClient, endpointFor = (h) => accountEndpoint(h), localDeps = {}, policyRevision = null, connectFor = null }) {
   if (!plain(transportPins)) return { ok: false, problems: ['TRANSPORT.PINS_MISSING', ...notReviewed()] }
   const problems = []
   for (const k of Object.keys(transportPins)) if (k !== 'ports' && k !== 'shared') problems.push(`TRANSPORT.PINS_UNKNOWN_KEY:${String(k).slice(0, 30)}`)
@@ -64,17 +84,18 @@ export async function mintReviewedTransports({ transportPins, provisioning, peer
     if (sha256Of(m.bytes) !== pin.sha256) { problems.push(`TRANSPORT.PIN_MISMATCH:${id}`); continue }
     let mod; try { mod = await import(`${pathToFileURL(m.abs).href}?sha256=${pin.sha256}`) } catch { problems.push(`TRANSPORT.MODULE_LOAD_FAILED:${id}`); continue }
     const again = readModule(moduleRoot, pin.module, id); if (!again.ok || sha256Of(again.bytes) !== pin.sha256) { problems.push(`TRANSPORT.MODULE_CHANGED_DURING_LOAD:${id}`); continue }
-    const factory = t.export && typeof mod[t.export] === 'function' ? mod[t.export] : null; if (!factory) { problems.push(`TRANSPORT.MODULE_EXPORT_MISSING:${id}`); continue }
-    let impl
+    if (!t.export || typeof mod[t.export] !== 'function') { problems.push(`TRANSPORT.MODULE_EXPORT_MISSING:${id}`); continue }
+    let factoryArg
     try {
       if (t.kind === 'ipc') {
         const r = provisioning.roles[t.role]
-        const ipc = ipcFactory({ endpoint: endpointFor(r.handle_id), role: t.role, expectedSid: r.sid, peerVerifier })
+        const ipc = ipcFactory({ endpoint: endpointFor(r.handle_id), role: t.role, expectedSid: r.sid, peerVerifier, ...(connectFor ? { connect: connectFor(r.sid) } : {}) })
         if (!isIpcClient(ipc)) { problems.push(`TRANSPORT.IPC_CLIENT_NOT_REVIEWED:${id}`); continue }
-        impl = factory({ portId: id, ipc, timeoutMs: t.timeoutMs })
-      } else impl = factory(localDeps[id])
+        factoryArg = { portId: id, ipc, timeoutMs: t.timeoutMs }
+      } else factoryArg = localDeps[id]
     } catch (e) { problems.push(`TRANSPORT.BUILD_FAILED:${id}:${typeof e?.code === 'string' ? e.code.slice(0, 40) : 'ERROR'}`); continue }
-    const r = mintReviewedTransport({ portId: id, pin, source: m.bytes, implementation: impl }); if (!r.ok) { problems.push(r.code); continue }
+    // Gamma C-2 (provenance at THIS boundary): the brand is minted from the namespace imported from the hash-checked path; the pinned export builds the implementation inside the mint, never here
+    const r = mintReviewedTransport({ portId: id, pin, source: m.bytes, module: mod, exportName: t.export, factoryArg, policyRevision }); if (!r.ok) { problems.push(r.code); continue }
     transports[id] = r.transport
   }
   return problems.length ? { ok: false, problems: [...new Set(problems)] } : { ok: true, transports: Object.freeze(transports) }

@@ -1,0 +1,36 @@
+diff --git a/scripts/developer-harness-v3/lifecycle/lifecycle.mjs b/scripts/developer-harness-v3/lifecycle/lifecycle.mjs
+index d0e39791161f637f37b3776e41118b2c5cb0d2c0..0503ae44e22cd57a4b07f8dfd512ee95b3d74ab2 100644
+--- a/scripts/developer-harness-v3/lifecycle/lifecycle.mjs
++++ b/scripts/developer-harness-v3/lifecycle/lifecycle.mjs
+@@ -18,9 +18,11 @@ const EVENT_SPEC = {
+ const MAX_REMEMBERED = 256
+ const has = Object.hasOwn
+ 
++/** R57T2 (D-9, Gamma C-7): there is no security-review waiver. A task is created ONLY with the security review stage; any other value is refused (the ledger refuses it earlier; a pure constructor refuses by throwing). */
+ export function createTask({ task_id, production_required = true, security_review_required = true, fencing_token = 1, policy_revision = null }) {
++  if (security_review_required !== true) throw Object.assign(new Error('TASK.SECURITY_REVIEW_WAIVER_REFUSED'), { code: 'TASK.SECURITY_REVIEW_WAIVER_REFUSED' })
+   return Object.freeze({ task_id, state: 'submitted', resume_to: null, via_remediation: false, blocker_reason: null, owner_hold: false, state_revision: 0, fencing_token, head_sha: null, policy_revision,
+-    production_required, security_review_required, idempotency: Object.freeze([]), invalidated_evidence: Object.freeze([]) })
++    production_required, security_review_required: true, idempotency: Object.freeze([]), invalidated_evidence: Object.freeze([]) })
+ }
+ 
+ 
+@@ -115,13 +117,15 @@ export function applyEvent(lc, task, event) {
+       return next({ state: to, invalidated_evidence: edge.invalidates })
+     }
+     if (!lc.forward[task.state].includes(to)) return fail('TRANSITION.ILLEGAL')
+-    if (task.state === 'independent_review' && to === 'publishing' && task.security_review_required) return fail('TRANSITION.SECURITY_REVIEW_REQUIRED')
+-    if (task.state === 'independent_review' && to === 'security_review' && !task.security_review_required) return fail('TRANSITION.SECURITY_REVIEW_NOT_REQUIRED')
++    // R57T2 (D-9): the security review is never skipped, whatever the task records. An EXISTING task that records a waiver (a legacy or forged row) fails safely: it may enter the security review (which clears
++    // the flag), wait, take a back-edge or be cancelled (all handled above), but it never moves forward from any state after the security review.
++    if (task.state === 'independent_review' && to === 'publishing') return fail('TRANSITION.SECURITY_REVIEW_REQUIRED')
++    if (task.security_review_required !== true && lc.main_flow.indexOf(task.state) > lc.main_flow.indexOf('security_review')) return fail('TASK.SECURITY_REVIEW_WAIVER_STATE')
+     // P9: a production-required merged task completes without a release ONLY through the declared no-release edge (its evidence is enforced by the controller and the ledger trigger)
+     const noRelease = lc.no_release_completion && lc.no_release_completion.from.includes(task.state) && to === lc.no_release_completion.to && event.reason_code === lc.no_release_completion.reason
+     if (to === 'completed' && task.state === 'merged' && task.production_required && !noRelease) return fail('TRANSITION.PRODUCTION_REQUIRED')
+     if (event.reason_code === 'NO_RELEASE_REQUIRED' && !noRelease) return fail('TRANSITION.REASON_NOT_ALLOWED_FOR_STATE')
+     if (to === 'production_release' && !task.production_required) return fail('TRANSITION.PRODUCTION_NOT_REQUIRED')
+-    return next({ state: to })
++    return next({ state: to, ...(to === 'security_review' ? { security_review_required: true } : {}) })
+   } catch { return fail('EVENT.ERROR') }
+ }

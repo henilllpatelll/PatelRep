@@ -1,8 +1,8 @@
 // Developer Harness V3 — R-57 (owner-selected stronger policy, doc 77 §8 item 2): EVERY candidate-bound safeguarded action requires a security review.
 // Ordinary-code (T3) half, applied here: the controller can no longer express a waiver — every task is created with the security review stage (an explicit waiver is refused), the trusted task the delivery
 // authorization hands the evaluator ALWAYS says `security_review_required: true`, the delivery layer cites a security review for every task, and the reader's delivery-verification package demands it.
-// The authority (T1) half — removing the evaluator's honouring of an explicit `false` — is a FROZEN protected proposal (track-b R57-T1), verified on a disposable copy; it changes the digest-recognized
-// authority state and therefore lands only with its chain pin (PROTECTED-TRANSITION-PLAN).
+// The authority (T1) half — removing the evaluator's honouring of an explicit `false` — is the D3.9 chain entry R57T1 (the frozen track-b patch, byte-for-byte); it changes the digest-recognized
+// authority state (evaluator.mjs post-integration pin) and lands only with that chain pin, the dh3 re-pin and its PT entry (PR-gamma).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -77,8 +77,12 @@ test('R-57 issuer level (reader package need-list): with every other delivery ev
   } finally { h.close() }
 })
 
-test('R-57 residual stated honestly: the UNCHANGED authoritative evaluator still honours an explicit false; only the controller can no longer send one (the T1 removal is the frozen protected proposal)', () => {
-  const pol = buildPolicy({ activate: ['update_pull_request_metadata'] }); const tr = trustedFor('trusted_publisher'); tr.task.security_review_required = false
-  const d = evaluate({ policy: pol.policy, request: request('update_pull_request_metadata'), trusted: tr, evidence: [], now: NOW, ledger: new EvidenceLedger() })
-  assert.equal(d.reason_codes.includes('EVIDENCE.MISSING:security_review'), false, 'if this fails, the T1 proposal was integrated: update this test with the chain pin')
+test('R-57 T1 integrated (chain entry R57T1): the authoritative evaluator NO LONGER honours an explicit false — every candidate-bound safeguarded action demands a security review whatever the flag says (true, false or absent)', () => {
+  const pol = buildPolicy({ activate: CANDIDATE_BOUND })
+  for (const action of CANDIDATE_BOUND) for (const flag of [false, true, undefined]) {
+    const tr = trustedFor(IDENT[action]); if (flag === undefined) delete tr.task.security_review_required; else tr.task.security_review_required = flag
+    const d = evaluate({ policy: pol.policy, request: request(action), trusted: tr, evidence: [], now: NOW, ledger: new EvidenceLedger() })
+    assert.notEqual(d.decision, 'allow', `${action} flag=${flag}`)
+    assert.ok(d.reason_codes.includes('EVIDENCE.MISSING:security_review'), `${action} flag=${flag}: the former waiver is gone (${d.reason_codes.join(',')})`)
+  }
 })

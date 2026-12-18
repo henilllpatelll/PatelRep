@@ -28,14 +28,17 @@ async function sealed() {
   return { h, raw, v, P0, rs: restoreHistory(h.ledger), id: h.ledger.meta('ledger_id') }
 }
 /** A NEW loaded policy whose contract carries the P12r2c fields (synthetic owner root), parent = P0. */
-function rotatedPolicy(w, { mode = 'routine', list, over = {}, parent = w.P0.revision, withFields = true } = {}) {
+// P12r3 (owner decision on P12r2c1): a routine transition that KEEPS the reader key must say so in the owner-signed field (`retain`, default: exactly when the key is kept in routine mode)
+function rotatedPolicy(w, { mode = 'routine', list, over = {}, parent = w.P0.revision, withFields = true, rotateReader = false, retain = !rotateReader && mode === 'routine' } = {}) {
   const reader = w.P0.trusted_keys[w.v.keyId]
   const t = { mode, from_revision: w.P0.revision, from_policy_sha256: digestOf(w.P0.contract), ledger_identity: w.id, restore_seq: w.rs.restore_seq,
     continuation: { enumeration_digest: enumerationDigest(list), entry_count: list.length, merkle_root: merkleRoot(list), authority_log_seq: 400, witness_head: HEAD },
-    predecessor_reader_key: { key_id: w.v.keyId, spki: reader.public_key }, valid_until: w.h.clock.now() + 3600_000, ...over }
+    predecessor_reader_key: { key_id: w.v.keyId, spki: reader.public_key }, valid_until: w.h.clock.now() + 3600_000, ...(retain ? { predecessor_reader_key_retained: true } : {}), ...over }
   const contract = structuredClone(w.P0.contract)
   if (withFields) { contract.owner_root_of_trust = { key_id: 'owner-root-1', alg: 'ed25519', public_key: OWNER.spki }; contract.restore_policy_transition = { ...t, owner_signature: sigOf(TRANSITION_DOMAIN, t, OWNER.priv, 'owner-root-1') } }
-  const b = buildPolicyBundle({ contract, trusted_keys: structuredClone(w.P0.trusted_keys), parent_revision: parent }); const lp = loadPolicy(b, policyRevision(b))
+  const keys = structuredClone(w.P0.trusted_keys)
+  if (rotateReader) { const old = keys[w.v.keyId]; delete keys[w.v.keyId]; keys[`${w.v.keyId}-next`] = { ...old, public_key: generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'der' }).toString('base64') } } // Gamma C-1: a suspected reader key is rotated OUT of the new policy
+  const b = buildPolicyBundle({ contract, trusted_keys: keys, parent_revision: parent }); const lp = loadPolicy(b, policyRevision(b))
   return lp.ok ? { policy: lp.policy, t } : { policy: null, t, loadProblems: lp.problems } // the frozen T1 loader proposal (P12r2c) refuses some of these AT LOAD; today's loader does not
 }
 /** Refused at EITHER layer: by the seal wiring with `detail`, or — once the P12r2c loader lands — at load (the policy never exists). */
@@ -80,7 +83,11 @@ test('P12r2 wiring: MEMBERSHIP, never time — a re-signed (back-dated) predeces
     const k = loadSigningKey(w.v.keyDir, w.v.keyId).key; const backdated = structuredClone(w.raw.envelope); backdated.payload.observed_at -= 3600_000
     backdated.signature.value = sign(null, Buffer.from(`patelrep-developer-harness-v3-remote-observation\n${canonicalize(backdated.payload)}`, 'utf8'), k).toString('base64')
     const rb = V(base.policy, base.t, { envelope: backdated }); assert.deepEqual([rb.code, rb.detail], ['RESTORE.SEAL_TRANSITION_UNAUTHENTICATED', 'SEAL_NOT_ENUMERATED'], 'validly predecessor-signed with an EARLIER time, but not a member')
-    const cm = rotatedPolicy(w, { list, mode: 'compromise' }); const rc = verifyRestoreSeal(w.h.ledger, cm.policy, w.raw.envelope, { inventory: w.raw.inventory, witness: () => ({ ok: true, head: HEAD }), continuation: { enumeration: list, readerContinuation: null, fromPolicySha256: digestOf(w.P0.contract) } })
+    assert.equal(rotatedPolicy(w, { list, mode: 'compromise' }).policy, null, 'Gamma C-1 (P12r2c1): a compromise transition that keeps the suspected reader key trusted is refused at load')
+    assert.equal(rotatedPolicy(w, { list, retain: false }).policy, null, 'P12r3 (owner decision): keeping the reader key without the owner-signed retention statement is refused at load')
+    assert.equal(rotatedPolicy(w, { list, rotateReader: true, retain: true }).policy, null, 'P12r3: a retention statement for a rotated key is untrue and refused')
+    assert.equal(rotatedPolicy(w, { list, mode: 'compromise', rotateReader: true, retain: true }).policy, null, 'P12r3: a compromise transition never carries a retention statement')
+    const cm = rotatedPolicy(w, { list, mode: 'compromise', rotateReader: true }); const rc = verifyRestoreSeal(w.h.ledger, cm.policy, w.raw.envelope, { inventory: w.raw.inventory, witness: () => ({ ok: true, head: HEAD }), continuation: { enumeration: list, readerContinuation: null, fromPolicySha256: digestOf(w.P0.contract) } })
     assert.equal(rc.code, 'RESTORE.SEAL_TRANSITION_UNAUTHENTICATED', 'compromise: an enumerated predecessor-signed seal is still re-issued, never honoured')
     assert.equal(V(base.policy, base.t, { witness: () => ({ ok: true, head: { count: 11, head_digest: hx('w11') } }) }).detail, 'WITNESS_BEHIND')
     assert.equal(V(base.policy, base.t, { witness: () => ({ ok: false }) }).detail, 'WITNESS_UNAVAILABLE'); assert.equal(verifyRestoreSeal(w.h.ledger, base.policy, w.raw.envelope, { inventory: w.raw.inventory, continuation: cont(base.t) }).detail, 'WITNESS_UNAVAILABLE', 'no configured external witness')

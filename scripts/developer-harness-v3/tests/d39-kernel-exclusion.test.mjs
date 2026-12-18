@@ -51,7 +51,7 @@ test('minted fixture exclusion: accepted only by a simulated / fixture configura
   const h = await rh(); const n = name(); const a = await acquireFixtureExclusion(h.ledger, n, { issuer }); assert.equal(a.ok, true, a.code); const x = a.exclusion
   assert.deepEqual(checkExclusion(x, { simulated: true }), { ok: true, kind: 'os_fixture' }); assert.equal(checkExclusion(x, { simulated: false, prefix: 'RELEASE' }).code, 'RELEASE.SIMULATED_EXCLUSION_OUTSIDE_SIMULATION', 'never live')
   assert.equal(checkExclusion({ kind: 'os_fixture', verify: () => true }, { simulated: true, prefix: 'X' }).code, 'X.EXCLUSION_NOT_TRUSTED', 'a self-declared object'); assert.equal(checkExclusion({ ...x }, { simulated: true, prefix: 'X' }).code, 'X.EXCLUSION_NOT_TRUSTED', 'a copy')
-  assert.deepEqual(acquireOsExclusion(), { ok: false, code: 'EXCLUSION.OS_LOCK_NOT_IMPLEMENTED' }); assert.ok(composeLive({ mode: 'live' }).problems.includes('EXCLUSION.OS_LOCK_NOT_IMPLEMENTED'))
+  assert.deepEqual(acquireOsExclusion(), { ok: false, code: 'EXCLUSION.OS_LOCK_NOT_HELD' }, 'a fixture exclusion never becomes the process os_lock'); assert.ok(composeLive({ mode: 'live' }).problems.includes('EXCLUSION.OS_LOCK_NOT_HELD'))
   assert.deepEqual(await acquireFixtureExclusion(h.ledger, n, { issuer }), { ok: false, code: 'EXCLUSION.HELD_BY_ANOTHER' }, 'one holder'); assert.equal((await acquireFixtureExclusion(h.ledger, 'Global\\live', { issuer })).code, 'EXCLUSION.BAD_NAME')
   assert.deepEqual(await acquireFixtureExclusion(h.ledger, name()), { ok: false, code: 'EXCLUSION.GENERATION_ISSUER_REQUIRED' }, 'no exclusion without the generation authority')
   await a.release(); assert.equal(x.verify(), false, 'released'); h.close()

@@ -21,14 +21,24 @@ const HEX64 = /^[0-9a-f]{64}$/
 const KEY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 const refuse = (detail, code = ROTATED) => Object.freeze({ ok: false, code, detail })
 const exact = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
-const ed25519Spki = (b64) => { try { return typeof b64 === 'string' && createPublicKey({ key: Buffer.from(b64, 'base64'), format: 'der', type: 'spki' }).asymmetricKeyType === 'ed25519' } catch { return false } }
+/** Gamma C-1: key IDENTITY = the raw Ed25519 key of the PARSED key, accepted only in canonical encoding (the same rule as the P12r2c1 loader; kept local so historical reconstructions of the protected loader still import). */
+export function keyIdentity(b64) {
+  try {
+    if (typeof b64 !== 'string' || b64.length > 512 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null
+    const der = Buffer.from(b64, 'base64'); if (der.toString('base64') !== b64) return null
+    const k = createPublicKey({ key: der, format: 'der', type: 'spki' }); if (k.asymmetricKeyType !== 'ed25519' || !k.export({ type: 'spki', format: 'der' }).equals(der)) return null
+    const x = Buffer.from(k.export({ format: 'jwk' }).x, 'base64url'); return x.length === 32 ? x.toString('hex') : null
+  } catch { return null }
+}
+const ed25519Spki = (b64) => keyIdentity(b64) !== null
 
 /** Strict shape of the two protected fields (the same rule the T1 loader proposal adds). @returns {string|null} the first problem */
 export function transitionFieldProblem(c) {
   const r = c?.owner_root_of_trust; const t = c?.restore_policy_transition
   if (r === undefined && t === undefined) return 'FIELD_ABSENT'
   if (!exact(r, ['key_id', 'alg', 'public_key']) || !KEY_ID.test(r.key_id) || r.alg !== 'ed25519' || !ed25519Spki(r.public_key)) return 'OWNER_ROOT_NOT_PINNED'
-  if (!exact(t, ['mode', 'from_revision', 'from_policy_sha256', 'ledger_identity', 'restore_seq', 'continuation', 'predecessor_reader_key', 'valid_until', 'owner_signature'])) return 'FIELD_MALFORMED'
+  const members = ['mode', 'from_revision', 'from_policy_sha256', 'ledger_identity', 'restore_seq', 'continuation', 'predecessor_reader_key', 'valid_until', 'owner_signature']
+  if (!exact(t, members) && !(exact(t, [...members, 'predecessor_reader_key_retained']) && t.predecessor_reader_key_retained === true && t.mode === 'routine')) return 'FIELD_MALFORMED' // P12r3: explicit routine retention only
   if (!['routine', 'compromise'].includes(t.mode) || !HEX64.test(t.from_revision) || !HEX64.test(t.from_policy_sha256) || typeof t.ledger_identity !== 'string' || !t.ledger_identity || t.ledger_identity.length > 200) return 'FIELD_MALFORMED'
   if (!Number.isSafeInteger(t.restore_seq) || t.restore_seq < 1 || !Number.isSafeInteger(t.valid_until) || t.valid_until <= 0) return 'FIELD_MALFORMED'
   const k = t.continuation; if (!exact(k, ['enumeration_digest', 'entry_count', 'merkle_root', 'authority_log_seq', 'witness_head']) || !HEX64.test(k.enumeration_digest) || !HEX64.test(k.merkle_root)) return 'FIELD_MALFORMED'
@@ -36,7 +46,19 @@ export function transitionFieldProblem(c) {
   if (!exact(k.witness_head, ['count', 'head_digest']) || !Number.isSafeInteger(k.witness_head.count) || k.witness_head.count < 0 || !HEX64.test(k.witness_head.head_digest)) return 'FIELD_MALFORMED'
   if (!exact(t.predecessor_reader_key, ['key_id', 'spki']) || !KEY_ID.test(t.predecessor_reader_key.key_id) || !ed25519Spki(t.predecessor_reader_key.spki)) return 'FIELD_MALFORMED'
   if (!exact(t.owner_signature, ['alg', 'key_id', 'value']) || t.owner_signature.alg !== 'ed25519' || t.owner_signature.key_id !== r.key_id || typeof t.owner_signature.value !== 'string') return 'FIELD_MALFORMED'
-  if (t.predecessor_reader_key.spki === r.public_key) return 'FIELD_MALFORMED' // the owner root never doubles as a reader key
+  if (keyIdentity(t.predecessor_reader_key.spki) === keyIdentity(r.public_key)) return 'FIELD_MALFORMED' // the owner root never doubles as a reader key (by key identity, Gamma C-1)
+  return null
+}
+
+/** Gamma C-1 (defence in depth, mirrors the P12r2c1 loader): the owner root is no trusted key; the predecessor reader key is trusted only as delivery_verifier, and not at all in compromise mode. */
+export function roleSeparationProblem(policy) {
+  const c = policy?.contract; const tk = isPlainObject(policy?.trusted_keys) ? Object.values(policy.trusted_keys).filter(isPlainObject) : []
+  const trusted = tk.map((k) => ({ identity: k.identity, key: keyIdentity(k.public_key) })).filter((k) => k.key !== null)
+  const root = keyIdentity(c?.owner_root_of_trust?.public_key); const pred = keyIdentity(c?.restore_policy_transition?.predecessor_reader_key?.spki)
+  if (root !== null && trusted.some((k) => k.key === root)) return 'ROLE_OVERLAP'
+  if (pred !== null && trusted.some((k) => k.key === pred && (k.identity !== 'delivery_verifier' || c.restore_policy_transition.mode === 'compromise'))) return 'ROLE_OVERLAP'
+  // P12r3 (owner decision on P12r2c1): the reader key stays trusted ONLY under the explicit, truthful, owner-signed retention statement
+  if (pred !== null && trusted.some((k) => k.key === pred) !== (c.restore_policy_transition.predecessor_reader_key_retained === true)) return 'RETENTION_NOT_AUTHORIZED'
   return null
 }
 
@@ -44,6 +66,7 @@ export function transitionFieldProblem(c) {
 export function transitionConfigured(policy) {
   if (!isLoadedPolicy(policy)) return refuse('POLICY_NOT_LOADED')
   const p = transitionFieldProblem(policy.contract); if (p) return refuse(p)
+  const sep = roleSeparationProblem(policy); if (sep) return refuse(sep)
   if (policy.parent_revision === null || policy.contract.restore_policy_transition.from_revision !== policy.parent_revision) return refuse('BINDING_MISMATCH') // the transition continues exactly the pinned predecessor
   return Object.freeze({ ok: true })
 }

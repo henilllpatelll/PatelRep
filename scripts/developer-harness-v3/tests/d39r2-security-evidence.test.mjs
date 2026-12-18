@@ -42,7 +42,7 @@ test('R-D38-8: start-up writes NOTHING before the exclusion, containment and res
   assert.equal(startupExclusionCheck({ file: path.join(path.parse(process.cwd()).root, 'dh3-not-temp', 'ledger.sqlite') }, null).code, 'START.TRUST_CONTROLS_REQUIRED', 'a non-temporary ledger never starts without the trust controls')
   const d = tmp('dh3r2-start-'); const iss = GenerationIssuer.create({ file: path.join(d, 'g.json') })
   // (1) BRAND-NEW ledger: fenced right after its schema exists, before its first authority write
-  { const lock = await acquireKernelLock(lockName('new')); try { const o = openLedgerForStart(path.join(d, 'new.sqlite'), { lock, issuer: iss }); assert.equal(o.ok, true, o.code); assert.equal(o.ledger.fenceState().state, 'armed'); assert.equal(o.ledger.meta('ops:owner_decision_enforced'), '1'); o.disarm(); o.ledger.close() } finally { await lock.release() } }
+  { const lock = await acquireKernelLock(lockName('new')); try { const o = openLedgerForStart(path.join(d, 'new.sqlite'), { lock, issuer: iss, simulated: true }); assert.equal(o.ok, true, o.code); assert.equal(o.ledger.fenceState().state, 'armed'); assert.equal(o.ledger.meta('ops:owner_decision_enforced'), '1'); o.disarm(); o.ledger.close() } finally { await lock.release() } }
   // (2) FIRST start of an existing, never-fenced ledger
   const f = path.join(d, 'l.sqlite'); let L = Ledger.open(f); const before = writes(L)
   for (const exclusion of [null, mintSimulatedExclusion({ held: () => false }), { kind: 'os_fixture', verify: () => true }]) {
@@ -50,11 +50,11 @@ test('R-D38-8: start-up writes NOTHING before the exclusion, containment and res
   }
   const sim = mintSimulatedExclusion(); assert.equal((await startOps({ engine: engineOf(L), lockFile: path.join(d, 'a.lock'), startup: controls(L, d, { exclusion: sim }) })).code, 'START.LEDGER_NOT_ARMED', 'a verifying exclusion that never ARMED this handle is not enough')
   assert.deepEqual(writes(L), before, 'nothing was written by any refused start'); L.close()
-  let lock = await acquireKernelLock(lockName('first')); let o = openLedgerForStart(f, { lock, issuer: iss }); assert.equal(o.ok, true, o.code); L = o.ledger
+  let lock = await acquireKernelLock(lockName('first')); let o = openLedgerForStart(f, { lock, issuer: iss, simulated: true }); assert.equal(o.ok, true, o.code); L = o.ledger
   let s = await startOps({ engine: engineOf(L), lockFile: path.join(d, 'a.lock'), startup: controls(L, d, { exclusion: o.exclusion }) }); assert.equal(s.ok, true, s.code); assert.notEqual(L.meta('last_tick_at'), null); s.release(); o.disarm(); L.close(); await lock.release()
   // (3) REOPEN of the now FENCED ledger: refused without authorization; containment engaged / restore not verified refuse BEFORE any start-up mutation
   { const U = Ledger.open(f); assert.equal(U.fenceState().state, 'closed', 'an unauthorized open of the fenced ledger writes nothing and starts CLOSED'); assert.equal((await startOps({ engine: engineOf(U), lockFile: path.join(d, 'u.lock'), startup: controls(U, d, { exclusion: mintSimulatedExclusion() }) })).code, 'START.LEDGER_NOT_ARMED'); U.close() }
-  lock = await acquireKernelLock(lockName('reopen')); o = openLedgerForStart(f, { lock, issuer: iss }); assert.equal(o.ok, true, o.code); L = o.ledger
+  lock = await acquireKernelLock(lockName('reopen')); o = openLedgerForStart(f, { lock, issuer: iss, simulated: true }); assert.equal(o.ok, true, o.code); L = o.ledger
   try {
     const c = controls(L, d, { exclusion: o.exclusion }); writeFileSync(c.containment.file, JSON.stringify({ reason: 'owner stop' })); const tick0 = L.meta('last_tick_at')
     assert.equal((await startOps({ engine: engineOf(L), lockFile: path.join(d, 'b.lock'), startup: c })).code, 'CONTAINMENT.ENGAGED'); assert.equal(L.meta('last_tick_at'), tick0, 'no start-up mutation under an engaged switch'); rmSync(c.containment.file)
