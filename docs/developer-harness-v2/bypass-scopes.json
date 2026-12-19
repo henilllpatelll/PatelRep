@@ -67,7 +67,7 @@
           },
           "reviewed_source": {
             "pr": 252,
-            "ref": "b840f9865417870806d03d030ca9ab51574199b4",
+            "ref": "e87d1767aff8f7626e00d5b784a711ebba466d82",
             "pinned_at": "2026-12-19"
           },
           "digests": {
@@ -87,7 +87,7 @@
             "scripts/developer-harness-v3/ci/process-facts.mjs": "9f1f9271ea2d85e4a7b0a5dd778274cdd7adc859a484f71582fb60533e7b0ae7",
             "scripts/developer-harness-v3/ci/resumable-runner.mjs": "ebed51c1fb1e6e543510692e14124f28569bd864913bda7c238ed83b4aeb365b",
             "scripts/developer-harness-v3/ci/run-v3-suites.mjs": "d60e28388f762a38ff6787c05eecb77418c6c2406dd71904322220b8e9b0452e",
-            "scripts/developer-harness-v3/infra/artifacts.json": "5754a68ff5ce1f76a1fc379d7873b25920075d792bc0e02593256fb24f70a350",
+            "scripts/developer-harness-v3/infra/artifacts.json": "9164987ecd8d331955f2291a4a86d1f0f1feacd2d34528cbdc57f5d70f8136d8",
             "scripts/developer-harness-v3/infra/cloud-init.mjs": "b0fa71ef96cc0c63bda7e8552fa692a8c493bffa8b6f28d253d0794ad8c00d53",
             "scripts/developer-harness-v3/infra/job-supervisor.ps1": "0d825d896be3ba5cb6e141e1f62f2090c6b2b83a62e1be8a59dac86ec37c6f29",
             "scripts/developer-harness-v3/infra/layout.mjs": "0c50c979293edb1ce2a62d53e855d578cab19fa80de5e9819f82976cd376de25",
