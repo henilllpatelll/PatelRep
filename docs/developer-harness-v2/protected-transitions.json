@@ -237,6 +237,27 @@
           "to": "852bc64e486901eb2cbea559b73cfcbb0e1fa62b6a99448bdb89b091fa39daaf"
         }
       ]
+    },
+    {
+      "id": "PT-0011",
+      "pull_request": 311,
+      "head_sha": "54c8fa58d88a54e4c4fad15efdae46fd353dc42c",
+      "approved_by": "owner",
+      "approved_on": "2026-12-19",
+      "expires_on": "2026-12-26",
+      "reason": "Owner-approved dh3-d33 re-pin after the owner reviewed and merged PR 310 (ncurses pinned as an undeclared runtime DLL of QEMU): reviewed source e87d1767 (main tree equal), closure 249 files with only infra/artifacts.json changed, plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "950a05ef97de322989d9dcd7668ea4cb339c5894fe67371e48b759d041228293",
+          "to": "d4b1119671556eb6ab635cb2fb811b189c2192f1b51cb51a34552bca63560e64"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "852bc64e486901eb2cbea559b73cfcbb0e1fa62b6a99448bdb89b091fa39daaf",
+          "to": "8be965a8439dbc329160501c435557da565e99c7f90b32e21cd37fb10fdaaa9a"
+        }
+      ]
     }
   ]
 }
