@@ -12,7 +12,7 @@ import { checkBundleBytes, importBundle } from '../runtime/artifact-transfer.mjs
 import { resolveGit } from '../authority/trusted-git.mjs'
 import { spawnSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { fetchVerified, loadArtifacts, parseDigest, parseGpgStatus, rollback } from '../infra/setup.mjs'
+import { fetchVerified, loadArtifacts, packageInstallSteps, parseDigest, parseGpgStatus, pinnedPackageFiles, pinnedPackagesInstalled, plan, rollback } from '../infra/setup.mjs'
 import { isInside, layout } from '../infra/layout.mjs'
 import { atomicWriteJson } from '../lib/atomic.mjs'
 import { MANAGED_SETTINGS } from '../runtime/launcher.mjs'
@@ -167,4 +167,45 @@ test('security B1/S4: guest hardening — fd-relative O_NOFOLLOW sanitizer that 
   assert.ok(ud.includes('kernel.yama.ptrace_scope = 2'))
   assert.ok(ud.includes('"disableBypassPermissionsMode": "disable"'))
   assert.ok(buildProvisionScript({ claudeSha512Hex: 'a'.repeat(128), claudeVersion: '2.1.331' }).includes('/etc/apt/mirrors/*.list'), 'Debian 13 mirror lists are rewritten to HTTPS')
+})
+
+test('QEMU comes from exact, sha256-pinned package files at the pinned version, never the repository latest', () => {
+  const art = loadArtifacts()
+  const pkgs = pinnedPackageFiles(art)
+  assert.deepEqual(pkgs.map((p) => p.name).sort(), ['mingw-w64-ucrt-x86_64-qemu', 'mingw-w64-ucrt-x86_64-qemu-common', 'mingw-w64-ucrt-x86_64-qemu-guest-agent', 'mingw-w64-ucrt-x86_64-qemu-image-util'])
+  for (const p of pkgs) {
+    assert.ok(p.version.startsWith(`${art.qemu_version}-`), `${p.name} is pinned at the QEMU version the setup check requires`)
+    assert.equal(p.url, `https://repo.msys2.org/mingw/ucrt64/${p.name}-${p.version}-any.pkg.tar.zst`)
+  }
+  assert.equal(new Set(pkgs.map((p) => p.version)).size, 1, 'the split packages share one version')
+  assert.equal(Object.hasOwn(art, 'msys2_packages'), false, 'no unpinned package name list remains')
+  const bad = (edit) => { const a = structuredClone(art); edit(a.msys2_package_files[0]); return () => pinnedPackageFiles(a) }
+  assert.throws(bad((f) => { f.url = f.url.replace('https:', 'http:') }), /SETUP\.BAD_PACKAGE_PIN/)
+  assert.throws(bad((f) => { f.url = f.url.replace('11.1.3-2', '11.2.0-1') }), /SETUP\.BAD_PACKAGE_PIN/, 'the URL must name exactly the pinned version')
+  assert.throws(bad((f) => { f.sha256 = 'f'.repeat(63) }), /SETUP\.BAD_PACKAGE_PIN/)
+  assert.throws(bad((f) => { delete f.sig_sha256 }), /SETUP\.BAD_PACKAGE_PIN/)
+  assert.throws(bad((f) => { f.name = "x'; rm -rf /" }), /SETUP\.BAD_PACKAGE_PIN/)
+  assert.throws(() => pinnedPackageFiles({ ...art, msys2_package_files: [] }), /SETUP\.NO_PACKAGE_PINS/)
+  assert.match(plan(layout('C:\\R\\PatelRep\\dh3'), art)[2], /PINNED package files .*mingw-w64-ucrt-x86_64-qemu 11\.1\.3-2/)
+})
+
+test('the pinned version is detected from pacman\'s local database only, and the install steps quote every path', () => {
+  const d = mkdtempSync(path.join(os.tmpdir(), 'd33-pkg-'))
+  try {
+    const L = layout(path.join(d, 'PatelRep', 'dh3'))
+    const pkgs = pinnedPackageFiles(loadArtifacts())
+    const db = path.join(L.msys2, 'var', 'lib', 'pacman', 'local')
+    const put = (dir) => { mkdirSync(path.join(db, dir), { recursive: true }); writeFileSync(path.join(db, dir, 'desc'), '%NAME%\n') }
+    assert.equal(pinnedPackagesInstalled(L, pkgs), false)
+    put('mingw-w64-ucrt-x86_64-qemu-11.2.0-1'); for (const p of pkgs.slice(1)) put(`${p.name}-${p.version}`)
+    assert.equal(pinnedPackagesInstalled(L, pkgs), false, 'a drifted QEMU (the 2026-12-18 11.2.0-1 case) is not the pinned install')
+    put(`${pkgs[0].name}-${pkgs[0].version}`)
+    assert.equal(pinnedPackagesInstalled(L, pkgs), true)
+    const steps = packageInstallSteps(L, pkgs)
+    assert.deepEqual(steps.slice(0, 3), ['true', 'pacman-key --init && pacman-key --populate msys2', 'pacman -Sy --noconfirm'])
+    assert.ok(!steps.some((s) => / -S[a-z]* .*mingw-w64/.test(s)), 'no package is installed by name from the repository')
+    for (const p of pkgs) assert.ok(steps[3].includes(`'${path.join(L.downloads, p.file).replace(/\\/g, '/')}'`), p.file)
+    assert.match(steps[3], /^pacman -U --noconfirm --needed '/)
+    assert.throws(() => packageInstallSteps(layout(path.join(d, "it's", 'PatelRep', 'dh3')), pkgs), /SETUP\.UNSAFE_PACKAGE_PATH/)
+  } finally { rmSync(d, { recursive: true, force: true }) }
 })

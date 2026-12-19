@@ -98,11 +98,35 @@ function msysEnv(L) {
   return { SYSTEMROOT: process.env.SYSTEMROOT, SYSTEMDRIVE: process.env.SYSTEMDRIVE, WINDIR: process.env.WINDIR, TEMP: process.env.TEMP, TMP: process.env.TMP, MSYSTEM: 'UCRT64', CHERE_INVOKING: '1', MSYS2_PATH_TYPE: 'minimal', HOME: path.join(L.msys2, 'home', 'dh3'), PATH: [path.join(L.msys2, 'usr', 'bin'), path.join(process.env.SYSTEMROOT ?? 'C:\\Windows', 'System32')].join(';') }
 }
 
+const PKG_NAME = /^mingw-w64-ucrt-x86_64-[a-z0-9][a-z0-9+._-]*$/
+const PKG_VERSION = /^[0-9][0-9a-z.+_]*-[0-9]+$/
+/** The pinned MSYS2 package files, validated before any network access: an https URL whose file name is exactly `<name>-<version>-any.pkg.tar.zst`, hex sha256 pins for the file and its signature. */
+export function pinnedPackageFiles(artifacts) {
+  const list = artifacts?.msys2_package_files
+  if (!Array.isArray(list) || !list.length) throw new Error('SETUP.NO_PACKAGE_PINS')
+  return list.map((f) => {
+    const file = `${f?.name}-${f?.version}-any.pkg.tar.zst`
+    let u = null; try { u = new URL(f.url) } catch { /* refused below */ }
+    if (!PKG_NAME.test(String(f?.name)) || !PKG_VERSION.test(String(f?.version)) || !u || u.protocol !== 'https:' || path.posix.basename(u.pathname) !== file
+      || !/^[0-9a-f]{64}$/.test(String(f.sha256)) || !/^[0-9a-f]{64}$/.test(String(f.sig_sha256)) || !Number.isInteger(f.max_bytes) || f.max_bytes <= 0) throw new Error(`SETUP.BAD_PACKAGE_PIN:${String(f?.name).slice(0, 80)}`)
+    return { name: f.name, version: f.version, url: f.url, file, sha256: f.sha256, sig_sha256: f.sig_sha256, max_bytes: f.max_bytes }
+  })
+}
+
+/** Whether pacman's local database records EXACTLY the pinned version of every pinned package (reads files; executes nothing). */
+export const pinnedPackagesInstalled = (L, files) => files.every((f) => existsSync(path.join(L.msys2, 'var', 'lib', 'pacman', 'local', `${f.name}-${f.version}`, 'desc')))
+
+/** The bash steps that install the verified local package files; dependencies come from the synced repository. A path that could break the quoting is refused. */
+export function packageInstallSteps(L, files) {
+  const q = (p) => { const s = p.replace(/\\/g, '/'); if (/['\n\r]/.test(s)) throw new Error('SETUP.UNSAFE_PACKAGE_PATH'); return `'${s}'` }
+  return ['true', 'pacman-key --init && pacman-key --populate msys2', 'pacman -Sy --noconfirm', `pacman -U --noconfirm --needed ${files.map((f) => q(path.join(L.downloads, f.file))).join(' ')}`]
+}
+
 export function plan(L, artifacts) {
   return [
     `download+verify ${artifacts.artifacts.msys2_base.url} (GPG ${artifacts.artifacts.msys2_base.gpg_fingerprint})`,
     `extract MSYS2 base into ${L.msys2} (user scope; no admin, no PATH change)`,
-    `pacman (signature-checked) install: ${artifacts.msys2_packages.join(', ')}`,
+    `pacman (signature-checked) install of the PINNED package files (sha256 verified first): ${pinnedPackageFiles(artifacts).map((f) => `${f.name} ${f.version}`).join(', ')}`,
     `download+verify ${artifacts.artifacts.debian_image.url} -> ${L.baseImage} (sha512 pinned)`,
     `download+verify ${artifacts.artifacts.claude_linux_x64.url} -> ${L.claudePackage} (npm integrity pinned)`,
     'report Windows Hypervisor Platform state (enabling it is an OWNER-ONLY admin+reboot action; never performed here)',
@@ -114,9 +138,11 @@ export async function setup({ root, dryRun = false, log = console.log, artifacts
   if (dryRun) { for (const s of plan(L, artifacts)) log(`[dry-run] ${s}`); return { ok: true, dryRun: true } }
   mkdirSync(L.root, { recursive: true }); record(L, L.root)
   const A = artifacts.artifacts
-  // 1. MSYS2 base archive, verified by detached GPG signature against the pinned primary fingerprint.
+  const pkgs = pinnedPackageFiles(artifacts) // validated before any network access
+  const bash = path.join(L.msys2, 'usr', 'bin', 'bash.exe')
+  // 1. MSYS2 base archive, verified by detached GPG signature against the pinned primary fingerprint (only while the base is not extracted).
   const sfx = path.join(L.downloads, path.basename(new URL(A.msys2_base.url).pathname))
-  if (!existsSync(L.qemu)) {
+  if (!existsSync(bash)) {
     await fetchVerified(A.msys2_base.url, sfx, { alg: 'sha256', hex: null, maxBytes: A.msys2_base.max_bytes })
     await fetchVerified(A.msys2_base.sig_url, `${sfx}.sig`, { alg: 'sha256', hex: null, maxBytes: 65536 })
     record(L, L.downloads)
@@ -135,21 +161,29 @@ export async function setup({ root, dryRun = false, log = console.log, artifacts
     if (!st.ok || st.primary_fpr !== A.msys2_base.gpg_fingerprint) throw new Error('SETUP.MSYS2_SIGNATURE_INVALID')
     log(`MSYS2 archive signature valid (primary ${st.primary_fpr}); sha256 ${fileDigest(sfx, 'sha256')}`)
     // 2. Extract (7-Zip SFX) into the private runtime directory.
-    if (!existsSync(path.join(L.msys2, 'usr', 'bin', 'bash.exe'))) {
-      const parent = path.dirname(L.msys2); mkdirSync(parent, { recursive: true }); record(L, parent)
-      const x = run(sfx, ['-y', `-o${parent}`], { timeout: 600000 })
-      if (x.code !== 0 || !existsSync(path.join(L.msys2, 'usr', 'bin', 'bash.exe'))) throw new Error('SETUP.MSYS2_EXTRACT_FAILED')
-    }
-    // 3. pacman with signature checking. Refuse if the shipped pacman.conf disabled package signatures.
+    const parent = path.dirname(L.msys2); mkdirSync(parent, { recursive: true }); record(L, parent)
+    const x = run(sfx, ['-y', `-o${parent}`], { timeout: 600000 })
+    if (x.code !== 0 || !existsSync(bash)) throw new Error('SETUP.MSYS2_EXTRACT_FAILED')
+  }
+  // 3. QEMU from the PINNED package files, never the repository's latest. Runs whenever pacman's database lacks the exact pinned version, so a
+  //    drifted or broken install (2026-12-18: 11.2.0-1 did not start) is replaced in place. Each file and its signature match their sha256 pins
+  //    before pacman sees them; pacman also checks the signature. Refuse if the shipped pacman.conf disabled package signatures.
+  if (!pinnedPackagesInstalled(L, pkgs)) {
     const conf = readFileSync(path.join(L.msys2, 'etc', 'pacman.conf'), 'utf8')
     if (/^\s*SigLevel\s*=.*\bNever\b/m.test(conf)) throw new Error('SETUP.PACMAN_SIGNATURES_DISABLED')
-    const bash = path.join(L.msys2, 'usr', 'bin', 'bash.exe')
+    mkdirSync(L.downloads, { recursive: true }); record(L, L.downloads)
+    for (const f of pkgs) {
+      const dest = path.join(L.downloads, f.file)
+      const r = await fetchVerified(f.url, dest, { alg: 'sha256', hex: f.sha256, maxBytes: f.max_bytes })
+      await fetchVerified(`${f.url}.sig`, `${dest}.sig`, { alg: 'sha256', hex: f.sig_sha256, maxBytes: 65536 })
+      log(`${f.name} ${f.version}: ${r.fetched ? 'downloaded and' : 'already present,'} sha256 verified`)
+    }
     const env = msysEnv(L)
-    const steps = ['true', 'pacman-key --init && pacman-key --populate msys2', `pacman -Sy --noconfirm --needed ${artifacts.msys2_packages.join(' ')}`]
-    for (const s of steps) {
+    for (const s of packageInstallSteps(L, pkgs)) {
       const r = run(bash, ['-lc', s], { env, timeout: 1800000 })
       if (r.code !== 0) throw new Error(`SETUP.MSYS2_STEP_FAILED:${s.split(' ')[0]}`)
     }
+    if (!pinnedPackagesInstalled(L, pkgs)) throw new Error('SETUP.PINNED_PACKAGES_NOT_INSTALLED')
   }
   const qv = run(L.qemu, ['--version'])
   if (qv.code !== 0) throw new Error('SETUP.QEMU_NOT_RUNNABLE')
