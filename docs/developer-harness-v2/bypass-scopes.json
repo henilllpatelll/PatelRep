@@ -67,7 +67,7 @@
           },
           "reviewed_source": {
             "pr": 252,
-            "ref": "570568cdbf1eb3a130655b00a999a52197c9826a",
+            "ref": "78333ef8db96d18cd82ef2335c371817bb7f17c8",
             "pinned_at": "2026-12-18"
           },
           "digests": {
@@ -86,7 +86,7 @@
             "scripts/developer-harness-v3/ci/pin-retrieval.mjs": "c0a2ff735787e8e398733625eba2508c59705e4d7766d89b965c28c13d8c1750",
             "scripts/developer-harness-v3/ci/process-facts.mjs": "9f1f9271ea2d85e4a7b0a5dd778274cdd7adc859a484f71582fb60533e7b0ae7",
             "scripts/developer-harness-v3/ci/resumable-runner.mjs": "ebed51c1fb1e6e543510692e14124f28569bd864913bda7c238ed83b4aeb365b",
-            "scripts/developer-harness-v3/ci/run-v3-suites.mjs": "6f23546afcee8dac5365e8fbe7f3d6e4bbb29181748881841fdb3a5e97f2d3f5",
+            "scripts/developer-harness-v3/ci/run-v3-suites.mjs": "d60e28388f762a38ff6787c05eecb77418c6c2406dd71904322220b8e9b0452e",
             "scripts/developer-harness-v3/infra/artifacts.json": "6dc4efad8f4b7ce04150b151f89d6c6f5e01df4706310c5a63db1a3e515fb70c",
             "scripts/developer-harness-v3/infra/cloud-init.mjs": "b0fa71ef96cc0c63bda7e8552fa692a8c493bffa8b6f28d253d0794ad8c00d53",
             "scripts/developer-harness-v3/infra/job-supervisor.ps1": "0d825d896be3ba5cb6e141e1f62f2090c6b2b83a62e1be8a59dac86ec37c6f29",
@@ -94,6 +94,7 @@
             "scripts/developer-harness-v3/infra/provision.mjs": "5748629629ac4bf7260fdf9acfa72fc4e8d4edf0aa69521c6375e649a75928e3",
             "scripts/developer-harness-v3/infra/seed-iso.ps1": "42c883e1a6996dac5eca39dcbb3cea43186f914a4930c4778b184f31aad3990d",
             "scripts/developer-harness-v3/infra/setup.mjs": "7b1d3a6cd99e6a4c17d63ca45eacfa4986386a124e727dfd97e35bf8ee7a47ed",
+            "scripts/developer-harness-v3/infra/worker-code.mjs": "f2eb51141c43dda4bafdf182450d20061699389074777ca386f87cce9a9fcb9d",
             "scripts/developer-harness-v3/isolation/acceptance-rules.mjs": "bca1eaf57b29757f1d9c746b1f1acd70589d6f70d69058ba2b14793e3a2148d7",
             "scripts/developer-harness-v3/isolation/acceptance.mjs": "c8f4c344bbbb42f6e3a5bee2b0b96555e0a83b22e70a403c7f5bb9f8bfe9adf4",
             "scripts/developer-harness-v3/isolation/guest-probe.py": "53bcda6603b339c715cab3df39c95bc0bca7986af3fa1a9375b3604d28cf3bcd",
