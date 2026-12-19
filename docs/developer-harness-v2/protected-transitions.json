@@ -216,6 +216,27 @@
           "to": "aebf502955af31dc70bc976cdc65765c0937a72a6ad629133f3011404c45cb8f"
         }
       ]
+    },
+    {
+      "id": "PT-0010",
+      "pull_request": 308,
+      "head_sha": "24ebd397a547eee88646e321337afad9b74a47ae",
+      "approved_by": "owner",
+      "approved_on": "2026-12-19",
+      "expires_on": "2026-12-26",
+      "reason": "Owner-approved dh3-d33 re-pin after the owner reviewed and merged PR 307 (QEMU from sha256-pinned 11.1.3-2 package files): reviewed source b840f986 (main tree equal), closure 249 files with only infra/setup.mjs and infra/artifacts.json changed, plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "479d3661fdb05be0f870bd6ff7c683262594d27f6ffef035881718fa1ef57a79",
+          "to": "950a05ef97de322989d9dcd7668ea4cb339c5894fe67371e48b759d041228293"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "aebf502955af31dc70bc976cdc65765c0937a72a6ad629133f3011404c45cb8f",
+          "to": "852bc64e486901eb2cbea559b73cfcbb0e1fa62b6a99448bdb89b091fa39daaf"
+        }
+      ]
     }
   ]
 }
