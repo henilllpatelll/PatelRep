@@ -172,12 +172,14 @@ test('security B1/S4: guest hardening — fd-relative O_NOFOLLOW sanitizer that 
 test('QEMU comes from exact, sha256-pinned package files at the pinned version, never the repository latest', () => {
   const art = loadArtifacts()
   const pkgs = pinnedPackageFiles(art)
-  assert.deepEqual(pkgs.map((p) => p.name).sort(), ['mingw-w64-ucrt-x86_64-qemu', 'mingw-w64-ucrt-x86_64-qemu-common', 'mingw-w64-ucrt-x86_64-qemu-guest-agent', 'mingw-w64-ucrt-x86_64-qemu-image-util'])
-  for (const p of pkgs) {
-    assert.ok(p.version.startsWith(`${art.qemu_version}-`), `${p.name} is pinned at the QEMU version the setup check requires`)
-    assert.equal(p.url, `https://repo.msys2.org/mingw/ucrt64/${p.name}-${p.version}-any.pkg.tar.zst`)
-  }
-  assert.equal(new Set(pkgs.map((p) => p.version)).size, 1, 'the split packages share one version')
+  assert.deepEqual(pkgs.map((p) => p.name).sort(), ['mingw-w64-ucrt-x86_64-ncurses', 'mingw-w64-ucrt-x86_64-qemu', 'mingw-w64-ucrt-x86_64-qemu-common', 'mingw-w64-ucrt-x86_64-qemu-guest-agent', 'mingw-w64-ucrt-x86_64-qemu-image-util'])
+  for (const p of pkgs) assert.equal(p.url, `https://repo.msys2.org/mingw/ucrt64/${p.name}-${p.version}-any.pkg.tar.zst`)
+  const qemu = pkgs.filter((p) => p.name.startsWith('mingw-w64-ucrt-x86_64-qemu'))
+  for (const p of qemu) assert.ok(p.version.startsWith(`${art.qemu_version}-`), `${p.name} is pinned at the QEMU version the setup check requires`)
+  assert.equal(new Set(qemu.map((p) => p.version)).size, 1, 'the QEMU split packages share one version')
+  // qemu-system-x86_64.exe imports libncursesw6.dll but the qemu package does not declare ncurses (2026-12-19, fresh dh3-worker install)
+  assert.equal(pkgs.find((p) => p.name === 'mingw-w64-ucrt-x86_64-ncurses')?.version, '6.6-5', 'ncurses, an undeclared runtime DLL of QEMU, is pinned too')
+  assert.match(plan(layout('C:\\R\\PatelRep\\dh3'), art)[2], /mingw-w64-ucrt-x86_64-ncurses 6\.6-5/)
   assert.equal(Object.hasOwn(art, 'msys2_packages'), false, 'no unpinned package name list remains')
   const bad = (edit) => { const a = structuredClone(art); edit(a.msys2_package_files[0]); return () => pinnedPackageFiles(a) }
   assert.throws(bad((f) => { f.url = f.url.replace('https:', 'http:') }), /SETUP\.BAD_PACKAGE_PIN/)
