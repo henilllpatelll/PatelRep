@@ -82,6 +82,6 @@ test('the REAL owner-decision, Telegram, dashboard and end-to-end suites pass on
 test('coordinated-change inventory: the places that tie the owner flow to task_ingress are exactly the listed ones (integration is a multi-location change, never "one line"); the controller code never names an issuer identity', () => {
   const walk = (d) => readdirSync(d).flatMap((n) => { const p = path.join(d, n); return statSync(p).isDirectory() ? walk(p) : p.endsWith('.mjs') ? [p] : [] })
   const hits = walk(path.join(V3, 'ops')).filter((f) => /['"]task_ingress['"]/.test(readFileSync(f, 'utf8'))).map((f) => path.relative(ROOT, f).replace(/\\/g, '/')).sort()
-  assert.deepEqual(hits, ['scripts/developer-harness-v3/ops/owner-signer/cli.mjs', 'scripts/developer-harness-v3/ops/owner-signer/signer.mjs'], 'only the independent signer (a parameter default) names the identity; nothing in the controller / dashboard / bot does')
+  assert.deepEqual(hits, [], 'Track 1: the signer default is now owner (a pre-P11 controller passes task_ingress explicitly), so NO file under ops/ names the identity as a literal any more; nothing in the controller / dashboard / bot / signer does')
   const inv = P('P11').integration_changes.join('\n'); for (const needle of ['authority-contract.json', 'contract.mjs', 'key-custody.mjs', 'signer', 'trusted_keys', 'policy', 're-pin', 'delivery-harness', 'issuerIdentity']) assert.match(inv, new RegExp(needle, 'i'), `inventory mentions ${needle}`)
 })
