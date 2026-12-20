@@ -273,6 +273,9 @@ export const GAMMA_MUTATIONS = [
   ["M529 Track 1 issuer: issuer-main commits the state before the pin check (a refused start advances the stored revision)", "orchestrator/issuer/issuer-main.mjs", "if (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')\n", "{ const early = commitAcceptedPolicy(loaded); if (!early.ok) fail('ISSUER.POLICY_REJECTED:EARLY') }\nif (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')\n", "d34-issuer"],
   ["M530 Track 1 signer: the owner signer library defaults to the task_ingress issuer (owner decisions are issued under an identity authority-contract.json does not name)", SIGNER_DIR + "/signer.mjs", "issuerIdentity = 'owner' }) {", "issuerIdentity = 'task_ingress' }) {", "d38-rem-signer"],
   ["M531 Track 1 signer: the owner signer CLI defaults to the task_ingress issuer", SIGNER_DIR + "/cli.mjs", "const issuer = o['--issuer'] ?? 'owner'", "const issuer = o['--issuer'] ?? 'task_ingress'", "d38-rem-signer"],
+  ["M532 Track 1 custody: the task_ingress and trusted_publisher evidence identities have no custody role (their issuers cannot be provisioned)", "orchestrator/live/custody.mjs", "task_ingress: 'issuer_task_ingress', trusted_publisher: 'issuer_trusted_publisher', ", "", "v3h-pipe-peer-authentication"],
+  ["M533 Track 1 custody: the new issuer roles are not in the provisioning record every live assembly must list", "orchestrator/live/custody.mjs", ", 'issuer_task_ingress', 'issuer_trusted_publisher'])", "])", "v3h-pipe-peer-authentication"],
+  ["M534 Track 1 custody: the trusted_publisher issuer is placed in the publisher broker account", "orchestrator/live/custody.mjs", "issuer_trusted_publisher: 'dh3-iss-publication'", "issuer_trusted_publisher: 'dh3-publisher'", "v3h-pipe-peer-authentication"],
 ]
 const S = (...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -330,4 +333,5 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M525: S('Track 1 policy store, strict read'), M526: S('Track 1 policy store, verify / commit split'), M527: S('Track 1 policy store, verify / commit split'), M528: S('Track 1 policy store, verify / commit split'),
   M529: S('Track 1: a refused issuer start'),
   M530: S('issuerIdentity is a parameter of the signer'), M531: S('issuerIdentity is a parameter of the signer'),
+  M532: S('E-5 custody classes (AC-2): eight'), M533: S('E-5 custody classes (AC-2): eight'), M534: S('E-5 custody classes (AC-2): eight'),
 })

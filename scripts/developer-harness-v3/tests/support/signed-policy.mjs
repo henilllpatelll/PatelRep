@@ -17,6 +17,8 @@ export const SYNTH_ACCOUNTS = Object.freeze({ controller_sid: sid(1), roles: Obj
   issuer_tests: Object.freeze({ account: 'dh3-iss-tests', sid: sid(9), handle_id: 'iss-tests' }), issuer_independent_review: Object.freeze({ account: 'dh3-iss-review', sid: sid(10), handle_id: 'iss-review' }),
   issuer_security_review: Object.freeze({ account: 'dh3-iss-security', sid: sid(11), handle_id: 'iss-security' }), issuer_generation: Object.freeze({ account: 'dh3-iss-generation', sid: sid(12), handle_id: 'iss-generation' }),
   issuer_restore_admission: Object.freeze({ account: 'dh3-iss-restore', sid: sid(13), handle_id: 'iss-restore' }), issuer_revocation: Object.freeze({ account: 'dh3-iss-revocation', sid: sid(14), handle_id: 'iss-revocation' }),
+  // Track 1: task_ingress and trusted_publisher issuer custody classes (their own accounts, never dh3-publisher)
+  issuer_task_ingress: Object.freeze({ account: 'dh3-iss-ingress', sid: sid(16), handle_id: 'iss-ingress' }), issuer_trusted_publisher: Object.freeze({ account: 'dh3-iss-publication', sid: sid(17), handle_id: 'iss-publication' }),
   // Gamma E-13: the owner-run acceptance principal (its own account; it owns no port)
   acceptance_client: Object.freeze({ account: 'dh3-acceptance', sid: sid(15), handle_id: 'acceptance' }) }) })
 const PORTS = ['session_execution', 'review_execution', 'worker_lifecycle', 'worker_git', 'worker_tests', 'owner_notifier', 'remote_reader', 'publisher', 'ci_observer', 'staging_observer', 'merger', 'release_range', 'releaser', 'recovery', 'production_reader', 'backup_restore', 'evidence_capture', 'maintenance_shutdown']
