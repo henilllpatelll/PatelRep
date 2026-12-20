@@ -105,11 +105,36 @@ export const WORKER_EVIDENCE_IDS = Object.freeze({
   'G-FULL-WORKER': Object.freeze(['full-size admission', 'ram_mb 6144', '-m 6144M', ...WORKER_RUN]),
 })
 
+/**
+ * BATCH A GATE CLOSURE (doc 80): the owner-approved closed set of the batch A implementation (PR #316) and one full verify-isolation run as dh3-worker with Docker Desktop running, in register order.
+ * All three gates were `open` before it. The evidence was read at trusted main 16dd6c7d (dh3-cli pin 5beb7791, re-pin PR #317, PT-0013); the run goes STALE when the closure changes, which never reopens a gate.
+ */
+export const BATCH_A_CLOSURE_RECORD = 'docs/developer-harness-v3/80-batch-a-gates-closure-record.md'
+export const BATCH_A_TRUSTED_MAIN = '16dd6c7dd55541042f7442fd1f5e3dc755db41f4'
+export const BATCH_A_CLOSED = Object.freeze(['G-NEIGHBOR-TEST', 'G-D33-FOLLOWUPS', 'G-CLI-EFFORT'])
+/** Gates the batch A evidence does NOT close (doc 80 §5): they keep their status. */
+export const BATCH_A_NOT_CLOSED = Object.freeze({ 'G-WORKER-ACCOUNT': 'open', 'G-PROVIDER-AUTH': 'open', 'G-ATTESTATION': 'prepared', 'G-CRED-ISOLATION': 'open', 'G-OWNER-AUTH': 'open' })
+export const BATCH_A_SECTIONS = Object.freeze({ 'G-D33-FOLLOWUPS': '§4.1', 'G-CLI-EFFORT': '§4.2', 'G-NEIGHBOR-TEST': '§4.3' })
+export const BATCH_A_RESIDUALS = Object.freeze({
+  'G-D33-FOLLOWUPS': Object.freeze(['R-QEMU-DLL-CLOSURE', 'R-QEMU-TOCTOU', 'R-QEMU-PIN-PROVENANCE', 'R-LOGIN-SCHEMELESS', 'R-LOGIN-CONSOLE-HOST', 'R-LOGIN-ORPHAN-SSH', 'R-LOGIN-REGEX-COST', 'R-LOGIN-FALSE-ABORT', 'R-LOGIN-JOIN-MODEL-ASSUMPTION', 'R-LOCK-MANUAL-RECOVERY', 'R-LOCK-PID-LIVENESS', 'R-LOCK-POINT-IN-TIME', 'R-PROXY-CLOSE-TRUNCATION']),
+  'G-CLI-EFFORT': Object.freeze(['R-CLI-HELP-GUEST-REPORTED', 'R-CLI-EFFORT-RUNTIME-UNOBSERVED', 'R-CLI-PIN-CURRENCY', 'R-ACCEPT-LATEST-ORDER']),
+  'G-NEIGHBOR-TEST': Object.freeze(['R-NEIGHBOR-WSL-UNDETECTED']),
+})
+/** The Claude version of the pinned guest binary the G-CLI-EFFORT evidence was captured on (a currency test compares it with infra/artifacts.json). */
+export const BATCH_A_CLI_VERSION = '2.1.331'
+const BATCH_A_RUN = Object.freeze(['7eaa7f1e3311f3c5e8d5a48a88b009be2d9b6c74cee44cbc08248c25cc573b09', 'b3353f9bebd30e8ed416419ae4c8b5dbc8fad88b113a49163f4f25c43d8dec38', '5beb779150825549851085ce89362ff0fbae2743', 'PR #317', 'PT-0013', 'scenarios 1-13 PASS', 'dh3-worker'])
+export const BATCH_A_EVIDENCE_IDS = Object.freeze({
+  'G-D33-FOLLOWUPS': Object.freeze(['PR #316', 'd0343ee35fc78d25c1207780acfc15fe12d893134347ddc36082cd1aaa605f9d', 'fcd97ab14862887d3a0718f8b8ef18f2c63107d7f1e290f5849356ede319b5b2', 'RUNTIME.QEMU_DIGEST', 'M377 and M378', 'PR #316', ...BATCH_A_RUN]),
+  'G-CLI-EFFORT': Object.freeze(['identity.claude_cli', 'b296ad20ed563e8c57033bd8570724d63a508dd5a7c1de126e95edcbc73461f3', 'routes_supported true', `guest binary ${BATCH_A_CLI_VERSION}`, ...BATCH_A_RUN]),
+  'G-NEIGHBOR-TEST': Object.freeze(['active_neighbors_exercised true', 'host_docker_desktop_running true', 'Docker Desktop running', ...BATCH_A_RUN]),
+})
+
 /** Every owner-approved closure set in landing order: its record, the trusted main its evidence was read at, the status its gates were closed FROM, the section each closure cites,
  *  the residuals each keeps OPEN and the live evidence identifiers each must name. */
 export const CLOSURE_SETS = Object.freeze([
   Object.freeze({ name: 'D3.6 formal closure', record: D36_CLOSURE_RECORD, trusted_main: D36_TRUSTED_MAIN, closed: D36_CLOSED, from: 'prepared', sections: D36_SECTIONS, residuals: D36_RESIDUALS, evidence_ids: D36_EVIDENCE_IDS }),
   Object.freeze({ name: 'worker-gate closure', record: WORKER_CLOSURE_RECORD, trusted_main: WORKER_TRUSTED_MAIN, closed: WORKER_CLOSED, from: 'open', sections: WORKER_SECTIONS, residuals: WORKER_RESIDUALS, evidence_ids: WORKER_EVIDENCE_IDS }),
+  Object.freeze({ name: 'batch A gate closure', record: BATCH_A_CLOSURE_RECORD, trusted_main: BATCH_A_TRUSTED_MAIN, closed: BATCH_A_CLOSED, from: 'open', sections: BATCH_A_SECTIONS, residuals: BATCH_A_RESIDUALS, evidence_ids: BATCH_A_EVIDENCE_IDS }),
 ])
 /** The complete approved closed set, in register order. */
 export const APPROVED_CLOSED = Object.freeze(HISTORICAL_REGISTER.rows.map((r) => r[0]).filter((id) => CLOSURE_SETS.some((s) => s.closed.includes(id))))

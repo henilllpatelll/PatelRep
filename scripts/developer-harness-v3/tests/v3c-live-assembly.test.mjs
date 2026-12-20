@@ -113,7 +113,7 @@ test('REAL environment: composeLive / assembleLive refuse on every unmet real co
   const sp = makeSignedPolicy(); assert.ok(sp.policy, sp.problems?.join())
   const r = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spyT, policy: sp.policy })
   assert.equal(r.ok, false); assert.ok(!r.problems.includes('LIVE.ASSEMBLY_NOT_IMPLEMENTED'), 'the stub refusal is gone; concrete reasons replace it')
-  for (const p of ['ACTIVATION.GATES_OPEN:36', 'EXCLUSION.OS_LOCK_NOT_HELD', 'RUNTIME.NOT_VALIDATED', 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED', 'ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND']) assert.ok(r.problems.includes(p), p)
+  for (const p of ['ACTIVATION.GATES_OPEN:33', 'EXCLUSION.OS_LOCK_NOT_HELD', 'RUNTIME.NOT_VALIDATED', 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED', 'ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND']) assert.ok(r.problems.includes(p), p)
   for (const id of Object.keys(LIVE_PORTS)) assert.ok(r.problems.includes(`LIVE.TRANSPORT_NOT_REVIEWED:${id}`), `a caller-supplied function is never a reviewed transport: ${id}`)
   assert.ok(!r.problems.some((p) => p.startsWith('CUSTODY.')) && !r.problems.some((p) => p.startsWith('WORKER.')) && !r.problems.some((p) => p.startsWith('POLICY.')), 'the signed policy\'s provisioning record and worker pin are not themselves refused')
   const ctor = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spyT, policy: sp.policy, provisioning: PROVISIONING, workerPin: WORKER_PIN, runtime: runtimePin() })
@@ -125,8 +125,8 @@ test('REAL environment: composeLive / assembleLive refuse on every unmet real co
   assert.ok(assembleLive({ mode: 'live', testRegister: CLOSED }).problems.includes('ASSEMBLY.UNKNOWN_OPTION:testRegister'), 'no register / test option can be named')
   assert.deepEqual(composeAssembly({}, { register: CLOSED }).problems, ['ASSEMBLY.ENVIRONMENT_INCOMPLETE'], 'a look-alike environment composes nothing')
   const h = createHarness({ root: tmp() }); try {
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /ENGINE\.LIVE_EXECUTION_DISABLED:36 activation gates open/)
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false, live: true }, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:36/, 'a look-alike live adapter set meets the REAL register')
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /ENGINE\.LIVE_EXECUTION_DISABLED:33 activation gates open/)
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false, live: true }, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:33/, 'a look-alike live adapter set meets the REAL register')
   } finally { h.close() }
 })
 
@@ -137,7 +137,7 @@ test('TEST environment, assembled end to end: the live engine runs plan -> imple
     assert.equal(r.ok, true, JSON.stringify(r.problems)); const A = r.assembly.adapters
     assert.equal(inertAttestation(A).test, true); assert.equal(A.simulated, false)
     assert.equal(liveAssemblyAttestation(A), null, 'INT-03: a test composition is never a REAL assembly')
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: A, rng: () => 0.5, snapshotRoot: h.dirs.snapshots, mode: 'live' }), /ENGINE\.LIVE_EXECUTION_DISABLED:36/, 'INT-03: the production engine refuses a test assembly under the real register')
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: A, rng: () => 0.5, snapshotRoot: h.dirs.snapshots, mode: 'live' }), /ENGINE\.LIVE_EXECUTION_DISABLED:33/, 'INT-03: the production engine refuses a test assembly under the real register')
     const engine = new InertAssemblyEngine({ ledger: h.ledger, policy: h.policy, adapters: A, rng: () => 0.5, snapshotRoot: h.dirs.snapshots, mode: 'live' }); h.engine = engine
     const id = h.submit(); await drive(h, engine)
     const t = h.ledger.getTask(id)

@@ -181,7 +181,7 @@ test('registry: synthetic owner pins over a fixture module mint one branded tran
   assert.deepEqual(reviewedTransportProblems({ ...T, releaser: async () => ({ status: 200 }) }), ['LIVE.TRANSPORT_NOT_REVIEWED:releaser'], 'a caller function next to minted ones')
   // the REAL assembly (REAL_ENV.transportProblems): the minted set raises no transport problem — and the assembly STILL refuses on everything else (gates, exclusion, runtime ...)
   const real = assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: T, provisioning: PROVISIONING })
-  assert.equal(real.ok, false); assert.ok(!real.problems.some((p) => p.startsWith('LIVE.TRANSPORT_NOT_REVIEWED')), real.problems.join()); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:36'))
+  assert.equal(real.ok, false); assert.ok(!real.problems.some((p) => p.startsWith('LIVE.TRANSPORT_NOT_REVIEWED')), real.problems.join()); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:33'))
   // admission: a direct call, a forged admission, a synthetic-register (test) runtime and the real register (gates open) all fail to reach the implementation
   await assert.rejects(T.merger('merge_pull', {}, {}), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED')); await assert.rejects(T.merger('merge_pull', {}, { admission: Object.freeze({ kind: 'real_port_admission' }) }), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED'))
   await assert.rejects(new RegisterBoundPortRuntime('production_reader', { transport: T.production_reader, gates: CLOSED }).call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.TRANSPORT_FAILED'), 'test authority never drives a reviewed transport')

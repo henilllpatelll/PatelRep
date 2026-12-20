@@ -14,7 +14,7 @@ import { buildPolicy, NOW, trustedFor } from './helpers.mjs'
 import { fileURLToPath } from 'node:url'
 import { loadContractFile } from '../authority/contract.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
-import { APPROVED_CLOSED, CLOSURE_SETS, D36_CLOSED, D36_CLOSURE_RECORD, D36_RETAINED_PREPARED, D36_TRUSTED_MAIN, HISTORICAL_REGISTER, POST_CLOSURE_TEXT_AMENDMENTS, WORKER_CLOSED, WORKER_CLOSURE_RECORD, WORKER_NOT_CLOSED, closedIds, closureSetOf, entryDigest, entryDigestWithoutStatusAndClosure, historicalCounts } from './d36-closure-fixture.mjs'
+import { APPROVED_CLOSED, BATCH_A_CLI_VERSION, BATCH_A_CLOSED, BATCH_A_CLOSURE_RECORD, BATCH_A_NOT_CLOSED, CLOSURE_SETS, D36_CLOSED, D36_CLOSURE_RECORD, D36_RETAINED_PREPARED, D36_TRUSTED_MAIN, HISTORICAL_REGISTER, POST_CLOSURE_TEXT_AMENDMENTS, WORKER_CLOSED, WORKER_CLOSURE_RECORD, WORKER_NOT_CLOSED, closedIds, closureSetOf, entryDigest, entryDigestWithoutStatusAndClosure, historicalCounts } from './d36-closure-fixture.mjs'
 
 const AUTH = normalizeAuthStatus({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max', planTier: 'max_5x', loginExpiresAt: '2026-12-22T08:46:11.014Z' }, { now: NOW })
 const launch = (over = {}) => { const { env, origins } = buildWorkerEnvironment({ proxyUrl: 'http://127.0.0.1:3128', nodeHeapMb: 1024 }); return { ...buildTrustedLaunch({ env, origins, effectiveSettings: { ...MANAGED_SETTINGS }, authFacts: AUTH, extraUsage: { enabled: false, basis: 't' } }), ...over } }
@@ -58,18 +58,20 @@ test('activation-gate register: complete, unique, honest (only the evidence-boun
   assert.ok(GATES.find((g) => g.id === 'G-PROVIDER-AUTH').d34.includes('NOT a grant'))
 })
 
-test('APPROVED CLOSURES (doc 77 D3.6 formal closure, doc 79 worker gates): exactly the seven owner-approved gates are closed, each bound to its evidence; every other gate is byte-for-byte the historical entry; 43 unique; immutable; no gate closes itself; nothing activates; live execution refused while ANY gate is open or prepared', () => {
+test('APPROVED CLOSURES (doc 77 D3.6 formal closure, doc 79 worker gates, doc 80 batch A gates): exactly the ten owner-approved gates are closed, each bound to its evidence; every other gate is byte-for-byte the historical entry; 43 unique; immutable; no gate closes itself; nothing activates; live execution refused while ANY gate is open or prepared', () => {
   const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'); const byId = (id) => GATES.find((g) => g.id === id)
   // 1. the historical fixture is the pre-closure register every earlier phase asserted: 43 gates, 32 open, 11 prepared, 0 closed (trusted main b9d6abb4)
   assert.deepEqual(historicalCounts(), { total: 43, open: 32, prepared: 11, closed: 0 }); assert.equal(HISTORICAL_REGISTER.trusted_main, D36_TRUSTED_MAIN)
   // 2. all 43 gates present, unique, in the historical order; nothing added, removed or renamed
   assert.equal(GATES.length, 43); assert.equal(new Set(GATES.map((g) => g.id)).size, 43); assert.deepEqual(GATES.map((g) => g.id), HISTORICAL_REGISTER.rows.map((r) => r[0]))
-  // 3. the exact approved closed set (two disjoint closure sets, one record each); the designated-but-retained gate stays prepared; the counts after both closures
-  assert.deepEqual(CLOSURE_SETS.map((s) => s.record), [D36_CLOSURE_RECORD, WORKER_CLOSURE_RECORD]); assert.deepEqual(CLOSURE_SETS.flatMap((s) => s.closed).filter((id) => CLOSURE_SETS.filter((s) => s.closed.includes(id)).length !== 1), [], 'closure sets are disjoint')
-  assert.deepEqual([...APPROVED_CLOSED].sort(), [...D36_CLOSED, ...WORKER_CLOSED].sort()); assert.deepEqual(APPROVED_CLOSED, ['G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-V3-CI', 'G-V2-PROVENANCE-FETCH', 'G-TRUSTED-GIT', 'G-TECH-SUSPENSION-STATE', 'G-LIFECYCLE-P6'])
+  // 3. the exact approved closed set (three disjoint closure sets, one record each); the designated-but-retained gate stays prepared; the counts after all closures
+  assert.deepEqual(CLOSURE_SETS.map((s) => s.record), [D36_CLOSURE_RECORD, WORKER_CLOSURE_RECORD, BATCH_A_CLOSURE_RECORD]); assert.deepEqual(CLOSURE_SETS.flatMap((s) => s.closed).filter((id) => CLOSURE_SETS.filter((s) => s.closed.includes(id)).length !== 1), [], 'closure sets are disjoint')
+  assert.deepEqual([...APPROVED_CLOSED].sort(), [...D36_CLOSED, ...WORKER_CLOSED, ...BATCH_A_CLOSED].sort()); assert.deepEqual(APPROVED_CLOSED, ['G-FULL-WORKER', 'G-EGRESS-FIREWALL', 'G-V3-CI', 'G-NEIGHBOR-TEST', 'G-D33-FOLLOWUPS', 'G-V2-PROVENANCE-FETCH', 'G-TRUSTED-GIT', 'G-CLI-EFFORT', 'G-TECH-SUSPENSION-STATE', 'G-LIFECYCLE-P6'])
   assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED]); for (const id of D36_RETAINED_PREPARED) { assert.equal(byId(id).status, 'prepared', `${id} retained prepared (doc 77 §4.6)`); assert.ok(!Object.hasOwn(byId(id), 'closure')) }
-  for (const [id, status] of Object.entries(WORKER_NOT_CLOSED)) { assert.equal(byId(id).status, status, `${id} is not closed by the worker-gate closure (doc 79 §5)`); assert.ok(!Object.hasOwn(byId(id), 'closure')) }
-  const by = (s) => GATES.filter((g) => g.status === s).length; assert.deepEqual({ open: by('open'), prepared: by('prepared'), closed: by('closed') }, { open: 30, prepared: 6, closed: 7 })
+  // doc 79 §5 is a HISTORICAL record: a gate it listed as not closed (G-NEIGHBOR-TEST) may have been closed by a LATER closure set (doc 80), so its current status is checked only while no later set closed it
+  for (const [id, status] of Object.entries(WORKER_NOT_CLOSED)) { if (APPROVED_CLOSED.includes(id)) { assert.equal(closureSetOf(id).record, BATCH_A_CLOSURE_RECORD, `${id}: closed only by a LATER set`); continue } assert.equal(byId(id).status, status, `${id} is not closed by the worker-gate closure (doc 79 §5)`); assert.ok(!Object.hasOwn(byId(id), 'closure')) }
+  for (const [id, status] of Object.entries(BATCH_A_NOT_CLOSED)) { assert.equal(byId(id).status, status, `${id} is not closed by the batch A closure (doc 80 §5)`); assert.ok(!Object.hasOwn(byId(id), 'closure')) }
+  const by = (s) => GATES.filter((g) => g.status === s).length; assert.deepEqual({ open: by('open'), prepared: by('prepared'), closed: by('closed') }, { open: 27, prepared: 6, closed: 10 })
   // 4. every other gate is UNCHANGED (canonical digest of the whole entry); an approved gate changed ONLY its historical status -> closed (prepared for D3.6, open for the worker gates) and gained its closure binding
   for (const [id, status, digest, digestWithoutStatus] of HISTORICAL_REGISTER.rows) {
     const g = byId(id); const set = closureSetOf(id)
@@ -99,11 +101,18 @@ test('APPROVED CLOSURES (doc 77 D3.6 formal closure, doc 79 worker gates): exact
   }
   assert.match(readFileSync(path.join(ROOT, D36_CLOSURE_RECORD), 'utf8'), /### §4\.6 G-DELIVERY-AUTHORITY[\s\S]*?\*\*Disposition: RETAINED `prepared`\*\*/, 'the record keeps G-DELIVERY-AUTHORITY prepared and says why')
   const workerDoc = readFileSync(path.join(ROOT, WORKER_CLOSURE_RECORD), 'utf8')
-  for (const id of Object.keys(WORKER_NOT_CLOSED)) assert.match(workerDoc, new RegExp(`\\| \`${id}\` \\| ${WORKER_NOT_CLOSED[id]} \\|`), `doc 79 §5 keeps ${id} ${WORKER_NOT_CLOSED[id]}`)
+  for (const id of Object.keys(WORKER_NOT_CLOSED)) assert.match(workerDoc, new RegExp(`\\| \`${id}\` \\| ${WORKER_NOT_CLOSED[id]} \\|`), `doc 79 §5 keeps ${id} ${WORKER_NOT_CLOSED[id]} (historical text, not edited)`)
+  const batchDoc = readFileSync(path.join(ROOT, BATCH_A_CLOSURE_RECORD), 'utf8')
+  for (const id of Object.keys(BATCH_A_NOT_CLOSED)) assert.match(batchDoc, new RegExp(`\\| \`${id}\` \\| ${BATCH_A_NOT_CLOSED[id]} \\|`), `doc 80 §5 keeps ${id} ${BATCH_A_NOT_CLOSED[id]}`)
+  // G-CLI-EFFORT currency: the closure evidence is for ONE pinned guest binary; a bump of the Claude pin in infra/artifacts.json turns this red until a new capture is recorded (doc 80 §4.2, R-CLI-PIN-CURRENCY)
+  const pinned = JSON.parse(readFileSync(path.join(ROOT, 'scripts/developer-harness-v3/infra/artifacts.json'), 'utf8')).artifacts.claude_linux_x64.version
+  assert.equal(pinned, BATCH_A_CLI_VERSION, 'the pinned Claude version is the one G-CLI-EFFORT was captured on'); assert.ok(byId('G-CLI-EFFORT').closure.evidence.some((s) => s.includes(`guest binary ${pinned}`)), 'and the closure evidence names that version')
+  assert.ok(byId('G-CLI-EFFORT').title.includes(`(${pinned})`), 'the gate title names it too')
   // 6. immutable at runtime (ES modules are strict): no status flip, no edit of a closure's evidence, no new gate
   for (const f of [() => { GATES[0].status = 'closed' }, () => { byId('G-DELIVERY-AUTHORITY').status = 'closed' }, () => { byId('G-V3-CI').status = 'prepared' }, () => { byId('G-V3-CI').closure.trusted_main = 'x' }, () => { byId('G-V3-CI').closure.evidence.push('x') }, () => { byId('G-TRUSTED-GIT').closure.residuals_carried.length = 0 }, () => { GATES.push({ id: 'G-X', status: 'closed' }) }, () => { delete byId('G-LIFECYCLE-P6').closure },
-    () => { byId('G-FULL-WORKER').status = 'open' }, () => { byId('G-EGRESS-FIREWALL').closure.evidence[0] = 'x' }, () => { byId('G-EGRESS-FIREWALL').closure.residuals_carried.pop() }, () => { delete byId('G-FULL-WORKER').closure }]) assert.throws(f, TypeError)
-  // 7. no gate can close itself: the register is literal data — no import, no environment, clock, randomness or computed status; exactly seven literal `closed` statuses; the decision only reads
+    () => { byId('G-FULL-WORKER').status = 'open' }, () => { byId('G-EGRESS-FIREWALL').closure.evidence[0] = 'x' }, () => { byId('G-EGRESS-FIREWALL').closure.residuals_carried.pop() }, () => { delete byId('G-FULL-WORKER').closure },
+    () => { byId('G-CLI-EFFORT').status = 'open' }, () => { byId('G-D33-FOLLOWUPS').closure.evidence[0] = 'x' }, () => { byId('G-NEIGHBOR-TEST').closure.residuals_carried.pop() }, () => { delete byId('G-NEIGHBOR-TEST').closure }, () => { byId('G-CLI-EFFORT').closure.trusted_main = 'x' }]) assert.throws(f, TypeError)
+  // 7. no gate can close itself: the register is literal data — no import, no environment, clock, randomness or computed status; exactly ten literal `closed` statuses; the decision only reads
   const src = readFileSync(path.join(ROOT, 'scripts/developer-harness-v3/orchestrator/activation-gates.mjs'), 'utf8').replace(/\/\/.*$/gm, '')
   assert.ok(!/^\s*import[\s{*]|\bimport\(|\brequire\(|\bprocess\.|\bglobalThis\b|\bnew Date\b|\bDate\.|\bMath\.|\beval\(|\bnew Function\b/m.test(src), 'the register reads nothing from its environment (no import, environment, clock, randomness or dynamic code)')
   assert.equal((src.match(/status: '(open|prepared|closed)'/g) ?? []).length, 43, 'every status is a literal'); assert.equal((src.match(/status: 'closed'/g) ?? []).length, APPROVED_CLOSED.length); assert.equal((src.match(/status:/g) ?? []).length, 43, 'and no other status assignment exists')
@@ -111,7 +120,7 @@ test('APPROVED CLOSURES (doc 77 D3.6 formal closure, doc 79 worker gates): exact
   // 8. nothing activates: the shipped contract activates no action
   assert.deepEqual(loadContractFile().activation.active_actions, [])
   // 9. live execution is refused by the real register, and by ANY register in which even one gate is open or prepared
-  const g = liveExecutionAllowed(); assert.equal(g.allowed, false); assert.deepEqual(g.open, GATES.filter((x) => !APPROVED_CLOSED.includes(x.id)).map((x) => x.id)); assert.equal(g.open.length, 36)
+  const g = liveExecutionAllowed(); assert.equal(g.allowed, false); assert.deepEqual(g.open, GATES.filter((x) => !APPROVED_CLOSED.includes(x.id)).map((x) => x.id)); assert.equal(g.open.length, 33)
   for (const x of GATES) for (const s of ['open', 'prepared']) { const r = liveExecutionAllowed(GATES.map((y) => ({ ...y, status: y.id === x.id ? s : 'closed' }))); assert.equal(r.allowed, false, `${x.id} ${s}`); assert.deepEqual(r.open, [x.id]) }
   assert.equal(liveExecutionAllowed(GATES.map((y) => ({ ...y, status: 'closed' }))).allowed, true, 'only an all-closed register would allow it')
   // 10. no delivery / credential / production boundary is weakened: every live port still waits on at least one UNCLOSED gate of its own (the publisher keeps G-DELIVERY-AUTHORITY prepared)

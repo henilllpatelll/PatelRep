@@ -55,7 +55,7 @@ test('inactive: live execution is refused; 43 activation gates (D3.6 added 3, D3
   assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED]); assert.equal(historicalCounts().closed, 0, 'D3.5 through D3.9 closed none (historical register)')
   for (const id of ['G-LIFECYCLE-P6', 'G-OWNER-ACTION-EVIDENCE', 'G-LEDGER-FRESHNESS-WITNESS', 'G-PARALLEL-REASONING', 'G-LIVE-RECOVERY-ADAPTERS', 'G-INTENT-EVALUATOR', 'G-ISSUER-INDEPENDENT-FACTS', 'G-LIVE-ADAPTER', 'G-TECH-SUSPENSION-STATE', 'G-UNATTENDED-LONG-WAIT', 'G-FULL-WORKER', 'G-WORKER-ACCOUNT', 'G-CRED-ISOLATION', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH', 'G-OWNER-AUTH', 'G-ISSUER-ACCOUNTS', 'G-ISSUER-KEYS', 'G-V3-CI', 'G-NEIGHBOR-TEST']) assert.ok(GATES.some((x) => x.id === id), id)
   const h = H(); try {
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:36 activation gates open/ /* D3.7: +10 gates; D3.6 formal closure (doc 77): 43 - 5 = 38; worker-gate closure (doc 79): 43 - 7 closed = 36 still unclosed */)
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:33 activation gates open/ /* D3.7: +10 gates; D3.6 formal closure (doc 77): 43 - 5 = 38; worker-gate closure (doc 79): 43 - 7 closed = 36 still unclosed */)
     assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false }, snapshotRoot: h.dirs.snapshots }), /SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS/)
   } finally { h.close() }
 })
