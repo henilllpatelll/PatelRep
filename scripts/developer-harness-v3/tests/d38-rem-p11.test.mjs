@@ -81,7 +81,11 @@ test('the REAL owner-decision, Telegram, dashboard and end-to-end suites pass on
 
 test('coordinated-change inventory: the places that tie the owner flow to task_ingress are exactly the listed ones (integration is a multi-location change, never "one line"); the controller code never names an issuer identity', () => {
   const walk = (d) => readdirSync(d).flatMap((n) => { const p = path.join(d, n); return statSync(p).isDirectory() ? walk(p) : p.endsWith('.mjs') ? [p] : [] })
-  const hits = walk(path.join(V3, 'ops')).filter((f) => /['"]task_ingress['"]/.test(readFileSync(f, 'utf8'))).map((f) => path.relative(ROOT, f).replace(/\\/g, '/')).sort()
+  // Track 1: the ONLY exemption is the mutation registries (ops/sim/mutations-<name>.mjs): data that must name the code they mutate. Any other file under ops/ naming the identity as a literal still fails.
+  const registry = (rel) => /^scripts\/developer-harness-v3\/ops\/sim\/mutations-[A-Za-z0-9]+\.mjs$/.test(rel); const quoted = (text) => /['"]task_ingress['"]/.test(text)
+  assert.deepEqual(['scripts/developer-harness-v3/ops/sim/mutations-gamma.mjs'].map(registry), [true]); assert.deepEqual(['scripts/developer-harness-v3/ops/sim/mutation-check.mjs', 'scripts/developer-harness-v3/ops/owner-signer/signer.mjs', 'scripts/developer-harness-v3/ops/mutations-x.mjs', 'scripts/developer-harness-v3/ops/sim/sub/mutations-x.mjs', 'scripts/developer-harness-v3/orchestrator/sim/mutations-x.mjs'].map(registry), [false, false, false, false, false], 'the exemption matches registry files only')
+  assert.equal(quoted("const x = 'task_ingress'"), true); assert.equal(quoted('const x = "task_ingress"'), true); assert.equal(quoted('issuer_task_ingress'), false)
+  const hits = walk(path.join(V3, 'ops')).map((f) => [f, path.relative(ROOT, f).replace(/\\/g, '/')]).filter(([f, rel]) => !registry(rel) && quoted(readFileSync(f, 'utf8'))).map(([, rel]) => rel).sort()
   assert.deepEqual(hits, [], 'Track 1: the signer default is now owner (a pre-P11 controller passes task_ingress explicitly), so NO file under ops/ names the identity as a literal any more; nothing in the controller / dashboard / bot / signer does')
   const inv = P('P11').integration_changes.join('\n'); for (const needle of ['authority-contract.json', 'contract.mjs', 'key-custody.mjs', 'signer', 'trusted_keys', 'policy', 're-pin', 'delivery-harness', 'issuerIdentity']) assert.match(inv, new RegExp(needle, 'i'), `inventory mentions ${needle}`)
 })

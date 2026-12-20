@@ -25,13 +25,18 @@ export function activationOf() {
     gates: { total: GATES.length, open: by('open'), prepared: by('prepared'), closed: by('closed') }, open_gate_ids: GATES.filter((x) => x.status !== 'closed').map((x) => x.id) }
 }
 
+/** Track 1: the cancelled-lease owner notice of one lease — QUEUED (the outbox row exists) is not DELIVERED: `owner_notice_delivery` is the telegram delivery state of that row (null: not classified or not sent yet). */
+const noticeOf = (L, leaseId) => {
+  const r = L.db.prepare("SELECT o.outbox_id, d.state FROM outbox o LEFT JOIN notification_deliveries d ON d.outbox_id=o.outbox_id AND d.transport='telegram' WHERE o.kind='genuine_blocker' AND o.dedupe_key=?").get(`orphan-lease:${leaseId}`)
+  return { owner_notice_queued: r !== undefined, owner_notice_delivery: r?.state ?? null }
+}
 /** Track 1 (liveness): every lease whose session could not be proven ended and that therefore HOLDS a reasoning slot — the task (and whether it was cancelled), the persisted re-probe deadline, whether the owner was told (bounded, never a probe). */
 export function heldLeasesOf(L, limit = 10) {
   return L.db.prepare("SELECT l.lease_id, l.task_id, l.issued_at, t.cancelled FROM leases l LEFT JOIN tasks t ON t.task_id=l.task_id WHERE l.state='termination_unverified' ORDER BY l.issued_at LIMIT ?").all(limit).map((l) => {
     const a = L.db.prepare("SELECT attempts, circuit, next_at FROM recovery_attempts WHERE scope=? AND incident='unverified_termination'").get(l.task_id)
     const owner = parse(L.meta(`termination_lease:${l.task_id}`), null)
     return { task_id: safeId(l.task_id), lease_id: safeId(l.lease_id), held_since: l.issued_at, task_cancelled: l.cancelled === 1, reprobe_attempts: a?.attempts ?? 0, circuit: a?.circuit ?? null, next_reprobe_at: a?.next_at ?? null,
-      owner_decision_required: owner?.lease_id === l.lease_id && owner?.owner === true, owner_notified: count(L, "SELECT COUNT(*) c FROM outbox WHERE kind='genuine_blocker' AND dedupe_key=?", `orphan-lease:${l.lease_id}`) > 0 || (owner?.lease_id === l.lease_id && owner?.owner === true) }
+      owner_decision_required: owner?.lease_id === l.lease_id && owner?.owner === true && l.cancelled !== 1, ...noticeOf(L, l.lease_id) }
   })
 }
 

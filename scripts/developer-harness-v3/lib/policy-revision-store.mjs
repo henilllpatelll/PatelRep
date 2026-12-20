@@ -35,29 +35,44 @@ export function verifyAcceptedSignedPolicy(envelope, { trustRoot, stateFile, boo
   if (previous === null && !pin(bootstrap)) return { ok: false, problems: ['POLICY.STATE_MISSING'] }
   const r = loadSignedPolicy(envelope, { trustRoot, previous, now }); if (!r.ok) return r
   if (previous === null && (r.policy.revision !== bootstrap.revision || r.policy.signed.sequence !== bootstrap.sequence)) return { ok: false, problems: ['POLICY.BOOTSTRAP_MISMATCH'] }
-  PLANS.set(r, { stateFile, previous, now })
+  PLANS.set(r, Object.freeze({ stateFile, previous: previous === null ? null : Object.freeze({ ...previous }), now, revision: r.policy.revision, sequence: r.policy.signed.sequence })) // the statement verified, frozen: the commit never re-reads it from the result
   return r
 }
 
 /**
- * Commit a VERIFIED result: under the strict lock, re-read the state; it must still be exactly the state the result was verified against (anything else is POLICY.STATE_MOVED: another process advanced, replaced or
- * removed it, so the chain check no longer holds) and a sequence lower than or equal to the stored one is never written (the same revision again is a no-op).
- * @returns {{ok:true, written:boolean}|{ok:false, problems:string[]}}
+ * The refusal code of a failed strict lock acquisition. HELD is a live concurrent start (harmless: try again); IO_ERROR is a state directory that cannot be written; everything else the lock primitive can report
+ * (HELD_UNREADABLE, TAKEOVER_BUSY, AMBIGUOUS) is a STALE or ambiguous lock that nothing breaks automatically: OPERATOR ACTION. After confirming that no issuer or controller start is running, remove `<state file>.lock`
+ * (and a leftover `<state file>.lock.takeover`) by hand — exactly as for the other strict lock holders (lib/atomic.mjs acquireLock).
  */
-export function commitAcceptedPolicy(verified, { now = null } = {}) {
+export const policyLockProblem = (code) => (code === 'LOCK.HELD' ? 'POLICY.STATE_BUSY' : code === 'LOCK.IO_ERROR' ? 'POLICY.STATE_UNWRITABLE' : 'POLICY.STATE_LOCK_STALE')
+
+/**
+ * Commit a VERIFIED result: under the strict lock, re-read the state. The same statement already stored (a concurrent start that verified the same revision) is a no-op success. Otherwise the state must still be exactly
+ * the state the result was verified against (anything else is POLICY.STATE_MOVED: another process advanced, replaced or removed it, so the chain check no longer holds) and a sequence lower than or equal to the stored
+ * one is never written. The lock is released in a `finally` that can never throw: the write has happened by then, so a failed release (EPERM / EBUSY on Windows) is a WARNING on an otherwise successful commit
+ * (`release_warning: 'POLICY.STATE_LOCK_RELEASE_FAILED'`), never a refusal and never an exception; the leftover lock names a dead holder and the next start takes it over. `hook('release')` is a test-only interleaving point right before the release (never passed in production).
+ * @returns {{ok:true, written:boolean, release_warning?:string}|{ok:false, problems:string[]}}
+ */
+export function commitAcceptedPolicy(verified, { now = null, hook = null } = {}) {
   const plan = verified !== null && typeof verified === 'object' ? PLANS.get(verified) : undefined
   if (!plan || verified.ok !== true) return { ok: false, problems: ['POLICY.NOT_VERIFIED'] }
   const lockFile = `${plan.stateFile}.lock`; let lock
   try { lock = acquireLock(lockFile, { execution_id: 'policy-state', acquired_at: new Date().toISOString() }, { isHolderAlive: holderAlive, strict: true }) } catch { return { ok: false, problems: ['POLICY.STATE_UNWRITABLE'] } } // strict: a leftover takeover mutex is never broken automatically
-  if (!lock.ok) return { ok: false, problems: ['POLICY.STATE_BUSY'] }
-  try {
-    const cur = readStored(plan.stateFile); if (!cur.ok) return cur
-    const stored = cur.stored; const sequence = verified.policy.signed.sequence; const revision = verified.policy.revision
-    if (stored === null ? plan.previous !== null : (plan.previous === null || stored.revision !== plan.previous.revision || stored.sequence !== plan.previous.sequence)) return { ok: false, problems: ['POLICY.STATE_MOVED'] }
-    if (stored !== null && sequence <= stored.sequence) return stored.sequence === sequence && stored.revision === revision ? { ok: true, written: false } : { ok: false, problems: ['POLICY.SIGNED_ROLLBACK'] }
-    try { atomicWriteJson(plan.stateFile, { revision, sequence, accepted_at: now ?? plan.now }) } catch { return { ok: false, problems: ['POLICY.STATE_UNWRITABLE'] } }
-    return { ok: true, written: true }
-  } finally { releaseLock(lockFile, { execution_id: 'policy-state', nonce: lock.nonce }) }
+  if (!lock.ok) return { ok: false, problems: [policyLockProblem(lock.code)] }
+  let result
+  try { result = commitUnderLock(plan, now) } catch { result = { ok: false, problems: ['POLICY.STATE_UNWRITABLE'] } } finally {
+    try { hook?.('release'); const r = releaseLock(lockFile, { execution_id: 'policy-state', nonce: lock.nonce }); if (r?.ok === false && result?.ok === true) result = { ...result, release_warning: 'POLICY.STATE_LOCK_RELEASE_FAILED' } } catch { if (result?.ok === true) result = { ...result, release_warning: 'POLICY.STATE_LOCK_RELEASE_FAILED' } }
+  }
+  return result
+}
+function commitUnderLock(plan, now) {
+  const cur = readStored(plan.stateFile); if (!cur.ok) return cur
+  const stored = cur.stored; const { sequence, revision } = plan
+  if (stored !== null && stored.revision === revision && stored.sequence === sequence) return { ok: true, written: false } // the same statement again (a concurrent start that verified it too)
+  if (stored === null ? plan.previous !== null : (plan.previous === null || stored.revision !== plan.previous.revision || stored.sequence !== plan.previous.sequence)) return { ok: false, problems: ['POLICY.STATE_MOVED'] }
+  if (stored !== null && sequence <= stored.sequence) return stored.sequence === sequence && stored.revision === revision ? { ok: true, written: false } : { ok: false, problems: ['POLICY.SIGNED_ROLLBACK'] }
+  try { atomicWriteJson(plan.stateFile, { revision, sequence, accepted_at: now ?? plan.now }) } catch { return { ok: false, problems: ['POLICY.STATE_UNWRITABLE'] } }
+  return { ok: true, written: true }
 }
 
 /** @param {object} envelope  @param {{trustRoot:object, stateFile:string, bootstrap?:{revision:string, sequence:number}|null, now?:number}} o  @returns {{ok:true, policy:object}|{ok:false, problems:string[]}} verify, then commit. */

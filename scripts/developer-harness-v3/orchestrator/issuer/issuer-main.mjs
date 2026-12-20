@@ -32,6 +32,7 @@ if (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLI
 const la = liveAuthorityFromPolicy(loaded.policy, { roles: [cfg.custody_role] }); if (!la.ok) fail(`ISSUER.LIVE_AUTHORITY_REFUSED:${la.problems[0]}`)
 if (la.authority.issuerKeyIds[cfg.identity] !== cfg.key_id) fail('ISSUER.KEY_NOT_THE_POLICY_KEY') // Gamma S8 (A3, P12.4): only the key the signed policy names for this identity signs (absent, superseded or revoked ids refused)
 const committed = commitAcceptedPolicy(loaded); if (!committed.ok) fail(`ISSUER.POLICY_REJECTED:${committed.problems[0]}`) // Track 1: the stored revision advances only now, after the pin, the live authority and the key were accepted: a refused start never advances it
+if (committed.release_warning) process.stderr.write(`${committed.release_warning}\n`) // the state was committed; only the lock file could not be removed (a dead holder's lock is taken over by the next start)
 const { createFacts } = await import(pathToFileURL(cfg.facts_module).href)
 const core = new IssuerCore({ identity: cfg.identity, keyId: cfg.key_id, keyDir: cfg.key_dir, ledger: Ledger.openReadOnly(cfg.ledger_file), policy: loaded.policy, facts: createFacts(cfg), storeFile: cfg.store_file })
 const srv = await startIssuerServer({ authority: la.authority, role: cfg.custody_role, core, launcher: cfg.helper_launcher ?? null, endpointFor: (h) => issuerEndpoint(h, cfg.endpoint_dir ? { baseDir: cfg.endpoint_dir } : {}) })

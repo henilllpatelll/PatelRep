@@ -89,9 +89,9 @@ const escalated = (L, lease, code) => L.setMeta(terminationKey(lease.task_id), J
  * @returns {boolean} true only when this call enqueued the notice
  */
 function orphanLeaseNotice(L, lease, a) {
-  const fresh = enqueueOutbox(L, { taskId: null, kind: 'genuine_blocker', dedupeKey: `orphan-lease:${lease.lease_id}`, payload: { scope: 'the single reasoning slot (all AI work waits behind it; no task is blocked)', reason: 'ORPHAN_LEASE_HELD', codes: ['ISOLATION.WORKER_TERMINATION_UNPROVABLE'],
+  const fresh = enqueueOutbox(L, { taskId: lease.task_id, kind: 'genuine_blocker', dedupeKey: `orphan-lease:${lease.lease_id}`, payload: { scope: 'the single reasoning slot (all AI work waits behind a cancelled task\'s lease)', reason: 'ORPHAN_LEASE_HELD', codes: ['ISOLATION.WORKER_TERMINATION_UNPROVABLE'],
     task_id: lease.task_id, lease_id: lease.lease_id, attempts: a.attempts, next_reprobe_at: a.next_at, cancelled_task: true,
-    owner_step: 'A cancelled task\'s session could not be proven stopped, so its lease keeps the reasoning slot. Confirm on the host that the worker session of this task has ended (stopping the worker VM is enough: dh3 stop); the controller re-checks by itself about every 2 hours and then frees the slot. No decision is needed beyond that.',
+    owner_step: 'A cancelled task\'s session could not be proven stopped; its lease holds the only AI slot. The controller re-checks about every 2 h and frees it once the session is proven ended. To free it sooner, end that session on the host. Warning: dh3 stop halts the SHARED worker and can put OTHER tasks\' unpreserved work under a custody hold only you can release; check dh3 status first.',
     why_not_automatic: 'The controller never frees a slot on a guess: it needs proof that the session ended, and a cancelled task has no other path to supply it.' } })
   if (fresh) L.recordRecovery(lease.task_id, 'orphan_lease_owner_notified', { lease_id: lease.lease_id, attempts: a.attempts, reopen_at: a.next_at })
   return fresh
@@ -109,9 +109,12 @@ function orphanLeaseNotice(L, lease, a) {
  */
 export async function superviseOrphan(e, lease, { reason = 'WORKER_TERMINATED' } = {}) {
   const L = e.ledger; const taskId = lease.task_id; const cfg = cfgOf(e); const t = L.getTask(taskId)
-  const st = terminationState(L, taskId); const bound = st?.lease_id === lease.lease_id
+  let st = terminationState(L, taskId); let bound = st?.lease_id === lease.lease_id
   const live = () => L.liveLeases().some((x) => x.lease_id === lease.lease_id)
   const row = () => attemptsOf(L, taskId, TERMINATION)
+  // Track 1 (M1): a lease escalated to the owner (blocked for a decision) whose task was THEN cancelled has no decision left to wait for (cancel is the owner's answer, and a cancelled task is never resolved): it starts a
+  // fresh CANCELLED epoch — the escalation and its attempts are forgotten and the bounded re-probe runs again (its one notice follows at its exhaustion), instead of returning below for ever
+  if (bound && st.owner === true && (!t || t.cancelled)) { L.recordRecovery(taskId, 'orphan_lease_cancelled_after_escalation', { lease_id: lease.lease_id, escalation: st.code ?? null }); resetTermination(L, taskId); st = null; bound = false }
   if (bound && st.owner === true) return { cleared: false, code: st.code ?? 'RECOVERY.OWNER_DECISION_REQUIRED', next_at: null }
   if (bound && row() && L.now() < row().next_at) return { cleared: false, code: row().last_code ?? 'RECOVERY.HOST_TERMINATION_UNVERIFIED', next_at: row().next_at }
   const inc = pendingIncident(L, taskId)

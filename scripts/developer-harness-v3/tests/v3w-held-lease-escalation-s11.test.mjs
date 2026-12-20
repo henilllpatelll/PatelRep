@@ -12,6 +12,8 @@ import path from 'node:path'
 import { recoverOnStart } from '../orchestrator/recovery.mjs'
 import { pendingIncident } from '../orchestrator/recovery-supervisor.mjs'
 import { governorsOf } from '../ops/projection/system.mjs'
+import { classify } from '../ops/notify/policy.mjs'
+import { formatNotification } from '../ops/notify/format.mjs'
 import { implementingTask, liveWorld, supported } from './support/live-recovery-world.mjs'
 
 const X = () => ({ signal: new AbortController().signal, generation: 1 })
@@ -220,18 +222,43 @@ test('Track 1 orphan lease: a CANCELLED task whose termination is unverified kee
     need(termRow(h, A)?.circuit === 'open', `CIRCUIT_NOT_OPEN:${J(termRow(h, A))}`)
     const n1 = orphanNotices(h); need(n1.length === 1, `NOTICES_AT_EXHAUSTION:${n1.length}`)
     const row = n1[0]; const p = row ? JSON.parse(row.payload_json) : {}
-    need(row?.kind === 'genuine_blocker' && row?.task_id === null && row?.dedupe_key === `orphan-lease:${lease.lease_id}`, `NOTICE_SHAPE:${J(row)}`)
+    need(row?.kind === 'genuine_blocker' && row?.task_id === A && row?.dedupe_key === `orphan-lease:${lease.lease_id}`, `NOTICE_SHAPE:${J(row)}`)
     need(p.reason === 'ORPHAN_LEASE_HELD' && p.lease_id === lease.lease_id && p.task_id === A && typeof p.owner_step === 'string' && p.owner_step.length > 40, `NOTICE_PAYLOAD:${J(p)}`)
     need(h.ledger.recoveryHistory(A).filter((r) => r.kind === 'orphan_lease_owner_notified').length === 1, 'NOT_RECORDED_ONCE')
+    // the owner text names the task and the lease and states the consequence of stopping the shared worker plainly
+    const text = formatNotification({ row: { ...row, payload: p }, cls: classify({ kind: row.kind, task_id: row.task_id, payload: p }) })
+    need(text.includes(`task: ${A}`) && text.includes(lease.lease_id) && /dh3 stop/.test(text) && /OTHER tasks/.test(text) && !/No decision is needed/.test(text), `NOTICE_TEXT:${text}`)
     // the slot stays held and is exposed
     need(h.ledger.liveLeases().some((l) => l.lease_id === lease.lease_id) && W.handlers.state().active !== null, 'SLOT_RELEASED')
     const held = governorsOf(h.ledger, h.clock.now()).slots.reasoning.held
-    need(held.length === 1 && held[0].task_id === A && held[0].lease_id === lease.lease_id && held[0].task_cancelled === true && held[0].circuit === 'open' && held[0].next_reprobe_at === termRow(h, A).next_at && held[0].owner_notified === true, `PROJECTION:${J(held)}`)
+    need(held.length === 1 && held[0].task_id === A && held[0].lease_id === lease.lease_id && held[0].task_cancelled === true && held[0].circuit === 'open' && held[0].next_reprobe_at === termRow(h, A).next_at && held[0].owner_notice_queued === true && held[0].owner_decision_required === false, `PROJECTION:${J(held)}`)
     // the re-probe goes on (bounded) and later exhaustions of the SAME lease, then a restart, never send a second notice
     let probes = 0
     for (let i = 0; i < 9; i += 1) probes += (await tickAt(W, e, termRow(h, A).next_at)).calls.filter((c) => c === 'worker_lifecycle.terminate_session').length
     need(probes > 0, 'THE_RE_PROBE_STOPPED'); need(orphanNotices(h).length === 1, `NOTICES_AFTER_LATER_EXHAUSTIONS:${orphanNotices(h).length}`)
     const { C2 } = await restart(W); await tickAt(W, C2.engine, termRow(h, A).next_at); need(orphanNotices(h).length === 1, `NOTICES_AFTER_A_RESTART:${orphanNotices(h).length}`)
     assert.deepEqual(v, [], 'one notice per lease, at the first exhaustion, through the production tick')
+  } finally { g.release(); await W.close() }
+})
+
+test('Track 1 M1 (escalated, THEN cancelled): a lease that went to the owner (blocked ISOLATION_UNPROVEN) and whose task the owner then cancels starts a fresh cancelled epoch — the bounded re-probe resumes through Engine.tick, exactly ONE cancelled-lease notice follows at its exhaustion (beside the one blocker package), and the projection no longer asks for a decision that can no longer be made', { skip: !supported }, async () => {
+  const { W, h, C, A, g, lease } = await heldLeaseWorld({ cancelAt: 2 }); const e = C.engine; const { v, need } = violations()
+  try {
+    await tickAt(W, e, h.clock.now()); for (let i = 0; i < BACKOFF.length; i += 1) await tickAt(W, e, termRow(h, A).next_at) // up to the sixth decision
+    const t1 = h.ledger.getTask(A); need(t1.state === 'blocked' && t1.lifecycle.blocker_reason === 'ISOLATION_UNPROVEN', `NOT_ESCALATED:${J({ s: t1.state, r: t1.lifecycle.blocker_reason })}`)
+    need(JSON.parse(h.ledger.meta(`termination_lease:${A}`) ?? 'null')?.owner === true, 'NO_OWNER_ESCALATION_STATE'); need(packages(h, A) === 1, `PACKAGES_BEFORE:${packages(h, A)}`)
+    const c0 = W.calls.length; await tickAt(W, e, h.clock.now() + 3 * 3600_000); need(workerCalls(W, c0).length === 0, 'RE_CHECKED_WHILE_THE_OWNER_DECIDES')
+    assert.ok(h.ledger.cancel(A, { ownerActionId: 'owner-cancel-track1-m1' }).ok); fixture(h.ledger.getTask(A).cancelled === 1, 'cancelled')
+    need(orphanNotices(h).length === 0, 'NOTICE_BEFORE_THE_CANCELLED_EPOCH')
+    // the cancelled epoch: the re-probe is back (one reconciliation, attempt 1 of a fresh count) and the escalation is gone
+    const first = await tickAt(W, e, h.clock.now() + 1000); need(first.calls.filter((c) => c === 'worker_lifecycle.terminate_session').length === 1, `NO_RE_PROBE_AFTER_THE_CANCEL:${J(first.calls)}`)
+    need(termRow(h, A)?.attempts === 1 && JSON.parse(h.ledger.meta(`termination_lease:${A}`) ?? 'null')?.owner !== true, `NOT_A_FRESH_EPOCH:${J(termRow(h, A))}`)
+    need(h.ledger.recoveryHistory(A).filter((r) => r.kind === 'orphan_lease_cancelled_after_escalation').length === 1, 'EPOCH_NOT_RECORDED_ONCE')
+    const held0 = governorsOf(h.ledger, h.clock.now()).slots.reasoning.held[0]; need(held0?.task_cancelled === true && held0?.owner_decision_required === false, `PROJECTION_ASKS_FOR_A_LOST_DECISION:${J(held0)}`)
+    for (let i = 0; i < 6 && termRow(h, A)?.circuit !== 'open'; i += 1) await tickAt(W, e, termRow(h, A).next_at)
+    need(termRow(h, A)?.circuit === 'open', `CIRCUIT_NOT_OPEN:${J(termRow(h, A))}`); const n = orphanNotices(h); need(n.length === 1 && n[0].dedupe_key === `orphan-lease:${lease.lease_id}`, `NOTICES:${J(n.map((x) => x.dedupe_key))}`)
+    need(packages(h, A) === 2, `PACKAGES_AFTER:${packages(h, A)}`) // the earlier blocker package + the one cancelled-lease notice (both genuine_blocker rows of the task)
+    for (let i = 0; i < 6; i += 1) await tickAt(W, e, termRow(h, A).next_at); need(orphanNotices(h).length === 1, 'NOTICE_DUPLICATED'); need(h.ledger.liveLeases().some((l) => l.lease_id === lease.lease_id), 'SLOT_RELEASED')
+    assert.deepEqual(v, [], 'an escalated lease whose task is then cancelled is re-probed again and tells the owner once')
   } finally { g.release(); await W.close() }
 })

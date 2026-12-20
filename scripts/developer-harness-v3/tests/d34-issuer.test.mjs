@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { createHarness, FixtureClock } from '../orchestrator/sim/harness.mjs'
 import { issuerConfig, signedTestPolicy, startIssuers } from './d34-helpers.mjs'
-import { keyPair } from './support/signed-policy.mjs'
+import { keyPair, makeSignedPolicy } from './support/signed-policy.mjs'
 import { OPS } from '../orchestrator/issuer/issuer-core.mjs'
 import { aclPlan, assertOutside, emergencyDeactivate, generateIssuerKey, loadSigningKey, proposeKeyRegistration, proposeKeyRevocation, proposeKeyRotation } from '../orchestrator/issuer/key-custody.mjs'
 import { callIssuer } from '../orchestrator/issuer/ipc.mjs'
@@ -280,6 +280,11 @@ test('Track 1: a refused issuer start never advances the stored policy revision 
   }
   const dir = path.join(h.dirs.issuer, `ord-dir-${randomBytes(3).toString('hex')}.json`); mkdirSync(dir)
   const r = start({ policy_state_file: dir }); assert.equal(r.status, 2); assert.match(r.stderr, /ISSUER\.POLICY_REJECTED:POLICY\.STATE_UNREADABLE/, 'a state path that cannot be read is not a first start')
+  // a start refused at liveAuthorityFromPolicy (the signed policy provisions no custody account for the role) leaves no state either
+  { const bad = makeSignedPolicy({ edit: (la) => { delete la.accounts.roles.issuer_tests } }); assert.ok(bad.policy, String(bad.problems)); const envFile = path.join(h.dirs.root, 'no-issuer-tests.json'); writeFileSync(envFile, JSON.stringify(bad.envelope))
+    const state = path.join(h.dirs.issuer, `ord-live-${randomBytes(3).toString('hex')}.json`)
+    const lr = start({ signed_policy_file: envFile, trust_root: bad.trustRoot, policy_pin: bad.revision, policy_bootstrap: { revision: bad.revision, sequence: 1 }, policy_state_file: state })
+    assert.equal(lr.status, 2); assert.match(lr.stderr, /ISSUER\.LIVE_AUTHORITY_REFUSED:CUSTODY\.ROLE_NOT_PROVISIONED:issuer_tests/); assert.equal(existsSync(state), false, 'a start refused at the live authority left a stored revision behind') }
   // the positive half: an accepted start commits the revision (and only then serves)
   const okState = path.join(h.dirs.issuer, `ord-ok-${randomBytes(3).toString('hex')}.json`); const okCfg = path.join(h.dirs.root, 'ord-ok.json'); writeFileSync(okCfg, JSON.stringify(issuerConfig(h, sp, 'orchestrator', { policy_state_file: okState })))
   const p = spawn(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), okCfg], { stdio: ['pipe', 'pipe', 'pipe'] })
