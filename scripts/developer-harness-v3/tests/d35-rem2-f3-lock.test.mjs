@@ -138,3 +138,72 @@ test('second-round remediation (strict, used by the host runner): a leftover tak
     rmSync(mutex); const ok = strict(deadOnly); assert.equal(ok.ok, true); assert.ok(holdsLock(lock, ok.nonce)); assert.equal(existsSync(mutex), false)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+// ------------------------------------------------------------------------------------------------------- strict takeover for safety-relevant locks; nonce-checked release
+const strictFrom = (lock, id) => acquireLock(lock, { execution_id: id, acquired_at: 'x' }, { isHolderAlive: deadOnly, strict: true })
+
+test('strict: a leftover takeover mutex plus three contenders never yields two holders; an empty, old mutex (a breaker stalled between create and write) is never treated as abandoned', async () => {
+  const { utimesSync } = await import('node:fs'); const dir = tmp(); const lock = path.join(dir, 'x.lock'); const mutex = `${lock}.takeover`
+  try {
+    writeFileSync(lock, JSON.stringify(DEAD)); writeFileSync(mutex, JSON.stringify({ pid: 999999, nonce: 'm' })) // a crashed breaker's leftover
+    const rs = ['C1', 'C2', 'C3'].map((id) => strictFrom(lock, id))
+    assert.ok(rs.filter((r) => r.ok).length <= 1); assert.deepEqual(rs.map((r) => r.code), ['LOCK.TAKEOVER_BUSY', 'LOCK.TAKEOVER_BUSY', 'LOCK.TAKEOVER_BUSY'], 'nobody breaks the leftover mutex')
+    assert.equal(JSON.parse(readFileSync(lock, 'utf8')).nonce, 'deadnonce', 'the lock was not touched'); assert.equal(JSON.parse(readFileSync(mutex, 'utf8')).nonce, 'm', 'the mutex was not touched')
+    // a LIVE breaker stalled for more than 10 s between creating and writing its mutex: still never abandoned
+    rmSync(mutex); writeFileSync(mutex, ''); const old = new Date(Date.now() - 11_000); utimesSync(mutex, old, old)
+    assert.deepEqual(['C1', 'C2', 'C3'].map((id) => strictFrom(lock, id).code), ['LOCK.TAKEOVER_BUSY', 'LOCK.TAKEOVER_BUSY', 'LOCK.TAKEOVER_BUSY']); assert.equal(readFileSync(mutex, 'utf8'), '')
+    assert.deepEqual(readdirSync(dir).filter((n) => /\.dead\.|stale/.test(n)), [], 'nothing was moved')
+    // once the operator removes the leftover file, exactly one of the three wins and the others see a live holder
+    rmSync(mutex); const after = ['C1', 'C2', 'C3'].map((id) => strictFrom(lock, id))
+    assert.equal(after.filter((r) => r.ok).length, 1); assert.deepEqual(after.filter((r) => !r.ok).map((r) => r.code), ['LOCK.HELD', 'LOCK.HELD'])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('strict stress: 3 parallel contenders — with a leftover mutex nobody ever holds the lock; without one exactly ONE does (real parallel file operations)', { timeout: 240_000 }, async () => {
+  const dir = tmp(); const N = 3; const ROUNDS = 160
+  const sab = new SharedArrayBuffer(4 * (N + 1)); const ctl = new Int32Array(sab)
+  const workers = Array.from({ length: N }, (_, i) => new Worker(new URL('./d35-rem2-lock-worker.mjs', import.meta.url), { workerData: { i, sab, dir, strict: true } }))
+  const lock = path.join(dir, 'x.lock'); const mutex = `${lock}.takeover`; const bad = []
+  try {
+    await new Promise((r) => setTimeout(r, 300))
+    for (let round = 1; round <= ROUNDS; round += 1) {
+      const leftover = round % 2 === 0
+      for (let i = 1; i <= N; i += 1) Atomics.store(ctl, i, 0)
+      rmSync(lock, { force: true }); rmSync(mutex, { force: true }); writeFileSync(lock, JSON.stringify(DEAD)); if (leftover) writeFileSync(mutex, round % 4 === 0 ? '' : JSON.stringify({ pid: 999999, nonce: 'm' }))
+      Atomics.store(ctl, 0, round); Atomics.notify(ctl, 0)
+      const t0 = Date.now(); while (Array.from({ length: N }, (_, i) => Atomics.load(ctl, i + 1)).some((v) => v === 0) && Date.now() - t0 < 10_000) await new Promise((r) => setImmediate(r))
+      const wins = Array.from({ length: N }, (_, i) => Atomics.load(ctl, i + 1)).filter((v) => v === 2).length
+      if (leftover ? wins !== 0 : wins !== 1) bad.push({ round, leftover, wins })
+      if (leftover && JSON.parse(readFileSync(lock, 'utf8')).nonce !== 'deadnonce') bad.push({ round, touched: true })
+    }
+  } finally { await Promise.all(workers.map((w) => w.terminate())); rmSync(dir, { recursive: true, force: true }) }
+  assert.deepEqual(bad.slice(0, 5), [], `${bad.length} bad rounds`)
+})
+
+test('releaseLock proves the holder by NONCE: a missing, empty, non-string or wrong nonce is refused and the lock stays; a stale holder never deletes the next holder\'s lock, even with a fixed execution_id', () => {
+  const dir = tmp(); const lock = path.join(dir, 'x.lock')
+  try {
+    const a = acquireLock(lock, { execution_id: 'controller', acquired_at: 'x' }); assert.ok(a.ok)
+    for (const expect of [undefined, null, {}, { execution_id: 'controller' }, { execution_id: 'controller', nonce: '' }, { execution_id: 'controller', nonce: 5 }, { execution_id: 'controller', nonce: 'wrong' }, { nonce: 'wrong' }]) {
+      assert.equal(releaseLock(lock, expect).code, 'LOCK.NOT_HOLDER', JSON.stringify(expect)); assert.equal(holdsLock(lock, a.nonce), true, 'the lock stays')
+    }
+    // the first holder lost its lock (taken over) and the next holder uses the SAME fixed execution_id: the old nonce cannot release it
+    rmSync(lock); const b = acquireLock(lock, { execution_id: 'controller', acquired_at: 'x' }); assert.ok(b.ok && b.nonce !== a.nonce)
+    assert.equal(releaseLock(lock, { execution_id: 'controller', nonce: a.nonce }).code, 'LOCK.NOT_HOLDER'); assert.equal(holdsLock(lock, b.nonce), true, "the next holder's lock was not deleted")
+    assert.equal(releaseLock(lock, { nonce: b.nonce }).ok, true, 'the nonce alone proves the holder (execution_id is optional)'); assert.equal(existsSync(lock), false)
+    assert.equal(releaseLock(lock, { nonce: b.nonce }).code, 'STATE.ABSENT', 'an absent lock is reported, never a success')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('every production lock caller acquires in STRICT mode and releases with its NONCE (source guard over scripts/developer-harness-v3 minus tests; a new caller must be reviewed and listed here)', () => {
+  const root = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..'); const found = []
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) { if (e.name !== 'tests') walk(p) } else if (e.name.endsWith('.mjs')) { const rel = path.relative(root, p).replace(/\\/g, '/'); if (rel !== 'lib/atomic.mjs' && /\bacquireLock\(/.test(readFileSync(p, 'utf8').replace(/\/\/[^\n]*/g, ''))) found.push(rel) } } }
+  walk(root)
+  assert.deepEqual(found.sort(), ['ci/resumable-runner.mjs', 'orchestrator/exclusion/broker-fence-store.mjs', 'orchestrator/issuer/checkpoint-signer.mjs', 'orchestrator/ledger/disaster-recovery.mjs', 'orchestrator/recovery.mjs', 'runtime/launcher.mjs'], 'the complete caller list')
+  for (const rel of found) {
+    const src = readFileSync(path.join(root, rel), 'utf8').split('\n').map((l) => l.replace(/\/\/.*$/, ''))
+    const acquires = src.filter((l) => /\bacquireLock\(/.test(l)); const releases = src.filter((l) => /\breleaseLock\(/.test(l))
+    assert.ok(acquires.length >= 1 && acquires.every((l) => /strict: true/.test(l)), `${rel}: every acquireLock call is strict`)
+    assert.ok(releases.length >= 1 && releases.every((l) => /\breleaseLock\([^)]*\bnonce: /.test(l)), `${rel}: every releaseLock call carries the nonce`)
+  }
+})

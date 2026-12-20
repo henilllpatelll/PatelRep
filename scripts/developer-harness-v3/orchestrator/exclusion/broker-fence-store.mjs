@@ -103,13 +103,15 @@ export class DurableBrokerFence {
   get highest() { const r = readDurableFence(this.file, this); return r.ok ? r.highest : null }
   get state() { const r = readDurableFence(this.file, this); return r.ok ? 'ok' : r.code === 'GENERATION.FENCE_UNINITIALIZED' ? 'uninitialized' : 'corrupt' }
   #lock() {
+    let last = { ok: false, code: 'LOCK.HELD' }
     for (let i = 0; i < DURABLE_FENCE_LIMITS.lockAttempts; i += 1) {
-      const l = acquireLock(this.lockFile, { execution_id: 'broker-fence', acquired_at: new Date().toISOString() }, { isHolderAlive: (h) => (Number.isInteger(h.pid) ? (h.pid === process.pid ? true : pidAlive(h.pid)) : null) })
+      // strict: a leftover takeover mutex is never broken automatically; the bounded wait below only covers a live holder or a live breaker, and the LAST lock code is surfaced (never turned into a success)
+      const l = acquireLock(this.lockFile, { execution_id: 'broker-fence', acquired_at: new Date().toISOString() }, { isHolderAlive: (h) => (Number.isInteger(h.pid) ? (h.pid === process.pid ? true : pidAlive(h.pid)) : null), strict: true })
       if (l.ok) return l
       if (l.code !== 'LOCK.HELD' && l.code !== 'LOCK.TAKEOVER_BUSY') return l
-      sleepSync(DURABLE_FENCE_LIMITS.lockWaitMs)
+      last = l; sleepSync(DURABLE_FENCE_LIMITS.lockWaitMs)
     }
-    return { ok: false, code: 'LOCK.HELD' }
+    return { ok: false, code: last.code }
   }
   /**
    * Admit a request carrying a generation TOKEN (same contract as BrokerFence.admit, so PortRuntime / fencedAdapter use it unchanged). Every refusal is a fixed code and never lowers anything.
@@ -117,7 +119,7 @@ export class DurableBrokerFence {
    */
   admit(token) {
     const v = verifyGenerationToken(token, this.authority, { ledgerIdentity: this.ledgerIdentity }); if (!v.ok) return v // authentication first: no I/O for a forged or foreign token
-    const lock = this.#lock(); if (!lock.ok) return { ok: false, code: 'GENERATION.FENCE_BUSY' }
+    const lock = this.#lock(); if (!lock.ok) return { ok: false, code: 'GENERATION.FENCE_BUSY', lock_code: lock.code ?? null }
     try {
       const r = readDurableFence(this.file, this); if (!r.ok) return { ok: false, code: r.code }
       if (r.highest < this.#seen) return { ok: false, code: 'GENERATION.FENCE_ROLLBACK' } // this object already served a higher generation: the store was put back

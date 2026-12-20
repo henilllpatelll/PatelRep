@@ -334,3 +334,12 @@ test('engine adapters: maintenance tick / shutdown and worker reprovision_overla
   assert.equal(existsSync(path.join(V3, 'orchestrator/live/prompt-artifact.mjs')), true)
   for (const f of ['prompt-artifact.mjs', 'engine-adapters.mjs', 'live-schemas.mjs']) assert.doesNotMatch(readFileSync(path.join(V3, 'orchestrator/live', f), 'utf8'), /from '(node:)?(fs|fs\/promises|http|https|net|tls|child_process)'/, `${f} stays I/O-free`)
 })
+
+test('durable fence: the broker lock takeover is STRICT — a dead holder behind a leftover takeover mutex is not broken; the admit refuses with the lock code surfaced and nothing is written', () => {
+  const f = fenceFixture(); DurableBrokerFence.initialize(f.file, f.cfg)
+  const x = new DurableBrokerFence(f.file, f.cfg); assert.equal(x.admit(f.tokens[2]).ok, true)
+  writeFileSync(`${f.file}.lock`, JSON.stringify({ execution_id: 'broker-fence', pid: 999999, nonce: 'deadnonce', acquired_at: new Date().toISOString() })); writeFileSync(`${f.file}.lock.takeover`, '{"pid":999999,"nonce":"m"}')
+  const t0 = Date.now(); const r = x.admit(f.tokens[3]); assert.equal(r.code, 'GENERATION.FENCE_BUSY'); assert.equal(r.lock_code, 'LOCK.TAKEOVER_BUSY'); assert.ok(Date.now() - t0 < 5_000)
+  assert.equal(readDurableFence(f.file, f.cfg).highest, 2, 'nothing was written'); assert.ok(existsSync(`${f.file}.lock.takeover`))
+  rmSync(`${f.file}.lock.takeover`); assert.equal(x.admit(f.tokens[3]).ok, true, 'after the operator removed the leftover the dead holder is taken over'); assert.equal(existsSync(`${f.file}.lock`), false, 'released with the acquire nonce')
+})

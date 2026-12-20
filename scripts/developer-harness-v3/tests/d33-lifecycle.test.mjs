@@ -29,12 +29,14 @@ test('locks: exclusive; a live or unknown holder is never broken; a verifiably d
   const d = tmp()
   try {
     const f = path.join(d, 'l')
-    assert.equal(acquireLock(f, { execution_id: 'a' }).ok, true)
+    const a = acquireLock(f, { execution_id: 'a' }); assert.equal(a.ok, true)
     assert.equal(acquireLock(f, { execution_id: 'b' }, { isHolderAlive: () => true }).code, 'LOCK.HELD')
     assert.equal(acquireLock(f, { execution_id: 'b' }, { isHolderAlive: () => null }).code, 'LOCK.HELD', 'unknown liveness fails closed')
-    assert.equal(releaseLock(f, { execution_id: 'b' }).code, 'LOCK.NOT_HOLDER')
-    assert.equal(acquireLock(f, { execution_id: 'b' }, { isHolderAlive: () => false }).ok, true)
-    assert.equal(releaseLock(f, { execution_id: 'b' }).ok, true)
+    assert.equal(releaseLock(f, { execution_id: 'b' }).code, 'LOCK.NOT_HOLDER', 'no nonce, no release')
+    assert.equal(releaseLock(f, { execution_id: 'b', nonce: a.nonce }).code, 'LOCK.NOT_HOLDER', 'right nonce, other execution')
+    const b = acquireLock(f, { execution_id: 'b' }, { isHolderAlive: () => false }); assert.equal(b.ok, true)
+    assert.equal(releaseLock(f, { execution_id: 'b', nonce: a.nonce }).code, 'LOCK.NOT_HOLDER', 'the previous holder nonce no longer releases the new holder lock')
+    assert.equal(releaseLock(f, { execution_id: 'b', nonce: b.nonce }).ok, true)
   } finally { rmSync(d, { recursive: true, force: true }) }
 })
 

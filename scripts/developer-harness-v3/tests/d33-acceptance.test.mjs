@@ -458,3 +458,59 @@ test('guest probe v3 reports raw facts (errno names, raw kernel text, device reg
   assert.ok(!src.includes('s2_pe_exec') && src.includes('{"ran": False, "errno": en(e)}'), 'exec results carry the errno name, not the exception class (run-1 "OSError")')
   assert.ok(src.includes('return errno.errorcode.get(n, "E?%s" % n) if isinstance(n, int)'), 'class name only when there is no errno at all')
 })
+
+test('cliHelpEvidence: supported help passes; missing --effort, a missing effort value, a non-zero exit or a binary mismatch fail closed', () => {
+  const prov = 'ab'.repeat(64)
+  const shaLine = `${prov}  /opt/patelrep-claude/bin/claude`
+  const help = ['Usage: claude [options] [prompt]', '  --model <model>      Model for the current session', '  --effort <level>     Effort level for the current session (low, medium,', '                       high, xhigh, max)'].join('\n')
+  const ev = (o = {}) => R.cliHelpEvidence({ out: `${shaLine}\n${help}\n`, exit: 0, provSha512: prov, ...o })
+  const ok = ev()
+  assert.equal(ok.routes_supported, true); assert.equal(ok.exit, 0); assert.equal(ok.binary_sha512, prov); assert.equal(ok.binary_matches_provisioned, true)
+  assert.deepEqual(ok.parsed.efforts, ['low', 'medium', 'high', 'xhigh', 'max']); assert.ok(ok.parsed.has_effort && ok.parsed.has_model)
+  assert.equal(ok.help_sha256, createHash('sha256').update(`${help}\n`).digest('hex')); assert.equal(ok.help_bytes, Buffer.byteLength(`${help}\n`)); assert.equal(ok.help_text, `${help}\n`)
+  assert.equal(ev({ out: `${shaLine}\r\n${help.replace(/\n/g, '\r\n')}\r\n` }).routes_supported, true, 'CRLF output from the ssh transport')
+  // each of these is evidence that the route is NOT supported (never a pass, never a throw)
+  const noEffort = ev({ out: `${shaLine}\n${help.split('\n').slice(0, 2).join('\n')}\n` }); assert.equal(noEffort.routes_supported, false); assert.equal(noEffort.parsed.has_effort, false)
+  const noValue = ev({ out: `${shaLine}\n${help.replace('(low, medium,', '(medium,')}\n` }); assert.equal(noValue.routes_supported, false); assert.ok(!noValue.parsed.efforts.includes('low'), 'haiku routing needs low')
+  assert.equal(ev({ out: `${shaLine}\n${help.replace('--model <model>', '--mode <model>')}\n` }).routes_supported, false, '--model missing')
+  assert.equal(ev({ exit: 1 }).routes_supported, false); assert.equal(ev({ exit: null }).routes_supported, false); assert.equal(ev({ exit: '0' }).routes_supported, false)
+  assert.equal(ev({ exit: 1 }).exit, 1, 'the real exit status is kept as evidence')
+  const other = ev({ provSha512: 'cd'.repeat(64) }); assert.equal(other.binary_matches_provisioned, false); assert.equal(other.routes_supported, false); assert.equal(other.binary_sha512, prov)
+  for (const bad of [undefined, null, 'zz', 'AB'.repeat(64), prov.slice(1)]) assert.equal(ev({ provSha512: bad }).routes_supported, false, String(bad))
+  const noLine = ev({ out: `${help}\n` }); assert.equal(noLine.binary_sha512, null); assert.equal(noLine.binary_matches_provisioned, false); assert.equal(noLine.routes_supported, false)
+  assert.equal(ev({ out: `${shaLine.replace('bin/claude', 'bin/other')}\n${help}\n` }).binary_sha512, null, 'only the pinned install path counts')
+  // malformed input never throws and never passes
+  for (const o of [undefined, {}, { out: null, exit: 0, provSha512: prov }, { out: 42, exit: 0, provSha512: prov }, { out: {}, exit: 0 }, { out: '', exit: 0, provSha512: prov }]) {
+    const r = R.cliHelpEvidence(o); assert.equal(r.routes_supported, false); assert.equal(r.binary_matches_provisioned, false)
+  }
+  assert.deepEqual(R.cliHelpEvidence(), { exit: null, binary_sha512: null, binary_matches_provisioned: false, help_sha256: null, help_bytes: null, output_truncated: null, help_text: null, parsed: null, routes_supported: false })
+  // guest output is untrusted data: control characters are stripped and the stored text is capped (the digest and size cover everything received)
+  const dirty = ev({ out: `${shaLine}\n\u001b[31m${help}\u0007\u0000\n` }); assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(dirty.help_text.replace(/\n/g, ''))); assert.equal(dirty.routes_supported, true)
+  const big = ev({ out: `${shaLine}\n${help}\n${'x'.repeat(200000)}\n` }); assert.ok(Buffer.byteLength(big.help_text) <= 65536); assert.ok(big.help_bytes > 200000); assert.equal(big.routes_supported, true)
+})
+
+test('cliHelpEvidence review: the digest line must be the FIRST non-empty line; the raw capture and the parsed effort list are bounded', () => {
+  const prov = 'ab'.repeat(64); const shaLine = `${prov}  /opt/patelrep-claude/bin/claude`
+  const help = ['  --model <model>      Model', '  --effort <level>     Effort level (low, medium, high, xhigh, max)'].join('\n')
+  const ev = (out, o = {}) => R.cliHelpEvidence({ out, exit: 0, provSha512: prov, ...o })
+  // position of the digest line
+  assert.equal(ev(`\n  \n${shaLine}\n${help}\n`).binary_matches_provisioned, true, 'blank lines before it do not matter')
+  for (const out of [`${help}\n${shaLine}\n`, `warning: something\n${shaLine}\n${help}\n`, `${shaLine.replace(prov, 'cd'.repeat(64))}\n${shaLine}\n${help}\n`]) {
+    const r = ev(out); assert.equal(r.binary_matches_provisioned, false); assert.equal(r.routes_supported, false)
+  }
+  assert.equal(ev(`${help}\n${shaLine}\n`).binary_sha512, null, 'a later look-alike line is not the digest')
+  assert.equal(ev(`${shaLine}\n${help}\n${shaLine.replace(prov, 'cd'.repeat(64))}\n`).binary_sha512, prov, 'the first line decides; a later one is only help text')
+  // raw output cap (256 KiB), also for multi-byte text
+  for (const filler of ['x', '\u20ac']) {
+    const r = ev(`${shaLine}\n${help}\n${filler.repeat(3_000_000)}\n`)
+    assert.equal(r.output_truncated, true); assert.ok(r.help_bytes <= 256 * 1024, String(r.help_bytes)); assert.ok(Buffer.byteLength(r.help_text) <= 64 * 1024); assert.equal(r.routes_supported, true, 'the capped part still holds the help')
+    assert.ok(JSON.stringify(r).length < 512 * 1024, 'the evidence stays small enough for the acceptance record')
+  }
+  assert.equal(ev(`${shaLine}\n${help}\n`).output_truncated, false)
+  // parsed effort list: at most 16 entries of 1-16 lowercase letters, nothing else
+  const many = Array.from({ length: 40 }, (_, i) => `a${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + Math.floor(i / 26))}`)
+  const flood = ev(`${shaLine}\n  --model <model> m\n  --effort <level> e (${many.join(', ')})\n`)
+  assert.ok(flood.parsed.efforts.length <= 16, String(flood.parsed.efforts.length)); assert.ok(flood.parsed.efforts.every((e) => /^[a-z]{1,16}$/.test(e))); assert.equal(flood.routes_supported, false)
+  const odd = ev(`${shaLine}\n  --model <model> m\n  --effort <level> e (low, ${'z'.repeat(17)}, me dium, high, ${'y'.repeat(16)})\n`)
+  assert.deepEqual(odd.parsed.efforts, ['low', 'high', 'y'.repeat(16)], 'over-long and non-plain entries are dropped')
+})

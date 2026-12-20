@@ -139,9 +139,9 @@ export async function recoverOnStart(e, { lockFile, isHolderAlive = (rec) => isP
   if (witness) { const g = checkNotRolledBack(L, witness); if (!g.ok) return { ok: false, code: g.code } }
   if (L.file && L.file !== ':memory:' && existsSync(`${L.file}.restore-journal.json`)) return { ok: false, code: 'RESTORE.JOURNAL_PENDING' } // review S-4: an unsealed restore is completed by recoverLedger, never run // D3.5 (review CR-9): a ledger behind a trusted witness never runs
   const ex = startupExclusionCheck(L, startup); if (!ex.ok) return { ok: false, code: ex.code } // D3.9-R2 (R-D38-8): nothing is written before the exclusion is proven
-  const lock = acquireLock(lockFile, { execution_id: 'controller', acquired_at: new Date(L.now()).toISOString() }, { isHolderAlive })
+  const lock = acquireLock(lockFile, { execution_id: 'controller', acquired_at: new Date(L.now()).toISOString() }, { isHolderAlive, strict: true }) // strict: a leftover takeover mutex is never broken automatically (LOCK.TAKEOVER_BUSY is returned as is; an operator removes it)
   if (!lock.ok) return { ok: false, code: lock.code }
-  if (startup) { const t = await startupTrustChecks(startup); if (!t.ok) { releaseLock(lockFile, { execution_id: 'controller' }); return { ok: false, code: t.code } } } // containment and restore admission BEFORE any start-up mutation
+  if (startup) { const t = await startupTrustChecks(startup); if (!t.ok) { releaseLock(lockFile, { execution_id: 'controller', nonce: lock.nonce }); return { ok: false, code: t.code } } } // containment and restore admission BEFORE any start-up mutation
   const uncertain = markDispatchedAsUncertain(L)
   const requeued = requeueClaimedOutbox(L)
   const prevTick = Number(L.meta('last_tick_at') ?? 0); const now = L.now()
@@ -153,5 +153,5 @@ export async function recoverOnStart(e, { lockFile, isHolderAlive = (rec) => isP
   // Gamma S11 (Sonnet S10 F1): through the same coordinated path as the tick (recovery-supervisor.mjs superviseOrphan): a restart never re-checks a held lease before its persisted deadline or after it went to the owner
   for (const l of L.liveLeases()) slots.push({ task_id: l.task_id, lease_id: l.lease_id, ...(await superviseOrphan(e, l, { reason: 'HOST_RESTARTED' })) })
   const slot = slots.find((x) => !x.cleared) ?? slots[0] ?? { cleared: true }
-  return { ok: true, uncertain_intents: uncertain, outbox_requeued: requeued, clock_jump: !!clockJump, slot, slots, release: () => releaseLock(lockFile, { execution_id: 'controller' }) }
+  return { ok: true, uncertain_intents: uncertain, outbox_requeued: requeued, clock_jump: !!clockJump, slot, slots, release: () => releaseLock(lockFile, { execution_id: 'controller', nonce: lock.nonce }) }
 }

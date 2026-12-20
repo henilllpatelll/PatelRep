@@ -187,6 +187,7 @@ test('Gamma E-12 proxy backpressure, upstream to client: a non-reading client pa
     await until(() => t.sides.up?.isPaused() === true || (t.sides.client?.writableLength ?? 0) > BOUND, 15000, 'the proxy to pause its upstream side')
     let peak = 0; for (let i = 0; i < 30; i += 1) { peak = Math.max(peak, t.sides.client.writableLength, t.sides.up.readableLength); await sleep(10) }
     assert.ok(peak <= BOUND, `proxy-side buffering ${peak} B exceeds ${BOUND} B while the client is not reading`)
+    assert.equal(t.sides.up.isPaused(), true, 'still paused while the client does not drain')
     const h = createHash('sha256'); let got = 0
     t.s.on('data', (c) => { h.update(c); got += c.length }); t.s.resume()
     await until(() => got === PAYLOAD_BYTES, 30000, 'every byte to the client')

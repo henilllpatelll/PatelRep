@@ -12,7 +12,7 @@ import { startNativeJob } from '../../orchestrator/exclusion/native-helper-drive
 import { isPolicyAuthority, nativeHelperPin } from '../../orchestrator/live/policy-authority.mjs'
 import { shellQuote } from '../../runtime/launcher.mjs'
 import { buildQemuArgs } from '../../runtime/qemu-args.mjs'
-import { SSH, createOverlay as createOverlayDisk, freePort, killWorkerProcesses, processFacts, sshArgs, sshExec } from '../../runtime/vm-controller.mjs'
+import { SSH, assertQemuBinary, createOverlay as createOverlayDisk, freePort, killWorkerProcesses, processFacts, sshArgs, sshExec } from '../../runtime/vm-controller.mjs'
 
 export const GUEST = Object.freeze({ home: '/home/worker', tasks: '/home/worker/tasks', dh3: '/home/worker/.dh3', mirror: '/srv/dh3/mirror.git', git: '/usr/bin/git', path: '/usr/local/bin:/usr/bin:/bin' })
 const SENTINEL = /^\{"type":"dh3_exit","code":(\d{1,3})\}$/
@@ -174,6 +174,8 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
       },
       async start({ instanceId }) {
         if (vm?.job.alive()) return { ok: false, code: 'WORKER.ALREADY_RUNNING' }
+        // the QEMU executable must equal its sha256 pin before it is launched (fail closed: the code carries no file name, so the handler keeps it)
+        try { assertQemuBinary(L, 'qemu-system-x86_64.exe') } catch (e) { return { ok: false, code: `WORKER.${/^VM\.(QEMU_BINARY_[A-Z_]+|NO_QEMU_BINARY_PIN)/.exec(String(e?.message))?.[1] ?? 'QEMU_BINARY_UNVERIFIED'}` } }
         const port = cfg.ssh_port ?? await freePort(); cfg.ssh_port = port
         const j = await startNativeJob({ pin: jobPin, jobId: 'dh3-worker-vm', command: L.qemu, args: buildQemuArgs({ name: cfg.name, ramMb: cfg.ram_mb, cpus: cfg.cpus, accel: cfg.accel, taskDisk: W.task, authDisk: W.auth, seedIso: null, sshPort: port }) })
         if (!j.ok) return { ok: false, code: j.code }

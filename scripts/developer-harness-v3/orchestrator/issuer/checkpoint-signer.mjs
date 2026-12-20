@@ -77,8 +77,8 @@ export class CheckpointStore {
     if (!isPlainObject(details) || !isPlainObject(envelope) || !isPlainObject(envelope.payload)) return refuse('WITNESS.CHECKPOINT_MALFORMED')
     let same = false; try { same = canonicalize(envelope.payload.details) === canonicalize(details) && envelope.payload.subject === CHECKPOINT_SUBJECT } catch { same = false }
     if (!same) return refuse('WITNESS.CHECKPOINT_ENVELOPE_MISMATCH')
-    const lockFile = `${this.file}.lock`; const lock = acquireLock(lockFile, { execution_id: 'reader-checkpoint', acquired_at: new Date().toISOString() }, { isHolderAlive: holderAlive })
-    if (!lock.ok) return refuse('WITNESS.CHECKPOINT_STORE_BUSY')
+    const lockFile = `${this.file}.lock`; const lock = acquireLock(lockFile, { execution_id: 'reader-checkpoint', acquired_at: new Date().toISOString() }, { isHolderAlive: holderAlive, strict: true }) // strict: a leftover takeover mutex is never broken automatically
+    if (!lock.ok) return Object.freeze({ ...refuse('WITNESS.CHECKPOINT_STORE_BUSY'), lock_code: lock.code ?? null })
     try {
       let s; try { s = this.#load() } catch (e) { return refuse(e.code) }
       if (details.ledger_identity !== s.ledger_identity) return refuse('WITNESS.LEDGER_IDENTITY_CHANGED')

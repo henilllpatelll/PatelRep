@@ -3,7 +3,7 @@
 // REPLAY prevention (evidence, nonces, intents/effects, fencing) after a restore. The "trusted" witness used here is explicitly SIMULATED.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { acquireLock } from '../lib/atomic.mjs'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
@@ -138,5 +138,17 @@ test('rollback guard: a ledger file swapped back by hand (behind the trusted wit
     const old = Ledger.open(path.join(tmp(), 'other.sqlite')); old.setMeta('ledger_id', L.meta('ledger_id'))
     assert.equal(checkNotRolledBack(old, trusted).code, 'LEDGER.ROLLBACK_DETECTED'); old.close()
     assert.equal(checkNotRolledBack(L, fileWitness(dirs.witness)).code, 'LEDGER.FRESHNESS_UNVERIFIED')
+  } finally { h.close() }
+})
+
+test('lock takeover is STRICT: a dead controller behind a leftover takeover mutex blocks the restore with LOCK.TAKEOVER_BUSY (nothing is touched); the restore lock is released by its nonce', async () => {
+  const { h, L, dirs } = await world()
+  try {
+    createBackup(L, dirs.backups, { freeMb: BIG })
+    const lock = path.join(dirs.backups, 'strict.lock'); writeFileSync(lock, JSON.stringify({ execution_id: 'ledger-recovery', pid: 999999, nonce: 'deadnonce', acquired_at: 'x' })); writeFileSync(`${lock}.takeover`, '{"pid":999999,"nonce":"m"}')
+    const args = { liveFile: h.dirs.ledger, backupDir: dirs.backups, candidateDir: dirs.cand, quarantineDir: dirs.q, lockFile: lock, witness: null, isHolderAlive: notAlive }
+    assert.equal(recoverLedger(args).code, 'LOCK.TAKEOVER_BUSY'); assert.equal(JSON.parse(readFileSync(lock, 'utf8')).nonce, 'deadnonce'); assert.ok(existsSync(`${lock}.takeover`))
+    rmSync(`${lock}.takeover`)
+    assert.equal(recoverLedger(args).code, 'RESTORE.LIVE_LEDGER_HEALTHY'); assert.equal(existsSync(lock), false, 'the recovery lock was released with its own nonce')
   } finally { h.close() }
 })

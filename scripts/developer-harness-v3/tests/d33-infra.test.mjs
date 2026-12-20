@@ -11,8 +11,9 @@ import { createLoginRelay, loginOutputProblems, sanitizeTerminal } from '../runt
 import { checkBundleBytes, importBundle } from '../runtime/artifact-transfer.mjs'
 import { resolveGit } from '../authority/trusted-git.mjs'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { fetchVerified, loadArtifacts, packageInstallSteps, parseDigest, parseGpgStatus, pinnedPackageFiles, pinnedPackagesInstalled, plan, rollback } from '../infra/setup.mjs'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { fetchVerified, loadArtifacts, packageInstallSteps, parseDigest, parseGpgStatus, pinnedPackageFiles, pinnedPackagesInstalled, plan, qemuBinaryPins, rollback, verifyQemuBinaries } from '../infra/setup.mjs'
+import { assertQemuBinary, createOverlay, qemuImg, startVm } from '../runtime/vm-controller.mjs'
 import { isInside, layout } from '../infra/layout.mjs'
 import { atomicWriteJson } from '../lib/atomic.mjs'
 import { MANAGED_SETTINGS } from '../runtime/launcher.mjs'
@@ -210,4 +211,233 @@ test('the pinned version is detected from pacman\'s local database only, and the
     assert.match(steps[3], /^pacman -U --noconfirm --needed '/)
     assert.throws(() => packageInstallSteps(layout(path.join(d, "it's", 'PatelRep', 'dh3')), pkgs), /SETUP\.UNSAFE_PACKAGE_PATH/)
   } finally { rmSync(d, { recursive: true, force: true }) }
+})
+test('QEMU binary pin: artifacts.json pins qemu-system-x86_64.exe and qemu-img.exe; verifyQemuBinaries accepts the exact bytes and refuses a changed, missing, unpinned or malformed pin', () => {
+  const art = loadArtifacts()
+  const pins = qemuBinaryPins(art)
+  assert.deepEqual(pins.map((p) => p.file), ['qemu-system-x86_64.exe', 'qemu-img.exe'])
+  assert.deepEqual(pins.map((p) => [p.sha256, p.bytes]), [['d0343ee35fc78d25c1207780acfc15fe12d893134347ddc36082cd1aaa605f9d', 25651948], ['fcd97ab14862887d3a0718f8b8ef18f2c63107d7f1e290f5849356ede319b5b2', 1967026]])
+  // each executable is traced to the sha256-pinned package file it was extracted from
+  for (const [file, pkg] of [['qemu-system-x86_64.exe', 'mingw-w64-ucrt-x86_64-qemu'], ['qemu-img.exe', 'mingw-w64-ucrt-x86_64-qemu-image-util']]) {
+    const b = art.qemu_binaries[file]; const f = art.msys2_package_files.find((x) => x.name === pkg)
+    assert.equal(b.package, pkg); assert.equal(b.package_version, f.version); assert.equal(b.package_sha256, f.sha256, `${file} comes from the pinned ${pkg}`)
+    assert.ok(/^[0-9a-f]{64}$/.test(b.package_sha256) && b.source.includes('sha256-pinned package'))
+  }
+  assert.match(art.qemu_version_note, /qemu_binaries/)
+  const d = mkdtempSync(path.join(os.tmpdir(), 'd33-qpin-'))
+  try {
+    const L = layout(path.join(d, 'PatelRep', 'dh3')); mkdirSync(path.dirname(L.qemu), { recursive: true })
+    const sys = Buffer.from('fake qemu-system bytes'); const img = Buffer.from('fake qemu-img')
+    const h = (b) => createHash('sha256').update(b).digest('hex')
+    const fake = { ...art, qemu_binaries: { 'qemu-system-x86_64.exe': { sha256: h(sys), bytes: sys.length }, 'qemu-img.exe': { sha256: h(img), bytes: img.length } } }
+    writeFileSync(L.qemu, sys); writeFileSync(L.qemuImg, img)
+    const ok = verifyQemuBinaries(L, fake); assert.equal(ok.ok, true); assert.equal(ok.code, null); assert.deepEqual(ok.observed, { 'qemu-system-x86_64.exe': h(sys), 'qemu-img.exe': h(img) })
+    assert.equal(verifyQemuBinaries(L, fake, { only: 'qemu-img.exe' }).ok, true)
+    assert.equal(verifyQemuBinaries(L, art).code, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64.exe', 'the real pins refuse these fake files')
+    // changed bytes of the same size, then a different size
+    const flipped = Buffer.from(sys); flipped[0] ^= 1; writeFileSync(L.qemu, flipped)
+    assert.deepEqual([verifyQemuBinaries(L, fake).ok, verifyQemuBinaries(L, fake).code], [false, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64.exe'])
+    assert.equal(verifyQemuBinaries(L, fake, { only: 'qemu-img.exe' }).ok, true, 'only the named file is checked')
+    writeFileSync(L.qemu, Buffer.concat([sys, Buffer.from('x')])); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64.exe')
+    assert.equal(verifyQemuBinaries(L, fake).observed['qemu-system-x86_64.exe'], `size:${sys.length + 1}`)
+    writeFileSync(L.qemu, sys); writeFileSync(L.qemuImg, Buffer.from('fake qemu-imX')); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-img.exe')
+    // missing, or not a file
+    rmSync(L.qemuImg); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_ABSENT:qemu-img.exe')
+    mkdirSync(L.qemuImg); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_ABSENT:qemu-img.exe', 'a directory is not the binary')
+    rmSync(L.qemuImg, { recursive: true }); writeFileSync(L.qemuImg, img)
+    // unpinned or malformed pins are refused (and never vacuously accepted)
+    const bad = (edit) => { const a = structuredClone(fake); edit(a.qemu_binaries); return a }
+    for (const [name, a] of [['absent', { ...art, qemu_binaries: undefined }], ['null', { ...art, qemu_binaries: null }], ['array', { ...art, qemu_binaries: [] }], ['empty', bad((q) => { delete q['qemu-img.exe']; delete q['qemu-system-x86_64.exe'] })],
+      ['one file only', bad((q) => { delete q['qemu-img.exe'] })], ['extra file', bad((q) => { q['other.exe'] = q['qemu-img.exe'] })],
+      ['short sha256', bad((q) => { q['qemu-img.exe'].sha256 = h(img).slice(1) })], ['uppercase sha256', bad((q) => { q['qemu-img.exe'].sha256 = h(img).toUpperCase() })], ['no sha256', bad((q) => { delete q['qemu-img.exe'].sha256 })],
+      ['zero bytes', bad((q) => { q['qemu-img.exe'].bytes = 0 })], ['fractional bytes', bad((q) => { q['qemu-img.exe'].bytes = 1.5 })], ['string bytes', bad((q) => { q['qemu-img.exe'].bytes = String(img.length) })], ['null entry', bad((q) => { q['qemu-img.exe'] = null })]]) {
+      assert.throws(() => qemuBinaryPins(a), /SETUP\.NO_QEMU_BINARY_PIN/, name)
+      const r = verifyQemuBinaries(L, a); assert.equal(r.ok, false, name); assert.equal(r.code, 'NO_QEMU_BINARY_PIN', name)
+    }
+    assert.equal(verifyQemuBinaries(L, fake, { only: 'qemu-other.exe' }).code, 'NO_QEMU_BINARY_PIN', 'an unknown file name is not a vacuous pass')
+    assert.throws(() => qemuBinaryPins(undefined), /SETUP\.NO_QEMU_BINARY_PIN/)
+  } finally { rmSync(d, { recursive: true, force: true }) }
+})
+
+test('startVm refuses a QEMU binary that does not match its pin before writing the command line or launching anything', async () => {
+  const d = mkdtempSync(path.join(os.tmpdir(), 'd33-startvm-'))
+  try {
+    const L = layout(path.join(d, 'PatelRep', 'dh3')); const W = L.worker('w1'); mkdirSync(W.dir, { recursive: true })
+    const opts = { name: 'dh3-w1', ramMb: 1024, cpus: 2, accel: 'tcg' }
+    const untouched = () => { assert.deepEqual(readdirSync(W.dir), [], 'nothing is written into the worker directory'); assert.equal(existsSync(path.join(W.dir, 'qemu-cmdline.txt')), false) }
+    // absent, then present with other bytes (and the right file name): each is refused before anything is written or spawned (this would also fail on a host without PowerShell)
+    await assert.rejects(startVm(L, W, opts), /^Error: VM\.QEMU_BINARY_ABSENT:qemu-system-x86_64\.exe$/); untouched()
+    mkdirSync(path.dirname(L.qemu), { recursive: true }); writeFileSync(L.qemu, 'MZ not the pinned qemu')
+    await assert.rejects(startVm(L, W, opts), /^Error: VM\.QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64\.exe$/); untouched()
+    // qemu-img is held to its pin too, before it can be spawned
+    assert.throws(() => qemuImg(L, ['--version']), /^Error: VM\.QEMU_BINARY_ABSENT:qemu-img\.exe$/)
+    writeFileSync(L.qemuImg, 'MZ not the pinned qemu-img')
+    assert.throws(() => qemuImg(L, ['--version']), /^Error: VM\.QEMU_BINARY_DIGEST_MISMATCH:qemu-img\.exe$/)
+    assert.throws(() => createOverlay(L, path.join(W.dir, 'o.qcow2'), path.join(W.dir, 'b.qcow2'), 1), /VM\.QEMU_BINARY_DIGEST_MISMATCH:qemu-img\.exe/)
+    assert.throws(() => assertQemuBinary(L, 'qemu-img.exe', { qemu_binaries: null }), /^Error: VM\.NO_QEMU_BINARY_PIN$/)
+    untouched()
+  } finally { rmSync(d, { recursive: true, force: true }) }
+})
+
+test('review N1: a malformed percent-escape in a login URL aborts and kills ssh; nothing escapes the relay', () => {
+  const run = (chunks, { end = true } = {}) => { const out = []; let killed = 0; let ab = null; const r = createLoginRelay({ write: (t) => out.push(t), kill: () => { killed += 1 }, onAbort: (p) => { ab = p } }); for (const c of chunks) r.push(c); if (end) r.end(); return { r, text: out.join(''), killed, ab } }
+  for (const line of ['Open https://claude.ai/oauth/authorize?state=%E0%A4%A\n', 'Open https://claude.ai/oauth/authorize?code=%\n', 'https://claude.ai/x?%\n']) {
+    const x = run([line]); assert.deepEqual(x.ab, ['LOGIN.URL_UNPARSABLE'], line); assert.equal(x.killed, 1, `${line}: ssh is killed exactly once`); assert.equal(x.text, '', `${line}: nothing is displayed`)
+    x.r.push('harmless\n'); x.r.end(); assert.equal(x.killed, 1); assert.deepEqual(x.r.aborted(), ['LOGIN.URL_UNPARSABLE'], 'the abort is final')
+  }
+  const split = run(['Open https://claude.ai/oauth/auth', 'orize?state=%E0%A4%A\n', 'more\n']); assert.deepEqual(split.ab, ['LOGIN.URL_UNPARSABLE']); assert.equal(split.killed, 1); assert.ok(!split.text.includes('%E0'), split.text)
+  const tail = run(['Open https://claude.ai/oauth/authorize?state=%E0%A4%A']); assert.deepEqual(tail.ab, ['LOGIN.URL_UNPARSABLE'], 'the unfinished final fragment is checked too'); assert.equal(tail.text, '')
+  // a well-formed escape is still fine
+  const fine = run(['Open https://claude.ai/oauth/authorize?scope=user%3Ainference\n']); assert.equal(fine.ab, null); assert.equal(fine.killed, 0); assert.match(fine.text, /user%3Ainference/)
+  // a relay whose kill and abort callback both throw is still aborted and still shows nothing
+  const shown = []; let attempts = 0
+  const r = createLoginRelay({ write: (t) => shown.push(t), kill: () => { attempts += 1; throw new Error('ssh already gone') }, onAbort: () => { throw new Error('reporter broke') } })
+  assert.doesNotThrow(() => r.push('Open https://claude.ai/oauth/authorize?state=%E0%A4%A\n'))
+  assert.deepEqual(r.aborted(), ['LOGIN.URL_UNPARSABLE']); assert.equal(attempts, 1)
+  assert.doesNotThrow(() => { r.push('after\n'); r.end() }); assert.deepEqual(shown, [], 'nothing reaches the display, before or after'); assert.deepEqual(r.aborted(), ['LOGIN.URL_UNPARSABLE']); assert.equal(attempts, 1)
+})
+
+const relayRun = (chunks, { end = true } = {}) => { const out = []; let killed = 0; let ab = null; const r = createLoginRelay({ write: (t) => out.push(t), kill: () => { killed += 1 }, onAbort: (p) => { ab = p } }); for (const c of chunks) r.push(c); if (end) r.end(); return { r, text: out.join(''), killed, ab } }
+
+test('review P2-1: a lone carriage return never reaches the display, so the guest cannot compose an unchecked URL by overwriting the line', () => {
+  assert.equal(sanitizeTerminal('a\rb'), 'a\nb'); assert.equal(sanitizeTerminal('a\r\nb'), 'a\r\nb', 'CRLF is kept'); assert.equal(sanitizeTerminal('a\r'), 'a\n'); assert.equal(sanitizeTerminal('a\r\r\nb'), 'a\n\r\nb')
+  const attack = relayRun(['        evil.example/login\rhttps://\n'])
+  assert.ok(attack.ab, 'the composed link text (a bare https:// after the overwritten line) is refused'); assert.equal(attack.text, ''); assert.equal(attack.killed, 1)
+  const benign = relayRun(['        some text:\rhttps://claude.ai/ok\n'])
+  assert.equal(benign.ab, null); assert.ok(!benign.text.includes('\r'), 'no lone CR is displayed'); assert.equal(benign.text, '        some text:\nhttps://claude.ai/ok\n', 'what is shown is exactly what was checked: two separate lines, nothing composes into a link')
+  // the same trick hiding a create_api_key / foreign URL behind a harmless prefix is checked as the URL it is
+  for (const line of ['safe text\rhttps://platform.claude.com/oauth/authorize?scope=org:create_api_key\n', 'safe text\rhttps://evil.example/login\n', 'https://claude.ai/ok        \rhttps://evil.example/x\n']) { const x = relayRun([line]); assert.ok(x.ab, line); assert.equal(x.killed, 1); assert.equal(x.text, '') }
+  // a CR at the end of one chunk and the LF in the next never leaves a CR to overwrite anything
+  const split = relayRun(['https://claude.ai/oauth/authorize?scope=user:inference\r', '\n', 'Paste code here:']); assert.equal(split.ab, null); assert.ok(!/\r(?!\n)/.test(split.text), JSON.stringify(split.text))
+})
+
+test('review P2-2/P2-4: every scheme-like token is a URL start of its own — inside another URL and after a word character', () => {
+  const embedded = relayRun(['https://claude.ai/x#(https://platform.claude.com/oauth/authorize?scope=org:create_api_key\n'])
+  assert.ok(embedded.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), 'the inner URL is checked on its own'); assert.equal(embedded.killed, 1); assert.equal(embedded.text, '')
+  const innerHost = relayRun(['https://claude.ai/x?next=(https://evil.example/y\n']); assert.ok(innerHost.ab?.some((p) => p.startsWith('LOGIN.URL_HOST_NOT_ALLOWED:evil.example')))
+  for (const line of ['_https://evil.example/x\n', '1https://evil.example/x\n', '1https:/evil.example/x\n', 'ahttps://evil.example/x\n', 'see=https://evil.example/x\n', '(https://evil.example/x)\n']) {
+    const x = relayRun([line]); assert.ok(x.ab?.length > 0, line); assert.equal(x.killed, 1, line); assert.equal(x.text, '', line)
+  }
+  assert.ok(loginOutputProblems('xhttps://claude.ai/x').includes('LOGIN.URL_NOT_HTTPS'), 'a longer scheme word is another scheme, refused')
+  assert.ok(loginOutputProblems('x ftp://claude.ai/x').includes('LOGIN.URL_NOT_HTTPS'))
+  // regression: ordinary allowed URLs (plain, with an allowed URL inside, with scope names containing a colon) still pass unchanged
+  for (const ok of ['Open https://claude.ai/oauth/authorize?scope=user:inference&state=a_b-1\n', 'https://claude.ai/x?next=https://platform.claude.com/y\n', 'Visit (https://claude.com/login) now\n', 'HTTPS://CLAUDE.AI/x\n']) { const x = relayRun([ok]); assert.equal(x.ab, null, ok); assert.equal(x.text, ok, ok) }
+  // linear behaviour on a hostile long run (no nested quantifier backtracking)
+  const t0 = Date.now(); loginOutputProblems(`${'a'.repeat(8000)}\n${'https:'.repeat(1300)}\n${'a1+.-'.repeat(1600)}`); assert.ok(Date.now() - t0 < 2000)
+})
+
+test('review P2-3: Unicode format characters and line separators are stripped before checking and display; a URL split by one is checked as it is displayed', () => {
+  assert.equal(sanitizeTerminal('a\u202Eb\u200Bc\uFEFFd\u2066e\u2069f\u2028g\u2029h'), 'abcdefgh')
+  const shown = relayRun(['Code: \u202Eabc\u200Bdef\uFEFF ok\n']); assert.equal(shown.ab, null); assert.equal(shown.text, 'Code: abcdef ok\n', 'displayed without the hidden characters')
+  // fail-closed choice: the characters are REMOVED, so what is validated and shown is the joined URL. A split allowed URL therefore validates as the allowed URL it displays as, and a split foreign host aborts.
+  const split = relayRun(['https://claude.ai/o\u200Bauth/author\u202Eize?scope=user:inference\n']); assert.equal(split.ab, null); assert.equal(split.text, 'https://claude.ai/oauth/authorize?scope=user:inference\n')
+  const bad = relayRun(['https://evil\u200B.example/x\n']); assert.ok(bad.ab?.some((p) => p.startsWith('LOGIN.URL_HOST_NOT_ALLOWED')), JSON.stringify(bad.ab)); assert.equal(bad.text, '')
+  const sneaky = relayRun(['https://claude.ai\u200B.evil.example/x\n']); assert.ok(sneaky.ab, 'the zero-width character cannot turn a foreign host into an allowed-looking one'); assert.equal(sneaky.text, '')
+  const scheme = relayRun(['ht\u200Btps://evil.example/x\n']); assert.ok(scheme.ab, 'a scheme split by a zero-width character is checked as https'); assert.equal(scheme.text, '')
+})
+
+test('vm-backend vm.start verifies the QEMU executable against its pin before the native job is started (source guard: the backend needs a policy authority no test can mint)', () => {
+  const src = readFileSync(new URL('../transports/supervisor/vm-backend.mjs', import.meta.url), 'utf8').replace(/\/\/[^\n]*/g, '')
+  const start = src.indexOf('async start({ instanceId })'); const job = src.indexOf('startNativeJob({ pin: jobPin, jobId: \'dh3-worker-vm\'', start); const check = src.indexOf("assertQemuBinary(L, 'qemu-system-x86_64.exe')", start)
+  assert.ok(start > 0 && job > start, 'the VM start is where it was'); assert.ok(check > start && check < job, 'the pin check runs before the VM job is started')
+  assert.match(src.slice(check - 6, job), /^try \{ assertQemuBinary\(L, 'qemu-system-x86_64\.exe'\) \} catch \(e\) \{ return \{ ok: false, code: /, 'a failed check returns a refusal and never falls through to the launch')
+})
+
+test('review P2-9: a URL that only exists across soft-wrapped rows is checked — rows are joined WITHOUT their line break; a bare scheme at the end of a row is refused', () => {
+  const W = 'x'.repeat(40)
+  // the host continues on the next row
+  for (const [a, b] of [[`${W} https://claude.ai`, '.evil.example/login'], [`${W} https://`, 'evil.example/login'], [`${W} https://claude.ai/oauth/authorize?scope=org`, ':create_api_key'], [`${W} http`, 's://evil.example/x'], [`${W} https://claude.ai/ok`, '?next=(https://evil.example/']]) {
+    for (const chunks of [[`${a}\n${b}\n`], [`${a}\n`, `${b}\n`]]) { const x = relayRun(chunks); assert.ok(x.ab?.length > 0, JSON.stringify([a, b, chunks.length])); assert.equal(x.killed, 1) }
+  }
+  // a URL wrapped over THREE rows, each row shown on its own: the first row stays in the rolling tail
+  const three = relayRun([`${W} https://claude.ai\n`, `${'.evil.example/'}${'a'.repeat(60)}\n`, '?scope=org:create_api_key\n']); assert.ok(three.ab?.length > 0); assert.equal(three.killed, 1)
+  // a bare scheme with no URL body (end of the text) is a problem, not skipped
+  for (const t of ['see https://', 'see http://\n', 'see https:', 'x https:\\\\']) assert.ok(loginOutputProblems(t).includes('LOGIN.URL_UNPARSABLE'), t)
+  const bare = relayRun(['Open https://\n']); assert.ok(bare.ab?.length > 0); assert.equal(bare.text, '')
+  assert.deepEqual(loginOutputProblems('use https: for it'), [], 'prose that merely mentions the scheme is not a bare URL')
+  // regression: the real shape of the login — the authorize URL on its own line followed by ordinary prompt text — still passes, also when the lines arrive piece by piece and the tail rolls
+  const url = 'https://claude.ai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&state=a_b-1'
+  for (const chunks of [[`Opening browser to sign in\nIf the browser did not open, visit: ${url}\nPaste code here if prompted > `], [`Browser did not open? Use the url below to sign in\n\n${url}\n\nPaste code here if prompted > `], ['Use the url below:\n', `${url}\n`, 'Paste code here if prompted > '], ['Please visit:\n', `${url}\n`, 'Paste code here:']]) {
+    const x = relayRun(chunks); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.killed, 0); assert.equal(x.text, chunks.join(''))
+  }
+  const long = relayRun(Array.from({ length: 60 }, (_, i) => `ordinary line number ${i} of the sign-in help text\n`).concat(['Use the link below:\n', `${url}\n`, 'Paste code here:'])); assert.equal(long.ab, null, 'a long ordinary output passes')
+  // KNOWN STRICTNESS of the join model (see the model comment in login-relay.mjs): a row that ENDS IN A LETTER followed directly (single row break) by a row that starts with a URL joins into one token (`belowhttps://...`),
+  // which is refused as another scheme. With punctuation or a blank row between, or the URL on the same row, it passes. Pinned here so a change of this behaviour is a deliberate decision.
+  for (const chunks of [[`Please visit the page at\n${url}\n`], ['Use the url below\n', `${url}\n`], ['Please visit\n', `${url}\n`, 'Paste code here:']]) assert.ok(relayRun(chunks).ab?.includes('LOGIN.URL_NOT_HTTPS'), JSON.stringify(chunks))
+  assert.equal(relayRun([`Please visit the page at\n\n${url}\n`]).ab, null, 'a blank row between is a break'); assert.equal(relayRun([`Please visit the page at ${url}\n`]).ab, null)
+})
+
+test('review P2-4: every inner http(s) start is validated — the scheme-word scan can no longer swallow it', () => {
+  for (const line of ['ahttps:/evil.example/x\n', 'Openhttps:/evil.example/login\n', 'Openhttps:evil.example/login\n', 'x.https:\\\\evil.example/login\n', 'Open1https:/evil.example/login\n']) { const x = relayRun([line]); assert.ok(x.ab?.some((p) => p.startsWith('LOGIN.URL_HOST_NOT_ALLOWED') || p === 'LOGIN.URL_NOT_HTTPS'), `${line} ${JSON.stringify(x.ab)}`); assert.equal(x.text, '') }
+  assert.deepEqual(loginOutputProblems('Openhttps:/claude.ai/x'), [], 'an allowed host behind a glued prefix is still an allowed URL')
+})
+
+test('review P2-9 consistency: pass 2 reads URLs with exactly the pattern pass 1 matches (edit one copy alone and this fails), and the in-guest help command is bounded by timeout', () => {
+  const src = readFileSync(new URL('../runtime/login-relay.mjs', import.meta.url), 'utf8')
+  const pass1 = /matchAll\(\/\\b(\(\?:.*?\))\/gi\)/.exec(src)?.[1]; const at = /const URL_AT = \/(\(\?:.*?\))\/iy/.exec(src)?.[1]
+  assert.ok(pass1 && at, 'both patterns are found'); assert.equal(pass1, at, 'pass 2 skips a boundary start only because pass 1 validated the same span with the same pattern')
+  assert.equal(src.split(pass1).length - 1, 2, 'exactly the two copies exist')
+  const acc = readFileSync(new URL('../isolation/acceptance.mjs', import.meta.url), 'utf8')
+  assert.ok(acc.includes('HOME="$d" timeout -k 5 60 /opt/patelrep-claude/bin/claude --help;'), 'the guest help runs under the in-guest timeout wrapper, with the temporary HOME')
+  assert.ok(acc.indexOf('timeout -k 5 60 /opt/patelrep-claude/bin/claude --help') < acc.indexOf("proxy = await startEgressProxy"), 'and it runs before the egress channel exists')
+})
+
+test('review P2-9b: an open URL run is carried WHOLE across chunks (a run longer than any fixed tail keeps its scheme row); a run over the 8 KiB cap aborts; blank and indented rows end a run', () => {
+  // the exact attack: an allowed-host URL padded with dot segments past 1024 characters, ending at the margin; the continuation comes in a SEPARATE chunk
+  const row1 = `https://platform.claude.com${'/.'.repeat(600)}/oauth/authorize\n`; assert.ok(row1.length > 1024 && row1.length < 8192)
+  assert.deepEqual(loginOutputProblems(row1), [], 'passes alone'); assert.deepEqual(loginOutputProblems('?code=true&client_id=abc&scope=org:create_api_key\n'), [], 'and so does the continuation alone')
+  const attack = relayRun([row1, '?code=true&client_id=abc&scope=org:create_api_key\n']); assert.ok(attack.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), JSON.stringify(attack.ab)); assert.equal(attack.killed, 1); assert.equal(attack.text, row1, 'the first row was shown before the continuation arrived; nothing after it')
+  const oneChunk = relayRun([`${row1}?code=true&client_id=abc&scope=org:create_api_key\n`]); assert.ok(oneChunk.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'))
+  // several rows each longer than the old tail, the run stays open over all of them
+  const rows = ['https://claude.ai', `/${'a/'.repeat(500)}`, `${'b/'.repeat(500)}`, '?scope=org:create_api_key'].map((r) => `${r}\n`); const many = relayRun(rows); assert.ok(many.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), JSON.stringify(many.ab))
+  // the cap: an open run over MAX_LOGIN_LINE aborts (fail closed, the existing code), in separate chunks and in one
+  const big = `https://claude.ai/${'a'.repeat(8000)}\n`; assert.ok(big.length < 8192 && loginOutputProblems(big).length === 0)
+  const capped = relayRun([big, `${'b'.repeat(500)}\n`]); assert.deepEqual(capped.ab, ['LOGIN.LINE_TOO_LONG']); assert.equal(capped.killed, 1)
+  assert.deepEqual(relayRun([`${big}${'b'.repeat(500)}\n`]).ab, ['LOGIN.LINE_TOO_LONG'], 'the same two rows in ONE chunk are over the cap too')
+  assert.deepEqual(relayRun([big, `${'b'.repeat(100)}\n`]).ab, null, 'a run under the cap is fine'); assert.deepEqual(relayRun([`${big}${'b'.repeat(100)}\n`]).ab, null)
+  // a blank row, a row starting with white space, or a row that does not continue the run closes it (and the run is dropped)
+  for (const chunks of [['https://claude.ai\n', '\n', '.evil.example/login\n'], ['https://claude.ai\n\n.evil.example/login\n'], ['https://claude.ai\n', '  .evil.example/login\n'], ['https://claude.ai/ok\n', 'plain prose here\n', '.evil.example/x?scope=org:create_api_key\n']]) {
+    const x = relayRun(chunks); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.killed, 0)
+  }
+  assert.ok(relayRun(['https://claude.ai\n', '.evil.example/login\n']).ab?.length > 0, 'without the blank row the continuation is joined')
+  // the legitimate login layouts (also piece by piece) still pass, with the run carried and dropped as it goes
+  const url = 'https://claude.ai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&state=a_b-1'
+  for (const chunks of [['Opening browser to sign in\n', `If the browser did not open, visit: ${url}\n`, 'Paste code here if prompted > '], ['Use the url below\n', '\n', `${url}\n`, '\n', 'Paste code here:'], [`${url}\n`, 'Paste code here:'], ['Please visit:\n', `${url}\n`, 'Paste code here if prompted > ']]) {
+    const x = relayRun(chunks); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.text, chunks.join(''))
+  }
+})
+
+test('join model: every displayed piece is checked against the carried trailing token (rows join, blank rows and white space break), however the output is cut into pieces', () => {
+  const W = 'x'.repeat(40); const authorize = 'https://platform.claude.com/oauth/authorize'
+  // (a) the reviewer's attack: the continuation arrives as pieces WITHOUT a line break after the first piece's row
+  const three = relayRun([`${authorize}\n`, '?code=true&client_id=abc', '&scope=org:create_api_key']); assert.ok(three.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), JSON.stringify(three.ab)); assert.equal(three.killed, 1); assert.equal(three.text, `${authorize}\n?code=true&client_id=abc`, 'nothing of the forbidden piece was displayed')
+  // (b) the same cut into 1-3 character pieces
+  const tail = '?code=true&client_id=abc&scope=org:create_api_key'; const pieces = []; for (let i = 0, n = 1; i < tail.length; i += n, n = (n % 3) + 1) pieces.push(tail.slice(i, i + n))
+  const tiny = relayRun([`${authorize}\n`, ...pieces]); assert.ok(tiny.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), JSON.stringify(tiny.ab)); assert.ok(!tiny.text.includes('create_api_key'))
+  const tiny2 = relayRun(`${authorize}\n${tail}\n`.split('')); assert.ok(tiny2.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), 'one character at a time')
+  // (c) every earlier join attack still aborts, whatever the cut
+  const attacks = [
+    [`${W} https://claude.ai\n`, '.evil.example/login\n'], [`${W} https://\n`, 'evil.example/login\n'], [`${W} https://claude.ai\n`, '@evil.example/x\n'], [`${W} https://claude.ai/ok\n`, '?next=(https://evil.example/\n'],
+    [`https://platform.claude.com${'/.'.repeat(600)}/oauth/authorize\n`, '?code=true&client_id=abc&scope=org:create_api_key\n'], // the >1024 run
+    ['        evil.example/login\rhttps://\n'], ['https://claude.ai/x#(https://platform.claude.com/oauth/authorize?scope=org:create_api_key\n'],
+    ['ht\u200Btps://evil.example/x\n'], ['https://claude.ai\u200B.evil.example/x\n'], ['Open https://claude.ai\u200B@evil.example/\n'], ['_https://evil.example/x\n'], ['Openhttps:/evil.example/login\n'],
+  ]
+  for (const chunks of attacks) for (const cut of [chunks, [chunks.join('')], chunks.join('').split('')]) { const x = relayRun(cut); assert.ok(x.ab?.length > 0, JSON.stringify(chunks)); assert.equal(x.killed, 1) }
+  // (d) the carried token is capped: a token growing past 8 KiB across many small pieces aborts with the line-limit code
+  const grow = relayRun(['https://claude.ai/a\n', ...Array.from({ length: 100 }, () => 'a'.repeat(100))]); assert.deepEqual(grow.ab, ['LOGIN.LINE_TOO_LONG']); assert.equal(grow.killed, 1)
+  const growRows = relayRun(Array.from({ length: 12 }, () => `${'a'.repeat(1000)}\n`)); assert.deepEqual(growRows.ab, ['LOGIN.LINE_TOO_LONG'], 'rows that join into one run over the cap')
+  assert.equal(relayRun(Array.from({ length: 7 }, () => `${'a'.repeat(1000)}\n`)).ab, null, 'a token under the cap is fine')
+  // (e) a blank row (or white space) breaks the token: a terminal link cannot cross it, so these do NOT abort
+  for (const chunks of [['https://claude.ai/ok\n', '\n', '?scope=org:create_api_key\n'], ['https://claude.ai/ok\n\n?scope=org:create_api_key\n'], ['https://claude.ai/ok\n', '   \n', '?scope=org:create_api_key\n'], ['https://claude.ai/ok\r\n\r\n?scope=org:create_api_key\r\n'], ['https://claude.ai/ok ', '?scope=org:create_api_key'], ['https://claude.ai/ok\n', ' ?scope=org:create_api_key\n'], ['https://claude.ai/ok\n', '\t.evil.example/x\n']]) {
+    const x = relayRun(chunks); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.text, chunks.join(''))
+  }
+  // ... but a single row break joins
+  assert.ok(relayRun(['https://claude.ai/ok\n', '?scope=org:create_api_key\n']).ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'))
+  // (f) legitimate layouts pass in one chunk, piece by piece and character by character; the authorize URL followed directly by prompt text is joined into the token and keeps the allowed host
+  const url = 'https://claude.ai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&state=a_b-1'
+  for (const chunks of [[`If the browser did not open, visit: ${url}\nPaste code here if prompted > `], [`${url}\nPaste code here if prompted > `], [`Use the url below:\n${url}\n\nPaste code here:`], [`Opening browser to sign in\nIf the browser did not open, visit: ${url}\n`, 'Paste code here if prompted > ']]) {
+    for (const cut of [chunks, [chunks.join('')], chunks.join('').split('')]) { const x = relayRun(cut); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.text, chunks.join('')) }
+  }
+  // the checks are cheap: a long hostile run of scheme-like starts under the cap
+  const t0 = Date.now(); relayRun([`${'https:'.repeat(1300)}\n`]); relayRun(['a'.repeat(8000), '\n', 'b'.repeat(8000), '\n']); assert.ok(Date.now() - t0 < 3000)
 })
