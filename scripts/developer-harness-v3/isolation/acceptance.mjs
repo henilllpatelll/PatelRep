@@ -142,7 +142,7 @@ export async function runAcceptance(L, { id = 'w1', log = console.error } = {}) 
       const h = sshExec(W, cfg, `${AS_WORKER} sh -c 'sha512sum /opt/patelrep-claude/bin/claude; d=$(mktemp -d); HOME="$d" /opt/patelrep-claude/bin/claude --help; s=$?; rm -rf "$d"; exit $s'`, { timeoutMs: 120000 })
       identity.claude_cli = R.cliHelpEvidence({ out: h.out, exit: h.code, provSha512: prov.claude_sha512 })
     } catch { identity.claude_cli = R.cliHelpEvidence({}) }
-    proxy =await startEgressProxy({ profile: 'runtime', onDecision: (d) => proxyDecisions.push({ allow: d.allow, code: d.code, host: d.host ?? null }) })
+    proxy = await startEgressProxy({ profile: 'runtime', onDecision: (d) => proxyDecisions.push({ allow: d.allow, code: d.code, host: d.host ?? null }) })
     egress = openEgressChannel(W, cfg, proxy.port); await sleep(4000)
     const cmdline = readFileSync(path.join(W.dir, 'qemu-cmdline.txt'), 'utf8')
     const argv = (cmdline.match(/"[^"]*"|\S+/g) ?? []).map((x) => x.replace(/^"|"$/g, ''))
