@@ -27,9 +27,11 @@ export function sanitizeTerminal(s) {
  * EVERY occurrence of a scheme-like token is a URL start, validated on its own with the same rules, wherever it sits. Pass 1 is the word-boundary scan (the original rule). Pass 2 adds the starts pass 1 cannot
  * see: a start with NO word boundary before it (`_https://`, `1https:/`) and a start INSIDE an already matched URL (`…#(https://…`, which one URL match would otherwise swallow). A start that continues a longer
  * scheme-like word (`xhttps://`) is that other scheme and is refused as not HTTPS. Pass 2 finds its starts in one linear pass (a scheme word is only started where the previous character cannot belong to a scheme
- * word; `http(s):` is a start at ANY position), so there is no nested-quantifier or quadratic backtracking.
+ * word; `http(s):` is a start at ANY position, scanned SEPARATELY so the scheme-word scan can never swallow an inner `https:` as in `Openhttps:/evil`), so there is no nested-quantifier or quadratic backtracking.
+ * A `http(s):` start that has no URL body at all (a bare `https://` or `https:` at the end of the text) is a problem too: a terminal can complete it with the next row (see wrappedRows).
  */
-const URL_START = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:(?=[\\/])|https?:/gi
+const SCHEME_WORD_START = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:(?=[\\/])/gi
+const HTTP_START = /https?:/gi
 const URL_AT = /(?:https?:[\\/]*[^\s"'<>\\/][^\s"'<>]*|[a-z][a-z0-9+.-]*:[\\/]{2}[^\s"'<>]+)/iy
 const isWord = (c) => c !== undefined && /\w/.test(c)
 export function loginOutputProblems(text) {
@@ -45,15 +47,35 @@ export function loginOutputProblems(text) {
   }
   // Gamma E-12: also `https:\\host`, `https:/host` and `https:host` — browsers normalize every such spelling of a special scheme to a real https URL, so each is checked like one
   for (const m of t.matchAll(/\b(?:https?:[\\/]*[^\s"'<>\\/][^\s"'<>]*|[a-z][a-z0-9+.-]*:[\\/]{2}[^\s"'<>]+)/gi)) { spans.push([m.index, m.index + m[0].length]); check(m[0]) }
-  for (const s of t.matchAll(URL_START)) {
-    const i = s.index
-    if (isWord(t[i - 1]) !== isWord(t[i]) && !spans.some(([a, b]) => a < i && i < b)) continue // a boundary start outside every match is pass 1's: it matched it, or it is no URL
-    URL_AT.lastIndex = i; const m = URL_AT.exec(t); if (m) check(m[0])
+  for (const [re, isHttp] of [[SCHEME_WORD_START, false], [HTTP_START, true]]) {
+    for (const s of t.matchAll(re)) {
+      const i = s.index; URL_AT.lastIndex = i; const m = URL_AT.exec(t)
+      if (!m) { if (isHttp && /^[\\/]*\s*$/.test(t.slice(i + s[0].length))) problems.push('LOGIN.URL_UNPARSABLE'); continue } // a bare scheme (nothing but slashes and white space to the end of the text) is a problem, never skipped
+      if (isWord(t[i - 1]) !== isWord(t[i]) && !spans.some(([a, b]) => a < i && i < b)) continue // a boundary start outside every match is pass 1's: it matched it, or it is no URL
+      check(m[0])
+    }
   }
   return [...new Set(problems)]
 }
 
+/**
+ * Terminals soft-wrap a long line and may link a URL ACROSS the wrapped rows (the rows are joined with no separator). Rows are therefore merged WITHOUT their line break whenever the row so far ends in a URL
+ * (its last token holds a scheme, `://` or a scheme fragment), and the merged text is checked with the same rules as the text itself. A row that does not end in a URL is never merged, so ordinary prose
+ * followed by a URL on the next line stays two rows. Returns the merged text, or null when nothing was merged. Linear: one split, one scan per row, only the last token of a row is tested.
+ */
+function wrappedRows(text) {
+  const rows = text.split(/\r?\n/); const out = []; let cur = rows[0]; let merged = false
+  const urlish = (row) => {
+    const tok = row.slice(Math.max(row.lastIndexOf(' '), row.lastIndexOf('\t')) + 1)
+    return tok.includes(':/') || tok.includes(':\\') || /https?:/i.test(tok) || /\bh(?:t(?:t(?:ps?)?)?)?:?[\\/]*$/i.test(tok.slice(-9))
+  }
+  for (let k = 1; k < rows.length; k += 1) { if (urlish(cur)) { cur += rows[k]; merged = true } else { out.push(cur); cur = rows[k] } }
+  out.push(cur)
+  return merged ? out.join('\n') : null
+}
+
 export const MAX_LOGIN_LINE = 8192
+const MAX_TAIL = 1024 // what stays of the shown text for re-joining (was 512 of the last piece only; now rolling, so a URL wrapped over several rows keeps its first row)
 /**
  * Gamma E-12 — the STREAMING relay of the owner login (bin/dh3.mjs), extracted so it is testable. Only COMPLETE lines are shown, each checked IN FULL together with the text shown before it (a URL split across
  * chunks is never partly displayed); a prompt without a newline is shown only while it holds no URL fragment; a complete or pending line longer than MAX_LOGIN_LINE aborts (it is never cut to a window that could
@@ -65,8 +87,14 @@ export function createLoginRelay({ write, kill, onAbort = () => {} }) {
   const abort = (p) => { if (!aborted) { aborted = p; try { onAbort(p) } catch { /* reporting never re-opens the relay */ } } try { kill() } catch { /* gone */ } }
   const show = (text) => {
     for (const line of text.split(/(?<=\n)/)) if (line.length > MAX_LOGIN_LINE) return abort(['LOGIN.LINE_TOO_LONG'])
-    const p = loginOutputProblems(prev + text); if (p.length) return abort(p) // the tail of what was shown + ALL of the new text
-    write(text); prev = text.slice(-512) // a URL split across shown pieces is re-joined with the end of the previous piece
+    const all = prev + text // the tail of what was shown + ALL of the new text
+    const wrapped = wrappedRows(all) // ... and the same text with the rows a terminal may soft-wrap joined WITHOUT their line break (a URL that only exists across the join)
+    const p = [...new Set([...loginOutputProblems(all), ...(wrapped === null ? [] : loginOutputProblems(wrapped))])]; if (p.length) return abort(p)
+    write(text)
+    // a URL split across shown pieces (or rows) is re-joined with the end of what was shown before: a ROLLING tail, so a URL continued over several rows keeps its first row; once it is cut it starts at a row
+    // boundary (a cut inside a scheme word would look like another scheme)
+    prev = all.length > MAX_TAIL ? all.slice(-MAX_TAIL) : all
+    if (all.length > MAX_TAIL) { const k = prev.indexOf('\n'); if (k >= 0 && k < prev.length - 1) prev = prev.slice(k + 1) }
   }
   return Object.freeze({
     push(d) {

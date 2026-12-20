@@ -302,7 +302,9 @@ const relayRun = (chunks, { end = true } = {}) => { const out = []; let killed =
 test('review P2-1: a lone carriage return never reaches the display, so the guest cannot compose an unchecked URL by overwriting the line', () => {
   assert.equal(sanitizeTerminal('a\rb'), 'a\nb'); assert.equal(sanitizeTerminal('a\r\nb'), 'a\r\nb', 'CRLF is kept'); assert.equal(sanitizeTerminal('a\r'), 'a\n'); assert.equal(sanitizeTerminal('a\r\r\nb'), 'a\n\r\nb')
   const attack = relayRun(['        evil.example/login\rhttps://\n'])
-  assert.ok(!attack.text.includes('\r'), 'no lone CR is displayed'); assert.equal(attack.text, '        evil.example/login\nhttps://\n', 'what is shown is exactly what was checked: two separate lines, nothing composes into a link')
+  assert.ok(attack.ab, 'the composed link text (a bare https:// after the overwritten line) is refused'); assert.equal(attack.text, ''); assert.equal(attack.killed, 1)
+  const benign = relayRun(['        some text\rhttps://claude.ai/ok\n'])
+  assert.equal(benign.ab, null); assert.ok(!benign.text.includes('\r'), 'no lone CR is displayed'); assert.equal(benign.text, '        some text\nhttps://claude.ai/ok\n', 'what is shown is exactly what was checked: two separate lines, nothing composes into a link')
   // the same trick hiding a create_api_key / foreign URL behind a harmless prefix is checked as the URL it is
   for (const line of ['safe text\rhttps://platform.claude.com/oauth/authorize?scope=org:create_api_key\n', 'safe text\rhttps://evil.example/login\n', 'https://claude.ai/ok        \rhttps://evil.example/x\n']) { const x = relayRun([line]); assert.ok(x.ab, line); assert.equal(x.killed, 1); assert.equal(x.text, '') }
   // a CR at the end of one chunk and the LF in the next never leaves a CR to overwrite anything
@@ -339,4 +341,41 @@ test('vm-backend vm.start verifies the QEMU executable against its pin before th
   const start = src.indexOf('async start({ instanceId })'); const job = src.indexOf('startNativeJob({ pin: jobPin, jobId: \'dh3-worker-vm\'', start); const check = src.indexOf("assertQemuBinary(L, 'qemu-system-x86_64.exe')", start)
   assert.ok(start > 0 && job > start, 'the VM start is where it was'); assert.ok(check > start && check < job, 'the pin check runs before the VM job is started')
   assert.match(src.slice(check - 6, job), /^try \{ assertQemuBinary\(L, 'qemu-system-x86_64\.exe'\) \} catch \(e\) \{ return \{ ok: false, code: /, 'a failed check returns a refusal and never falls through to the launch')
+})
+
+test('review P2-9: a URL that only exists across soft-wrapped rows is checked — rows are joined WITHOUT their line break; a bare scheme at the end of a row is refused', () => {
+  const W = 'x'.repeat(40)
+  // the host continues on the next row
+  for (const [a, b] of [[`${W} https://claude.ai`, '.evil.example/login'], [`${W} https://`, 'evil.example/login'], [`${W} https://claude.ai/oauth/authorize?scope=org`, ':create_api_key'], [`${W} http`, 's://evil.example/x'], [`${W} https://claude.ai/ok`, '?next=(https://evil.example/']]) {
+    for (const chunks of [[`${a}\n${b}\n`], [`${a}\n`, `${b}\n`]]) { const x = relayRun(chunks); assert.ok(x.ab?.length > 0, JSON.stringify([a, b, chunks.length])); assert.equal(x.killed, 1) }
+  }
+  // a URL wrapped over THREE rows, each row shown on its own: the first row stays in the rolling tail
+  const three = relayRun([`${W} https://claude.ai\n`, `${'.evil.example/'}${'a'.repeat(60)}\n`, '?scope=org:create_api_key\n']); assert.ok(three.ab?.length > 0); assert.equal(three.killed, 1)
+  // a bare scheme with no URL body (end of the text) is a problem, not skipped
+  for (const t of ['see https://', 'see http://\n', 'see https:', 'x https:\\\\']) assert.ok(loginOutputProblems(t).includes('LOGIN.URL_UNPARSABLE'), t)
+  const bare = relayRun(['Open https://\n']); assert.ok(bare.ab?.length > 0); assert.equal(bare.text, '')
+  assert.deepEqual(loginOutputProblems('use https: for it'), [], 'prose that merely mentions the scheme is not a bare URL')
+  // regression: the real shape of the login — the authorize URL on its own line followed by ordinary prompt text — still passes, also when the lines arrive piece by piece and the tail rolls
+  const url = 'https://claude.ai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&state=a_b-1'
+  for (const chunks of [[`Opening browser to sign in\nIf the browser did not open, visit: ${url}\nPaste code here if prompted > `], [`Browser did not open? Use the url below to sign in\n\n${url}\n\nPaste code here if prompted > `], ['Use the url below\n', `${url}\n`, 'Paste code here if prompted > '], ['Please visit\n', `${url}\n`, 'Paste code here:']]) {
+    const x = relayRun(chunks); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.killed, 0); assert.equal(x.text, chunks.join(''))
+  }
+  const long = relayRun(Array.from({ length: 60 }, (_, i) => `ordinary line number ${i} of the sign-in help text\n`).concat([`${url}\n`, 'Paste code here:'])); assert.equal(long.ab, null, 'a long ordinary output with a rolling tail passes')
+  // prose ending a row is not glued to the URL on the next row (no false abort)
+  assert.equal(relayRun([`Please visit the page at\n${url}\n`]).ab, null)
+})
+
+test('review P2-4: every inner http(s) start is validated — the scheme-word scan can no longer swallow it', () => {
+  for (const line of ['ahttps:/evil.example/x\n', 'Openhttps:/evil.example/login\n', 'Openhttps:evil.example/login\n', 'x.https:\\\\evil.example/login\n', 'Open1https:/evil.example/login\n']) { const x = relayRun([line]); assert.ok(x.ab?.some((p) => p.startsWith('LOGIN.URL_HOST_NOT_ALLOWED') || p === 'LOGIN.URL_NOT_HTTPS'), `${line} ${JSON.stringify(x.ab)}`); assert.equal(x.text, '') }
+  assert.deepEqual(loginOutputProblems('Openhttps:/claude.ai/x'), [], 'an allowed host behind a glued prefix is still an allowed URL')
+})
+
+test('review P2-9 consistency: pass 2 reads URLs with exactly the pattern pass 1 matches (edit one copy alone and this fails), and the in-guest help command is bounded by timeout', () => {
+  const src = readFileSync(new URL('../runtime/login-relay.mjs', import.meta.url), 'utf8')
+  const pass1 = /matchAll\(\/\\b(\(\?:.*?\))\/gi\)/.exec(src)?.[1]; const at = /const URL_AT = \/(\(\?:.*?\))\/iy/.exec(src)?.[1]
+  assert.ok(pass1 && at, 'both patterns are found'); assert.equal(pass1, at, 'pass 2 skips a boundary start only because pass 1 validated the same span with the same pattern')
+  assert.equal(src.split(pass1).length - 1, 2, 'exactly the two copies exist')
+  const acc = readFileSync(new URL('../isolation/acceptance.mjs', import.meta.url), 'utf8')
+  assert.ok(acc.includes('HOME="$d" timeout -k 5 60 /opt/patelrep-claude/bin/claude --help;'), 'the guest help runs under the in-guest timeout wrapper, with the temporary HOME')
+  assert.ok(acc.indexOf('timeout -k 5 60 /opt/patelrep-claude/bin/claude --help') < acc.indexOf("proxy = await startEgressProxy"), 'and it runs before the egress channel exists')
 })
