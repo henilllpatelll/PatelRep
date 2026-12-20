@@ -6,7 +6,9 @@
 //     field, a probe-section exception or an unrecognised outcome is a FAIL (never a vacuous PASS);
 //   * "could not connect" is accepted only as an explicitly known no-connection outcome (errno name or timeout), with exact target coverage;
 //   * hardening the trusted provisioning claims (provisioned.json `guest_hardening`) must be observed in effect, or the scenario fails.
+import { createHash } from 'node:crypto'
 import { HARDENING_MODULES } from '../infra/cloud-init.mjs'
+import { ALLOWED_PAIRS, cliSupports, parseCliHelp } from '../orchestrator/routing.mjs'
 
 export const PROBE_VERSION = 3
 export const ACCEPTANCE_SCHEMA = 'patelrep.developer-harness-v3.isolation-acceptance'
@@ -543,6 +545,31 @@ export function acceptanceStatus(doc, prov, closureDigestNow) {
   if (!isObj(prov) || typeof prov.golden_sha256 !== 'string' || !HEX64.test(prov.golden_sha256) || doc.identity?.vm_image?.golden_sha256_now !== prov.golden_sha256) reasons.push('GOLDEN_IMAGE_CHANGED')
   if (typeof closureDigestNow !== 'string' || !HEX64.test(closureDigestNow) || doc.identity?.candidate?.closure?.digest !== closureDigestNow) reasons.push('TRUSTED_CODE_CHANGED')
   return reasons.length ? { current: false, status: 'STALE', reasons } : { current: true, status: 'PASS', reasons }
+}
+
+/**
+ * Gate G-CLI-EFFORT evidence (data only, never a verdict of the acceptance run): what the PINNED guest binary's own `claude --help` says, captured as the unprivileged worker with a throw-away HOME.
+ * `out` = the guest command's stdout (first line `sha512sum <binary>`, then the help text), `exit` = its exit status, `provSha512` = the provisioned binary digest. Fails closed: anything missing or
+ * malformed yields null / false fields (never a throw), and `routes_supported` is true only when the binary IS the provisioned one, the help was printed (exit 0) and every effort routing may request
+ * (orchestrator/routing.mjs ALLOWED_PAIRS) and `--model` appear in it.
+ */
+export function cliHelpEvidence({ out, exit, provSha512 } = {}) {
+  const none = { exit: null, binary_sha512: null, binary_matches_provisioned: false, help_sha256: null, help_bytes: null, help_text: null, parsed: null, routes_supported: false }
+  try {
+    if (typeof out !== 'string') return none
+    const lines = out.replace(/\r\n?/g, '\n').split('\n')
+    const i = lines.findIndex((l) => /^[0-9a-f]{128}[ \t]+\*?\/opt\/patelrep-claude\/bin\/claude[ \t]*$/.test(l))
+    const binary = i >= 0 ? lines[i].slice(0, 128) : null
+    const help = (i >= 0 ? lines.slice(i + 1) : lines).join('\n')
+    const clean = help.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+    const parsed = parseCliHelp(clean)
+    const code = Number.isInteger(exit) ? exit : null
+    const matches = binary !== null && typeof provSha512 === 'string' && /^[0-9a-f]{128}$/.test(provSha512) && binary === provSha512
+    const efforts = [...new Set(Object.values(ALLOWED_PAIRS).flat())]
+    const supported = matches && code === 0 && parsed.has_model === true && efforts.length > 0 && efforts.every((e) => cliSupports(parsed, { effort: e }) === true)
+    const bytes = Buffer.from(help, 'utf8')
+    return { exit: code, binary_sha512: binary, binary_matches_provisioned: matches, help_sha256: createHash('sha256').update(bytes).digest('hex'), help_bytes: bytes.length, help_text: Buffer.from(clean, 'utf8').subarray(0, 65536).toString('utf8'), parsed, routes_supported: supported === true }
+  } catch { return none }
 }
 
 const ISO_TS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/

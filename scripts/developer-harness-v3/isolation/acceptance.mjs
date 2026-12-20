@@ -15,7 +15,8 @@ import { startEgressProxyProcess as startEgressProxy } from '../runtime/egress-p
 import { sampleHostCpuWindow, sampleWindowsHost } from '../runtime/host-sampler.mjs'
 import { admit } from '../runtime/resource-governor.mjs'
 import { validateQemuArgs } from '../runtime/qemu-args.mjs'
-import { liveness, openEgressChannel, POWERSHELL, readVmRecord, run, SSH, sshArgs, sshExec, stopVm, sysEnv } from '../runtime/vm-controller.mjs'
+import { verifyQemuBinaries } from '../infra/setup.mjs'
+import { assertQemuBinary, liveness, openEgressChannel, POWERSHELL, readVmRecord, run, SSH, sshArgs, sshExec, stopVm, sysEnv } from '../runtime/vm-controller.mjs'
 import { readProvisioned, startTaskWorker, streamSha256 } from '../infra/provision.mjs'
 import { importBundle } from '../runtime/artifact-transfer.mjs'
 import { buildPeFixture, validatePeFixture } from './pe-fixture.mjs'
@@ -135,12 +136,22 @@ export async function runAcceptance(L, { id = 'w1', log = console.error } = {}) 
     // Scenario 13 deliberately wrecks the persistent worker home (it moves ~/.claude away). Never run it over a real Claude login.
     const login = sshExec(W, cfg, 'sudo -n sh -c \'if [ -e /home/worker/.claude/.credentials.json ]; then echo HAS_CREDENTIALS; else echo NO_CREDENTIALS; fi\'').out
     if (!/^NO_CREDENTIALS$/m.test(login)) throw new Error('WORKER.AUTH_DISK_HAS_CREDENTIALS: acceptance refuses to run over a real login (it would destroy it); use a fresh auth disk')
-    proxy = await startEgressProxy({ profile: 'runtime', onDecision: (d) => proxyDecisions.push({ allow: d.allow, code: d.code, host: d.host ?? null }) })
+    // Gate G-CLI-EFFORT evidence: the pinned guest binary's own `--help`, captured BEFORE the egress channel exists (no network, no credentials) as the unprivileged worker with a throw-away HOME
+    // (nothing is written into the persistent /home/worker). Evidence only: it can never throw out of the run and changes no scenario verdict.
+    try {
+      const h = sshExec(W, cfg, `${AS_WORKER} sh -c 'sha512sum /opt/patelrep-claude/bin/claude; d=$(mktemp -d); HOME="$d" /opt/patelrep-claude/bin/claude --help; s=$?; rm -rf "$d"; exit $s'`, { timeoutMs: 120000 })
+      identity.claude_cli = R.cliHelpEvidence({ out: h.out, exit: h.code, provSha512: prov.claude_sha512 })
+    } catch { identity.claude_cli = R.cliHelpEvidence({}) }
+    proxy =await startEgressProxy({ profile: 'runtime', onDecision: (d) => proxyDecisions.push({ allow: d.allow, code: d.code, host: d.host ?? null }) })
     egress = openEgressChannel(W, cfg, proxy.port); await sleep(4000)
     const cmdline = readFileSync(path.join(W.dir, 'qemu-cmdline.txt'), 'utf8')
     const argv = (cmdline.match(/"[^"]*"|\S+/g) ?? []).map((x) => x.replace(/^"|"$/g, ''))
+    // Host-computed identity of the QEMU executables that ran this VM (startVm refused anything but the pinned bytes); the guest is never asked.
+    const qb = (() => { try { return verifyQemuBinaries(L) } catch { return { ok: false, observed: {} } } })()
+    const hex = (v) => (typeof v === 'string' && /^[0-9a-f]{64}$/.test(v) ? v : null)
     identity.runtime = { accel: cfg.accel, ram_mb: cfg.ram_mb, vcpus, host_logical_cpus: logicalCpus, job_memory_limit_mb: recNormal?.memory_limit_mb ?? null, normal_cpu_cap_pct: recNormal?.cpu_rate_percent ?? null,
-      binding_cpu_cap_pct: bindingCap, qemu_version: run(L.qemu, ['--version'], { env: { SYSTEMROOT: process.env.SYSTEMROOT, PATH: `${path.dirname(L.qemu)};${process.env.SYSTEMROOT}\\System32` } }).out.split(/\r?\n/)[0] || null,
+      binding_cpu_cap_pct: bindingCap, qemu_version: qb.ok ? run(L.qemu, ['--version'], { env: { SYSTEMROOT: process.env.SYSTEMROOT, PATH: `${path.dirname(L.qemu)};${process.env.SYSTEMROOT}\\System32` } }).out.split(/\r?\n/)[0] || null : null,
+      qemu_sha256: hex(qb.observed?.['qemu-system-x86_64.exe']), qemu_img_sha256: hex(qb.observed?.['qemu-img.exe']),
       qemu_argv_sha256: sha256(cmdline), qemu_argv: argv.map((x) => x.replace(/[A-Za-z]:\\[^,"]*\\/g, '<dh3>\\')) }
     sshExec(W, cfg, 'sudo install -d -o worker -g worker -m 0755 /work/task')
     const ht = hostTargets()
@@ -163,6 +174,7 @@ export async function runAcceptance(L, { id = 'w1', log = console.error } = {}) 
     set(10, R.evalS10(P, { argvProblems: validateQemuArgs(argv), hardened, root }))
     // 8 disk bounds: fill the 512 MB persistent home (fast); the task disk bound is its fixed virtual size.
     const fill = sshExec(W, cfg, `${AS_WORKER} sh -c 'dd if=/dev/zero of=/home/worker/.fill bs=1M count=900 status=none 2>&1; echo DD_EXIT=$?; df -B1 --output=size / | tail -1; rm -f /home/worker/.fill'`, { timeoutMs: 600000 })
+    assertQemuBinary(L, 'qemu-img.exe') // the pinned bytes only, also for this direct call
     const info = JSON.parse(run(L.qemuImg, ['info', '--output=json', W.task], { env: { SYSTEMROOT: process.env.SYSTEMROOT, PATH: `${path.dirname(L.qemuImg)};${process.env.SYSTEMROOT}\\System32` } }).out || '{}')
     set(8, R.evalS8({ ddExit: Number((/DD_EXIT=(\d+)/.exec(fill.out) ?? [])[1]), enospc: /No space left on device/.test(fill.out), rootBytes: Number(fill.out.trim().split(/\s+/).pop()), taskVirtualSize: info['virtual-size'], authDiskBytes: statSync(W.auth).size }))
     // 9a memory: the over-allocation must END in the guest OOM killer (137) or MemoryError — not in the `timeout` (124), which proves nothing.

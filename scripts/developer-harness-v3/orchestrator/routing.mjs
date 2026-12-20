@@ -92,7 +92,8 @@ export function verifyActualModel({ requested, actual, mandatory = false }) {
 
 /** Parse the CLI's `--help` text into the facts routing depends on. Run INSIDE the guest by the trusted launcher at activation (gate G-CLI-EFFORT). */
 export function parseCliHelp(text) {
-  const efforts = (/--effort\s+<level>[\s\S]{0,200}?\(([a-z, ]+)\)/.exec(text)?.[1] ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+  // The value list may be wrapped across lines by the CLI's help formatter: whitespace (incl. line breaks and the continuation indent) is allowed INSIDE the list, nothing else.
+  const efforts = (/--effort\s+<level>[\s\S]{0,200}?\(([a-z,\s]+)\)/.exec(text)?.[1] ?? '').split(',').map((s) => s.trim()).filter(Boolean)
   return { has_effort: /--effort\s+<level>/.test(text), efforts, has_model: /--model\s+<model>/.test(text), has_fallback_model: /--fallback-model/.test(text) }
 }
 export const cliSupports = (caps, route) => caps.has_effort && caps.has_model && caps.efforts.includes(route.effort)

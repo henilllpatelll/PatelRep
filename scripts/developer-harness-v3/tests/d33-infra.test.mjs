@@ -11,8 +11,9 @@ import { createLoginRelay, loginOutputProblems, sanitizeTerminal } from '../runt
 import { checkBundleBytes, importBundle } from '../runtime/artifact-transfer.mjs'
 import { resolveGit } from '../authority/trusted-git.mjs'
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { fetchVerified, loadArtifacts, packageInstallSteps, parseDigest, parseGpgStatus, pinnedPackageFiles, pinnedPackagesInstalled, plan, rollback } from '../infra/setup.mjs'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { fetchVerified, loadArtifacts, packageInstallSteps, parseDigest, parseGpgStatus, pinnedPackageFiles, pinnedPackagesInstalled, plan, qemuBinaryPins, rollback, verifyQemuBinaries } from '../infra/setup.mjs'
+import { assertQemuBinary, createOverlay, qemuImg, startVm } from '../runtime/vm-controller.mjs'
 import { isInside, layout } from '../infra/layout.mjs'
 import { atomicWriteJson } from '../lib/atomic.mjs'
 import { MANAGED_SETTINGS } from '../runtime/launcher.mjs'
@@ -210,4 +211,88 @@ test('the pinned version is detected from pacman\'s local database only, and the
     assert.match(steps[3], /^pacman -U --noconfirm --needed '/)
     assert.throws(() => packageInstallSteps(layout(path.join(d, "it's", 'PatelRep', 'dh3')), pkgs), /SETUP\.UNSAFE_PACKAGE_PATH/)
   } finally { rmSync(d, { recursive: true, force: true }) }
+})
+test('QEMU binary pin: artifacts.json pins qemu-system-x86_64.exe and qemu-img.exe; verifyQemuBinaries accepts the exact bytes and refuses a changed, missing, unpinned or malformed pin', () => {
+  const art = loadArtifacts()
+  const pins = qemuBinaryPins(art)
+  assert.deepEqual(pins.map((p) => p.file), ['qemu-system-x86_64.exe', 'qemu-img.exe'])
+  assert.deepEqual(pins.map((p) => [p.sha256, p.bytes]), [['d0343ee35fc78d25c1207780acfc15fe12d893134347ddc36082cd1aaa605f9d', 25651948], ['fcd97ab14862887d3a0718f8b8ef18f2c63107d7f1e290f5849356ede319b5b2', 1967026]])
+  // each executable is traced to the sha256-pinned package file it was extracted from
+  for (const [file, pkg] of [['qemu-system-x86_64.exe', 'mingw-w64-ucrt-x86_64-qemu'], ['qemu-img.exe', 'mingw-w64-ucrt-x86_64-qemu-image-util']]) {
+    const b = art.qemu_binaries[file]; const f = art.msys2_package_files.find((x) => x.name === pkg)
+    assert.equal(b.package, pkg); assert.equal(b.package_version, f.version); assert.equal(b.package_sha256, f.sha256, `${file} comes from the pinned ${pkg}`)
+    assert.ok(/^[0-9a-f]{64}$/.test(b.package_sha256) && b.source.includes('sha256-pinned package'))
+  }
+  assert.match(art.qemu_version_note, /qemu_binaries/)
+  const d = mkdtempSync(path.join(os.tmpdir(), 'd33-qpin-'))
+  try {
+    const L = layout(path.join(d, 'PatelRep', 'dh3')); mkdirSync(path.dirname(L.qemu), { recursive: true })
+    const sys = Buffer.from('fake qemu-system bytes'); const img = Buffer.from('fake qemu-img')
+    const h = (b) => createHash('sha256').update(b).digest('hex')
+    const fake = { ...art, qemu_binaries: { 'qemu-system-x86_64.exe': { sha256: h(sys), bytes: sys.length }, 'qemu-img.exe': { sha256: h(img), bytes: img.length } } }
+    writeFileSync(L.qemu, sys); writeFileSync(L.qemuImg, img)
+    const ok = verifyQemuBinaries(L, fake); assert.equal(ok.ok, true); assert.equal(ok.code, null); assert.deepEqual(ok.observed, { 'qemu-system-x86_64.exe': h(sys), 'qemu-img.exe': h(img) })
+    assert.equal(verifyQemuBinaries(L, fake, { only: 'qemu-img.exe' }).ok, true)
+    assert.equal(verifyQemuBinaries(L, art).code, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64.exe', 'the real pins refuse these fake files')
+    // changed bytes of the same size, then a different size
+    const flipped = Buffer.from(sys); flipped[0] ^= 1; writeFileSync(L.qemu, flipped)
+    assert.deepEqual([verifyQemuBinaries(L, fake).ok, verifyQemuBinaries(L, fake).code], [false, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64.exe'])
+    assert.equal(verifyQemuBinaries(L, fake, { only: 'qemu-img.exe' }).ok, true, 'only the named file is checked')
+    writeFileSync(L.qemu, Buffer.concat([sys, Buffer.from('x')])); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64.exe')
+    assert.equal(verifyQemuBinaries(L, fake).observed['qemu-system-x86_64.exe'], `size:${sys.length + 1}`)
+    writeFileSync(L.qemu, sys); writeFileSync(L.qemuImg, Buffer.from('fake qemu-imX')); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_DIGEST_MISMATCH:qemu-img.exe')
+    // missing, or not a file
+    rmSync(L.qemuImg); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_ABSENT:qemu-img.exe')
+    mkdirSync(L.qemuImg); assert.equal(verifyQemuBinaries(L, fake).code, 'QEMU_BINARY_ABSENT:qemu-img.exe', 'a directory is not the binary')
+    rmSync(L.qemuImg, { recursive: true }); writeFileSync(L.qemuImg, img)
+    // unpinned or malformed pins are refused (and never vacuously accepted)
+    const bad = (edit) => { const a = structuredClone(fake); edit(a.qemu_binaries); return a }
+    for (const [name, a] of [['absent', { ...art, qemu_binaries: undefined }], ['null', { ...art, qemu_binaries: null }], ['array', { ...art, qemu_binaries: [] }], ['empty', bad((q) => { delete q['qemu-img.exe']; delete q['qemu-system-x86_64.exe'] })],
+      ['one file only', bad((q) => { delete q['qemu-img.exe'] })], ['extra file', bad((q) => { q['other.exe'] = q['qemu-img.exe'] })],
+      ['short sha256', bad((q) => { q['qemu-img.exe'].sha256 = h(img).slice(1) })], ['uppercase sha256', bad((q) => { q['qemu-img.exe'].sha256 = h(img).toUpperCase() })], ['no sha256', bad((q) => { delete q['qemu-img.exe'].sha256 })],
+      ['zero bytes', bad((q) => { q['qemu-img.exe'].bytes = 0 })], ['fractional bytes', bad((q) => { q['qemu-img.exe'].bytes = 1.5 })], ['string bytes', bad((q) => { q['qemu-img.exe'].bytes = String(img.length) })], ['null entry', bad((q) => { q['qemu-img.exe'] = null })]]) {
+      assert.throws(() => qemuBinaryPins(a), /SETUP\.NO_QEMU_BINARY_PIN/, name)
+      const r = verifyQemuBinaries(L, a); assert.equal(r.ok, false, name); assert.equal(r.code, 'NO_QEMU_BINARY_PIN', name)
+    }
+    assert.equal(verifyQemuBinaries(L, fake, { only: 'qemu-other.exe' }).code, 'NO_QEMU_BINARY_PIN', 'an unknown file name is not a vacuous pass')
+    assert.throws(() => qemuBinaryPins(undefined), /SETUP\.NO_QEMU_BINARY_PIN/)
+  } finally { rmSync(d, { recursive: true, force: true }) }
+})
+
+test('startVm refuses a QEMU binary that does not match its pin before writing the command line or launching anything', async () => {
+  const d = mkdtempSync(path.join(os.tmpdir(), 'd33-startvm-'))
+  try {
+    const L = layout(path.join(d, 'PatelRep', 'dh3')); const W = L.worker('w1'); mkdirSync(W.dir, { recursive: true })
+    const opts = { name: 'dh3-w1', ramMb: 1024, cpus: 2, accel: 'tcg' }
+    const untouched = () => { assert.deepEqual(readdirSync(W.dir), [], 'nothing is written into the worker directory'); assert.equal(existsSync(path.join(W.dir, 'qemu-cmdline.txt')), false) }
+    // absent, then present with other bytes (and the right file name): each is refused before anything is written or spawned (this would also fail on a host without PowerShell)
+    await assert.rejects(startVm(L, W, opts), /^Error: VM\.QEMU_BINARY_ABSENT:qemu-system-x86_64\.exe$/); untouched()
+    mkdirSync(path.dirname(L.qemu), { recursive: true }); writeFileSync(L.qemu, 'MZ not the pinned qemu')
+    await assert.rejects(startVm(L, W, opts), /^Error: VM\.QEMU_BINARY_DIGEST_MISMATCH:qemu-system-x86_64\.exe$/); untouched()
+    // qemu-img is held to its pin too, before it can be spawned
+    assert.throws(() => qemuImg(L, ['--version']), /^Error: VM\.QEMU_BINARY_ABSENT:qemu-img\.exe$/)
+    writeFileSync(L.qemuImg, 'MZ not the pinned qemu-img')
+    assert.throws(() => qemuImg(L, ['--version']), /^Error: VM\.QEMU_BINARY_DIGEST_MISMATCH:qemu-img\.exe$/)
+    assert.throws(() => createOverlay(L, path.join(W.dir, 'o.qcow2'), path.join(W.dir, 'b.qcow2'), 1), /VM\.QEMU_BINARY_DIGEST_MISMATCH:qemu-img\.exe/)
+    assert.throws(() => assertQemuBinary(L, 'qemu-img.exe', { qemu_binaries: null }), /^Error: VM\.NO_QEMU_BINARY_PIN$/)
+    untouched()
+  } finally { rmSync(d, { recursive: true, force: true }) }
+})
+
+test('review N1: a malformed percent-escape in a login URL aborts and kills ssh; nothing escapes the relay', () => {
+  const run = (chunks, { end = true } = {}) => { const out = []; let killed = 0; let ab = null; const r = createLoginRelay({ write: (t) => out.push(t), kill: () => { killed += 1 }, onAbort: (p) => { ab = p } }); for (const c of chunks) r.push(c); if (end) r.end(); return { r, text: out.join(''), killed, ab } }
+  for (const line of ['Open https://claude.ai/oauth/authorize?state=%E0%A4%A\n', 'Open https://claude.ai/oauth/authorize?code=%\n', 'https://claude.ai/x?%\n']) {
+    const x = run([line]); assert.deepEqual(x.ab, ['LOGIN.URL_UNPARSABLE'], line); assert.equal(x.killed, 1, `${line}: ssh is killed exactly once`); assert.equal(x.text, '', `${line}: nothing is displayed`)
+    x.r.push('harmless\n'); x.r.end(); assert.equal(x.killed, 1); assert.deepEqual(x.r.aborted(), ['LOGIN.URL_UNPARSABLE'], 'the abort is final')
+  }
+  const split = run(['Open https://claude.ai/oauth/auth', 'orize?state=%E0%A4%A\n', 'more\n']); assert.deepEqual(split.ab, ['LOGIN.URL_UNPARSABLE']); assert.equal(split.killed, 1); assert.ok(!split.text.includes('%E0'), split.text)
+  const tail = run(['Open https://claude.ai/oauth/authorize?state=%E0%A4%A']); assert.deepEqual(tail.ab, ['LOGIN.URL_UNPARSABLE'], 'the unfinished final fragment is checked too'); assert.equal(tail.text, '')
+  // a well-formed escape is still fine
+  const fine = run(['Open https://claude.ai/oauth/authorize?scope=user%3Ainference\n']); assert.equal(fine.ab, null); assert.equal(fine.killed, 0); assert.match(fine.text, /user%3Ainference/)
+  // a relay whose kill and abort callback both throw is still aborted and still shows nothing
+  const shown = []; let attempts = 0
+  const r = createLoginRelay({ write: (t) => shown.push(t), kill: () => { attempts += 1; throw new Error('ssh already gone') }, onAbort: () => { throw new Error('reporter broke') } })
+  assert.doesNotThrow(() => r.push('Open https://claude.ai/oauth/authorize?state=%E0%A4%A\n'))
+  assert.deepEqual(r.aborted(), ['LOGIN.URL_UNPARSABLE']); assert.equal(attempts, 1)
+  assert.doesNotThrow(() => { r.push('after\n'); r.end() }); assert.deepEqual(shown, [], 'nothing reaches the display, before or after'); assert.deepEqual(r.aborted(), ['LOGIN.URL_UNPARSABLE']); assert.equal(attempts, 1)
 })

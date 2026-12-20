@@ -57,6 +57,15 @@ test('CLI capability evidence: the recorded `claude --help` text parses to the e
   assert.ok(cliSupports(caps, { effort: 'high' })); assert.equal(cliSupports(parseCliHelp('no flags here'), { effort: 'high' }), false)
 })
 
+test('CLI capability evidence: an effort value list wrapped across lines parses; nothing looser than a plain letters-and-commas list does', () => {
+  const wrapped = ['  --effort <level>                      Effort level for the current session (low, medium,', '                                        high,', '                                        xhigh, max)', '  --model <model>                       Model for the current session'].join('\n')
+  const caps = parseCliHelp(wrapped); assert.deepEqual(caps.efforts, ['low', 'medium', 'high', 'xhigh', 'max']); assert.ok(caps.has_effort && caps.has_model)
+  assert.deepEqual(parseCliHelp(wrapped.replace(/\n/g, '\r\n')).efforts, ['low', 'medium', 'high', 'xhigh', 'max'], 'CRLF line breaks too')
+  assert.deepEqual(parseCliHelp('--effort <level> level (low,\n  medium)').efforts, ['low', 'medium'])
+  for (const loose of ['--effort <level> level (low: medium)', '--effort <level> level (low, medium; high)', '--effort <level> level (low,\n  me-dium)', '--effort <level> level (low, medium']) assert.deepEqual(parseCliHelp(loose).efforts, [], loose)
+  assert.equal(cliSupports(parseCliHelp('--effort <level> (low,\n  medium)\n--model <model>'), { effort: 'high' }), false, 'a value missing from the wrapped list is not supported')
+})
+
 // ------------------------------------------------------------------ renewal decision
 const NOW = 10_000_000
 function tel({ tokens, window = 200000, model = MODEL_IDS.sonnet, version = '2.1.331', compact = false, omitUsage = false, noWindow = false }) {

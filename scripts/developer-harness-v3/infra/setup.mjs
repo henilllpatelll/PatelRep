@@ -116,6 +116,38 @@ export function pinnedPackageFiles(artifacts) {
 /** Whether pacman's local database records EXACTLY the pinned version of every pinned package (reads files; executes nothing). */
 export const pinnedPackagesInstalled = (L, files) => files.every((f) => existsSync(path.join(L.msys2, 'var', 'lib', 'pacman', 'local', `${f.name}-${f.version}`, 'desc')))
 
+const QEMU_PIN_FILES = Object.freeze(['qemu-system-x86_64.exe', 'qemu-img.exe'])
+/** The pinned QEMU executables ({file, sha256, bytes}): EXACTLY the two file names, a 64-hex sha256 and a positive integer size each; anything else is refused (fail closed). */
+export function qemuBinaryPins(artifacts) {
+  const q = artifacts?.qemu_binaries
+  if (!q || typeof q !== 'object' || Array.isArray(q) || Object.keys(q).length !== QEMU_PIN_FILES.length || !QEMU_PIN_FILES.every((f) => Object.hasOwn(q, f))) throw new Error('SETUP.NO_QEMU_BINARY_PIN')
+  return QEMU_PIN_FILES.map((file) => {
+    const p = q[file]
+    if (!p || typeof p !== 'object' || !/^[0-9a-f]{64}$/.test(String(p.sha256)) || !Number.isInteger(p.bytes) || p.bytes <= 0) throw new Error('SETUP.NO_QEMU_BINARY_PIN')
+    return Object.freeze({ file, sha256: p.sha256, bytes: p.bytes })
+  })
+}
+
+/**
+ * Whether the installed QEMU executables are byte-identical to their pins (size first, then sha256). Reads files only; executes nothing. `only` limits the check to one pinned file name.
+ * code: NO_QEMU_BINARY_PIN | QEMU_BINARY_ABSENT:<file> | QEMU_BINARY_DIGEST_MISMATCH:<file> (callers add their own prefix); observed: file -> sha256 (or size:<n> when the size already differs).
+ */
+export function verifyQemuBinaries(L, artifacts = loadArtifacts(), { only = null } = {}) {
+  let pins; try { pins = qemuBinaryPins(artifacts) } catch { return { ok: false, code: 'NO_QEMU_BINARY_PIN', observed: {} } }
+  if (only !== null && !pins.some((p) => p.file === only)) return { ok: false, code: 'NO_QEMU_BINARY_PIN', observed: {} }
+  const observed = {}
+  for (const p of pins) {
+    if (only !== null && p.file !== only) continue
+    const f = p.file === 'qemu-system-x86_64.exe' ? L.qemu : (L.qemuImg ?? path.join(path.dirname(L.qemu), p.file))
+    let st = null; try { st = statSync(f) } catch { /* absent */ }
+    if (!st?.isFile()) return { ok: false, code: `QEMU_BINARY_ABSENT:${p.file}`, observed }
+    let got = null; try { if (st.size === p.bytes) got = fileDigest(f, 'sha256') } catch { /* unreadable counts as a mismatch */ }
+    observed[p.file] = got ?? `size:${st.size}`
+    if (got !== p.sha256) return { ok: false, code: `QEMU_BINARY_DIGEST_MISMATCH:${p.file}`, observed }
+  }
+  return { ok: true, code: null, observed }
+}
+
 /** The bash steps that install the verified local package files; dependencies come from the synced repository. A path that could break the quoting is refused. */
 export function packageInstallSteps(L, files) {
   const q = (p) => { const s = p.replace(/\\/g, '/'); if (/['\n\r]/.test(s)) throw new Error('SETUP.UNSAFE_PACKAGE_PATH'); return `'${s}'` }
@@ -127,6 +159,7 @@ export function plan(L, artifacts) {
     `download+verify ${artifacts.artifacts.msys2_base.url} (GPG ${artifacts.artifacts.msys2_base.gpg_fingerprint})`,
     `extract MSYS2 base into ${L.msys2} (user scope; no admin, no PATH change)`,
     `pacman (signature-checked) install of the PINNED package files (sha256 verified first): ${pinnedPackageFiles(artifacts).map((f) => `${f.name} ${f.version}`).join(', ')}`,
+    'verify qemu-system-x86_64.exe and qemu-img.exe against their sha256 + size pins (qemu_binaries) before either is run',
     `download+verify ${artifacts.artifacts.debian_image.url} -> ${L.baseImage} (sha512 pinned)`,
     `download+verify ${artifacts.artifacts.claude_linux_x64.url} -> ${L.claudePackage} (npm integrity pinned)`,
     'report Windows Hypervisor Platform state (enabling it is an OWNER-ONLY admin+reboot action; never performed here)',
@@ -185,6 +218,9 @@ export async function setup({ root, dryRun = false, log = console.log, artifacts
     }
     if (!pinnedPackagesInstalled(L, pkgs)) throw new Error('SETUP.PINNED_PACKAGES_NOT_INSTALLED')
   }
+  // The executables must equal their pins BEFORE any of them runs (not even --version). `pacman -U --needed` cannot repair a mismatch of an installed
+  // version (the pinned version is already installed, so it is skipped): the fix is to remove the runtime directory and run setup again.
+  const qb = verifyQemuBinaries(L, artifacts); if (!qb.ok) throw new Error(`SETUP.${qb.code}`)
   const qv = run(L.qemu, ['--version'])
   if (qv.code !== 0) throw new Error('SETUP.QEMU_NOT_RUNNABLE')
   if (!qv.out.split(/\r?\n/)[0].includes(`version ${artifacts.qemu_version}`)) throw new Error(`SETUP.QEMU_VERSION_DRIFT:${qv.out.split(/\r?\n/)[0].slice(0, 80)}`)

@@ -9,6 +9,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readJsonState } from '../lib/atomic.mjs'
+import { verifyQemuBinaries } from '../infra/setup.mjs'
 import { buildQemuArgs, quoteWindowsArg } from './qemu-args.mjs'
 import { validVmRecord } from './worker-lifecycle.mjs'
 
@@ -71,7 +72,13 @@ export function buildSeedIso(W, { userData, metaData }) {
   if (r.code !== 0 || !/SEED_ISO_OK/.test(r.out)) throw new Error(`VM.SEED_ISO_FAILED:${(r.err || r.out).slice(0, 200)}`)
 }
 
-export function qemuImg(L, args) { const r = run(L.qemuImg, args, { timeoutMs: 600000, env: { ...sysEnv(), PATH: `${path.dirname(L.qemuImg)};${SYS}\\System32` } }); if (r.code !== 0) throw new Error(`VM.QEMU_IMG_FAILED:${r.err.slice(0, 200)}`); return r.out }
+/** Fail closed unless the host QEMU executable `file` is byte-identical to its pin (infra/artifacts.json qemu_binaries): throws VM.QEMU_BINARY_ABSENT / VM.QEMU_BINARY_DIGEST_MISMATCH / VM.NO_QEMU_BINARY_PIN. Reads files only. */
+export function assertQemuBinary(L, file, artifacts) {
+  let r; try { r = verifyQemuBinaries(L, artifacts, { only: file }) } catch { r = { ok: false, code: 'NO_QEMU_BINARY_PIN' } }
+  if (r.ok !== true) throw new Error(`VM.${r.code}`)
+}
+
+export function qemuImg(L, args) { assertQemuBinary(L, 'qemu-img.exe'); const r = run(L.qemuImg, args, { timeoutMs: 600000, env: { ...sysEnv(), PATH: `${path.dirname(L.qemuImg)};${SYS}\\System32` } }); if (r.code !== 0) throw new Error(`VM.QEMU_IMG_FAILED:${r.err.slice(0, 200)}`); return r.out }
 
 /** Overlay disk on a read-only backing file. The backing chain is the reset mechanism: discard the overlay → pristine golden state. */
 export function createOverlay(L, file, backing, sizeGb) {
@@ -157,6 +164,7 @@ export function readVmRecord(W) { const r = readJsonState(W.record, validVmRecor
  * controller restart, and Windows kills QEMU if the supervisor ever dies (KILL_ON_JOB_CLOSE).
  */
 export async function startVm(L, W, { name, ramMb, cpus, accel, withSeed = false, cpuRatePercent = 40 }) {
+  assertQemuBinary(L, 'qemu-system-x86_64.exe') // FIRST: an unverified binary is never launched, and nothing is written for it
   const existing = readVmRecord(W)
   if (existing && existing.state === 'running') { const lv = liveness(existing); if (lv.supervisor !== false || lv.qemu !== false) throw new Error('VM.ALREADY_RUNNING_OR_UNKNOWN') }
   const cfg = { name, ssh_port: await freePort(), ram_mb: ramMb, cpus, accel, with_seed: withSeed }

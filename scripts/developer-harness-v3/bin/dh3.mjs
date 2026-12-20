@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { atomicWriteJson, readJsonState } from '../lib/atomic.mjs'
 import { defaultRoot, layout } from '../infra/layout.mjs'
-import { rollback, setup } from '../infra/setup.mjs'
+import { rollback, setup, verifyQemuBinaries } from '../infra/setup.mjs'
 import { provision, readProvisioned, startTaskWorker } from '../infra/provision.mjs'
 import { sampleWindowsHost } from '../runtime/host-sampler.mjs'
 import { admit, D33_THRESHOLDS } from '../runtime/resource-governor.mjs'
@@ -57,7 +57,10 @@ async function doctor() {
   const major = Number(process.versions.node.split('.')[0])
   add(major >= 22, 'NODE.VERSION', process.versions.node, 'install Node.js 22+')
   add(process.platform === 'win32', 'HOST.PLATFORM', process.platform)
-  add(existsSync(L.qemu), 'RUNTIME.QEMU', existsSync(L.qemu) ? run(L.qemu, ['--version']).out.split(/\r?\n/)[0] : 'absent', 'run: dh3 setup')
+  // The binaries must equal their sha256 pins before any of them runs; `--version` is executed only when they matched.
+  let qb; try { qb = verifyQemuBinaries(L) } catch { qb = { ok: false, code: 'NO_QEMU_BINARY_PIN', observed: {} } }
+  add(qb.ok, 'RUNTIME.QEMU_DIGEST', qb.ok ? { 'qemu-system-x86_64.exe': 'sha256 matches the pin', 'qemu-img.exe': 'sha256 matches the pin' } : { code: qb.code, observed: qb.observed }, 'run: dh3 setup; a mismatch of an installed version is not repaired by pacman: delete the runtime\\msys64 directory under the dh3 root and run dh3 setup again')
+  add(existsSync(L.qemu) && qb.ok, 'RUNTIME.QEMU', existsSync(L.qemu) ? (qb.ok ? run(L.qemu, ['--version']).out.split(/\r?\n/)[0] : 'not run: binary digest unverified') : 'absent', 'run: dh3 setup')
   add(existsSync(L.baseImage) && existsSync(L.claudePackage), 'RUNTIME.ARTIFACTS', 'base image + Claude Linux package', 'run: dh3 setup')
   const whpx = whpxState()
   add(whpx === 'enabled', 'RUNTIME.WHPX', whpx, 'OWNER-ONLY (admin + reboot): see 16-owner-setup-and-recovery.md section 2 "Enable Windows Hypervisor Platform". Until then the VM runs with slow TCG emulation.')
