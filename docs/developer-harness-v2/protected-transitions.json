@@ -300,6 +300,27 @@
           "to": "a0fbf60d54832f962d4f740a5d90843781e7a45606853fc3a0edec330d886826"
         }
       ]
+    },
+    {
+      "id": "PT-0014",
+      "pull_request": 320,
+      "head_sha": "10c552e64bc5dce715bc4782489aa12b4fee0283",
+      "approved_by": "owner",
+      "approved_on": "2026-12-20",
+      "expires_on": "2026-12-27",
+      "reason": "Owner-approved dh3-d33 re-pin after the owner reviewed and merged PR 319 (closure of G-D33-FOLLOWUPS, G-CLI-EFFORT and G-NEIGHBOR-TEST on the batch A evidence, record doc 80): reviewed source 0fdcc6cb (main tree equal), closure 249 files with 1 changed (activation-gates.mjs), plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "2a5fc85ee4a076417c9fe33fdb02b8533b2130d24d8f813015ca457fa719894d",
+          "to": "539e4fd6dd82cbaa71f283ab3fe458e52bc95b9eab0395536809c8b1d6d8226b"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "a0fbf60d54832f962d4f740a5d90843781e7a45606853fc3a0edec330d886826",
+          "to": "14cbc80a24ce77d7a70dca14813eacb2ff73fd9a52b6bc2cfef9852502f3cfa9"
+        }
+      ]
     }
   ]
 }
