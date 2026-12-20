@@ -226,7 +226,7 @@ test('Track 1 orphan lease: a CANCELLED task whose termination is unverified kee
     need(p.reason === 'ORPHAN_LEASE_HELD' && p.lease_id === lease.lease_id && p.task_id === A && typeof p.owner_step === 'string' && p.owner_step.length > 40, `NOTICE_PAYLOAD:${J(p)}`)
     need(h.ledger.recoveryHistory(A).filter((r) => r.kind === 'orphan_lease_owner_notified').length === 1, 'NOT_RECORDED_ONCE')
     // the owner text names the task and the lease and states the consequence of stopping the shared worker plainly
-    const text = formatNotification({ row: { ...row, payload: p }, cls: classify({ kind: row.kind, task_id: row.task_id, payload: p }) })
+    const text = row ? formatNotification({ row: { ...row, payload: p }, cls: classify({ kind: row.kind, task_id: row.task_id, payload: p }) }) : ''
     need(text.includes(`task: ${A}`) && text.includes(lease.lease_id) && /dh3 stop/.test(text) && /OTHER tasks/.test(text) && !/No decision is needed/.test(text), `NOTICE_TEXT:${text}`)
     // the slot stays held and is exposed
     need(h.ledger.liveLeases().some((l) => l.lease_id === lease.lease_id) && W.handlers.state().active !== null, 'SLOT_RELEASED')
@@ -250,6 +250,7 @@ test('Track 1 M1 (escalated, THEN cancelled): a lease that went to the owner (bl
     const c0 = W.calls.length; await tickAt(W, e, h.clock.now() + 3 * 3600_000); need(workerCalls(W, c0).length === 0, 'RE_CHECKED_WHILE_THE_OWNER_DECIDES')
     assert.ok(h.ledger.cancel(A, { ownerActionId: 'owner-cancel-track1-m1' }).ok); fixture(h.ledger.getTask(A).cancelled === 1, 'cancelled')
     need(orphanNotices(h).length === 0, 'NOTICE_BEFORE_THE_CANCELLED_EPOCH')
+    { const held = governorsOf(h.ledger, h.clock.now()).slots.reasoning.held[0]; need(held?.task_cancelled === true && held?.owner_decision_required === false, `PROJECTION_ASKS_FOR_A_DECISION_RIGHT_AFTER_THE_CANCEL:${J(held)}`) } // the escalation state is still stored here; the cancelled task can no longer decide
     // the cancelled epoch: the re-probe is back (one reconciliation, attempt 1 of a fresh count) and the escalation is gone
     const first = await tickAt(W, e, h.clock.now() + 1000); need(first.calls.filter((c) => c === 'worker_lifecycle.terminate_session').length === 1, `NO_RE_PROBE_AFTER_THE_CANCEL:${J(first.calls)}`)
     need(termRow(h, A)?.attempts === 1 && JSON.parse(h.ledger.meta(`termination_lease:${A}`) ?? 'null')?.owner !== true, `NOT_A_FRESH_EPOCH:${J(termRow(h, A))}`)
