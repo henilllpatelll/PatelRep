@@ -17,12 +17,12 @@ const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
 const refuse = (code, ...more) => ({ ok: false, code, more })
 
 /**
- * `issuerIdentity` is the identity the evidence is issued under. Today the controller pins the owner key under `task_ingress` (R-D38-1); the protected proposal P11 moves it to `owner`: the signer
- * is parametric so that move needs no signer change. It is a plain, validated label, never taken from the document (the requester cannot choose it).
+ * `issuerIdentity` is the identity the evidence is issued under. The default is `owner` (authority-contract.json owner_decision issuers are ["owner"]; Track 1). The pre-P11 controller pinned the owner key under
+ * `task_ingress` (R-D38-1): such a controller needs the explicit parameter (CLI: --issuer task_ingress). It is a plain, validated label, never taken from the document (the requester cannot choose it).
  * @param {{document:object, claimedId?:string, keyDir:string, keyId:string, confirm:(text:string)=>boolean, now?:number, issuerIdentity?:string}} i
  * @returns {{ok:true, envelope:object, owner_action_id:string}|{ok:false, code:string}}
  */
-export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, confirm, now = Date.now(), issuerIdentity = 'task_ingress' }) {
+export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, confirm, now = Date.now(), issuerIdentity = 'owner' }) {
   if (typeof confirm !== 'function') return refuse('SIGNER.NO_HUMAN_CONFIRMATION_CHANNEL') // unattended signing does not exist
   if (typeof issuerIdentity !== 'string' || !/^[a-z][a-z_]{2,39}$/.test(issuerIdentity)) return refuse('SIGNER.BAD_ISSUER_IDENTITY')
   const bad = checkChallengeDoc(document); if (bad.length) return refuse('SIGNER.CHALLENGE_INVALID', ...bad)

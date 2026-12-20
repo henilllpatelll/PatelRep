@@ -114,9 +114,9 @@ test('refusals each carry a FIXED code and exit status, and never an envelope: e
   assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM evidence WHERE evidence_type='owner_decision'").get().c, 0); assert.ok(existsSync(s.file)); h.close()
 })
 
-test('issuerIdentity is a parameter of the signer (today task_ingress, P11 moves it to owner); it is a validated label, never taken from the document, and the controller still verifies the key against its policy', async () => {
+test('issuerIdentity is a parameter of the signer (the default is owner, the only issuer authority-contract.json owner_decision names; a pre-P11 controller passes task_ingress); it is a validated label, never taken from the document, and the controller still verifies the key against its policy', async () => {
   const h = await ownerHarness(); const a = api(h, 'iss'); h.block(a); const ch = h.ask(a, 'unblock'); const base = { document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now() }
-  assert.equal(signOwnerDecision(base).envelope.payload.issuer_identity, 'task_ingress', 'default unchanged')
+  assert.equal(signOwnerDecision(base).envelope.payload.issuer_identity, 'owner', 'the default issuer is owner (Track 1)')
   const other = h.ownerIdentity === 'owner' ? 'task_ingress' : 'owner' // the identity the controller does NOT pin for the owner key in the current mode
   const o = signOwnerDecision({ ...base, issuerIdentity: other }); assert.ok(o.ok); assert.equal(o.envelope.payload.issuer_identity, other)
   const right = signOwnerDecision({ ...base, issuerIdentity: h.ownerIdentity }); assert.ok(right.ok); assert.equal(right.envelope.payload.issuer_identity, h.ownerIdentity)
@@ -125,6 +125,8 @@ test('issuerIdentity is a parameter of the signer (today task_ingress, P11 moves
   // the controller pins the owner key under ONE identity (task_ingress today, `owner` with P11): an envelope issued under the other identity is NOT accepted
   const rej = h.od.submit(o.envelope, { channel: 'test' }); assert.equal(rej.ok, false); assert.equal(st(h, a), 'blocked')
   const s = await setup(); const r = await runCli(s.args(['--issuer', other]), { stdin: `${confirmationPhrase(s.ch.document)}\n` }); assert.equal(r.code, 0, r.stderr); assert.equal(decodeEnvelope(r.stdout.trim()).envelope.payload.issuer_identity, other, 'the CLI passes --issuer through')
+  const noFlag = s.args(); const at = noFlag.indexOf('--issuer'); if (at >= 0) noFlag.splice(at, 2); assert.ok(!noFlag.includes('--issuer'))
+  const d = await runCli(noFlag, { stdin: `${confirmationPhrase(s.ch.document)}\n` }); assert.equal(d.code, 0, d.stderr); assert.equal(decodeEnvelope(d.stdout.trim()).envelope.payload.issuer_identity, 'owner', 'the CLI default issuer is owner')
   refusedWith(await runCli(s.args(['--issuer', 'Not Valid']), { stdin: `${confirmationPhrase(s.ch.document)}\n` }), 'SIGNER.BAD_ISSUER_IDENTITY', EXIT.CHALLENGE); s.h.close(); h.close()
 })
 

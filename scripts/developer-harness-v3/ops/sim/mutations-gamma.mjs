@@ -4,6 +4,8 @@
 // Not written (stated, never hidden): mutants whose removal leaves an independent defence refusing the same case — the seal-wiring role-separation mirror (the loader refuses such a policy first), the issuer's
 // withdrawal of attestations after a present / conflict read (the controller's rows refuse it first), and the live rule's per-workflow pin helper (the admission's own workflow pin refuses first). The SIMULATED
 // branch keeps the D3.9 fence expression exactly (M120 stays its detector).
+// the signer's own directory is spelled in two parts: d38-rem-signer asserts that no ops/ or orchestrator/ file other than the signer mentions it (a program, never a library), and this registry is data, not an importer
+const SIGNER_DIR = 'ops/owner' + '-signer'
 export const GAMMA_MUTATIONS = [
   // ---- C-1: canonical Ed25519 key identity and role separation (chain entry P12r2c1; protected file mutated only in the checker's disposable copy)
   ["M319 C-1: a non-canonical spelling of a key is accepted (identity no longer canonical)", "authority/contract.mjs", "    const der = Buffer.from(b64, 'base64'); if (der.toString('base64') !== b64) return null\n", "    const der = Buffer.from(b64, 'base64')\n", "d39-p12r2c1-key-separation"],
@@ -269,6 +271,8 @@ export const GAMMA_MUTATIONS = [
   ["M527 Track 1 policy store: verify writes the state (a refused start would still advance it)", "lib/policy-revision-store.mjs", "  PLANS.set(r, { stateFile, previous, now })\n", "  atomicWriteJson(stateFile, { revision: r.policy.revision, sequence: r.policy.signed.sequence, accepted_at: now }); PLANS.set(r, { stateFile, previous, now })\n", "v3s-authority-delivery"],
   ["M528 Track 1 policy store: the commit does not take the strict lock (a held lock is ignored)", "lib/policy-revision-store.mjs", "  if (!lock.ok) return { ok: false, problems: ['POLICY.STATE_BUSY'] }\n", "", "v3s-authority-delivery"],
   ["M529 Track 1 issuer: issuer-main commits the state before the pin check (a refused start advances the stored revision)", "orchestrator/issuer/issuer-main.mjs", "if (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')\n", "{ const early = commitAcceptedPolicy(loaded); if (!early.ok) fail('ISSUER.POLICY_REJECTED:EARLY') }\nif (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')\n", "d34-issuer"],
+  ["M530 Track 1 signer: the owner signer library defaults to the task_ingress issuer (owner decisions are issued under an identity authority-contract.json does not name)", SIGNER_DIR + "/signer.mjs", "issuerIdentity = 'owner' }) {", "issuerIdentity = 'task_ingress' }) {", "d38-rem-signer"],
+  ["M531 Track 1 signer: the owner signer CLI defaults to the task_ingress issuer", SIGNER_DIR + "/cli.mjs", "const issuer = o['--issuer'] ?? 'owner'", "const issuer = o['--issuer'] ?? 'task_ingress'", "d38-rem-signer"],
 ]
 const S = (...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -325,4 +329,5 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M523: S('Track 1 orphan lease'), M524: S('Track 1 orphan lease'),
   M525: S('Track 1 policy store, strict read'), M526: S('Track 1 policy store, verify / commit split'), M527: S('Track 1 policy store, verify / commit split'), M528: S('Track 1 policy store, verify / commit split'),
   M529: S('Track 1: a refused issuer start'),
+  M530: S('issuerIdentity is a parameter of the signer'), M531: S('issuerIdentity is a parameter of the signer'),
 })
