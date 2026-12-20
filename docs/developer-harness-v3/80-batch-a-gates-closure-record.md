@@ -49,7 +49,22 @@ and M378 are detected 2 of 2.
 Evidence: the owner run of §3: `doctor` `RUNTIME.QEMU_DIGEST` ok, `setup` ok, `identity.runtime` qemu digests equal the pins, verdict PASS 13/13. An independent AI review
 in a separate context ran five rounds (§7) and ended in GO on `5beb7791`. The full V3 suite passed on that commit.
 **Residuals kept open:** `R-QEMU-DLL-CLOSURE`, `R-QEMU-TOCTOU`, `R-QEMU-PIN-PROVENANCE`, `R-LOGIN-SCHEMELESS`, `R-LOGIN-CONSOLE-HOST`, `R-LOGIN-ORPHAN-SSH`, `R-LOGIN-REGEX-COST`, `R-LOGIN-FALSE-ABORT`, `R-LOGIN-JOIN-MODEL-ASSUMPTION`, `R-LOCK-MANUAL-RECOVERY`, `R-LOCK-PID-LIVENESS`, `R-LOCK-POINT-IN-TIME`, `R-PROXY-CLOSE-TRUNCATION`.
-The first is owner-accepted. The wording of each is the review record of PR #316; known examples: prose ending in a letter followed directly by a row that starts with a URL is refused by the login relay (doc 16 and the join model comment in `runtime/login-relay.mjs`), and a leftover lock takeover file blocks until the owner removes it (doc 16 section 3).
+The first is owner-accepted (2026-12-20). Meanings, from the final independent review of PR #316:
+- R-QEMU-DLL-CLOSURE: only the two QEMU executables are pinned; about 150 DLLs (libslirp included) and the firmware are not pinned or recorded and partly come from the live MSYS2 repository at install time.
+- R-QEMU-TOCTOU: the binary is hashed and then launched (seconds later for startVm); whoever can swap it already runs as dh3-worker or the owner.
+- R-QEMU-PIN-PROVENANCE: the pinned digests were extracted from the sha256-pinned packages by the owner session; no test re-extracts them.
+- R-LOGIN-SCHEMELESS: bare domains and schemes without `//` (data:, javascript:, mailto:) are not checked by the relay.
+- R-LOGIN-CONSOLE-HOST: platform.claude.com is an allowed host with no path restriction; refusing the API-key flow relies on `create_api_key` in the query.
+- R-LOGIN-ORPHAN-SSH: the login ssh is not tied to the lifetime of the dh3 process (no Job Object or exit hook).
+- R-LOGIN-REGEX-COST: checking is bounded by the 8 KiB run cap and the 64 KiB chunk, but roughly quadratic within a run (about 0.3 to 1 s of CPU per 64 KiB of hostile output; never shows unchecked text).
+- R-LOGIN-FALSE-ABORT: availability only, kept strict by owner choice; e.g. a row ending in a letter followed directly by a URL row (`Use the url below` + newline + URL) aborts; the real CLI login layout is unobserved because login waits on G-PROVIDER-AUTH.
+- R-LOGIN-JOIN-MODEL-ASSUMPTION: the trailing-token model is sound only if the terminal never links across whitespace and its link characters are a subset of the relay URL characters; not verified on the owner's terminal version.
+- R-LOCK-MANUAL-RECOVERY: a leftover `.takeover` file needs manual removal (doc 16 section 3); an empty `.lock` left by a crash between create and write has no documented recovery.
+- R-LOCK-PID-LIVENESS: holder liveness is pid-only in the launcher, recovery and the broker fence; a reused pid blocks takeover, and errors other than EPERM read as dead there.
+- R-LOCK-POINT-IN-TIME: only the resumable runner re-checks `holdsLock`, and the check is point in time.
+- R-PROXY-CLOSE-TRUNCATION: when one side of a tunnel closes, `finish()` destroys the other socket and may drop data still queued for it.
+R-ACCEPT-LATEST-ORDER (§4.2): an acceptance record over 4 MiB makes the latest-record write fail after the run file is written, so the previous latest record stays in place; the CLI part of the record is now bounded.
+
 **Disposition: CLOSED**
 
 ### §4.2 G-CLI-EFFORT
