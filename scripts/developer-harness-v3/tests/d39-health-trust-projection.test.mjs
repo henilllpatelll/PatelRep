@@ -22,7 +22,7 @@ import { observeAll, recordObservation } from '../ops/observer.mjs'
 import { createProjection } from '../ops/projection/index.mjs'
 import { INDEPENDENCE_GATES, TRUST_STATES, trustState } from '../ops/projection/trust.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
-import { D36_CLOSED, closedIds } from './d36-closure-fixture.mjs'
+import { APPROVED_CLOSED, closedIds } from './d36-closure-fixture.mjs'
 import { render } from '../ops/telegram/render.mjs'
 
 const MIN = 60_000
@@ -175,7 +175,7 @@ test('trustState(): the ONLY route to independently_verified needs a viewer-veri
   const order = [[{ present: false }, 'unknown'], [{ valid: false }, 'invalid'], [{ unavailable: true, fresh: false }, 'unavailable'], [{ fresh: false }, 'stale'], [{ simulated: false }, 'reported'], [{}, 'simulated']]
   for (const [o, want] of order) assert.equal(trustState({ ...base, ...o }), want, JSON.stringify(o))
   // D3.6 formal closure (doc 77): before, "no activation gate is closed". Now only the reviewed five are, and every trust-dependency gate stays unclosed
-  assert.deepEqual(closedIds(GATES), [...D36_CLOSED], 'only the reviewed D3.6 formal-closure set is closed in this repository')
+  assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED], 'only the reviewed closure sets (doc 77, doc 79) are closed in this repository')
   for (const ids of Object.values(INDEPENDENCE_GATES)) for (const id of ids ?? []) assert.notEqual(GATES.find((g) => g.id === id).status, 'closed', `${id}: a trust dependency gate stays unclosed`)
 })
 

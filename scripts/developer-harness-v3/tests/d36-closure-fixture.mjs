@@ -2,6 +2,8 @@
 // It pins (1) the owner-approved closed set and the record each closure must cite (docs/developer-harness-v3/77-d36-formal-closure-record.md), and (2) the HISTORICAL pre-closure
 // register at trusted main b9d6abb4db8b9538ff93e9b7bbc1aaaffdec07f0 (activation-gates.mjs LF sha256 eb493775667163655eaeb9deb5d8eb8cdf3a0a1405ab712db421c6d8309675f4) as one canonical
 // digest per entry, so a test can prove that every gate outside the approved set is byte-for-byte the historical entry and that an approved gate changed ONLY its status and closure.
+// WORKER-GATE CLOSURE (docs/developer-harness-v3/79-worker-gates-closure-record.md) adds a SECOND approved closed set (G-FULL-WORKER, G-EGRESS-FIREWALL, closed from `open`); the
+// historical register below is unchanged, and CLOSURE_SETS / APPROVED_CLOSED (end of file) are the complete approved closed set the tests compare the register with.
 import { digestOf } from '../lib/canonical.mjs'
 
 export const D36_CLOSURE_RECORD = 'docs/developer-harness-v3/77-d36-formal-closure-record.md'
@@ -85,6 +87,33 @@ export const POST_CLOSURE_TEXT_AMENDMENTS = Object.freeze({
     historical: 'create per-role accounts, apply aclPlan(), run each issuer as its own account, verify with icacls',
     amended: 'create the issuer accounts of orchestrator/live/custody.mjs ISSUER_CUSTODY_ROLES (six custody classes, one account each; delivery verification stays with dh3-reader); each issuer generates its own key in its own directory; apply an ACL that grants that account (SYSTEM, owner admin) and NO controller access — the controller grant still listed by key-custody.mjs aclPlan() is removed only by a separately reviewed protected owner proposal (not integrated), so aclPlan() output is not applied as is; run each issuer as its own account behind the policy-pinned native pipe helper (no shared IPC secret); verify with icacls' }),
 })
+
+/**
+ * WORKER-GATE CLOSURE (doc 79): the owner-approved closed set of the worker-account stage-1 evidence (doc 78), in register order. Both gates were `open` (never `prepared`) before it.
+ * The evidence was read at trusted main 79b14112 (dh3-cli pin e87d1767, re-pin PR #311, PT-0011); the run it binds goes STALE when the closure changes, which never reopens the gate.
+ */
+export const WORKER_CLOSURE_RECORD = 'docs/developer-harness-v3/79-worker-gates-closure-record.md'
+export const WORKER_TRUSTED_MAIN = '79b141124998fa0c3754300a895586379ddfcc14'
+export const WORKER_CLOSED = Object.freeze(['G-FULL-WORKER', 'G-EGRESS-FIREWALL'])
+/** Gates the doc 78 stage-1 evidence does NOT close (doc 79 §5): they keep their historical status and entry. */
+export const WORKER_NOT_CLOSED = Object.freeze({ 'G-WORKER-ACCOUNT': 'open', 'G-PROVIDER-AUTH': 'open', 'G-NEIGHBOR-TEST': 'open', 'G-ATTESTATION': 'prepared' })
+export const WORKER_SECTIONS = Object.freeze({ 'G-EGRESS-FIREWALL': '§4.1', 'G-FULL-WORKER': '§4.2' })
+export const WORKER_RESIDUALS = Object.freeze({ 'G-EGRESS-FIREWALL': Object.freeze(['FW-PROGRAM-SCOPE', 'FW-LAYER-UNISOLATED']), 'G-FULL-WORKER': Object.freeze(['G-NEIGHBOR-TEST', 'FULL-WORKER-HEADROOM']) })
+const WORKER_RUN = Object.freeze(['1795a92fb91d92a14e55bfa5c300dfe14e94bfbebdc6ced96b9677679c301bdf', 'a1b3d44ee8a25760afe5e5cbc277fd517119963385b8a15727f4bed5c4463310', 'e87d1767aff8f7626e00d5b784a711ebba466d82', 'PR #311', 'PT-0011', 'scenarios 1-13 PASS', 'dh3-worker'])
+export const WORKER_EVIDENCE_IDS = Object.freeze({
+  'G-EGRESS-FIREWALL': Object.freeze(['DH3 QEMU loopback only', 'outbound, block', 'C:\\Users\\dh3-worker\\AppData\\Local\\PatelRep\\dh3\\runtime\\msys64\\ucrt64\\bin\\qemu-system-x86_64.exe', ...WORKER_RUN]),
+  'G-FULL-WORKER': Object.freeze(['full-size admission', 'ram_mb 6144', '-m 6144M', ...WORKER_RUN]),
+})
+
+/** Every owner-approved closure set in landing order: its record, the trusted main its evidence was read at, the status its gates were closed FROM, the section each closure cites,
+ *  the residuals each keeps OPEN and the live evidence identifiers each must name. */
+export const CLOSURE_SETS = Object.freeze([
+  Object.freeze({ name: 'D3.6 formal closure', record: D36_CLOSURE_RECORD, trusted_main: D36_TRUSTED_MAIN, closed: D36_CLOSED, from: 'prepared', sections: D36_SECTIONS, residuals: D36_RESIDUALS, evidence_ids: D36_EVIDENCE_IDS }),
+  Object.freeze({ name: 'worker-gate closure', record: WORKER_CLOSURE_RECORD, trusted_main: WORKER_TRUSTED_MAIN, closed: WORKER_CLOSED, from: 'open', sections: WORKER_SECTIONS, residuals: WORKER_RESIDUALS, evidence_ids: WORKER_EVIDENCE_IDS }),
+])
+/** The complete approved closed set, in register order. */
+export const APPROVED_CLOSED = Object.freeze(HISTORICAL_REGISTER.rows.map((r) => r[0]).filter((id) => CLOSURE_SETS.some((s) => s.closed.includes(id))))
+export const closureSetOf = (id) => CLOSURE_SETS.find((s) => s.closed.includes(id)) ?? null
 
 export const closedIds = (gates) => gates.filter((g) => g.status === 'closed').map((g) => g.id)
 export const historicalCounts = () => { const by = (s) => HISTORICAL_REGISTER.rows.filter((r) => r[1] === s).length; return { total: HISTORICAL_REGISTER.rows.length, open: by('open'), prepared: by('prepared'), closed: by('closed') } }
