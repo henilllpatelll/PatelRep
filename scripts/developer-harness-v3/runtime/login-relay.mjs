@@ -28,7 +28,7 @@ export function sanitizeTerminal(s) {
  * see: a start with NO word boundary before it (`_https://`, `1https:/`) and a start INSIDE an already matched URL (`…#(https://…`, which one URL match would otherwise swallow). A start that continues a longer
  * scheme-like word (`xhttps://`) is that other scheme and is refused as not HTTPS. Pass 2 finds its starts in one linear pass (a scheme word is only started where the previous character cannot belong to a scheme
  * word; `http(s):` is a start at ANY position, scanned SEPARATELY so the scheme-word scan can never swallow an inner `https:` as in `Openhttps:/evil`), so there is no nested-quantifier or quadratic backtracking.
- * A `http(s):` start that has no URL body at all (a bare `https://` or `https:` at the end of the text) is a problem too: a terminal can complete it with the next row (see wrappedRows).
+ * A `http(s):` start that has no URL body at all (a bare `https://` or `https:` at the end of the text) is a problem too: a terminal can complete it with the next row (see the join model below).
  */
 const SCHEME_WORD_START = /(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:(?=[\\/])/gi
 const HTTP_START = /https?:/gi
@@ -58,30 +58,32 @@ export function loginOutputProblems(text) {
   return [...new Set(problems)]
 }
 
-/**
- * Terminals soft-wrap a long line and may link a URL ACROSS the wrapped rows (the rows are joined with no separator). Rows are therefore merged WITHOUT their line break whenever the row so far ends in a URL
- * (its last token holds a scheme, `://` or a scheme fragment), and the merged text is checked with the same rules as the text itself. A row that does not end in a URL is never merged, so ordinary prose
- * followed by a URL on the next line stays two rows; neither is a blank row or a row that starts with white space merged (a wrapped URL row holds URL characters only, so the URL ended before it).
- * Returns { merged: the merged text or null when nothing was merged, open: the merged run still OPEN at the end of the text (the next chunk may continue it) or '', tooLong }. A run longer than
- * MAX_LOGIN_LINE is refused (tooLong), which bounds every merged run, and so the cost of checking it, to 8 KiB: the work is linear in the text plus the (bounded) length of each run.
- */
-function wrappedRows(text) {
-  const rows = text.split(/\r?\n/); const out = []; let cur = rows[0]; let merged = false
-  const urlish = (row) => {
-    const tok = row.slice(Math.max(row.lastIndexOf(' '), row.lastIndexOf('\t')) + 1)
-    return tok.includes(':/') || tok.includes(':\\') || /https?:/i.test(tok) || /\bh(?:t(?:t(?:ps?)?)?)?:?[\\/]*$/i.test(tok.slice(-9))
-  }
-  for (let k = 1; k < rows.length; k += 1) {
-    const r = rows[k]
-    if (r === '' && k === rows.length - 1) continue // the empty piece after the final line break: no row at all
-    if (urlish(cur) && r !== '' && !/^\s/.test(r)) { cur += r; merged = true; if (cur.length > MAX_LOGIN_LINE) return { merged: null, open: '', tooLong: true } } else { out.push(cur); cur = r }
-  }
-  out.push(cur)
-  return { merged: merged ? out.join('\n') : null, open: urlish(cur) ? cur : '', tooLong: false }
-}
-
 export const MAX_LOGIN_LINE = 8192
-const MAX_TAIL = 1024 // what stays of the shown text for re-joining (was 512 of the last piece only; now rolling, so a URL wrapped over several rows keeps its first row)
+const isBlank = (s) => s.trim() === ''
+/**
+ * THE JOIN MODEL. A terminal may soft-wrap ANY row and link a URL across the wrapped rows (rows are joined with no separator), and a link can never continue across white space. So the relay keeps, as its
+ * only join state, the TRAILING TOKEN of everything displayed so far, taken on a JOIN VIEW of the displayed text where (a) a blank row (a row of nothing or of white space only, next to a row break) is a
+ * break (it counts as a space) and (b) every other single row break is DELETED (the rows join). Whatever is about to be displayed is first appended to that view: check = token + view(new text); the full URL
+ * validation (pass 1, pass 2, the bare-scheme rule) runs on `check`, and only a passing text is displayed and becomes the new token. The state is { token, endBreak (the displayed text ended with a row break that
+ * the next text may resolve), lastBlank (the row before that point is blank) }. Cost: each check is over the carried token plus the new text; a non-white-space run longer than MAX_LOGIN_LINE (a token, or a
+ * run inside the new text) aborts, so the carried part is at most 8 KiB and no regular expression ever runs over an unbounded run.
+ * A legitimate cost of the model: a row that ends in a word and is followed by a row that starts with a URL joins into one token (`visit` + `https://claude.ai/x` = `visithttps://claude.ai/x`), which is refused.
+ */
+const START_STATE = Object.freeze({ token: '', endBreak: false, lastBlank: true })
+function joinView(state, text) {
+  const segs = text.split(/\r?\n/); let view = state.token; let lastBlank = state.lastBlank
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i]
+    if (i > 0 && i === segs.length - 1 && seg === '') break // the empty piece after a final row break: that break stays pending
+    if (i > 0 || state.endBreak) { if (lastBlank || isBlank(seg)) view += ' '; lastBlank = isBlank(seg) } else lastBlank = lastBlank && isBlank(seg) // a break before this row: blank row = break, otherwise deleted
+    view += seg
+  }
+  const endBreak = segs.length > 1 && segs[segs.length - 1] === ''
+  let run = 0; let longest = 0
+  for (let k = 0; k < view.length; k += 1) { if (/\s/.test(view[k])) run = 0; else { run += 1; if (run > longest) longest = run } }
+  let k = view.length; while (k > 0 && !/\s/.test(view[k - 1])) k -= 1
+  return { view, tooLong: longest > MAX_LOGIN_LINE, next: { token: endBreak && lastBlank ? '' : view.slice(k), endBreak, lastBlank } }
+}
 /**
  * Gamma E-12 — the STREAMING relay of the owner login (bin/dh3.mjs), extracted so it is testable. Only COMPLETE lines are shown, each checked IN FULL together with the text shown before it (a URL split across
  * chunks is never partly displayed); a prompt without a newline is shown only while it holds no URL fragment; a complete or pending line longer than MAX_LOGIN_LINE aborts (it is never cut to a window that could
@@ -89,22 +91,15 @@ const MAX_TAIL = 1024 // what stays of the shown text for re-joining (was 512 of
  * @param {{write:(s:string)=>void, kill:()=>void, onAbort?:(problems:string[])=>void}} o
  */
 export function createLoginRelay({ write, kill, onAbort = () => {} }) {
-  let pending = ''; let prev = ''; let aborted = null
-  let run = ''; let runNl = true // the URL run still OPEN at the end of what was shown (whole, from its first row, at most MAX_LOGIN_LINE) and whether the shown text ended with a line break
+  let pending = ''; let aborted = null; let state = START_STATE // state: the carried trailing token (see the join model above)
   const abort = (p) => { if (!aborted) { aborted = p; try { onAbort(p) } catch { /* reporting never re-opens the relay */ } } try { kill() } catch { /* gone */ } }
   const show = (text) => {
     for (const line of text.split(/(?<=\n)/)) if (line.length > MAX_LOGIN_LINE) return abort(['LOGIN.LINE_TOO_LONG'])
-    const all = prev + text // the tail of what was shown + ALL of the new text
-    // ... and the same text with the rows a terminal may soft-wrap joined WITHOUT their line break (a URL that only exists across the join). An OPEN run from earlier chunks is carried WHOLE, from its scheme
-    // row, so a URL longer than any fixed tail is still joined with its continuation; a run that would exceed MAX_LOGIN_LINE aborts (fail closed)
-    const w = wrappedRows(run === '' ? text : run + (runNl ? '\n' : '') + text)
-    if (w.tooLong) return abort(['LOGIN.LINE_TOO_LONG'])
-    const p = [...new Set([...loginOutputProblems(all), ...(w.merged === null ? [] : loginOutputProblems(w.merged))])]; if (p.length) return abort(p)
-    write(text); run = w.open; runNl = text.endsWith('\n') // a run that the new text did not continue is closed and dropped
-    // a URL split across shown pieces (or rows) is re-joined with the end of what was shown before: a ROLLING tail, so a URL continued over several rows keeps its first row; once it is cut it starts at a row
-    // boundary (a cut inside a scheme word would look like another scheme)
-    prev = all.length > MAX_TAIL ? all.slice(-MAX_TAIL) : all
-    if (all.length > MAX_TAIL) { const k = prev.indexOf('\n'); if (k >= 0 && k < prev.length - 1) prev = prev.slice(k + 1) }
+    // nothing reaches the display without a check that includes the carried token: check = token + join view of the new text (a piece, a prompt or complete lines alike)
+    const j = joinView(state, text)
+    if (j.tooLong) return abort(['LOGIN.LINE_TOO_LONG'])
+    const p = [...new Set([...loginOutputProblems(text), ...loginOutputProblems(j.view)])]; if (p.length) return abort(p) // the text alone (cheap defence in depth) and the join view (the authority for joins)
+    write(text); state = j.next
   }
   return Object.freeze({
     push(d) {
