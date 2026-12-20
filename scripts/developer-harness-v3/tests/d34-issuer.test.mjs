@@ -271,6 +271,23 @@ test('routing denylist hardening: bypass spellings, case, permission modes and a
   for (const e of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'CLAUDE_CONFIG_DIR']) assert.ok(checkInvocationSafety({ argv: [], envNames: [e] }).length > 0, e)
 })
 
+test('Track 1: a refused issuer start never advances the stored policy revision — the pin, the live authority and the key are checked BEFORE the state is committed; an unreadable state is refused, not bootstrapped', async () => {
+  const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
+  const start = (over) => { const cfgFile = path.join(h.dirs.root, 'ord.json'); writeFileSync(cfgFile, JSON.stringify(issuerConfig(h, sp, 'orchestrator', over))); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { encoding: 'utf8', timeout: 20000 }) }
+  for (const [name, over, re] of [['pin mismatch', { policy_pin: 'f'.repeat(64) }, /ISSUER\.POLICY_REJECTED:POLICY\.REVISION_MISMATCH/], ['key mismatch', { key_id: 'test-not-the-policy-key' }, /ISSUER\.KEY_NOT_THE_POLICY_KEY/]]) {
+    const state = path.join(h.dirs.issuer, `ord-state-${randomBytes(3).toString('hex')}.json`); const r = start({ ...over, policy_state_file: state })
+    assert.equal(r.status, 2, name); assert.match(r.stderr, re, name); assert.equal(existsSync(state), false, `${name}: a refused start left a stored revision behind`); assert.equal(existsSync(`${state}.lock`), false, `${name}: no lock left behind`)
+  }
+  const dir = path.join(h.dirs.issuer, `ord-dir-${randomBytes(3).toString('hex')}.json`); mkdirSync(dir)
+  const r = start({ policy_state_file: dir }); assert.equal(r.status, 2); assert.match(r.stderr, /ISSUER\.POLICY_REJECTED:POLICY\.STATE_UNREADABLE/, 'a state path that cannot be read is not a first start')
+  // the positive half: an accepted start commits the revision (and only then serves)
+  const okState = path.join(h.dirs.issuer, `ord-ok-${randomBytes(3).toString('hex')}.json`); const okCfg = path.join(h.dirs.root, 'ord-ok.json'); writeFileSync(okCfg, JSON.stringify(issuerConfig(h, sp, 'orchestrator', { policy_state_file: okState })))
+  const p = spawn(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), okCfg], { stdio: ['pipe', 'pipe', 'pipe'] })
+  try { await new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('issuer start timeout')), 20000); let err = ''; p.stderr.on('data', (d) => { err += d }); p.stdout.on('data', (d) => { if (String(d).includes('READY')) { clearTimeout(t); res() } }); p.on('exit', (c) => rej(new Error(`issuer exited ${c} ${err.trim()}`))) })
+    assert.equal(JSON.parse(readFileSync(okState, 'utf8')).revision, sp.revision, 'the accepted start stored the revision') } finally { try { p.stdin.end() } catch { /* gone */ } p.kill() }
+  h.close()
+})
+
 test('a test-keyed issuer refuses to start without the explicit test flag; the gate register entries cannot be mutated; a replaced git binary is detected', async () => {
   const root = tmp(); const sp = signedTestPolicy(root); const h = createHarness({ root, makePolicy: sp.makePolicy })
   const opt = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), (() => { const f = path.join(root, 'opt.json'); writeFileSync(f, JSON.stringify(issuerConfig(h, sp, 'orchestrator', { key_id: 'real-orchestrator', allow_test_keys: false }))); return f })()], { encoding: 'utf8', timeout: 20000 })

@@ -264,6 +264,11 @@ export const GAMMA_MUTATIONS = [
   // ---- Track 1 PR-1 (liveness, policy store, issuer ordering, signer default, custody roles): declared with their signatures BEFORE any run; BEHAVIOURAL detections
   ["M523 Track 1 orphan lease: no owner notice when a cancelled task's lease exhausts its bounded re-probe (the slot is held forever, silently)", "orchestrator/recovery-supervisor.mjs", "orphanLeaseNotice(L, lease, a) }", " }", "v3w-held-lease-escalation-s11"],
   ["M524 Track 1 orphan lease: the notice is not deduplicated per lease (every later exhaustion of the same lease notifies again)", "orchestrator/recovery-supervisor.mjs", "dedupeKey: `orphan-lease:${lease.lease_id}`", "dedupeKey: `orphan-lease:${lease.lease_id}:${L.now()}`", "v3w-held-lease-escalation-s11"],
+  ["M525 Track 1 policy store: an unreadable state (any stat failure but ENOENT) is treated as absent (the bootstrap fallback)", "lib/atomic.mjs", "code: e?.code === 'ENOENT' ? 'STATE.ABSENT' : 'STATE.UNREADABLE' } }", "code: 'STATE.ABSENT' } }", "v3s-authority-delivery"],
+  ["M526 Track 1 policy store: a stale writer lowers the stored sequence (the re-read under the lock is not compared and a lower or equal sequence is written)", "lib/policy-revision-store.mjs", "    if (stored === null ? plan.previous !== null : (plan.previous === null || stored.revision !== plan.previous.revision || stored.sequence !== plan.previous.sequence)) return { ok: false, problems: ['POLICY.STATE_MOVED'] }\n    if (stored !== null && sequence <= stored.sequence) return stored.sequence === sequence && stored.revision === revision ? { ok: true, written: false } : { ok: false, problems: ['POLICY.SIGNED_ROLLBACK'] }\n", "", "v3s-authority-delivery"],
+  ["M527 Track 1 policy store: verify writes the state (a refused start would still advance it)", "lib/policy-revision-store.mjs", "  PLANS.set(r, { stateFile, previous, now })\n", "  atomicWriteJson(stateFile, { revision: r.policy.revision, sequence: r.policy.signed.sequence, accepted_at: now }); PLANS.set(r, { stateFile, previous, now })\n", "v3s-authority-delivery"],
+  ["M528 Track 1 policy store: the commit does not take the strict lock (a held lock is ignored)", "lib/policy-revision-store.mjs", "  if (!lock.ok) return { ok: false, problems: ['POLICY.STATE_BUSY'] }\n", "", "v3s-authority-delivery"],
+  ["M529 Track 1 issuer: issuer-main commits the state before the pin check (a refused start advances the stored revision)", "orchestrator/issuer/issuer-main.mjs", "if (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')\n", "{ const early = commitAcceptedPolicy(loaded); if (!early.ok) fail('ISSUER.POLICY_REJECTED:EARLY') }\nif (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')\n", "d34-issuer"],
 ]
 const S = (...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -318,4 +323,6 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M522: S('S12 stop_session guest cleanup'),
   // Track 1 PR-1
   M523: S('Track 1 orphan lease'), M524: S('Track 1 orphan lease'),
+  M525: S('Track 1 policy store, strict read'), M526: S('Track 1 policy store, verify / commit split'), M527: S('Track 1 policy store, verify / commit split'), M528: S('Track 1 policy store, verify / commit split'),
+  M529: S('Track 1: a refused issuer start'),
 })

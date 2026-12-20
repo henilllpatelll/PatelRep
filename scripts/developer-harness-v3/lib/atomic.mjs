@@ -3,7 +3,7 @@
 // Controller-side state (execution records, leases, reservations, ownership) is written with write-temp + fsync + rename so a crash or power
 // loss leaves either the old or the new file, never a half-written one. Readers bound the size and validate the schema; a file that fails
 // validation is reported as corrupt and is NEVER treated as authoritative (callers fail closed). This is minimal recovery state, not the D3.4 ledger.
-import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import path from 'node:path'
 
@@ -24,14 +24,25 @@ export function atomicWriteJson(file, value) {
 /**
  * Read a JSON state file. Returns {ok:true,value} | {ok:false,code}. `validate(value)` must return true for the value to be accepted;
  * missing → STATE.ABSENT, oversize → STATE.TOO_LARGE, unparsable or invalid → STATE.CORRUPT.
+ * `{ strict: true }` (Track 1; used only by the policy revision store — every other caller keeps the semantics above): ONLY ENOENT means absent. Any other stat or read failure (permissions, an invalid
+ * path, a directory in the way, ...) and a reparse point (symlink or junction) at the path are STATE.UNREADABLE, never "absent": a state that cannot be read must not look like a first start.
  */
-export function readJsonState(file, validate = () => true) {
+export function readJsonState(file, validate = () => true, { strict = false } = {}) {
+  if (strict) return readJsonStateStrict(file, validate)
   if (!existsSync(file)) return { ok: false, code: 'STATE.ABSENT' }
   try {
     if (statSync(file).size > MAX_STATE_BYTES) return { ok: false, code: 'STATE.TOO_LARGE' }
     const value = JSON.parse(readFileSync(file, 'utf8'))
     return validate(value) === true ? { ok: true, value } : { ok: false, code: 'STATE.CORRUPT' }
   } catch { return { ok: false, code: 'STATE.CORRUPT' } }
+}
+
+function readJsonStateStrict(file, validate) {
+  let st; try { st = lstatSync(file) } catch (e) { return { ok: false, code: e?.code === 'ENOENT' ? 'STATE.ABSENT' : 'STATE.UNREADABLE' } }
+  if (st.isSymbolicLink() || !st.isFile()) return { ok: false, code: 'STATE.UNREADABLE' }
+  if (st.size > MAX_STATE_BYTES) return { ok: false, code: 'STATE.TOO_LARGE' }
+  let text; try { text = readFileSync(file, 'utf8') } catch { return { ok: false, code: 'STATE.UNREADABLE' } }
+  try { const value = JSON.parse(text); return validate(value) === true ? { ok: true, value } : { ok: false, code: 'STATE.CORRUPT' } } catch { return { ok: false, code: 'STATE.CORRUPT' } }
 }
 
 /**
