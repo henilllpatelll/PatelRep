@@ -279,6 +279,27 @@
           "to": "2d248e1f0bb2e7cdb57cbb84614f6b0d899fafd649b408d76242f4a37b55f1c6"
         }
       ]
+    },
+    {
+      "id": "PT-0013",
+      "pull_request": 317,
+      "head_sha": "2b3ac07e6761bdbc143a0d070297b200fdf22f3a",
+      "approved_by": "owner",
+      "approved_on": "2026-12-20",
+      "expires_on": "2026-12-27",
+      "reason": "Owner-approved dh3-d33 re-pin after the owner reviewed and merged PR 316 (QEMU binary pin, guest CLI help evidence, login relay hardening, strict locks with nonce-checked release): reviewed source 5beb7791 (main tree equal), closure 249 files with 15 changed, plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "5f110ff9a87c4b53652060d41438a0433b34b2191d82d6a9ca3b05fa326b3fa2",
+          "to": "2a5fc85ee4a076417c9fe33fdb02b8533b2130d24d8f813015ca457fa719894d"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "2d248e1f0bb2e7cdb57cbb84614f6b0d899fafd649b408d76242f4a37b55f1c6",
+          "to": "a0fbf60d54832f962d4f740a5d90843781e7a45606853fc3a0edec330d886826"
+        }
+      ]
     }
   ]
 }
