@@ -15,6 +15,7 @@ import { runNested } from './d38-nested.mjs'
 import { disposableCopy, reverseD39Chain } from '../orchestrator/sim/delivery-harness.mjs'
 import { loadContractFile, IDENTITIES } from '../authority/contract.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
+import { GAMMA_MUTATIONS } from '../ops/sim/mutations-gamma.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)); const V3 = path.resolve(HERE, '..'); const ROOT = path.resolve(V3, '../..'); const DIR = path.join(ROOT, 'docs/developer-harness-v3/proposals')
 const manifest = JSON.parse(readFileSync(path.join(DIR, 'manifest.json'), 'utf8')); const P = (id) => manifest.proposals.find((p) => p.id === id)
@@ -81,11 +82,17 @@ test('the REAL owner-decision, Telegram, dashboard and end-to-end suites pass on
 
 test('coordinated-change inventory: the places that tie the owner flow to task_ingress are exactly the listed ones (integration is a multi-location change, never "one line"); the controller code never names an issuer identity', () => {
   const walk = (d) => readdirSync(d).flatMap((n) => { const p = path.join(d, n); return statSync(p).isDirectory() ? walk(p) : p.endsWith('.mjs') ? [p] : [] })
-  // Track 1: the ONLY exemption is the mutation registries (ops/sim/mutations-<name>.mjs): data that must name the code they mutate. Any other file under ops/ naming the identity as a literal still fails.
-  const registry = (rel) => /^scripts\/developer-harness-v3\/ops\/sim\/mutations-[A-Za-z0-9]+\.mjs$/.test(rel); const quoted = (text) => /['"]task_ingress['"]/.test(text)
-  assert.deepEqual(['scripts/developer-harness-v3/ops/sim/mutations-gamma.mjs'].map(registry), [true]); assert.deepEqual(['scripts/developer-harness-v3/ops/sim/mutation-check.mjs', 'scripts/developer-harness-v3/ops/owner-signer/signer.mjs', 'scripts/developer-harness-v3/ops/mutations-x.mjs', 'scripts/developer-harness-v3/ops/sim/sub/mutations-x.mjs', 'scripts/developer-harness-v3/orchestrator/sim/mutations-x.mjs'].map(registry), [false, false, false, false, false], 'the exemption matches registry files only')
+  // Track 1: the ONE exempt file is the Gamma mutation registry, by EXACT path: a registry must name the value it mutates back (M530/M531 restore the old signer default). Any other file under ops/, and any new registry, still fails.
+  const REGISTRY = 'scripts/developer-harness-v3/ops/sim/mutations-gamma.mjs'; const quoted = (text) => /['"]task_ingress['"]/.test(text)
+  const offenders = (files, read) => files.filter(([, rel]) => rel !== REGISTRY && quoted(read(rel))).map(([, rel]) => rel).sort()
+  assert.deepEqual(offenders([['x', 'scripts/developer-harness-v3/ops/notify/planted.mjs'], ['x', 'scripts/developer-harness-v3/ops/sim/mutations-d39.mjs'], ['x', 'scripts/developer-harness-v3/ops/sim/mutations-gamma2.mjs'], ['x', REGISTRY]], () => "const x = 'task_ingress'"), ['scripts/developer-harness-v3/ops/notify/planted.mjs', 'scripts/developer-harness-v3/ops/sim/mutations-d39.mjs', 'scripts/developer-harness-v3/ops/sim/mutations-gamma2.mjs'], 'a planted literal anywhere else (a new registry included) is caught')
   assert.equal(quoted("const x = 'task_ingress'"), true); assert.equal(quoted('const x = "task_ingress"'), true); assert.equal(quoted('issuer_task_ingress'), false)
-  const hits = walk(path.join(V3, 'ops')).map((f) => [f, path.relative(ROOT, f).replace(/\\/g, '/')]).filter(([f, rel]) => !registry(rel) && quoted(readFileSync(f, 'utf8'))).map(([, rel]) => rel).sort()
-  assert.deepEqual(hits, [], 'Track 1: the signer default is now owner (a pre-P11 controller passes task_ingress explicitly), so NO file under ops/ names the identity as a literal any more; nothing in the controller / dashboard / bot / signer does')
+  const all = walk(path.join(V3, 'ops')).map((f) => [f, path.relative(ROOT, f).replace(/\\/g, '/')]); const hits = all.filter(([f, rel]) => quoted(readFileSync(f, 'utf8'))).map(([, rel]) => rel).sort()
+  assert.deepEqual(offenders(all, (rel) => readFileSync(path.join(ROOT, rel), 'utf8')), [], 'Track 1: the signer default is now owner (a pre-P11 controller passes task_ingress explicitly): no file under ops/ except the mutation registry names the identity as a literal; nothing in the controller / dashboard / bot / signer does')
+  assert.deepEqual(hits, [REGISTRY], 'the mutation registry must name the value it mutates back (M530 / M531 restore the old signer default); it is the only file that does')
+  { const reg = readFileSync(path.join(ROOT, REGISTRY), 'utf8').replace(/\/\/.*$/gm, ''); const rawCount = (reg.match(/['"]task_ingress['"]/g) ?? []).length
+    const inReplacements = GAMMA_MUTATIONS.filter((m) => m[1].startsWith('ops/owner-signer/')).reduce((n, m) => n + (m[3].match(/['"]task_ingress['"]/g) ?? []).length, 0)
+    const elsewhere = GAMMA_MUTATIONS.flatMap((m) => m.map((x, i) => [m, i, x])).filter(([m, i, x]) => typeof x === 'string' && quoted(x) && !(i === 3 && m[1].startsWith('ops/owner-signer/'))).length
+    assert.ok(inReplacements >= 2 && rawCount === inReplacements && elsewhere === 0, `every quoted task_ingress literal in the registry sits in the replacement of a tuple that targets ops/owner-signer/ (raw ${rawCount}, in such replacements ${inReplacements}, elsewhere ${elsewhere})`) }
   const inv = P('P11').integration_changes.join('\n'); for (const needle of ['authority-contract.json', 'contract.mjs', 'key-custody.mjs', 'signer', 'trusted_keys', 'policy', 're-pin', 'delivery-harness', 'issuerIdentity']) assert.match(inv, new RegExp(needle, 'i'), `inventory mentions ${needle}`)
 })

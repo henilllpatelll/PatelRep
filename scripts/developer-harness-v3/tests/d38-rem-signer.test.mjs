@@ -10,6 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ownerHarness, api, st } from './d38-helpers.mjs'
 import { decodeEnvelope, encodeEnvelope, renderChallenge, challengeIdOf } from '../ops/owner/document.mjs'
+import { GAMMA_MUTATIONS } from '../ops/sim/mutations-gamma.mjs'
 import { signOwnerDecision } from '../ops/owner-signer/signer.mjs'
 import { confirmationPhrase, EXIT } from '../ops/owner-signer/cli.mjs'
 import { deactivationMarker } from '../orchestrator/issuer/key-custody.mjs'
@@ -135,11 +136,16 @@ test('the signing client stays independent: it imports only the document module,
   assert.deepEqual(imports, ['../../orchestrator/issuer/key-custody.mjs', '../owner/document.mjs', './signer.mjs', 'node:fs', 'node:readline', 'node:url'])
   for (const m of imports) assert.ok(!/ledger|engine|projection|notify|telegram|dashboard|decision\.mjs|challenge\.mjs|controller/.test(m), m)
   const walk = (d, out = []) => { for (const e of readdirSync(path.join(V3, d), { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p, out); else if (e.name.endsWith('.mjs')) out.push(p) } return out }
-  // Track 1: the ONLY exemption is the mutation registries (ops/sim/mutations-<name>.mjs): they are data that must name the code they mutate, never importers. Any other ops/ or orchestrator/ file naming the signer still fails.
-  const registry = (x) => /^ops[\\/]sim[\\/]mutations-[A-Za-z0-9]+\.mjs$/.test(x); const namesSigner = (text) => /owner-signer/.test(text.replace(/\/\/.*$/gm, ''))
-  assert.deepEqual(['ops/sim/mutations-gamma.mjs', 'ops\\sim\\mutations-d39.mjs'].map(registry), [true, true]); assert.deepEqual(['ops/sim/mutation-check.mjs', 'ops/sim/other.mjs', 'ops/mutations-x.mjs', 'ops/sim/sub/mutations-x.mjs', 'orchestrator/sim/mutations-x.mjs', 'ops/sim/mutations-x.mjs.bak', 'ops/notify/policy.mjs'].map(registry), [false, false, false, false, false, false, false], 'the exemption matches registry files only')
-  assert.equal(namesSigner("import x from '../owner-signer/signer.mjs'"), true, 'a file that names the signer is caught'); assert.equal(namesSigner("// owner-signer is mentioned in a comment only\nconst a = 1"), false)
-  for (const f of [...walk('ops'), ...walk('orchestrator'), ...walk('runtime')].filter((x) => !x.includes('owner-signer') && !registry(x))) assert.ok(!namesSigner(src(f)), `${f} must not import the signer or its client`)
+  // Track 1: the ONE exempt file is the Gamma mutation registry, by EXACT path (precedent: d38-final-owner lists registry files by path): it must name the signer files it mutates, as DATA. Any other ops/ or orchestrator/ file naming
+  // the signer (and any new registry) still fails. Compensating checks below keep the exemption honest: the registry has no import of any kind and every mention is the target path of a mutation tuple.
+  const REGISTRY = 'ops/sim/mutations-gamma.mjs'; const norm = (x) => x.replace(/\\/g, '/'); const exempt = (x) => norm(x) === REGISTRY; const namesSigner = (text) => /owner-signer/.test(text.replace(/\/\/.*$/gm, ''))
+  const offenders = (files, read) => files.filter((x) => !norm(x).includes('ops/owner-signer') && !exempt(x) && namesSigner(read(x)))
+  assert.deepEqual(['ops/sim/mutations-gamma.mjs', 'ops\\sim\\mutations-gamma.mjs'].map(exempt), [true, true]); assert.deepEqual(['ops/sim/mutations-d39.mjs', 'ops/sim/mutations-gamma2.mjs', 'ops/sim/sub/mutations-gamma.mjs', 'orchestrator/sim/mutations-gamma.mjs', 'ops/notify/policy.mjs'].map(exempt), [false, false, false, false, false], 'exactly one path is exempt')
+  assert.deepEqual(offenders(['ops/notify/planted.mjs', 'orchestrator/planted.mjs', 'ops/sim/mutations-d39.mjs', REGISTRY], () => "const p = 'ops/owner-signer/signer.mjs'"), ['ops/notify/planted.mjs', 'orchestrator/planted.mjs', 'ops/sim/mutations-d39.mjs'], 'a planted mention in any other file (a new registry included) is caught'); assert.equal(namesSigner("// owner-signer in a comment only\nconst a = 1"), false)
+  for (const f of [...walk('ops'), ...walk('orchestrator'), ...walk('runtime')]) assert.deepEqual(offenders([f], src), [], `${f} must not import the signer or its client`)
+  { const reg = src(REGISTRY).replace(/\/\/.*$/gm, ''); const targets = GAMMA_MUTATIONS.filter((m) => m[1].startsWith('ops/owner-signer/')).length
+    assert.ok(!/^\s*import\b/m.test(reg) && !/\bimport\s*\(/.test(reg) && !/\brequire\s*\(/.test(reg), 'the exempt registry has no static import, no dynamic import and no require'); assert.ok(targets >= 2, 'the registry mutates the signer files')
+    assert.equal(reg.split('owner-signer').length - 1, targets, 'every mention of the signer in the registry is the target path of a mutation tuple') }
   const sg = src('ops/owner-signer/signer.mjs'); for (const m of sg.matchAll(/from '([^']+)'/g)) assert.ok(!/ledger|engine|orchestrator\/(?!issuer\/key-custody)|projection|notify|telegram|dashboard|decision\.mjs|challenge\.mjs/.test(m[1]), m[1])
   // the module is inert when imported (this very test imported it): importing started no prompt and read no stdin
   assert.equal(typeof confirmationPhrase, 'function'); assert.equal(Object.isFrozen(EXIT), true); assert.deepEqual(Object.values(EXIT).sort(), [0, 2, 3, 4, 5, 6, 7])
