@@ -379,3 +379,28 @@ test('review P2-9 consistency: pass 2 reads URLs with exactly the pattern pass 1
   assert.ok(acc.includes('HOME="$d" timeout -k 5 60 /opt/patelrep-claude/bin/claude --help;'), 'the guest help runs under the in-guest timeout wrapper, with the temporary HOME')
   assert.ok(acc.indexOf('timeout -k 5 60 /opt/patelrep-claude/bin/claude --help') < acc.indexOf("proxy = await startEgressProxy"), 'and it runs before the egress channel exists')
 })
+
+test('review P2-9b: an open URL run is carried WHOLE across chunks (a run longer than any fixed tail keeps its scheme row); a run over the 8 KiB cap aborts; blank and indented rows end a run', () => {
+  // the exact attack: an allowed-host URL padded with dot segments past 1024 characters, ending at the margin; the continuation comes in a SEPARATE chunk
+  const row1 = `https://platform.claude.com${'/.'.repeat(600)}/oauth/authorize\n`; assert.ok(row1.length > 1024 && row1.length < 8192)
+  assert.deepEqual(loginOutputProblems(row1), [], 'passes alone'); assert.deepEqual(loginOutputProblems('?code=true&client_id=abc&scope=org:create_api_key\n'), [], 'and so does the continuation alone')
+  const attack = relayRun([row1, '?code=true&client_id=abc&scope=org:create_api_key\n']); assert.ok(attack.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), JSON.stringify(attack.ab)); assert.equal(attack.killed, 1); assert.equal(attack.text, row1, 'the first row was shown before the continuation arrived; nothing after it')
+  const oneChunk = relayRun([`${row1}?code=true&client_id=abc&scope=org:create_api_key\n`]); assert.ok(oneChunk.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'))
+  // several rows each longer than the old tail, the run stays open over all of them
+  const rows = ['https://claude.ai', `/${'a/'.repeat(500)}`, `${'b/'.repeat(500)}`, '?scope=org:create_api_key'].map((r) => `${r}\n`); const many = relayRun(rows); assert.ok(many.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), JSON.stringify(many.ab))
+  // the cap: an open run over MAX_LOGIN_LINE aborts (fail closed, the existing code), in separate chunks and in one
+  const big = `https://claude.ai/${'a'.repeat(8000)}\n`; assert.ok(big.length < 8192 && loginOutputProblems(big).length === 0)
+  const capped = relayRun([big, `${'b'.repeat(500)}\n`]); assert.deepEqual(capped.ab, ['LOGIN.LINE_TOO_LONG']); assert.equal(capped.killed, 1)
+  assert.deepEqual(relayRun([`${big}${'b'.repeat(500)}\n`]).ab, ['LOGIN.LINE_TOO_LONG'], 'the same two rows in ONE chunk are over the cap too')
+  assert.deepEqual(relayRun([big, `${'b'.repeat(100)}\n`]).ab, null, 'a run under the cap is fine'); assert.deepEqual(relayRun([`${big}${'b'.repeat(100)}\n`]).ab, null)
+  // a blank row, a row starting with white space, or a row that does not continue the run closes it (and the run is dropped)
+  for (const chunks of [['https://claude.ai\n', '\n', '.evil.example/login\n'], ['https://claude.ai\n\n.evil.example/login\n'], ['https://claude.ai\n', '  .evil.example/login\n'], ['https://claude.ai/ok\n', 'plain prose here\n', '.evil.example/x?scope=org:create_api_key\n']]) {
+    const x = relayRun(chunks); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.killed, 0)
+  }
+  assert.ok(relayRun(['https://claude.ai\n', '.evil.example/login\n']).ab?.length > 0, 'without the blank row the continuation is joined')
+  // the legitimate login layouts (also piece by piece) still pass, with the run carried and dropped as it goes
+  const url = 'https://claude.ai/oauth/authorize?code=true&client_id=abc&response_type=code&scope=user:inference&state=a_b-1'
+  for (const chunks of [['Opening browser to sign in\n', `If the browser did not open, visit: ${url}\n`, 'Paste code here if prompted > '], ['Use the url below\n', '\n', `${url}\n`, '\n', 'Paste code here:'], [`${url}\n`, 'Paste code here:'], ['Please visit\n', `${url}\n`, 'Paste code here if prompted > ']]) {
+    const x = relayRun(chunks); assert.equal(x.ab, null, JSON.stringify(chunks)); assert.equal(x.text, chunks.join(''))
+  }
+})

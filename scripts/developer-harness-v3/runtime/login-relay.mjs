@@ -61,7 +61,9 @@ export function loginOutputProblems(text) {
 /**
  * Terminals soft-wrap a long line and may link a URL ACROSS the wrapped rows (the rows are joined with no separator). Rows are therefore merged WITHOUT their line break whenever the row so far ends in a URL
  * (its last token holds a scheme, `://` or a scheme fragment), and the merged text is checked with the same rules as the text itself. A row that does not end in a URL is never merged, so ordinary prose
- * followed by a URL on the next line stays two rows. Returns the merged text, or null when nothing was merged. Linear: one split, one scan per row, only the last token of a row is tested.
+ * followed by a URL on the next line stays two rows; neither is a blank row or a row that starts with white space merged (a wrapped URL row holds URL characters only, so the URL ended before it).
+ * Returns { merged: the merged text or null when nothing was merged, open: the merged run still OPEN at the end of the text (the next chunk may continue it) or '', tooLong }. A run longer than
+ * MAX_LOGIN_LINE is refused (tooLong), which bounds every merged run, and so the cost of checking it, to 8 KiB: the work is linear in the text plus the (bounded) length of each run.
  */
 function wrappedRows(text) {
   const rows = text.split(/\r?\n/); const out = []; let cur = rows[0]; let merged = false
@@ -69,9 +71,13 @@ function wrappedRows(text) {
     const tok = row.slice(Math.max(row.lastIndexOf(' '), row.lastIndexOf('\t')) + 1)
     return tok.includes(':/') || tok.includes(':\\') || /https?:/i.test(tok) || /\bh(?:t(?:t(?:ps?)?)?)?:?[\\/]*$/i.test(tok.slice(-9))
   }
-  for (let k = 1; k < rows.length; k += 1) { if (urlish(cur)) { cur += rows[k]; merged = true } else { out.push(cur); cur = rows[k] } }
+  for (let k = 1; k < rows.length; k += 1) {
+    const r = rows[k]
+    if (r === '' && k === rows.length - 1) continue // the empty piece after the final line break: no row at all
+    if (urlish(cur) && r !== '' && !/^\s/.test(r)) { cur += r; merged = true; if (cur.length > MAX_LOGIN_LINE) return { merged: null, open: '', tooLong: true } } else { out.push(cur); cur = r }
+  }
   out.push(cur)
-  return merged ? out.join('\n') : null
+  return { merged: merged ? out.join('\n') : null, open: urlish(cur) ? cur : '', tooLong: false }
 }
 
 export const MAX_LOGIN_LINE = 8192
@@ -84,13 +90,17 @@ const MAX_TAIL = 1024 // what stays of the shown text for re-joining (was 512 of
  */
 export function createLoginRelay({ write, kill, onAbort = () => {} }) {
   let pending = ''; let prev = ''; let aborted = null
+  let run = ''; let runNl = true // the URL run still OPEN at the end of what was shown (whole, from its first row, at most MAX_LOGIN_LINE) and whether the shown text ended with a line break
   const abort = (p) => { if (!aborted) { aborted = p; try { onAbort(p) } catch { /* reporting never re-opens the relay */ } } try { kill() } catch { /* gone */ } }
   const show = (text) => {
     for (const line of text.split(/(?<=\n)/)) if (line.length > MAX_LOGIN_LINE) return abort(['LOGIN.LINE_TOO_LONG'])
     const all = prev + text // the tail of what was shown + ALL of the new text
-    const wrapped = wrappedRows(all) // ... and the same text with the rows a terminal may soft-wrap joined WITHOUT their line break (a URL that only exists across the join)
-    const p = [...new Set([...loginOutputProblems(all), ...(wrapped === null ? [] : loginOutputProblems(wrapped))])]; if (p.length) return abort(p)
-    write(text)
+    // ... and the same text with the rows a terminal may soft-wrap joined WITHOUT their line break (a URL that only exists across the join). An OPEN run from earlier chunks is carried WHOLE, from its scheme
+    // row, so a URL longer than any fixed tail is still joined with its continuation; a run that would exceed MAX_LOGIN_LINE aborts (fail closed)
+    const w = wrappedRows(run === '' ? text : run + (runNl ? '\n' : '') + text)
+    if (w.tooLong) return abort(['LOGIN.LINE_TOO_LONG'])
+    const p = [...new Set([...loginOutputProblems(all), ...(w.merged === null ? [] : loginOutputProblems(w.merged))])]; if (p.length) return abort(p)
+    write(text); run = w.open; runNl = text.endsWith('\n') // a run that the new text did not continue is closed and dropped
     // a URL split across shown pieces (or rows) is re-joined with the end of what was shown before: a ROLLING tail, so a URL continued over several rows keeps its first row; once it is cut it starts at a row
     // boundary (a cut inside a scheme word would look like another scheme)
     prev = all.length > MAX_TAIL ? all.slice(-MAX_TAIL) : all
