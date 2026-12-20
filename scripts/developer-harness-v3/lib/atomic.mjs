@@ -118,11 +118,15 @@ export function holdsLock(file, nonce) {
   return held.ok && typeof nonce === 'string' && held.value.nonce === nonce
 }
 
+/**
+ * Release `file` only for the holder that PROVES it by the nonce `acquireLock` returned: `expect.nonce` is mandatory, and a missing, empty or different nonce (or, when given, a different execution_id) is
+ * refused with LOCK.NOT_HOLDER and the lock stays. A process that lost its lock (taken over, removed, replaced) can therefore never delete the NEXT holder's lock, whatever fixed execution_id it uses.
+ */
 export function releaseLock(file, expect) {
   const held = readJsonState(file, (v) => v && typeof v === 'object')
   if (!held.ok) return { ok: false, code: held.code }
-  if (expect && (held.value.execution_id !== expect.execution_id)) return { ok: false, code: 'LOCK.NOT_HOLDER' }
-  if (expect?.nonce && held.value.nonce !== expect.nonce) return { ok: false, code: 'LOCK.NOT_HOLDER' }
+  if (typeof expect?.nonce !== 'string' || !expect.nonce || held.value.nonce !== expect.nonce) return { ok: false, code: 'LOCK.NOT_HOLDER' }
+  if (expect.execution_id !== undefined && held.value.execution_id !== expect.execution_id) return { ok: false, code: 'LOCK.NOT_HOLDER' }
   rmSync(file, { force: true })
   return { ok: true }
 }

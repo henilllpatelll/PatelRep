@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { createBackup, freshnessDecision } from '../orchestrator/ledger/disaster-recovery.mjs'
@@ -99,4 +99,15 @@ test('WP-D: ONE sequence for live and backup checkpoints — the independent iss
       rmSync(path.join(d, 'state', CHECKPOINT_STATE_FILE)); const r3 = await iss.handle('observe_ledger_checkpoint', {}); assert.equal(r3.ok, false); assert.match(String(r3.code), /WITNESS\.CHECKPOINT_STORE_UNREADABLE|WITNESS\.CHECKPOINT_STORE_UNINITIALIZED/, 'a lost store refuses, never restarts the sequence')
     } finally { iss.close() }
   } finally { h.close() }
+})
+
+test('WP-D: the checkpoint store lock takeover is STRICT — a dead holder behind a leftover takeover mutex is not broken (the refusal surfaces LOCK.TAKEOVER_BUSY); after the operator removes it the checkpoint is stored and the lock released by its nonce', () => {
+  const s = setup(); const lock = `${s.store.file}.lock`
+  try {
+    s.bump(); const m1 = s.backup(); const r1 = s.signer.checkpointBackup({ backupDir: s.backupDir, manifest: m1 }); assert.equal(r1.ok, true); assert.equal(existsSync(lock), false, 'a normal put releases its lock by nonce')
+    writeFileSync(lock, JSON.stringify({ execution_id: 'reader-checkpoint', pid: 999999, nonce: 'deadnonce', acquired_at: 'x' })); writeFileSync(`${lock}.takeover`, '{"pid":999999,"nonce":"m"}')
+    s.bump(); const m2 = s.backup(); const refused = s.signer.checkpointBackup({ backupDir: s.backupDir, manifest: m2 })
+    assert.equal(refused.ok, false); assert.equal(refused.code, 'WITNESS.CHECKPOINT_STORE_BUSY'); assert.equal(refused.lock_code, 'LOCK.TAKEOVER_BUSY'); assert.equal(JSON.parse(readFileSync(lock, 'utf8')).nonce, 'deadnonce'); assert.equal(bridge(s).read().checkpoint_seq, 1, 'nothing was stored')
+    rmSync(`${lock}.takeover`); const ok = s.signer.checkpointBackup({ backupDir: s.backupDir, manifest: m2 }); assert.equal(ok.ok, true, JSON.stringify(ok)); assert.equal(existsSync(lock), false)
+  } finally { s.L.close() }
 })

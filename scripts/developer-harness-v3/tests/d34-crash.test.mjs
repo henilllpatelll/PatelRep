@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { createHarness } from '../orchestrator/sim/harness.mjs'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
@@ -74,6 +74,16 @@ test('a SECOND controller cannot start while the first is alive; a stale lock fr
   const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']); void dead
   const deadPid = (() => { const c = spawn(process.execPath, ['-e', 'setTimeout(()=>{},1)']); return new Promise((r) => c.on('exit', () => r(c.pid))) })()
   return deadPid.then((pid) => { writeFileSync(lockFile, JSON.stringify({ execution_id: 'controller', pid, acquired_at: new Date().toISOString() })); const ok = controller(root); assert.equal(ok.status, 0, ok.err); assertConsistent(root, id) })
+})
+
+test('controller lock takeover is STRICT: a dead controller behind a leftover takeover mutex is NOT broken (the refusal names LOCK.TAKEOVER_BUSY and changes nothing); once the operator removes the leftover the start-up takes over and releases by nonce', () => {
+  const { root, id } = prepare(); const lockFile = path.join(root, 'controller.lock')
+  return new Promise((r) => { const c = spawn(process.execPath, ['-e', 'setTimeout(()=>{},1)']); c.on('exit', () => r(c.pid)) }).then((pid) => {
+    writeFileSync(lockFile, JSON.stringify({ execution_id: 'controller', pid, nonce: 'deadnonce', acquired_at: new Date().toISOString() })); writeFileSync(`${lockFile}.takeover`, JSON.stringify({ pid, nonce: 'm' }))
+    const refused = controller(root); assert.equal(refused.status, 3); assert.match(refused.err, /LOCK\.TAKEOVER_BUSY/); assert.equal(JSON.parse(readFileSync(lockFile, 'utf8')).nonce, 'deadnonce', 'the lock was not touched')
+    const L = Ledger.open(path.join(root, 'ledger.sqlite')); assert.equal(L.getTask(id).state, 'submitted', 'a refused controller did nothing'); L.close()
+    rmSync(`${lockFile}.takeover`); const ok = controller(root); assert.equal(ok.status, 0, ok.err); assertConsistent(root, id)
+  })
 })
 
 test('TRUE parallel evidence consumption: N OS processes racing through their own SQLite connections — exactly one consumes, the rest are refused', async () => {

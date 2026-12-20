@@ -191,3 +191,14 @@ test('runSession fails closed: expectation required, missing init, spawn failure
     assert.equal(u8.ok, true); assert.equal(u8.malformed_lines, 0)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+test('lock takeover is STRICT: a dead holder behind a leftover takeover mutex is not broken (the refusal carries LOCK.TAKEOVER_BUSY, nothing spawns); the session lock is released by its nonce only', async () => {
+  const { writeFileSync, existsSync } = await import('node:fs'); const dir = tmp()
+  try {
+    const lock = path.join(dir, 'lock')
+    writeFileSync(lock, JSON.stringify({ execution_id: 'dead-session', pid: 999999, nonce: 'deadnonce', acquired_at: 'x' })); writeFileSync(`${lock}.takeover`, '{"pid":999999,"nonce":"m"}')
+    const r = await runSession({ ...base(dir), spawnSession: () => { throw new Error('must not spawn') } })
+    assert.equal(r.ok, false); assert.equal(r.code, 'LAUNCH.REASONING_SESSION_ACTIVE'); assert.equal(r.lock_code, 'LOCK.TAKEOVER_BUSY'); assert.equal(JSON.parse(readFileSync(lock, 'utf8')).nonce, 'deadnonce')
+    rmSync(`${lock}.takeover`) // the operator removed the leftover: the dead holder is taken over automatically, and the session releases ITS lock by nonce
+    const ok = await runSession({ ...base(dir), spawnSession: () => fakeChild(FIX, { closeAfterMs: 50 }) }); assert.equal(ok.ok, true); assert.equal(existsSync(lock), false, 'released with the acquire nonce')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

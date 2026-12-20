@@ -162,9 +162,12 @@ export const isPidAlive = (pid) => { try { process.kill(pid, 0); return true } c
 export async function runSession({ spawnSession, terminateRemote = async () => {}, verifyStopped = async () => true, argv, env, prompt, expectInit, timeoutMs, signal, lockFile, executionsDir, taskId, fencingToken, now = Date.now, closeGraceMs = 20000 }) {
   if (!expectInit || typeof expectInit !== 'object') return { ok: false, code: 'LAUNCH.EXPECT_INIT_REQUIRED' }
   const execution_id = randomUUID()
+  let lockNonce = null
   if (lockFile) {
-    const l = acquireLock(lockFile, { execution_id, task_id: taskId, acquired_at: new Date(now()).toISOString() }, { isHolderAlive: (h) => (Number.isInteger(h.pid) ? isPidAlive(h.pid) : null) })
-    if (!l.ok) return { ok: false, code: 'LAUNCH.REASONING_SESSION_ACTIVE', holder: l.holder?.execution_id ?? null }
+    // strict: this lock authorizes a REAL reasoning session, so a leftover takeover mutex is never broken automatically (LOCK.TAKEOVER_BUSY until an operator removes it); the refusal carries the lock code
+    const l = acquireLock(lockFile, { execution_id, task_id: taskId, acquired_at: new Date(now()).toISOString() }, { isHolderAlive: (h) => (Number.isInteger(h.pid) ? isPidAlive(h.pid) : null), strict: true })
+    if (!l.ok) return { ok: false, code: 'LAUNCH.REASONING_SESSION_ACTIVE', holder: l.holder?.execution_id ?? null, lock_code: l.code ?? null }
+    lockNonce = l.nonce
   }
   const t = createTelemetry()
   const started = now()
@@ -211,6 +214,6 @@ export async function runSession({ spawnSession, terminateRemote = async () => {
     return { ok: false, code: killedReason, execution_id, termination_verified: releaseOk }
   } finally {
     clearTimeout(timer); if (onAbort) signal?.removeEventListener?.('abort', onAbort)
-    if (lockFile && releaseOk) releaseLock(lockFile, { execution_id })
+    if (lockFile && releaseOk) releaseLock(lockFile, { execution_id, nonce: lockNonce }) // proves the holder by nonce: a lock that was replaced is never removed
   }
 }

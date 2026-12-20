@@ -158,7 +158,7 @@ function admitRestore(restoreAuthority, manifest, { now, requireLive }) {
  * @param {{liveFile:string, backupDir:string, candidateDir:string, quarantineDir:string, lockFile:string, witness:object|null, isHolderAlive:(rec)=>boolean|null, now?:()=>number, hook?:Function, restoreAuthority?:object, fence?:object, requireLive?:boolean}} o
  */
 export function recoverLedger({ liveFile, backupDir, candidateDir, quarantineDir, lockFile, witness, isHolderAlive, now = Date.now, hook = null, force = false, restoreAuthority = null, fence = null, requireLive = false }) {
-  const lock = acquireLock(lockFile, { execution_id: 'ledger-recovery', acquired_at: new Date(now()).toISOString() }, { isHolderAlive })
+  const lock = acquireLock(lockFile, { execution_id: 'ledger-recovery', acquired_at: new Date(now()).toISOString() }, { isHolderAlive, strict: true }) // strict: a leftover takeover mutex is never broken automatically; LOCK.TAKEOVER_BUSY / LOCK.AMBIGUOUS are returned as is (an operator removes the leftover file)
   if (!lock.ok) return { ok: false, code: lock.code === 'LOCK.HELD' ? 'RESTORE.CONTROLLER_ACTIVE' : lock.code } // never restore under a running controller
   try {
     if (existsSync(journalFile(liveFile))) return resumeRecovery({ liveFile, hook, now, fence })
@@ -188,7 +188,7 @@ export function recoverLedger({ liveFile, backupDir, candidateDir, quarantineDir
     const preserved = path.join(quarantineDir, `live-${now()}-${live.ok ? 'healthy' : live.code}.sqlite`)
     atomicWriteJson(journalFile(liveFile), { step: 'begin', live: liveFile, candidate, preserved, manifest: chosen, admission: adm.admission })
     return { ...resumeRecovery({ liveFile, hook, now, fence }), admission_simulated: adm.simulated }
-  } finally { releaseLock(lockFile, { execution_id: 'ledger-recovery' }) }
+  } finally { releaseLock(lockFile, { execution_id: 'ledger-recovery', nonce: lock.nonce }) }
 }
 
 /** Crash-safe, idempotent completion of a journaled swap. Each step is re-derived from the files that exist, never assumed. */
