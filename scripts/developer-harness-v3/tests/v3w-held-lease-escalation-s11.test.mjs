@@ -11,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { recoverOnStart } from '../orchestrator/recovery.mjs'
 import { pendingIncident } from '../orchestrator/recovery-supervisor.mjs'
+import { governorsOf } from '../ops/projection/system.mjs'
 import { implementingTask, liveWorld, supported } from './support/live-recovery-world.mjs'
 
 const X = () => ({ signal: new AbortController().signal, generation: 1 })
@@ -204,4 +205,33 @@ test('S11 the earlier unproven-end path keeps its genuine failure classification
     assert.equal(h.ledger.db.prepare('SELECT COUNT(*) c FROM retry_budgets WHERE task_id=?').get(A).c > 0, true, 'the failure budget is spent as before')
     const first = await tickAt(W, e, h.clock.now()); assert.equal(first.r.held, true); assert.equal(termRow(h, A)?.attempts, 1, 'and the held lease is now supervised'); assert.equal(reported(h, A), 1)
   } finally { await W.close() }
+})
+
+const orphanNotices = (h) => h.ledger.db.prepare("SELECT outbox_id, task_id, kind, dedupe_key, payload_json FROM outbox WHERE dedupe_key LIKE 'orphan-lease:%' ORDER BY outbox_id").all()
+
+test('Track 1 orphan lease: a CANCELLED task whose termination is unverified keeps its slot and its bounded re-probe, but the owner gets exactly ONE system notice (genuine blocker, orphan-lease:<lease id>) at the FIRST exhaustion — never before, never again for the same lease across later exhaustions and a restart — and the projection shows the held slot', { skip: !supported }, async () => {
+  const { W, h, C, A, g, lease } = await heldLeaseWorld({ cancelAt: 2 }); const e = C.engine; const { v, need } = violations()
+  try {
+    assert.ok(h.ledger.cancel(A, { ownerActionId: 'owner-cancel-track1-orphan' }).ok); fixture(h.ledger.getTask(A).cancelled === 1, 'cancelled')
+    await tickAt(W, e, h.clock.now()); need(termRow(h, A)?.attempts === 1, `ATTEMPT_1:${J(termRow(h, A))}`); need(orphanNotices(h).length === 0, 'NOTICE_BEFORE_EXHAUSTION')
+    for (let i = 0; i < BACKOFF.length - 1; i += 1) { const due = termRow(h, A)?.next_at; await tickAt(W, e, due); need(orphanNotices(h).length === 0, `NOTICE_BEFORE_EXHAUSTION_${i + 2}:${termRow(h, A)?.attempts}`) }
+    need(termRow(h, A)?.attempts === 5 && termRow(h, A)?.circuit === 'closed', `NOT_AT_THE_LAST_ATTEMPT:${J(termRow(h, A))}`)
+    await tickAt(W, e, termRow(h, A).next_at) // the sixth decision: the circuit opens
+    need(termRow(h, A)?.circuit === 'open', `CIRCUIT_NOT_OPEN:${J(termRow(h, A))}`)
+    const n1 = orphanNotices(h); need(n1.length === 1, `NOTICES_AT_EXHAUSTION:${n1.length}`)
+    const row = n1[0]; const p = row ? JSON.parse(row.payload_json) : {}
+    need(row?.kind === 'genuine_blocker' && row?.task_id === null && row?.dedupe_key === `orphan-lease:${lease.lease_id}`, `NOTICE_SHAPE:${J(row)}`)
+    need(p.reason === 'ORPHAN_LEASE_HELD' && p.lease_id === lease.lease_id && p.task_id === A && typeof p.owner_step === 'string' && p.owner_step.length > 40, `NOTICE_PAYLOAD:${J(p)}`)
+    need(h.ledger.recoveryHistory(A).filter((r) => r.kind === 'orphan_lease_owner_notified').length === 1, 'NOT_RECORDED_ONCE')
+    // the slot stays held and is exposed
+    need(h.ledger.liveLeases().some((l) => l.lease_id === lease.lease_id) && W.handlers.state().active !== null, 'SLOT_RELEASED')
+    const held = governorsOf(h.ledger, h.clock.now()).slots.reasoning.held
+    need(held.length === 1 && held[0].task_id === A && held[0].lease_id === lease.lease_id && held[0].task_cancelled === true && held[0].circuit === 'open' && held[0].next_reprobe_at === termRow(h, A).next_at && held[0].owner_notified === true, `PROJECTION:${J(held)}`)
+    // the re-probe goes on (bounded) and later exhaustions of the SAME lease, then a restart, never send a second notice
+    let probes = 0
+    for (let i = 0; i < 9; i += 1) probes += (await tickAt(W, e, termRow(h, A).next_at)).calls.filter((c) => c === 'worker_lifecycle.terminate_session').length
+    need(probes > 0, 'THE_RE_PROBE_STOPPED'); need(orphanNotices(h).length === 1, `NOTICES_AFTER_LATER_EXHAUSTIONS:${orphanNotices(h).length}`)
+    const { C2 } = await restart(W); await tickAt(W, C2.engine, termRow(h, A).next_at); need(orphanNotices(h).length === 1, `NOTICES_AFTER_A_RESTART:${orphanNotices(h).length}`)
+    assert.deepEqual(v, [], 'one notice per lease, at the first exhaustion, through the production tick')
+  } finally { g.release(); await W.close() }
 })

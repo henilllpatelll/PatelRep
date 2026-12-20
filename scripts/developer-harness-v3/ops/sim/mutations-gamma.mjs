@@ -261,6 +261,9 @@ export const GAMMA_MUTATIONS = [
   ["M521 Gamma S11 Sonnet F1: the start-up reconciliation re-checks every held lease regardless of its back-off or owner escalation (the S10 start-up path)", "orchestrator/recovery.mjs", "...(await superviseOrphan(e, l, { reason: 'HOST_RESTARTED' }))", "...(await reconcileSlot(e, { reason: 'HOST_RESTARTED', lease: l }))", "v3w-held-lease-escalation-s11"],
   // ---- Gamma Session 12 (independent S11 Sonnet review R1): declared with its signature BEFORE any run; a BEHAVIOURAL detection (no source-text assertion). M513 keeps the separate end-before-await order.
   ["M522 Gamma S12 (S11 R1): stop_session answers the job's proof alone as verified (the S11 defect: no guest cleanup is attempted or required)", "transports/supervisor/supervisor-handlers.mjs", "const verified = proven ? await B.killGuestProcesses().catch(() => false) === true : false\n", "const verified = proven\n", "v3v-stop-held-lease-s11"],
+  // ---- Track 1 PR-1 (liveness, policy store, issuer ordering, signer default, custody roles): declared with their signatures BEFORE any run; BEHAVIOURAL detections
+  ["M523 Track 1 orphan lease: no owner notice when a cancelled task's lease exhausts its bounded re-probe (the slot is held forever, silently)", "orchestrator/recovery-supervisor.mjs", "orphanLeaseNotice(L, lease, a) }", " }", "v3w-held-lease-escalation-s11"],
+  ["M524 Track 1 orphan lease: the notice is not deduplicated per lease (every later exhaustion of the same lease notifies again)", "orchestrator/recovery-supervisor.mjs", "dedupeKey: `orphan-lease:${lease.lease_id}`", "dedupeKey: `orphan-lease:${lease.lease_id}:${L.now()}`", "v3w-held-lease-escalation-s11"],
 ]
 const S = (...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -313,4 +316,6 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M518: S('S11 held work (S9 N1)'), M519: S('F-1 fails closed'), M520: S('S11 held lease, a LATER unit', 'S11 held work (S9 N1)'), M521: S('S11 restart mid-back-off', 'S11 held lease, a LATER unit'),
   // Gamma Session 12
   M522: S('S12 stop_session guest cleanup'),
+  // Track 1 PR-1
+  M523: S('Track 1 orphan lease'), M524: S('Track 1 orphan lease'),
 })
