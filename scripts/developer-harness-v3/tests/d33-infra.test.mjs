@@ -296,3 +296,47 @@ test('review N1: a malformed percent-escape in a login URL aborts and kills ssh;
   assert.deepEqual(r.aborted(), ['LOGIN.URL_UNPARSABLE']); assert.equal(attempts, 1)
   assert.doesNotThrow(() => { r.push('after\n'); r.end() }); assert.deepEqual(shown, [], 'nothing reaches the display, before or after'); assert.deepEqual(r.aborted(), ['LOGIN.URL_UNPARSABLE']); assert.equal(attempts, 1)
 })
+
+const relayRun = (chunks, { end = true } = {}) => { const out = []; let killed = 0; let ab = null; const r = createLoginRelay({ write: (t) => out.push(t), kill: () => { killed += 1 }, onAbort: (p) => { ab = p } }); for (const c of chunks) r.push(c); if (end) r.end(); return { r, text: out.join(''), killed, ab } }
+
+test('review P2-1: a lone carriage return never reaches the display, so the guest cannot compose an unchecked URL by overwriting the line', () => {
+  assert.equal(sanitizeTerminal('a\rb'), 'a\nb'); assert.equal(sanitizeTerminal('a\r\nb'), 'a\r\nb', 'CRLF is kept'); assert.equal(sanitizeTerminal('a\r'), 'a\n'); assert.equal(sanitizeTerminal('a\r\r\nb'), 'a\n\r\nb')
+  const attack = relayRun(['        evil.example/login\rhttps://\n'])
+  assert.ok(!attack.text.includes('\r'), 'no lone CR is displayed'); assert.equal(attack.text, '        evil.example/login\nhttps://\n', 'what is shown is exactly what was checked: two separate lines, nothing composes into a link')
+  // the same trick hiding a create_api_key / foreign URL behind a harmless prefix is checked as the URL it is
+  for (const line of ['safe text\rhttps://platform.claude.com/oauth/authorize?scope=org:create_api_key\n', 'safe text\rhttps://evil.example/login\n', 'https://claude.ai/ok        \rhttps://evil.example/x\n']) { const x = relayRun([line]); assert.ok(x.ab, line); assert.equal(x.killed, 1); assert.equal(x.text, '') }
+  // a CR at the end of one chunk and the LF in the next never leaves a CR to overwrite anything
+  const split = relayRun(['https://claude.ai/oauth/authorize?scope=user:inference\r', '\n', 'Paste code here:']); assert.equal(split.ab, null); assert.ok(!/\r(?!\n)/.test(split.text), JSON.stringify(split.text))
+})
+
+test('review P2-2/P2-4: every scheme-like token is a URL start of its own — inside another URL and after a word character', () => {
+  const embedded = relayRun(['https://claude.ai/x#(https://platform.claude.com/oauth/authorize?scope=org:create_api_key\n'])
+  assert.ok(embedded.ab?.includes('LOGIN.API_KEY_SCOPE_REQUESTED'), 'the inner URL is checked on its own'); assert.equal(embedded.killed, 1); assert.equal(embedded.text, '')
+  const innerHost = relayRun(['https://claude.ai/x?next=(https://evil.example/y\n']); assert.ok(innerHost.ab?.some((p) => p.startsWith('LOGIN.URL_HOST_NOT_ALLOWED:evil.example')))
+  for (const line of ['_https://evil.example/x\n', '1https://evil.example/x\n', '1https:/evil.example/x\n', 'ahttps://evil.example/x\n', 'see=https://evil.example/x\n', '(https://evil.example/x)\n']) {
+    const x = relayRun([line]); assert.ok(x.ab?.length > 0, line); assert.equal(x.killed, 1, line); assert.equal(x.text, '', line)
+  }
+  assert.ok(loginOutputProblems('xhttps://claude.ai/x').includes('LOGIN.URL_NOT_HTTPS'), 'a longer scheme word is another scheme, refused')
+  assert.ok(loginOutputProblems('x ftp://claude.ai/x').includes('LOGIN.URL_NOT_HTTPS'))
+  // regression: ordinary allowed URLs (plain, with an allowed URL inside, with scope names containing a colon) still pass unchanged
+  for (const ok of ['Open https://claude.ai/oauth/authorize?scope=user:inference&state=a_b-1\n', 'https://claude.ai/x?next=https://platform.claude.com/y\n', 'Visit (https://claude.com/login) now\n', 'HTTPS://CLAUDE.AI/x\n']) { const x = relayRun([ok]); assert.equal(x.ab, null, ok); assert.equal(x.text, ok, ok) }
+  // linear behaviour on a hostile long run (no nested quantifier backtracking)
+  const t0 = Date.now(); loginOutputProblems(`${'a'.repeat(8000)}\n${'https:'.repeat(1300)}\n${'a1+.-'.repeat(1600)}`); assert.ok(Date.now() - t0 < 2000)
+})
+
+test('review P2-3: Unicode format characters and line separators are stripped before checking and display; a URL split by one is checked as it is displayed', () => {
+  assert.equal(sanitizeTerminal('a\u202Eb\u200Bc\uFEFFd\u2066e\u2069f\u2028g\u2029h'), 'abcdefgh')
+  const shown = relayRun(['Code: \u202Eabc\u200Bdef\uFEFF ok\n']); assert.equal(shown.ab, null); assert.equal(shown.text, 'Code: abcdef ok\n', 'displayed without the hidden characters')
+  // fail-closed choice: the characters are REMOVED, so what is validated and shown is the joined URL. A split allowed URL therefore validates as the allowed URL it displays as, and a split foreign host aborts.
+  const split = relayRun(['https://claude.ai/o\u200Bauth/author\u202Eize?scope=user:inference\n']); assert.equal(split.ab, null); assert.equal(split.text, 'https://claude.ai/oauth/authorize?scope=user:inference\n')
+  const bad = relayRun(['https://evil\u200B.example/x\n']); assert.ok(bad.ab?.some((p) => p.startsWith('LOGIN.URL_HOST_NOT_ALLOWED')), JSON.stringify(bad.ab)); assert.equal(bad.text, '')
+  const sneaky = relayRun(['https://claude.ai\u200B.evil.example/x\n']); assert.ok(sneaky.ab, 'the zero-width character cannot turn a foreign host into an allowed-looking one'); assert.equal(sneaky.text, '')
+  const scheme = relayRun(['ht\u200Btps://evil.example/x\n']); assert.ok(scheme.ab, 'a scheme split by a zero-width character is checked as https'); assert.equal(scheme.text, '')
+})
+
+test('vm-backend vm.start verifies the QEMU executable against its pin before the native job is started (source guard: the backend needs a policy authority no test can mint)', () => {
+  const src = readFileSync(new URL('../transports/supervisor/vm-backend.mjs', import.meta.url), 'utf8').replace(/\/\/[^\n]*/g, '')
+  const start = src.indexOf('async start({ instanceId })'); const job = src.indexOf('startNativeJob({ pin: jobPin, jobId: \'dh3-worker-vm\'', start); const check = src.indexOf("assertQemuBinary(L, 'qemu-system-x86_64.exe')", start)
+  assert.ok(start > 0 && job > start, 'the VM start is where it was'); assert.ok(check > start && check < job, 'the pin check runs before the VM job is started')
+  assert.match(src.slice(check - 6, job), /^try \{ assertQemuBinary\(L, 'qemu-system-x86_64\.exe'\) \} catch \(e\) \{ return \{ ok: false, code: /, 'a failed check returns a refusal and never falls through to the launch')
+})

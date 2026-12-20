@@ -547,6 +547,7 @@ export function acceptanceStatus(doc, prov, closureDigestNow) {
   return reasons.length ? { current: false, status: 'STALE', reasons } : { current: true, status: 'PASS', reasons }
 }
 
+const CLI_OUTPUT_CAP = 256 * 1024
 /**
  * Gate G-CLI-EFFORT evidence (data only, never a verdict of the acceptance run): what the PINNED guest binary's own `claude --help` says, captured as the unprivileged worker with a throw-away HOME.
  * `out` = the guest command's stdout (first line `sha512sum <binary>`, then the help text), `exit` = its exit status, `provSha512` = the provisioned binary digest. Fails closed: anything missing or
@@ -554,11 +555,15 @@ export function acceptanceStatus(doc, prov, closureDigestNow) {
  * (orchestrator/routing.mjs ALLOWED_PAIRS) and `--model` appear in it.
  */
 export function cliHelpEvidence({ out, exit, provSha512 } = {}) {
-  const none = { exit: null, binary_sha512: null, binary_matches_provisioned: false, help_sha256: null, help_bytes: null, help_text: null, parsed: null, routes_supported: false }
+  const none = { exit: null, binary_sha512: null, binary_matches_provisioned: false, help_sha256: null, help_bytes: null, output_truncated: null, help_text: null, parsed: null, routes_supported: false }
   try {
     if (typeof out !== 'string') return none
-    const lines = out.replace(/\r\n?/g, '\n').split('\n')
-    const i = lines.findIndex((l) => /^[0-9a-f]{128}[ \t]+\*?\/opt\/patelrep-claude\/bin\/claude[ \t]*$/.test(l))
+    // the raw capture is bounded BEFORE anything is parsed (a hostile guest cannot bloat the acceptance record); the digest and size describe what was kept
+    const cap = Buffer.from(out.length > CLI_OUTPUT_CAP ? out.slice(0, CLI_OUTPUT_CAP) : out, 'utf8'); const truncated = out.length > CLI_OUTPUT_CAP || cap.length > CLI_OUTPUT_CAP
+    const lines = cap.subarray(0, CLI_OUTPUT_CAP).toString('utf8').replace(/\r\n?/g, '\n').split('\n')
+    // the digest line must be the FIRST non-empty line (the trusted wrapper prints it before the binary runs); a later look-alike line is only help text
+    const first = lines.findIndex((l) => l.trim() !== '')
+    const i = first >= 0 && /^[0-9a-f]{128}[ \t]+\*?\/opt\/patelrep-claude\/bin\/claude[ \t]*$/.test(lines[first]) ? first : -1
     const binary = i >= 0 ? lines[i].slice(0, 128) : null
     const help = (i >= 0 ? lines.slice(i + 1) : lines).join('\n')
     const clean = help.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
@@ -568,7 +573,7 @@ export function cliHelpEvidence({ out, exit, provSha512 } = {}) {
     const efforts = [...new Set(Object.values(ALLOWED_PAIRS).flat())]
     const supported = matches && code === 0 && parsed.has_model === true && efforts.length > 0 && efforts.every((e) => cliSupports(parsed, { effort: e }) === true)
     const bytes = Buffer.from(help, 'utf8')
-    return { exit: code, binary_sha512: binary, binary_matches_provisioned: matches, help_sha256: createHash('sha256').update(bytes).digest('hex'), help_bytes: bytes.length, help_text: Buffer.from(clean, 'utf8').subarray(0, 65536).toString('utf8'), parsed, routes_supported: supported === true }
+    return { exit: code, binary_sha512: binary, binary_matches_provisioned: matches, help_sha256: createHash('sha256').update(bytes).digest('hex'), help_bytes: bytes.length, output_truncated: truncated, help_text: Buffer.from(clean, 'utf8').subarray(0, 65536).toString('utf8'), parsed, routes_supported: supported === true }
   } catch { return none }
 }
 

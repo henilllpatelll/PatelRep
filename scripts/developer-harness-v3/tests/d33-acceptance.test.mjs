@@ -483,8 +483,34 @@ test('cliHelpEvidence: supported help passes; missing --effort, a missing effort
   for (const o of [undefined, {}, { out: null, exit: 0, provSha512: prov }, { out: 42, exit: 0, provSha512: prov }, { out: {}, exit: 0 }, { out: '', exit: 0, provSha512: prov }]) {
     const r = R.cliHelpEvidence(o); assert.equal(r.routes_supported, false); assert.equal(r.binary_matches_provisioned, false)
   }
-  assert.deepEqual(R.cliHelpEvidence(), { exit: null, binary_sha512: null, binary_matches_provisioned: false, help_sha256: null, help_bytes: null, help_text: null, parsed: null, routes_supported: false })
+  assert.deepEqual(R.cliHelpEvidence(), { exit: null, binary_sha512: null, binary_matches_provisioned: false, help_sha256: null, help_bytes: null, output_truncated: null, help_text: null, parsed: null, routes_supported: false })
   // guest output is untrusted data: control characters are stripped and the stored text is capped (the digest and size cover everything received)
   const dirty = ev({ out: `${shaLine}\n\u001b[31m${help}\u0007\u0000\n` }); assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(dirty.help_text.replace(/\n/g, ''))); assert.equal(dirty.routes_supported, true)
   const big = ev({ out: `${shaLine}\n${help}\n${'x'.repeat(200000)}\n` }); assert.ok(Buffer.byteLength(big.help_text) <= 65536); assert.ok(big.help_bytes > 200000); assert.equal(big.routes_supported, true)
+})
+
+test('cliHelpEvidence review: the digest line must be the FIRST non-empty line; the raw capture and the parsed effort list are bounded', () => {
+  const prov = 'ab'.repeat(64); const shaLine = `${prov}  /opt/patelrep-claude/bin/claude`
+  const help = ['  --model <model>      Model', '  --effort <level>     Effort level (low, medium, high, xhigh, max)'].join('\n')
+  const ev = (out, o = {}) => R.cliHelpEvidence({ out, exit: 0, provSha512: prov, ...o })
+  // position of the digest line
+  assert.equal(ev(`\n  \n${shaLine}\n${help}\n`).binary_matches_provisioned, true, 'blank lines before it do not matter')
+  for (const out of [`${help}\n${shaLine}\n`, `warning: something\n${shaLine}\n${help}\n`, `${shaLine.replace(prov, 'cd'.repeat(64))}\n${shaLine}\n${help}\n`]) {
+    const r = ev(out); assert.equal(r.binary_matches_provisioned, false); assert.equal(r.routes_supported, false)
+  }
+  assert.equal(ev(`${help}\n${shaLine}\n`).binary_sha512, null, 'a later look-alike line is not the digest')
+  assert.equal(ev(`${shaLine}\n${help}\n${shaLine.replace(prov, 'cd'.repeat(64))}\n`).binary_sha512, prov, 'the first line decides; a later one is only help text')
+  // raw output cap (256 KiB), also for multi-byte text
+  for (const filler of ['x', '\u20ac']) {
+    const r = ev(`${shaLine}\n${help}\n${filler.repeat(3_000_000)}\n`)
+    assert.equal(r.output_truncated, true); assert.ok(r.help_bytes <= 256 * 1024, String(r.help_bytes)); assert.ok(Buffer.byteLength(r.help_text) <= 64 * 1024); assert.equal(r.routes_supported, true, 'the capped part still holds the help')
+    assert.ok(JSON.stringify(r).length < 512 * 1024, 'the evidence stays small enough for the acceptance record')
+  }
+  assert.equal(ev(`${shaLine}\n${help}\n`).output_truncated, false)
+  // parsed effort list: at most 16 entries of 1-16 lowercase letters, nothing else
+  const many = Array.from({ length: 40 }, (_, i) => `a${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + Math.floor(i / 26))}`)
+  const flood = ev(`${shaLine}\n  --model <model> m\n  --effort <level> e (${many.join(', ')})\n`)
+  assert.ok(flood.parsed.efforts.length <= 16, String(flood.parsed.efforts.length)); assert.ok(flood.parsed.efforts.every((e) => /^[a-z]{1,16}$/.test(e))); assert.equal(flood.routes_supported, false)
+  const odd = ev(`${shaLine}\n  --model <model> m\n  --effort <level> e (low, ${'z'.repeat(17)}, me dium, high, ${'y'.repeat(16)})\n`)
+  assert.deepEqual(odd.parsed.efforts, ['low', 'high', 'y'.repeat(16)], 'over-long and non-plain entries are dropped')
 })

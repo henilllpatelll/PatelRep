@@ -139,7 +139,7 @@ export async function runAcceptance(L, { id = 'w1', log = console.error } = {}) 
     // Gate G-CLI-EFFORT evidence: the pinned guest binary's own `--help`, captured BEFORE the egress channel exists (no network, no credentials) as the unprivileged worker with a throw-away HOME
     // (nothing is written into the persistent /home/worker). Evidence only: it can never throw out of the run and changes no scenario verdict.
     try {
-      const h = sshExec(W, cfg, `${AS_WORKER} sh -c 'sha512sum /opt/patelrep-claude/bin/claude; d=$(mktemp -d); HOME="$d" /opt/patelrep-claude/bin/claude --help; s=$?; rm -rf "$d"; exit $s'`, { timeoutMs: 120000 })
+      const h = sshExec(W, cfg, `${AS_WORKER} sh -c 'sha512sum /opt/patelrep-claude/bin/claude; d=$(mktemp -d); HOME="$d" timeout -k 5 60 /opt/patelrep-claude/bin/claude --help; s=$?; rm -rf "$d"; exit $s'`, { timeoutMs: 120000 })
       identity.claude_cli = R.cliHelpEvidence({ out: h.out, exit: h.code, provSha512: prov.claude_sha512 })
     } catch { identity.claude_cli = R.cliHelpEvidence({}) }
     proxy = await startEgressProxy({ profile: 'runtime', onDecision: (d) => proxyDecisions.push({ allow: d.allow, code: d.code, host: d.host ?? null }) })
