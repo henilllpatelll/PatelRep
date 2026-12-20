@@ -258,6 +258,27 @@
           "to": "8be965a8439dbc329160501c435557da565e99c7f90b32e21cd37fb10fdaaa9a"
         }
       ]
+    },
+    {
+      "id": "PT-0012",
+      "pull_request": 314,
+      "head_sha": "5d622dd9d944a7e9cdbdcaffa27ab214c8cc7099",
+      "approved_by": "owner",
+      "approved_on": "2026-12-20",
+      "expires_on": "2026-12-27",
+      "reason": "Owner-approved dh3-d33 re-pin after the owner reviewed and merged PR 313 (G-EGRESS-FIREWALL and G-FULL-WORKER closed on the worker-account evidence, record doc 79): reviewed source cd6d3e0d (main tree equal), closure 249 files with only orchestrator/activation-gates.mjs changed, plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "d4b1119671556eb6ab635cb2fb811b189c2192f1b51cb51a34552bca63560e64",
+          "to": "5f110ff9a87c4b53652060d41438a0433b34b2191d82d6a9ca3b05fa326b3fa2"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "8be965a8439dbc329160501c435557da565e99c7f90b32e21cd37fb10fdaaa9a",
+          "to": "2d248e1f0bb2e7cdb57cbb84614f6b0d899fafd649b408d76242f4a37b55f1c6"
+        }
+      ]
     }
   ]
 }
