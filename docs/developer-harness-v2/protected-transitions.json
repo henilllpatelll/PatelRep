@@ -321,6 +321,27 @@
           "to": "14cbc80a24ce77d7a70dca14813eacb2ff73fd9a52b6bc2cfef9852502f3cfa9"
         }
       ]
+    },
+    {
+      "id": "PT-0015",
+      "pull_request": 323,
+      "head_sha": "5b5a25e6088046998d2ad16bc0c3d3a1da812663",
+      "approved_by": "owner",
+      "approved_on": "2026-12-21",
+      "expires_on": "2026-12-28",
+      "reason": "Owner-approved dh3-d33 re-pin after the owner reviewed and merged PR 322 (Track 1 prerequisites PR-1: strict policy revision store, held-lease owner notice, issuer start-up order, owner signer default, dedicated issuer custody accounts): reviewed source c34270f6 (main tree equal), closure 249 files with 10 changed, plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "539e4fd6dd82cbaa71f283ab3fe458e52bc95b9eab0395536809c8b1d6d8226b",
+          "to": "07bd8d9de4be4e8d45f2e3d95fb01b8df732f821e4ef70311ff07432ea31c219"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "14cbc80a24ce77d7a70dca14813eacb2ff73fd9a52b6bc2cfef9852502f3cfa9",
+          "to": "d1169bc77717874aaab91629ff43c759fed89e87e160fe99e420901c6ad4aeec"
+        }
+      ]
     }
   ]
 }
