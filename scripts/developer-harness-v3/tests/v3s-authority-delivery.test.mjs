@@ -164,3 +164,50 @@ test('D1 the release reader applies that rule: its CI Gate admission is checkSta
   assert.match(rr, /if \(checkState\(r\.view, \{ name: 'CI Gate', workflow: CHECK_WORKFLOWS\.ci, head_sha: rel\.target_sha, head_branch: 'main', events: \['push'\] \}\)\.state !== 'success'\) return refuse\('ISSUER\.TARGET_CI_NOT_GREEN'\)/)
   assert.ok(!/k\.name === 'CI Gate' && k\.head_sha === rel\.target_sha/.test(rr), 'no admission by check name and sha')
 })
+
+test('P14 policy store, root fingerprint (review H2): the stored state records the root that signed it; a different root is POLICY.ROOT_CHANGED unless the owner\'s bootstrap names exactly {revision, sequence, root_fingerprint} of a NEW statement; a legacy state reads as an unknown root; bootstrap shapes are exact', () => {
+  const a = makeSignedPolicy(); const b = makeSignedPolicy({ keys: a.keys }); const fpA = a.trustRoot.fingerprint; const fpB = b.trustRoot.fingerprint; assert.notEqual(fpA, fpB)
+  const a2 = makeSignedPolicy({ root: a.root, keys: a.keys, parent: a.revision, sequence: 2 }); const b2 = makeSignedPolicy({ root: b.root, keys: a.keys, parent: a.revision, sequence: 2 }); assert.ok(a2.policy && b2.policy)
+  const dir = tmp(); const stateOf = (file) => JSON.parse(readFileSync(file, 'utf8'))
+  const load = (file, s, bootstrap = null, trustRoot = s.trustRoot) => loadAcceptedSignedPolicy(s.envelope, { trustRoot, stateFile: file, bootstrap, now: NOW })
+  // first start: the bootstrap may name the root fingerprint; it must then match; any other shape is invalid
+  { const f = path.join(dir, 'first.json')
+    assert.deepEqual(load(f, a).problems, ['POLICY.STATE_MISSING'], 'no state and no bootstrap')
+    assert.deepEqual(load(f, a, { revision: a.revision, sequence: 1, root_fingerprint: fpB }).problems, ['POLICY.BOOTSTRAP_MISMATCH'], 'the bootstrap names another root')
+    for (const bad of [{ revision: a.revision, sequence: 1, extra: 1 }, { revision: a.revision, sequence: 1, root_fingerprint: 'xyz' }, { revision: a.revision, sequence: 1, root_fingerprint: fpA.toUpperCase() }, { revision: a.revision }, { sequence: 1 }, 'x', 7, []])
+      assert.deepEqual(load(f, a, bad).problems, ['POLICY.BOOTSTRAP_INVALID'], JSON.stringify(bad))
+    assert.equal(existsSync(f), false, 'nothing was written by a refusal')
+    assert.equal(load(f, a, { revision: a.revision, sequence: 1, root_fingerprint: fpA }).ok, true); assert.deepEqual(Object.keys(stateOf(f)).sort(), ['accepted_at', 'revision', 'root_fingerprint', 'sequence']); assert.equal(stateOf(f).root_fingerprint, fpA, 'commit writes the fingerprint') }
+  // root change: refused without the exact bootstrap, accepted with it (and only for the NEW statement)
+  { const f = path.join(dir, 'rot.json'); assert.equal(load(f, a, { revision: a.revision, sequence: 1 }).ok, true); assert.equal(stateOf(f).root_fingerprint, fpA, 'a {revision, sequence} bootstrap still records the signing root')
+    assert.deepEqual(load(f, b2).problems, ['POLICY.ROOT_CHANGED'], 'no bootstrap')
+    assert.deepEqual(load(f, b2, { revision: b2.revision, sequence: 2 }).problems, ['POLICY.ROOT_CHANGED'], 'a bootstrap that does not name the fingerprint')
+    assert.deepEqual(load(f, b2, { revision: b2.revision, sequence: 2, root_fingerprint: fpA }).problems, ['POLICY.ROOT_CHANGED'], 'the wrong fingerprint')
+    assert.deepEqual(load(f, b2, { revision: a2.revision, sequence: 2, root_fingerprint: fpB }).problems, ['POLICY.ROOT_CHANGED'], 'another revision')
+    assert.deepEqual(load(f, b2, { revision: b2.revision, sequence: 3, root_fingerprint: fpB }).problems, ['POLICY.ROOT_CHANGED'], 'another sequence')
+    assert.deepEqual(verifyAcceptedSignedPolicy(b2.envelope, { trustRoot: b2.trustRoot, stateFile: f, bootstrap: { revision: b2.revision, sequence: 2, root_fingerprint: fpB }, now: NOW }).ok, true, 'the exact bootstrap verifies')
+    assert.equal(stateOf(f).sequence, 1, 'verify wrote nothing'); assert.equal(stateOf(f).root_fingerprint, fpA)
+    assert.equal(load(f, b2, { revision: b2.revision, sequence: 2, root_fingerprint: fpB }).ok, true); assert.deepEqual({ r: stateOf(f).revision, s: stateOf(f).sequence, f: stateOf(f).root_fingerprint }, { r: b2.revision, s: 2, f: fpB }, 'the stored fingerprint is the new root')
+    assert.equal(load(f, b2).ok, true, 'a restart on the new root needs no bootstrap'); assert.deepEqual(load(f, a2).problems, ['POLICY.SIGNED_ROLLBACK'], 'the old root cannot sign the next statement of the old chain any more')
+    assert.deepEqual(load(f, a).problems, ['POLICY.SIGNED_ROLLBACK']) }
+  // the same root with the same bootstrap shape never counts as a rotation (nothing changes, nothing extra is needed)
+  { const f = path.join(dir, 'same.json'); assert.equal(load(f, a, { revision: a.revision, sequence: 1 }).ok, true); assert.equal(load(f, a2).ok, true, 'the same root, the next statement'); assert.equal(stateOf(f).root_fingerprint, fpA) }
+  // a LEGACY state ({revision, sequence, accepted_at}: no fingerprint) is still read, as an unknown root: ROOT_CHANGED without the exact bootstrap, never for the stored statement itself
+  { const f = path.join(dir, 'legacy.json'); const legacy = () => writeFileSync(f, JSON.stringify({ revision: a.revision, sequence: 1, accepted_at: NOW }))
+    legacy(); assert.deepEqual(load(f, a).problems, ['POLICY.ROOT_CHANGED'], 'the stored statement itself: root unknown'); assert.deepEqual(load(f, a, { revision: a.revision, sequence: 1, root_fingerprint: fpA }).problems, ['POLICY.ROOT_CHANGED'], 'even with a bootstrap: it is not a NEW statement')
+    assert.deepEqual(load(f, a2).problems, ['POLICY.ROOT_CHANGED'], 'the next statement without a bootstrap'); assert.deepEqual(load(f, a2, { revision: a2.revision, sequence: 2 }).problems, ['POLICY.ROOT_CHANGED'])
+    assert.equal(load(f, a2, { revision: a2.revision, sequence: 2, root_fingerprint: fpA }).ok, true, 'the owner names the fingerprint of the next statement'); assert.equal(stateOf(f).root_fingerprint, fpA, 'the state is upgraded') }
+  // corrupt shapes stay corrupt
+  { const f = path.join(dir, 'corrupt.json')
+    for (const bad of [{ revision: a.revision, sequence: 1, accepted_at: NOW, root_fingerprint: 'xyz' }, { revision: a.revision, sequence: 1, accepted_at: NOW, root_fingerprint: null }, { revision: a.revision, sequence: 1, accepted_at: NOW, extra: 1 }, { revision: a.revision, sequence: 1, root_fingerprint: fpA }]) {
+      writeFileSync(f, JSON.stringify(bad)); assert.deepEqual(load(f, a2).problems, ['POLICY.STATE_CORRUPT'], JSON.stringify(bad)) } }
+  // commit: STATE_MOVED when only the stored fingerprint moved between verify and commit (and for the same statement stored under another root)
+  { const f = path.join(dir, 'moved.json'); assert.equal(load(f, a, { revision: a.revision, sequence: 1 }).ok, true)
+    const v = verifyAcceptedSignedPolicy(a2.envelope, { trustRoot: a2.trustRoot, stateFile: f, now: NOW }); assert.equal(v.ok, true)
+    writeFileSync(f, JSON.stringify({ revision: a.revision, sequence: 1, root_fingerprint: fpB, accepted_at: NOW })); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_MOVED'], 'only the stored fingerprint moved'); assert.equal(stateOf(f).root_fingerprint, fpB, 'nothing was written')
+    writeFileSync(f, JSON.stringify({ revision: a.revision, sequence: 1, accepted_at: NOW })); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_MOVED'], 'the stored state became a legacy one')
+    writeFileSync(f, JSON.stringify({ revision: a.revision, sequence: 1, root_fingerprint: fpA, accepted_at: NOW })); assert.deepEqual(commitAcceptedPolicy(v), { ok: true, written: true }, 'unchanged: written'); assert.equal(stateOf(f).root_fingerprint, fpA)
+    const v2 = verifyAcceptedSignedPolicy(a2.envelope, { trustRoot: a2.trustRoot, stateFile: f, now: NOW }); writeFileSync(f, JSON.stringify({ revision: a2.revision, sequence: 2, root_fingerprint: fpB, accepted_at: NOW }))
+    assert.deepEqual(commitAcceptedPolicy(v2).problems, ['POLICY.STATE_MOVED'], 'the same statement stored under another root is not a no-op'); writeFileSync(f, JSON.stringify({ revision: a2.revision, sequence: 2, root_fingerprint: fpA, accepted_at: NOW }))
+    assert.deepEqual(commitAcceptedPolicy(v2), { ok: true, written: false }, 'the same statement under the same root: a no-op') }
+})

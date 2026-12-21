@@ -15,8 +15,12 @@ import { D33_THRESHOLDS } from '../runtime/resource-governor.mjs'
 import { loadLifecycle } from '../lifecycle/lifecycle.mjs'
 import { H } from './d34-rem-helpers.mjs'
 import { disposableCopy, integratedChain } from '../orchestrator/sim/delivery-harness.mjs'
+import { D39_CHAIN } from '../orchestrator/sim/authority-state.mjs'
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..'); const PROPOSALS_DIR = path.join(ROOT, 'docs/developer-harness-v3/proposals'); const proposalManifest = JSON.parse(readFileSync(path.join(PROPOSALS_DIR, 'manifest.json'), 'utf8'))
+const sha256Of = (b) => createHash('sha256').update(b).digest('hex')
+// P14 (Track 1 PR-2): a file a D3.9 chain patch CREATES ("new file mode") in authority/ is not a D3.6-pinned file; it is accepted only when the creating patch's bytes equal its manifest digest, and it is ABSENT after the chain is reversed on a copy.
+const createdByD39Chain = () => { const out = new Set(); for (const c of D39_CHAIN) { const p = proposalManifest.proposals.find((x) => x.id === c.id); const buf = readFileSync(path.join(PROPOSALS_DIR, c.file)); if (!p || p.file !== c.file || sha256Of(buf) !== p.sha256) continue; for (const m of buf.toString('utf8').matchAll(/^diff --git a\/(\S+) b\/\S+\nnew file mode /gm)) if (m[1].startsWith('scripts/developer-harness-v3/authority/')) out.add(m[1]) } return out }
 const PROTECTED = {
   'docs/developer-harness-v3/authority-contract.json': '526e9ababae227e806967d8679898de517b8d87119d3738457922249abae7937',
   'docs/developer-harness-v3/task-lifecycle.json': '55102d01292ebfd9153cb9b022c5ec64646ab4bcc46dd463b1ac938603aa9da5',
@@ -41,11 +45,12 @@ test('protected files change ONLY through the reviewed, digest-pinned integratio
   assert.deepEqual(chain.map((c) => c.id), ['P1v2', 'P6v3', 'P7', 'P2', 'C1', 'C2', 'C3'])
   assert.deepEqual(chain.at(-1).touches, ['docs/developer-harness-v3/authority-contract.json'], 'C3 touches the authority contract only')
   for (const [f, d] of Object.entries(PROTECTED)) if (!touched.has(f)) assert.equal(sha(readFileSync(path.join(ROOT, f))), d, `${f} is untouched by the integration`)
-  const base = disposableCopy([], Object.keys(PROTECTED), 'dh35-boundaries-', { preIntegration: true })
+  const created = createdByD39Chain(); assert.deepEqual([...created].sort(), ['scripts/developer-harness-v3/authority/trust-root.mjs'], 'exactly one file is created by the D3.9 chain (P14), and its patch bytes match the manifest digest')
+  const base = disposableCopy([], [...Object.keys(PROTECTED), ...created], 'dh35-boundaries-', { preIntegration: true })
   for (const [f, d] of Object.entries(PROTECTED)) assert.equal(sha(readFileSync(path.join(base, f))), d, `${f}: the pre-integration bytes are exactly the pinned D3.5 bytes`)
   // every authority file is either pinned above or ADDED by the chain (P1v2 moved trusted-git.mjs in): nothing appeared in authority/ outside a reviewed patch
   for (const f of readdirSync(path.join(ROOT, 'scripts/developer-harness-v3/authority')).map((n) => `scripts/developer-harness-v3/authority/${n}`)) {
-    assert.ok(Object.hasOwn(PROTECTED, f) || (touched.has(f) && !existsSync(path.join(base, f))), `${f} is pinned or added by the reviewed chain`)
+    assert.ok(Object.hasOwn(PROTECTED, f) || (touched.has(f) && !existsSync(path.join(base, f))) || (created.has(f) && !existsSync(path.join(base, f))), `${f} is pinned, added by the reviewed D3.6 chain or created by a digest-verified D3.9 chain patch (absent on the pre-integration base)`)
   }
 })
 

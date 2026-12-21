@@ -1,0 +1,487 @@
+diff --git a/scripts/developer-harness-v3/authority/contract.mjs b/scripts/developer-harness-v3/authority/contract.mjs
+index 9b79c3e4..cecf5251 100644
+--- a/scripts/developer-harness-v3/authority/contract.mjs
++++ b/scripts/developer-harness-v3/authority/contract.mjs
+@@ -10,6 +10,7 @@ import path from 'node:path'
+ import { fileURLToPath } from 'node:url'
+ import { canonicalize, checkShape, digestOf, isPlainObject, v } from '../lib/canonical.mjs'
+ import { validateGlobList } from '../lib/paths.mjs'
++import { isTrustRoot } from './trust-root.mjs'
+ 
+ export const HERE = path.dirname(fileURLToPath(import.meta.url))
+ export const CONTRACT_PATH = path.resolve(HERE, '../../../docs/developer-harness-v3/authority-contract.json')
+@@ -345,47 +346,88 @@ export function loadPolicy(bundleIn, pinnedRevision) {
+ }
+ 
+ /**
+- * P12r3 (Gamma E-3) — AUTHENTICATED POLICY LOADING. A SIGNED POLICY is `{schema, version, bundle, statement: {revision, parent_revision, sequence, issued_at}, signature: {alg: ed25519, key_id, value}}`: the owner
+- * root of trust signs the statement (domain below) on its own device (O-SIGN). The loader accepts it only when
+- *   * the TRUST ROOT the caller pinned OUT OF BAND (never read from the candidate's writable environment; on a live host it is part of the DH-01 installed pins) verifies the signature, and the bundle names exactly that
+- *     key as its own `owner_root_of_trust` (a policy cannot introduce its own root; rotating the root is an out-of-band re-pin ceremony);
++ * P12r3 (Gamma E-3) — AUTHENTICATED POLICY LOADING; P14 (Track 1 PR-2, security review H2 / M1) — installed trust root and expiry. A SIGNED POLICY is `{schema, version: 2, bundle, statement: {revision,
++ * parent_revision, sequence, issued_at, expires_at}, signature: {alg: ed25519, key_id, value}}`: the owner root of trust signs `policySigningMessage(statement)` (domain below) on its own device (O-SIGN). The loader
++ * accepts it only when
++ *   * the TRUST ROOT carries a brand of authority/trust-root.mjs: the root the owner installed in the admin-only file readInstalledTrustRoot() reads, or (tests) a test- root from testTrustRoot(). A plain object,
++ *     whatever it holds, is refused (POLICY.TRUST_ROOT_NOT_INSTALLED): no consumer configuration, candidate file or caller-built value can supply the root. That root verifies the signature, and the bundle names
++ *     exactly that key as its own `owner_root_of_trust` (a policy cannot introduce its own root; rotating the root is the owner's re-installation plus a consumer bootstrap naming the new root fingerprint);
+  *   * the statement's revision is the bundle's recomputed revision and its parent is the bundle's parent (REVISION BINDING), and loadPolicy accepts the bundle under that revision;
+  *   * against the last ACCEPTED signed policy (`previous = {revision, sequence}`, kept by the consumer): the same statement again, or EXACTLY the next one (sequence + 1, parent = previous revision). An older, skipped
+  *     or forked revision is refused (no rollback to a validly signed but superseded policy);
+- *   * issued_at is not in the future beyond the evidence clock skew.
+- * @param {object} envelope  @param {{trustRoot:{key_id:string, public_key:string}, previous?:{revision:string, sequence:number}|null, now?:number}} o
+- * @returns {{ok:true, policy:object}|{ok:false, problems:string[]}}  `policy` = a loaded policy (isLoadedPolicy) that is also SIGNED (isSignedPolicy), carrying `signed: {sequence, issued_at, key_id}`
++ *   * issued_at is not in the future beyond the evidence clock skew, issued_at < expires_at <= issued_at + MAX_POLICY_TTL_MS (owner decision 2026-12-20: 30 days), and now <= expires_at — checked on EVERY load,
++ *     so a restart after expiry refuses too (a lapsed policy is never accepted again; the owner signs the next one). Envelope version 1 (no expiry) is refused.
++ * @param {object} envelope  @param {{trustRoot:object, previous?:{revision:string, sequence:number}|null, now?:number}} o
++ * @returns {{ok:true, policy:object}|{ok:false, problems:string[]}}  `policy` = a loaded policy (isLoadedPolicy) that is also SIGNED (isSignedPolicy), carrying `signed: {sequence, issued_at, expires_at, key_id,
++ * root_fingerprint}`
+  */
+ export const POLICY_SIGNATURE_DOMAIN = 'patelrep-developer-harness-v3-signed-policy\n'
+ export const SIGNED_POLICY_SCHEMA = 'patelrep.developer-harness-v3.signed-policy'
++export const SIGNED_POLICY_VERSION = 2
++export const MAX_POLICY_TTL_MS = 30 * 24 * 60 * 60 * 1000
++const STATEMENT_KEYS = Object.freeze(['revision', 'parent_revision', 'sequence', 'issued_at', 'expires_at'])
++const statementOk = (st) => exactKeys(st, STATEMENT_KEYS) && HEX64.test(st.revision) && (st.parent_revision === null || HEX64.test(st.parent_revision)) && Number.isSafeInteger(st.sequence) && st.sequence >= 1 &&
++  Number.isSafeInteger(st.issued_at) && st.issued_at > 0 && Number.isSafeInteger(st.expires_at) && st.expires_at > st.issued_at
++/** The exact bytes the owner root signs and the loader verifies (one function for both: the signing tool shows these bytes). Throws on anything that is not a well-formed statement. */
++export function policySigningMessage(statement) {
++  if (!statementOk(statement)) throw Object.assign(new TypeError('POLICY.SIGNED_MALFORMED'), { code: 'POLICY.SIGNED_MALFORMED' })
++  return Buffer.from(`${POLICY_SIGNATURE_DOMAIN}${canonicalize({ revision: statement.revision, parent_revision: statement.parent_revision, sequence: statement.sequence, issued_at: statement.issued_at, expires_at: statement.expires_at })}`, 'utf8')
++}
+ const SIGNED = new WeakSet()
+ export const isSignedPolicy = (p) => typeof p === 'object' && p !== null && SIGNED.has(p) && LOADED.has(p)
+ export function loadSignedPolicy(envelopeIn, { trustRoot, previous = null, now = Date.now() } = {}) {
+   const no = (...problems) => ({ ok: false, problems })
+   try {
+     const env = structuredClone(envelopeIn)
+-    if (!exactKeys(trustRoot, ['key_id', 'public_key']) || !v.id(trustRoot.key_id) || ed25519KeyIdentity(trustRoot.public_key) === null) return no('POLICY.TRUST_ROOT_MISSING_OR_INVALID')
+-    if (!exactKeys(env, ['schema', 'version', 'bundle', 'statement', 'signature']) || env.schema !== SIGNED_POLICY_SCHEMA || env.version !== 1) return no('POLICY.SIGNED_MALFORMED')
++    if (!isTrustRoot(trustRoot)) return no('POLICY.TRUST_ROOT_NOT_INSTALLED')
++    if (!HEX64.test(trustRoot.fingerprint ?? '')) return no('POLICY.TRUST_ROOT_MISSING_OR_INVALID')
++    const c = signedPolicyChecks(env, trustRoot, previous, now); if (!c.ok) return c
++    const { st, s, r } = c
++    const policy = deepFreeze({ revision: r.policy.revision, contract: structuredClone(r.policy.contract), trusted_keys: structuredClone(r.policy.trusted_keys), parent_revision: r.policy.parent_revision,
++      signed: { sequence: st.sequence, issued_at: st.issued_at, expires_at: st.expires_at, key_id: s.key_id, root_fingerprint: trustRoot.fingerprint } })
++    LOADED.add(policy); SIGNED.add(policy)
++    return { ok: true, policy }
++  } catch { return no('POLICY.LOAD_ERROR') }
++}
++/**
++ * P14: for the owner's SIGNING TOOL (ops/owner-signer/policy-cli.mjs), which holds the root's private key but no installed root: exactly the loader's checks (signedPolicyChecks, the same function)
++ * under a PLAIN root {key_id, public_key}. It returns FACTS only, never a policy object (nothing loaded, branded or usable as authority), so accepting an unbranded root here grants nothing.
++ * @returns {{ok:true, revision:string, parent_revision:string|null, sequence:number, issued_at:number, expires_at:number}|{ok:false, problems:string[]}}
++ */
++export function checkSignedPolicyDocument(envelopeIn, { root, previous = null, now = Date.now() } = {}) {
++  try {
++    const env = structuredClone(envelopeIn)
++    if (!exactKeys(root, ['key_id', 'public_key'])) return { ok: false, problems: ['POLICY.TRUST_ROOT_MISSING_OR_INVALID'] }
++    const c = signedPolicyChecks(env, { key_id: root.key_id, public_key: root.public_key }, previous, now); if (!c.ok) return { ok: false, problems: c.problems }
++    return { ok: true, revision: c.st.revision, parent_revision: c.st.parent_revision, sequence: c.st.sequence, issued_at: c.st.issued_at, expires_at: c.st.expires_at }
++  } catch { return { ok: false, problems: ['POLICY.LOAD_ERROR'] } }
++}
++/** Every check of a signed policy after the trust-root brand, on an envelope already read once (structuredClone). @returns {{ok:true, st:object, s:object, r:{ok:true, policy:object}}|{ok:false, problems:string[]}} */
++function signedPolicyChecks(env, trustRoot, previous, now) {
++  const no = (...problems) => ({ ok: false, problems })
++  { // a plain block: the reviewed check lines below keep their exact bytes and indentation (permanent mutation anchors M341-M343 match them)
++    if (!v.id(trustRoot.key_id) || ed25519KeyIdentity(trustRoot.public_key) === null) return no('POLICY.TRUST_ROOT_MISSING_OR_INVALID')
++    if (!exactKeys(env, ['schema', 'version', 'bundle', 'statement', 'signature']) || env.schema !== SIGNED_POLICY_SCHEMA) return no('POLICY.SIGNED_MALFORMED')
++    if (env.version !== SIGNED_POLICY_VERSION) return no('POLICY.SIGNED_VERSION_UNSUPPORTED')
+     const st = env.statement; const s = env.signature
+-    if (!exactKeys(st, ['revision', 'parent_revision', 'sequence', 'issued_at']) || !HEX64.test(st.revision) || !(st.parent_revision === null || HEX64.test(st.parent_revision)) || !Number.isSafeInteger(st.sequence) || st.sequence < 1 || !Number.isSafeInteger(st.issued_at) || st.issued_at <= 0) return no('POLICY.SIGNED_MALFORMED')
++    if (!statementOk(st)) return no('POLICY.SIGNED_MALFORMED')
++    if (st.expires_at - st.issued_at > MAX_POLICY_TTL_MS) return no('POLICY.SIGNED_TTL_TOO_LONG')
+     if (!exactKeys(s, ['alg', 'key_id', 'value']) || s.alg !== 'ed25519' || typeof s.value !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(s.value)) return no('POLICY.SIGNED_MALFORMED')
+     if (s.key_id !== trustRoot.key_id) return no('POLICY.SIGNER_NOT_TRUST_ROOT')
+-    let ok = false; try { ok = edVerify(null, Buffer.from(`${POLICY_SIGNATURE_DOMAIN}${canonicalize(st)}`, 'utf8'), createPublicKey({ key: Buffer.from(trustRoot.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(s.value, 'base64')) } catch { ok = false }
++    let ok = false; try { ok = edVerify(null, policySigningMessage(st), createPublicKey({ key: Buffer.from(trustRoot.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(s.value, 'base64')) } catch { ok = false }
+     if (!ok) return no('POLICY.SIGNATURE_INVALID')
+     if (!isPlainObject(env.bundle) || env.bundle.parent_revision !== st.parent_revision) return no('POLICY.SIGNED_PARENT_MISMATCH')
+     const root = env.bundle.contract?.owner_root_of_trust
+     if (!isPlainObject(root) || root.key_id !== trustRoot.key_id || ed25519KeyIdentity(root.public_key) !== ed25519KeyIdentity(trustRoot.public_key)) return no('POLICY.ROOT_NOT_PINNED')
+     const limitSkew = Number.isSafeInteger(env.bundle.contract?.limits?.evidence_clock_skew_seconds) ? env.bundle.contract.limits.evidence_clock_skew_seconds * 1000 : 0
+     if (!Number.isSafeInteger(now) || st.issued_at > now + limitSkew) return no('POLICY.SIGNED_FROM_FUTURE')
++    if (now > st.expires_at) return no('POLICY.SIGNED_EXPIRED')
+     if (previous !== null) {
+       if (!exactKeys(previous, ['revision', 'sequence']) || !HEX64.test(previous.revision) || !Number.isSafeInteger(previous.sequence) || previous.sequence < 1) return no('POLICY.PREVIOUS_INVALID')
+       const same = st.sequence === previous.sequence && st.revision === previous.revision
+       if (!same && !(st.sequence === previous.sequence + 1 && st.parent_revision === previous.revision)) return no(st.sequence <= previous.sequence ? 'POLICY.SIGNED_ROLLBACK' : 'POLICY.SIGNED_CHAIN_BREAK')
+     }
+     const r = loadPolicy(env.bundle, st.revision); if (!r.ok) return r
+-    const policy = deepFreeze({ revision: r.policy.revision, contract: structuredClone(r.policy.contract), trusted_keys: structuredClone(r.policy.trusted_keys), parent_revision: r.policy.parent_revision,
+-      signed: { sequence: st.sequence, issued_at: st.issued_at, key_id: s.key_id } })
+-    LOADED.add(policy); SIGNED.add(policy)
+-    return { ok: true, policy }
+-  } catch { return no('POLICY.LOAD_ERROR') }
++    return { ok: true, st, s, r }
++  }
+ }
+diff --git a/scripts/developer-harness-v3/authority/trust-root.mjs b/scripts/developer-harness-v3/authority/trust-root.mjs
+new file mode 100644
+index 00000000..e03401b9
+--- /dev/null
++++ b/scripts/developer-harness-v3/authority/trust-root.mjs
+@@ -0,0 +1,163 @@
++// Developer Harness V3 (Track 1 PR-2, protected proposal P14; security review H2) — the OWNER ROOT OF TRUST, read from the ONE place the owner installs it.
++//
++// Before P14 every consumer of the signed policy took the root key that verifies it from its OWN configuration (issuer-main `cfg.trust_root`), and the loader's comment
++// claimed a DH-01 pin that no code read. Now a consumer obtains the root only through readInstalledTrustRoot(), which accepts exactly:
++//   * the fixed file %ProgramFiles%\PatelRep\dh3-trust\owner-root.json (Windows only), installed by the owner from an elevated shell;
++//   * no reparse point (symbolic link, junction, mount point) anywhere on that path: its canonical real path must equal the resolved path;
++//   * the file and every directory up to and including PatelRep owned by an administrative principal, with no write-capable right granted to anyone else (the rule
++//     infra/worker-code.mjs applies to the installed dh3 code; aclProblems below is that evaluator, exported for the native helper pin check, review M4);
++//   * one descriptor, at most 4 KiB, the exact schema in CANONICAL text (so no duplicate key, BOM, comment or trailing data), a canonical Ed25519 SPKI, never a test- key id;
++// and returns a FROZEN root {key_id, public_key, fingerprint} carrying a module-private brand. authority/contract.mjs loadSignedPolicy refuses every root without a brand:
++// no caller can hand it a root from a writable configuration. testTrustRoot() brands a synthetic root for tests with a SEPARATE brand and accepts only test- key ids; a static
++// test refuses every importer outside the test tree and the reviewed exact-path exemptions.
++// Rotation: the owner replaces the file as administrator; the next policy is signed by the new root (sequence + 1, parent = the current revision) and each consumer accepts the
++// root change only when its owner-controlled bootstrap names {revision, sequence, root_fingerprint} (lib/policy-revision-store.mjs). The fingerprint is the sha256 of the DER SPKI.
++// Residual (stated; review L-1): the path is derived from the consumer's ProgramFiles environment value and the ACL reader from its SYSTEMROOT. Both must be drive-letter paths (a UNC
++// path, whose server could report any owner and ACL, is refused), and PowerShell runs with its system module path only. A consumer whose environment an attacker controls is already
++// compromised (NODE_OPTIONS alone executes code); what still binds the root is the policy revision the owner pins (the bundle must name exactly this root) and the root fingerprint
++// each consumer stores (a different root is refused without the owner's bootstrap).
++import { spawnSync } from 'node:child_process'
++import { createHash, createPublicKey } from 'node:crypto'
++import { closeSync, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
++import path from 'node:path'
++
++export const TRUST_ROOT_SCHEMA = 'patelrep.developer-harness-v3.owner-root'
++export const TRUST_ROOT_MAX_BYTES = 4096
++export const TRUST_ROOT_RELATIVE = Object.freeze(['PatelRep', 'dh3-trust', 'owner-root.json'])
++/** Administrators, SYSTEM, TrustedInstaller (by SID: names are localized). */
++export const ADMIN_SIDS = Object.freeze(['S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'])
++// WriteData/CreateFiles, AppendData/CreateDirectories, WriteExtendedAttributes, DeleteSubdirectoriesAndFiles, WriteAttributes, Delete, ChangePermissions, TakeOwnership, GENERIC_ALL, GENERIC_WRITE
++export const WRITE_MASK = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x10000000 | 0x40000000
++const ROOT_KEY_ID = /^[a-z][a-z0-9._-]{2,63}$/
++const TEST_KEY_ID = /^test-[a-z0-9._-]{1,58}$/
++/** A local drive-letter path (never UNC, device or relative). */
++export const DRIVE_PATH = /^[A-Za-z]:\\(?:[^\\/:*?"<>|\0-\x1f]+(?:\\[^\\/:*?"<>|\0-\x1f]+)*)?$/
++const SID = /^S-1-\d{1,3}(?:-\d{1,10}){1,14}$/
++/** Review L-2: one collected ACL record has exactly the expected types (a malformed record is refused, never skipped). @returns {string|null} */
++export function aclRecordProblem(it) {
++  if (it === null || typeof it !== 'object' || typeof it.path !== 'string' || typeof it.reparse !== 'boolean' || typeof it.owner !== 'string' || !SID.test(it.owner) || !Array.isArray(it.aces)) return `ACL.MALFORMED_RECORD:${String(it?.path).slice(-120)}`
++  for (const a of it.aces) if (a === null || typeof a !== 'object' || typeof a.sid !== 'string' || !SID.test(a.sid) || typeof a.allow !== 'boolean' || !Number.isSafeInteger(a.rights) || typeof a.inherit_only !== 'boolean') return `ACL.MALFORMED_ACE:${String(it.path).slice(-120)}`
++  return null
++}
++
++/** The DER SPKI of an Ed25519 public key given in its ONE canonical spelling (padded standard base64 of exactly the DER the parsed key re-exports), else null. */
++function canonicalEd25519Der(b64) {
++  try {
++    if (typeof b64 !== 'string' || b64.length > 512 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return null
++    const der = Buffer.from(b64, 'base64'); if (der.toString('base64') !== b64) return null
++    const k = createPublicKey({ key: der, format: 'der', type: 'spki' }); if (k.asymmetricKeyType !== 'ed25519') return null
++    return k.export({ type: 'spki', format: 'der' }).equals(der) ? der : null
++  } catch { return null }
++}
++/** sha256 (hex) of the canonical DER SPKI; null for anything that is not a canonical Ed25519 key. */
++export function trustRootFingerprint(publicKey) { const der = canonicalEd25519Der(publicKey); return der === null ? null : createHash('sha256').update(der).digest('hex') }
++
++const INSTALLED = new WeakSet()
++const TEST = new WeakSet()
++export const isInstalledTrustRoot = (r) => typeof r === 'object' && r !== null && INSTALLED.has(r)
++export const isTestTrustRoot = (r) => typeof r === 'object' && r !== null && TEST.has(r)
++/** A root a signed policy may be verified under: installed by the owner, or a branded synthetic test root (test- key id). */
++export const isTrustRoot = (r) => isInstalledTrustRoot(r) || isTestTrustRoot(r)
++const branded = (set, keyId, publicKey) => { const r = Object.freeze({ key_id: keyId, public_key: publicKey, fingerprint: trustRootFingerprint(publicKey) }); set.add(r); return r }
++
++/** The exact file text root-keygen writes and readInstalledTrustRoot accepts (LF; the same text with CRLF line ends is accepted too). */
++export function canonicalTrustRootText({ key_id, public_key }) {
++  return `${JSON.stringify({ schema: TRUST_ROOT_SCHEMA, version: 1, key_id, alg: 'ed25519', public_key }, null, 2)}\n`
++}
++/** Pure: the root a file text describes. @returns {{ok:true, key_id:string, public_key:string}|{ok:false, code:string}} */
++export function parseTrustRootText(text) {
++  if (typeof text !== 'string' || text.length > TRUST_ROOT_MAX_BYTES) return { ok: false, code: 'TRUST_ROOT.MALFORMED' }
++  let o; try { o = JSON.parse(text) } catch { return { ok: false, code: 'TRUST_ROOT.MALFORMED' } }
++  if (o === null || typeof o !== 'object' || Array.isArray(o) || Object.getPrototypeOf(o) !== Object.prototype) return { ok: false, code: 'TRUST_ROOT.MALFORMED' }
++  const keys = ['schema', 'version', 'key_id', 'alg', 'public_key']
++  if (Object.keys(o).length !== keys.length || !keys.every((k) => Object.hasOwn(o, k)) || o.schema !== TRUST_ROOT_SCHEMA || o.version !== 1 || o.alg !== 'ed25519' || typeof o.key_id !== 'string' || typeof o.public_key !== 'string') return { ok: false, code: 'TRUST_ROOT.MALFORMED' }
++  const canonical = canonicalTrustRootText(o)
++  if (text !== canonical && text !== canonical.replace(/\n/g, '\r\n')) return { ok: false, code: 'TRUST_ROOT.NOT_CANONICAL' } // a duplicate key, BOM, comment, reordering or trailing data never matches
++  if (TEST_KEY_ID.test(o.key_id) || o.key_id.startsWith('test-')) return { ok: false, code: 'TRUST_ROOT.TEST_KEY_ID' }
++  if (!ROOT_KEY_ID.test(o.key_id)) return { ok: false, code: 'TRUST_ROOT.KEY_ID_INVALID' }
++  if (canonicalEd25519Der(o.public_key) === null) return { ok: false, code: 'TRUST_ROOT.KEY_INVALID' }
++  return { ok: true, key_id: o.key_id, public_key: o.public_key }
++}
++
++/**
++ * Pure ACL evaluation of collected items [{path, owner, aces:[{sid, allow, rights, inherit_only}]}]: the owner must be an admin principal and no ACE that applies to the item may
++ * grant a write-capable right to anyone else. Deny ACEs never widen access; inherit-only ACEs apply to children, which are items of their own. Same rule as infra/worker-code.mjs.
++ * Review L-2: a record of the wrong shape is a problem (refused), never skipped.
++ */
++export function aclProblems(items, admins = ADMIN_SIDS) {
++  const problems = []
++  if (!Array.isArray(items) || !items.length) return ['ACL.NO_ITEMS']
++  for (const it of items) {
++    const malformed = aclRecordProblem(it); if (malformed !== null) { problems.push(malformed); continue }
++    if (it?.reparse === true) problems.push(`ACL.REPARSE_POINT:${String(it?.path).slice(-120)}`)
++    if (!admins.includes(it?.owner)) problems.push(`ACL.OWNER_NOT_ADMIN:${String(it?.path).slice(-120)}`)
++    for (const a of Array.isArray(it?.aces) ? it.aces : []) {
++      if (a?.allow !== true || a?.inherit_only === true) continue
++      if ((Number(a.rights) & WRITE_MASK) !== 0 && !admins.includes(a.sid)) problems.push(`ACL.NON_ADMIN_WRITE:${a.sid}:${String(it.path).slice(-120)}`)
++    }
++  }
++  return problems
++}
++
++/**
++ * Windows ACL facts of each path in `paths` (not recursive), by SID, plus the SID of the account running this process. The paths travel in the environment (joined by `|`, which no
++ * Windows path contains), never inside the command text. Review L-1 / L-2: every path and SYSTEMROOT must be a local drive-letter path (never UNC), and PowerShell runs with only its
++ * system module directory on PSModulePath (no profile, no user module can replace Get-Acl or ConvertTo-Json). @returns {{user_sid:string, items:object[]}|null}
++ */
++export function collectAcl(paths) {
++  if (!Array.isArray(paths) || !paths.length || paths.some((p) => typeof p !== 'string' || !DRIVE_PATH.test(p) || /[|\0]/.test(p))) return null
++  const sysroot = process.env.SYSTEMROOT; if (typeof sysroot !== 'string' || !DRIVE_PATH.test(sysroot)) return null
++  const script = "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.SecurityIdentifier]; " +
++    "$items=@($env:DH3_ACL_TARGETS -split '\\|' | ForEach-Object { $i=Get-Item -LiteralPath $_ -Force; $a=Get-Acl -LiteralPath $i.FullName; [pscustomobject]@{ path=$i.FullName; " +
++    "reparse=(($i.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0); owner=$a.GetOwner($sid).Value; " +
++    "aces=@($a.GetAccessRules($true,$true,$sid) | ForEach-Object { [pscustomobject]@{ sid=$_.IdentityReference.Value; allow=($_.AccessControlType -eq 'Allow'); rights=[int64]$_.FileSystemRights; inherit_only=(($_.PropagationFlags -band 2) -ne 0) } }) } }); " +
++    "[pscustomobject]@{ user_sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; items=$items } | ConvertTo-Json -Depth 5 -Compress"
++  const psHome = path.win32.join(sysroot, 'System32', 'WindowsPowerShell', 'v1.0')
++  const r = spawnSync(path.win32.join(psHome, 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 120000, maxBuffer: 8 * 1024 * 1024,
++    env: { SYSTEMROOT: sysroot, PSModulePath: path.win32.join(psHome, 'Modules'), DH3_ACL_TARGETS: paths.join('|') } })
++  if (r.status !== 0) return null
++  try {
++    const j = JSON.parse(r.stdout.trim()); const items = Array.isArray(j?.items) ? j.items : j?.items ? [j.items] : []
++    return typeof j?.user_sid === 'string' && items.length === paths.length ? { user_sid: j.user_sid, items: items.map((it) => ({ ...it, aces: Array.isArray(it.aces) ? it.aces : it.aces ? [it.aces] : [] })) } : null
++  } catch { return null }
++}
++
++/** True when `p` resolves through no reparse point: its canonical real path equals the resolved path (case-insensitive on Windows). */
++export function noReparsePoint(p) {
++  try { const a = path.resolve(p); const b = realpathSync.native(p); return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b } catch { return false }
++}
++
++/** Where the owner installs the root (never a parameter: no caller chooses it). */
++export const installedTrustRootPath = () => path.win32.join(process.env.ProgramFiles ?? 'C:\\Program Files', ...TRUST_ROOT_RELATIVE)
++
++/** The owner-installed root, branded; or a fixed refusal code. Takes no argument: there is nothing a caller can choose. */
++export function readInstalledTrustRoot() {
++  const no = (code) => ({ ok: false, code })
++  if (process.platform !== 'win32') return no('TRUST_ROOT.UNSUPPORTED_PLATFORM')
++  const file = installedTrustRootPath()
++  if (!DRIVE_PATH.test(file) || file.split(/[\\/]+/).some((s) => s === '.' || s === '..')) return no('TRUST_ROOT.PATH_INVALID') // review L-1: a local drive-letter path only (never UNC)
++  const chain = [file, path.win32.dirname(file), path.win32.dirname(path.win32.dirname(file))] // owner-root.json, dh3-trust, PatelRep
++  let st0; try { st0 = realpathSync.native(file) } catch (e) { return no(e?.code === 'ENOENT' ? 'TRUST_ROOT.NOT_INSTALLED' : 'TRUST_ROOT.UNREADABLE') }
++  if (st0.toLowerCase() !== path.win32.resolve(file).toLowerCase()) return no('TRUST_ROOT.REPARSE_POINT')
++  const acl = collectAcl(chain); if (acl === null) return no('TRUST_ROOT.ACL_UNREADABLE')
++  if (!acl.items.every((it) => it?.reparse === false)) return no('TRUST_ROOT.REPARSE_POINT') // the collector's own attribute read, in addition to the real-path comparison
++  const problems = aclProblems(acl.items); if (problems.length) return no(`TRUST_ROOT.ACL:${problems[0]}`.slice(0, 200))
++  let text
++  let fd; try { fd = openSync(file, 'r') } catch { return no('TRUST_ROOT.UNREADABLE') }
++  try {
++    const st = fstatSync(fd); if (!st.isFile()) return no('TRUST_ROOT.NOT_A_FILE')
++    if (st.size > TRUST_ROOT_MAX_BYTES) return no('TRUST_ROOT.TOO_LARGE')
++    const buf = Buffer.alloc(TRUST_ROOT_MAX_BYTES + 1); let n = 0
++    for (;;) { const k = readSync(fd, buf, n, buf.length - n, n); if (k === 0) break; n += k; if (n > TRUST_ROOT_MAX_BYTES) return no('TRUST_ROOT.TOO_LARGE') }
++    text = buf.subarray(0, n).toString('utf8')
++  } catch { return no('TRUST_ROOT.UNREADABLE') } finally { closeSync(fd) }
++  const p = parseTrustRootText(text); if (!p.ok) return p
++  return { ok: true, root: branded(INSTALLED, p.key_id, p.public_key) }
++}
++
++/** TESTS ONLY (a static test refuses every other importer): a synthetic root under the separate test brand. Only a test- key id and a canonical Ed25519 key are accepted. */
++export function testTrustRoot({ key_id, public_key } = {}) {
++  if (typeof key_id !== 'string' || !TEST_KEY_ID.test(key_id)) throw Object.assign(new Error('TRUST_ROOT.TEST_ROOT_NEEDS_TEST_KEY_ID'), { code: 'TRUST_ROOT.TEST_ROOT_NEEDS_TEST_KEY_ID' })
++  if (canonicalEd25519Der(public_key) === null) throw Object.assign(new Error('TRUST_ROOT.KEY_INVALID'), { code: 'TRUST_ROOT.KEY_INVALID' })
++  return branded(TEST, key_id, public_key)
++}
+diff --git a/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs b/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs
+index 620bc0e7..9096b129 100644
+--- a/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs
++++ b/scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs
+@@ -8,15 +8,27 @@
+ //    them `root_of_trust` and automated promotion is impossible — the owner ceremony is the only path.
+ //  * Only the issuer process loads a private key (loadSigningKey). The orchestrator imports issuer-client.mjs only; a static test enforces that.
+ //  * No development key is ever registered as a real one: generated test keys carry a `test-` key_id prefix and `not_after` in the past of any real policy.
++//  * P14 (Track 1 PR-2, security review M3 / L3): a key id is validated wherever it names a file (privatePath, deactivationMarker, loadSigningKey; never a Windows device name). A REAL
++//    key is written only into a key directory the owner ceremony already PREPARED (aclPlan phase `prepare`, run elevated): it must exist (never created here), be EMPTY (one key per
++//    directory), resolve through no reparse point (junction, link) on any ancestor, and its ACL and every ancestor's ACL are verified BEFORE the key is written — the directory owned by
++//    an administrative principal and accessible to nobody but administrators and the account generating the key, every ancestor writable (renamable) by administrators only. After
++//    generation the ceremony SEALS it (phase `seal`): Administrators own the directory and the key file and the issuer keeps READ only, so it can neither delete the owner's deactivation
++//    marker nor undo an emergency deactivation. Every icacls command acts on links themselves (/L) with no wildcard and no recursion, and the owner verifies the directory's exact
++//    contents mid-seal (review H-1). The plan grants the controller nothing (an IPC directory grant is refused: issuers serve through the policy-pinned pipe helper).
+ import { createPrivateKey, generateKeyPairSync, randomBytes } from 'node:crypto'
+-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeSync, writeFileSync } from 'node:fs'
++import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeSync, writeFileSync } from 'node:fs'
+ import path from 'node:path'
+ import { IDENTITIES } from '../../authority/contract.mjs'
+ import { validateTrustedKeys } from '../../authority/contract.mjs'
+ import { diffPolicy } from '../../authority/policy-version.mjs'
++import { ADMIN_SIDS, aclProblems, aclRecordProblem, collectAcl, noReparsePoint } from '../../authority/trust-root.mjs'
+ 
+ export const ISSUING_IDENTITIES = Object.freeze(['orchestrator', 'independent_reviewer', 'security_reviewer', 'delivery_verifier', 'trusted_publisher', 'merger', 'production_releaser', 'recovery', 'task_ingress', 'owner', 'policy_promoter'])
+ const KEY_ID = /^[a-z][a-z0-9._-]{2,63}$/
++/** Review L-4: Windows reserved device names (`con`, `nul`, `com1`, `lpt9`, also with an extension: `con.x`) never name a key file. */
++const RESERVED_DEVICE = /^(?:con|prn|aux|nul|com\d|lpt\d)$/
++export const keyIdOk = (k) => typeof k === 'string' && KEY_ID.test(k) && !RESERVED_DEVICE.test(k.split('.')[0])
++const badKeyId = () => Object.assign(new TypeError('KEY.BAD_KEY_ID'), { code: 'KEY.BAD_KEY_ID' })
+ 
+ const real = (p) => { try { return realpathSync(p) } catch { return path.resolve(p) } }
+ /** A key directory must not be, contain, or live under any forbidden root (repo, worktrees, worker area). */
+@@ -29,21 +41,91 @@ export function assertOutside(dir, forbiddenRoots) {
+   return { ok: true }
+ }
+ 
+-export const privatePath = (keyDir, keyId) => path.join(keyDir, `${keyId}.pem`)
+-export const deactivationMarker = (keyDir, keyId) => path.join(keyDir, `${keyId}.deactivated`)
++/** L3: the key id is validated before it names a file (no separator, no traversal, no other spelling); an invalid id throws KEY.BAD_KEY_ID. */
++export const privatePath = (keyDir, keyId) => { if (!keyIdOk(keyId)) throw badKeyId(); return path.join(keyDir, `${keyId}.pem`) }
++export const deactivationMarker = (keyDir, keyId) => { if (!keyIdOk(keyId)) throw badKeyId(); return path.join(keyDir, `${keyId}.deactivated`) }
++
++/**
++ * M3 (+ review M-1): pure evaluation of a PREPARED real-key directory's ACL facts ([{path, reparse, owner, aces:[{sid, allow, rights, inherit_only}]}]): items[0] is the key directory, the
++ * rest are its ANCESTORS up to (not including) the volume root. The key directory: no reparse point, owned by an administrative principal, and every allow ACE — inherit-only ones
++ * included, they reach the key file — names an administrative principal or `issuerSid` (the account generating the key). Every ancestor: the trust-root rule (aclProblems: owner admin, no
++ * non-admin write-capable right, which includes delete and change-permission rights), so no non-administrator can rename or replace any directory on the path while the key is written.
++ * Deny ACEs (the controller deny) never widen access. A record of the wrong shape is refused. @returns {string[]} problems (empty = acceptable)
++ */
++export function keyDirAclProblems(items, issuerSid, admins = ADMIN_SIDS) {
++  if (!Array.isArray(items) || !items.length) return ['ACL.NO_ITEMS']
++  if (typeof issuerSid !== 'string' || !/^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$/.test(issuerSid)) return ['ACL.NO_ISSUER_SID']
++  const problems = []
++  const [dir, ...ancestors] = items
++  for (const it of [dir]) {
++    const malformed = aclRecordProblem(it); if (malformed !== null) { problems.push(malformed); continue }
++    if (it?.reparse !== false) problems.push(`ACL.REPARSE_POINT:${String(it?.path).slice(-120)}`)
++    if (!admins.includes(it?.owner)) problems.push(`ACL.OWNER_NOT_ADMIN:${String(it?.path).slice(-120)}`)
++    for (const a of Array.isArray(it?.aces) ? it.aces : []) if (a?.allow === true && !admins.includes(a.sid) && a.sid !== issuerSid) problems.push(`ACL.FOREIGN_ACCESS:${a.sid}:${String(it.path).slice(-120)}`)
++  }
++  if (ancestors.length) problems.push(...aclProblems(ancestors, admins).map((p) => `ANCESTOR.${p}`))
++  return problems
++}
++/** The key directory and its ancestors up to (not including) the volume root, in that order. */
++export function keyDirChain(keyDir) {
++  const out = [path.win32.resolve(keyDir)]
++  for (let up = path.win32.dirname(out[0]); up !== path.win32.dirname(up); up = path.win32.dirname(up)) out.push(up)
++  return out
++}
++/** The ACL facts of a key directory and its ancestors (Windows). */
++export const collectKeyDirAcl = (keyDir) => collectAcl(keyDirChain(keyDir))
++/** Review M-1 / H-1: the key directory is a plain directory (not a link, junction or other reparse point, none on any ancestor either) and EMPTY. @returns {string|null} */
++function plainEmptyDirProblem(keyDir) {
++  let st; try { st = lstatSync(keyDir) } catch { return 'KEY.DIRECTORY_NOT_PREPARED' } // never created here: the ceremony prepares it (aclPlan phase prepare)
++  if (st.isSymbolicLink() || !st.isDirectory()) return 'KEY.DIRECTORY_NOT_A_DIRECTORY'
++  if (!noReparsePoint(keyDir)) return 'KEY.DIRECTORY_REPARSE_POINT'
++  let entries; try { entries = readdirSync(keyDir) } catch { return 'KEY.DIRECTORY_UNREADABLE' }
++  return entries.length ? 'KEY.DIRECTORY_NOT_EMPTY' : null
++}
++/**
++ * Review H-1: the owner runs this (elevated) IMMEDIATELY BEFORE the prepare commands of aclPlan: a plain, empty directory reached through no reparse point. @returns {string[]} problems
++ */
++export const prepareCheckProblems = (keyDir) => { const p = plainEmptyDirProblem(keyDir); return p === null ? [] : [p] }
++/**
++ * Review H-1: the owner runs this (elevated) in the MIDDLE of the seal — after the issuer was made read-only and Administrators own the directory and the key file, before the key file's
++ * ACL is reset: the directory (no reparse point on its path) holds exactly ONE entry, `<keyId>.pem`, a regular file (never a link, junction or other reparse point) with exactly one hard
++ * link. Anything else (a planted junction or link, a second file, a hard link to another key) stops the seal for the owner to investigate. @returns {string[]} problems
++ */
++export function sealCheckProblems(keyDir, keyId) {
++  if (!keyIdOk(keyId)) return ['KEY.BAD_KEY_ID']
++  let st; try { st = lstatSync(keyDir) } catch { return ['KEY.DIRECTORY_MISSING'] }
++  if (st.isSymbolicLink() || !st.isDirectory() || !noReparsePoint(keyDir)) return ['KEY.DIRECTORY_REPARSE_POINT']
++  let entries; try { entries = readdirSync(keyDir) } catch { return ['KEY.DIRECTORY_UNREADABLE'] }
++  if (entries.length !== 1 || entries[0] !== `${keyId}.pem`) return [`KEY.SEAL_UNEXPECTED_ENTRIES:${entries.slice(0, 5).join(',').slice(0, 160)}`]
++  const f = path.join(keyDir, `${keyId}.pem`); let fs; try { fs = lstatSync(f) } catch { return ['KEY.SEAL_KEY_MISSING'] }
++  if (fs.isSymbolicLink() || !fs.isFile() || !noReparsePoint(f)) return ['KEY.SEAL_KEY_NOT_A_REGULAR_FILE']
++  return fs.nlink === 1 ? [] : ['KEY.SEAL_KEY_HARD_LINKED']
++}
++/** M3: the refusal code for a real-key directory that is not exactly a prepared one, or null. Nothing is created or changed. */
++function realKeyDirProblem(keyDir, keyDirAcl) {
++  const plain = plainEmptyDirProblem(keyDir); if (plain !== null) return plain // a plain, EMPTY directory, no reparse point on its path (the canonical real path covers every ancestor)
++  let facts; try { facts = keyDirAcl(keyDir) } catch { facts = null }
++  if (facts === null || typeof facts !== 'object') return 'KEY.DIRECTORY_ACL_UNREADABLE'
++  const p = keyDirAclProblems(facts.items, facts.user_sid); return p.length ? `KEY.DIRECTORY_ACL:${p[0]}`.slice(0, 200) : null
++}
+ 
+ /**
+  * @returns {{ok:true, entry:{key_id:string, identity:string, alg:'ed25519', public_key:string, not_before:string, not_after:string}}|{ok:false, code:string}}
+- * The entry is the PUBLIC half only: it is what the owner ceremony adds to the policy bundle. The private half never leaves `keyDir`.
++ * The entry is the PUBLIC half only: it is what the owner ceremony adds to the policy bundle. The private half never leaves `keyDir`. A TEST key (test- id) may create its directory; a
++ * REAL key needs a prepared directory whose ACL passes BEFORE anything is written (Windows only; `keyDirAcl` reads the facts, injected by tests only).
+  */
+-export function generateIssuerKey({ identity, keyId, keyDir, forbiddenRoots = [], notBefore, notAfter, test = false }) {
++export function generateIssuerKey({ identity, keyId, keyDir, forbiddenRoots = [], notBefore, notAfter, test = false, platform = process.platform, keyDirAcl = collectKeyDirAcl }) {
+   if (!ISSUING_IDENTITIES.includes(identity) || !IDENTITIES.includes(identity)) return { ok: false, code: 'KEY.IDENTITY_NOT_AN_ISSUER' }
+   if (identity === 'implementer') return { ok: false, code: 'KEY.IMPLEMENTER_MAY_NOT_HOLD_A_KEY' }
+-  if (!KEY_ID.test(keyId ?? '') || (test && !keyId.startsWith('test-')) || (!test && keyId.startsWith('test-'))) return { ok: false, code: 'KEY.BAD_KEY_ID_OR_TEST_PREFIX' }
++  if (!keyIdOk(keyId) || (test && !keyId.startsWith('test-')) || (!test && keyId.startsWith('test-'))) return { ok: false, code: 'KEY.BAD_KEY_ID_OR_TEST_PREFIX' }
+   if (!(Date.parse(notAfter) > Date.parse(notBefore))) return { ok: false, code: 'KEY.BAD_VALIDITY_WINDOW' }
+   const out = assertOutside(keyDir, forbiddenRoots)
+   if (!out.ok) return out
+-  mkdirSync(keyDir, { recursive: true, mode: 0o700 })
++  if (test) mkdirSync(keyDir, { recursive: true, mode: 0o700 })
++  else {
++    if (platform !== 'win32') return { ok: false, code: 'KEY.REAL_KEY_REQUIRES_WINDOWS' }
++    const bad = realKeyDirProblem(keyDir, keyDirAcl); if (bad !== null) return { ok: false, code: bad } // M3: verified BEFORE the key is written
++  }
+   const file = privatePath(keyDir, keyId)
+   if (existsSync(file) || existsSync(`${file}.revoked`)) return { ok: false, code: 'KEY.ALREADY_EXISTS' }
+   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+@@ -54,6 +136,7 @@ export function generateIssuerKey({ identity, keyId, keyDir, forbiddenRoots = []
+ 
+ /** ISSUER PROCESS ONLY. Refuses when the key was deactivated (checked on EVERY call, not once at start-up). */
+ export function loadSigningKey(keyDir, keyId) {
++  if (!keyIdOk(keyId)) return { ok: false, code: 'KEY.BAD_KEY_ID' } // L3: before the id names any file
+   if (existsSync(deactivationMarker(keyDir, keyId))) return { ok: false, code: 'KEY.DEACTIVATED' }
+   const file = privatePath(keyDir, keyId)
+   if (!existsSync(file)) return { ok: false, code: 'KEY.NOT_FOUND' }
+@@ -102,19 +185,48 @@ export function proposeKeyRevocation(activeBundle, keyId) {
+ }
+ 
+ /**
+- * The ACL plan the owner ceremony applies: the key directory is readable ONLY by the issuer's own account and SYSTEM/Administrators-for-recovery; the
+- * controller account gets NO read on key material; the IPC secret directory is shared between the controller and that one issuer only.
+- * This module returns commands; it never runs them. Tests prove the plan's shape, NOT that Windows enforced it (gate G-ISSUER-ACCOUNTS).
++ * The ACL plan the owner ceremony applies to ONE issuer key (one key per directory), in two phases (P14, review M3), from an elevated prompt, as ordered STEPS: `{run: argv}` is an icacls
++ * command, `{verify}` is a check the owner runs at exactly that point (prepareCheckProblems / sealCheckProblems, e.g. through ops/custody/issuer-keygen.mjs) and stops on any problem.
++ *   prepare  (the owner creates the EMPTY directory itself under an administrator-only parent chain, e.g. %ProgramFiles%\PatelRep\dh3-keys\<account>) verify: a plain, empty directory;
++ *            Administrators own it; inheritance removed; SYSTEM and Administrators full control; the issuer account MODIFY (it generates its own key there, running as itself); the
++ *            controller account DENIED read, write and execute. generateIssuerKey verifies this state (and every ancestor) before it writes.
++ *   seal     (after the key exists; NO process of the issuer account may be running: an open handle keeps the access it was opened with) the issuer keeps READ only, so it can add nothing;
++ *            Administrators own the directory and then the key file; verify: exactly `<keyId>.pem`, a regular file with one hard link, nothing else; the key file's ACL is reset to
++ *            inherit (removing anything the issuer added while it owned the file); the controller deny is re-asserted. Afterwards the issuer can load its key but can no longer delete or
++ *            rename anything, so the owner's deactivation marker (emergencyDeactivate, run by the owner) stays.
++ * Review H-1: every command carries /L (it acts on a link itself, never on its target), and no command uses a wildcard or /T: a junction the issuer planted in its own directory can never
++ * redirect the elevated owner's commands to another directory. The controller gets no grant at all: an IPC directory is refused (ACL.IPC_DIR_RETIRED; issuers serve only through the
++ * policy-pinned native pipe helper). Groups are named by SID (`*S-1-5-32-544` Administrators, `*S-1-5-18` SYSTEM), never by a localized name. The directory is a plain local drive path
++ * of letters, digits, space and `._()-` only (review L-5: nothing a shell could expand). This module returns steps; it never runs them. Tests prove the plan's shape, NOT that Windows
++ * enforced it (gate G-ISSUER-ACCOUNTS).
+  */
+-export function aclPlan({ keyDir, ipcDir, issuerAccount, controllerAccount }) {
+-  const q = (s) => `"${String(s).replace(/"/g, '')}"`
++export const ACL_PHASES = Object.freeze(['prepare', 'seal'])
++const KEY_DIR = /^[A-Za-z]:\\(?:[A-Za-z0-9 ._()-]+\\)*[A-Za-z0-9 ._()-]+$/
++export function aclPlan({ keyDir, keyId, issuerAccount, controllerAccount, phase, ...rest } = {}) {
++  if (Object.hasOwn(rest, 'ipcDir')) return { ok: false, code: 'ACL.IPC_DIR_RETIRED' }
++  if (Object.keys(rest).length) return { ok: false, code: 'ACL.UNKNOWN_OPTION' }
++  if (!ACL_PHASES.includes(phase)) return { ok: false, code: 'ACL.PHASE_REQUIRED' }
++  if (typeof keyDir !== 'string' || keyDir.length > 240 || !KEY_DIR.test(keyDir) || keyDir.slice(3).split('\\').some((s) => s === '.' || s === '..' || /[. ]$/.test(s))) return { ok: false, code: 'ACL.BAD_DIRECTORY' }
++  if (!keyIdOk(keyId)) return { ok: false, code: 'ACL.BAD_KEY_ID' }
+   for (const a of [issuerAccount, controllerAccount]) if (!/^[A-Za-z0-9._\\-]{1,64}$/.test(a ?? '')) return { ok: false, code: 'ACL.BAD_ACCOUNT' }
+-  if (issuerAccount === controllerAccount) return { ok: false, code: 'ACL.ISSUER_AND_CONTROLLER_MUST_DIFFER' }
+-  return { ok: true, commands: [
+-    ['icacls', q(keyDir), '/inheritance:r'],
+-    ['icacls', q(keyDir), '/grant:r', `${issuerAccount}:(OI)(CI)F`, 'SYSTEM:(OI)(CI)F', 'Administrators:(OI)(CI)F'],
+-    ['icacls', q(keyDir), '/deny', `${controllerAccount}:(OI)(CI)(R,W,X)`],
+-    ['icacls', q(ipcDir), '/inheritance:r'],
+-    ['icacls', q(ipcDir), '/grant:r', `${issuerAccount}:(OI)(CI)R`, `${controllerAccount}:(OI)(CI)R`, 'SYSTEM:(OI)(CI)F'],
+-  ], note: 'Applied by the owner ceremony from an elevated prompt. Verify afterwards with `icacls <dir>`; the harness cannot prove Windows enforced it.' }
++  if (issuerAccount.toLowerCase() === controllerAccount.toLowerCase()) return { ok: false, code: 'ACL.ISSUER_AND_CONTROLLER_MUST_DIFFER' }
++  const q = (s) => `"${s}"`; const keyFile = path.win32.join(keyDir, `${keyId}.pem`)
++  const deny = { run: ['icacls', q(keyDir), '/deny', `${controllerAccount}:(OI)(CI)(R,W,X)`, '/L'] }
++  if (phase === 'prepare') {
++    return { ok: true, phase, steps: [
++      { verify: 'prepare', key_dir: keyDir },
++      { run: ['icacls', q(keyDir), '/setowner', '*S-1-5-32-544', '/L'] },
++      { run: ['icacls', q(keyDir), '/inheritance:r', '/L'] },
++      { run: ['icacls', q(keyDir), '/grant:r', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', `${issuerAccount}:(OI)(CI)M`, '/L'] },
++      deny,
++    ], note: 'PREPARE: create the empty directory yourself (elevated) under an administrator-only parent chain, run the verify step, then the commands; then generate the key AS the issuer account (ops/custody/issuer-keygen.mjs); then the SEAL phase. Check each phase with `icacls <dir>`; the harness cannot prove Windows enforced it.' }
++  }
++  return { ok: true, phase, steps: [
++    { run: ['icacls', q(keyDir), '/grant:r', `${issuerAccount}:(OI)(CI)R`, '/L'] },
++    { run: ['icacls', q(keyDir), '/setowner', '*S-1-5-32-544', '/L'] },
++    { run: ['icacls', q(keyFile), '/setowner', '*S-1-5-32-544', '/L'] },
++    { verify: 'seal', key_dir: keyDir, key_id: keyId },
++    { run: ['icacls', q(keyFile), '/reset', '/L'] },
++    deny,
++  ], note: 'SEAL: stop every process of the issuer account first; run the steps in order, elevated, and stop at a failed verify step. Afterwards the issuer reads its key and cannot delete or rename anything in the directory. Check with `icacls <dir>` and `icacls <key file>`; the harness cannot prove Windows enforced it.' }
+ }

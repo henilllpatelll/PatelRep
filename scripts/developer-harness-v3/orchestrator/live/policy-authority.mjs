@@ -43,7 +43,7 @@ export function liveAuthorityFromPolicy(policy, { roles = PORT_ROLES } = {}) {
   const revocationAuthority = revocationAuthorityFingerprint(revocationKeys); if (!revocationAuthority) problems.push('REVOCATION.AUTHORITY_NOT_CONFIGURED')
   if (problems.length) return { ok: false, problems: [...new Set(problems)] }
   const authority = deepFreeze({
-    revision: policy.revision, sequence: policy.signed.sequence,
+    revision: policy.revision, sequence: policy.signed.sequence, rootFingerprint: policy.signed.root_fingerprint, // P14: the fingerprint of the trust root that signed this policy (consumers record it in their durable state)
     generationAuthority: keyOf(la.generation_authority),
     restoreAuthorities: [keyOf(la.restore_admission_authority)],
     revocationKeys, revocationAuthority, // P12.1: the witness and the owner-decision chain must name exactly this fingerprint (witness.mjs policyBoundWitnessRead, decision.mjs)

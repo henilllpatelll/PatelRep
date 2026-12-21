@@ -10,6 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { canonicalize, checkShape, digestOf, isPlainObject, v } from '../lib/canonical.mjs'
 import { validateGlobList } from '../lib/paths.mjs'
+import { isTrustRoot } from './trust-root.mjs'
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const CONTRACT_PATH = path.resolve(HERE, '../../../docs/developer-harness-v3/authority-contract.json')
@@ -345,47 +346,88 @@ export function loadPolicy(bundleIn, pinnedRevision) {
 }
 
 /**
- * P12r3 (Gamma E-3) — AUTHENTICATED POLICY LOADING. A SIGNED POLICY is `{schema, version, bundle, statement: {revision, parent_revision, sequence, issued_at}, signature: {alg: ed25519, key_id, value}}`: the owner
- * root of trust signs the statement (domain below) on its own device (O-SIGN). The loader accepts it only when
- *   * the TRUST ROOT the caller pinned OUT OF BAND (never read from the candidate's writable environment; on a live host it is part of the DH-01 installed pins) verifies the signature, and the bundle names exactly that
- *     key as its own `owner_root_of_trust` (a policy cannot introduce its own root; rotating the root is an out-of-band re-pin ceremony);
+ * P12r3 (Gamma E-3) — AUTHENTICATED POLICY LOADING; P14 (Track 1 PR-2, security review H2 / M1) — installed trust root and expiry. A SIGNED POLICY is `{schema, version: 2, bundle, statement: {revision,
+ * parent_revision, sequence, issued_at, expires_at}, signature: {alg: ed25519, key_id, value}}`: the owner root of trust signs `policySigningMessage(statement)` (domain below) on its own device (O-SIGN). The loader
+ * accepts it only when
+ *   * the TRUST ROOT carries a brand of authority/trust-root.mjs: the root the owner installed in the admin-only file readInstalledTrustRoot() reads, or (tests) a test- root from testTrustRoot(). A plain object,
+ *     whatever it holds, is refused (POLICY.TRUST_ROOT_NOT_INSTALLED): no consumer configuration, candidate file or caller-built value can supply the root. That root verifies the signature, and the bundle names
+ *     exactly that key as its own `owner_root_of_trust` (a policy cannot introduce its own root; rotating the root is the owner's re-installation plus a consumer bootstrap naming the new root fingerprint);
  *   * the statement's revision is the bundle's recomputed revision and its parent is the bundle's parent (REVISION BINDING), and loadPolicy accepts the bundle under that revision;
  *   * against the last ACCEPTED signed policy (`previous = {revision, sequence}`, kept by the consumer): the same statement again, or EXACTLY the next one (sequence + 1, parent = previous revision). An older, skipped
  *     or forked revision is refused (no rollback to a validly signed but superseded policy);
- *   * issued_at is not in the future beyond the evidence clock skew.
- * @param {object} envelope  @param {{trustRoot:{key_id:string, public_key:string}, previous?:{revision:string, sequence:number}|null, now?:number}} o
- * @returns {{ok:true, policy:object}|{ok:false, problems:string[]}}  `policy` = a loaded policy (isLoadedPolicy) that is also SIGNED (isSignedPolicy), carrying `signed: {sequence, issued_at, key_id}`
+ *   * issued_at is not in the future beyond the evidence clock skew, issued_at < expires_at <= issued_at + MAX_POLICY_TTL_MS (owner decision 2026-12-20: 30 days), and now <= expires_at — checked on EVERY load,
+ *     so a restart after expiry refuses too (a lapsed policy is never accepted again; the owner signs the next one). Envelope version 1 (no expiry) is refused.
+ * @param {object} envelope  @param {{trustRoot:object, previous?:{revision:string, sequence:number}|null, now?:number}} o
+ * @returns {{ok:true, policy:object}|{ok:false, problems:string[]}}  `policy` = a loaded policy (isLoadedPolicy) that is also SIGNED (isSignedPolicy), carrying `signed: {sequence, issued_at, expires_at, key_id,
+ * root_fingerprint}`
  */
 export const POLICY_SIGNATURE_DOMAIN = 'patelrep-developer-harness-v3-signed-policy\n'
 export const SIGNED_POLICY_SCHEMA = 'patelrep.developer-harness-v3.signed-policy'
+export const SIGNED_POLICY_VERSION = 2
+export const MAX_POLICY_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const STATEMENT_KEYS = Object.freeze(['revision', 'parent_revision', 'sequence', 'issued_at', 'expires_at'])
+const statementOk = (st) => exactKeys(st, STATEMENT_KEYS) && HEX64.test(st.revision) && (st.parent_revision === null || HEX64.test(st.parent_revision)) && Number.isSafeInteger(st.sequence) && st.sequence >= 1 &&
+  Number.isSafeInteger(st.issued_at) && st.issued_at > 0 && Number.isSafeInteger(st.expires_at) && st.expires_at > st.issued_at
+/** The exact bytes the owner root signs and the loader verifies (one function for both: the signing tool shows these bytes). Throws on anything that is not a well-formed statement. */
+export function policySigningMessage(statement) {
+  if (!statementOk(statement)) throw Object.assign(new TypeError('POLICY.SIGNED_MALFORMED'), { code: 'POLICY.SIGNED_MALFORMED' })
+  return Buffer.from(`${POLICY_SIGNATURE_DOMAIN}${canonicalize({ revision: statement.revision, parent_revision: statement.parent_revision, sequence: statement.sequence, issued_at: statement.issued_at, expires_at: statement.expires_at })}`, 'utf8')
+}
 const SIGNED = new WeakSet()
 export const isSignedPolicy = (p) => typeof p === 'object' && p !== null && SIGNED.has(p) && LOADED.has(p)
 export function loadSignedPolicy(envelopeIn, { trustRoot, previous = null, now = Date.now() } = {}) {
   const no = (...problems) => ({ ok: false, problems })
   try {
     const env = structuredClone(envelopeIn)
-    if (!exactKeys(trustRoot, ['key_id', 'public_key']) || !v.id(trustRoot.key_id) || ed25519KeyIdentity(trustRoot.public_key) === null) return no('POLICY.TRUST_ROOT_MISSING_OR_INVALID')
-    if (!exactKeys(env, ['schema', 'version', 'bundle', 'statement', 'signature']) || env.schema !== SIGNED_POLICY_SCHEMA || env.version !== 1) return no('POLICY.SIGNED_MALFORMED')
+    if (!isTrustRoot(trustRoot)) return no('POLICY.TRUST_ROOT_NOT_INSTALLED')
+    if (!HEX64.test(trustRoot.fingerprint ?? '')) return no('POLICY.TRUST_ROOT_MISSING_OR_INVALID')
+    const c = signedPolicyChecks(env, trustRoot, previous, now); if (!c.ok) return c
+    const { st, s, r } = c
+    const policy = deepFreeze({ revision: r.policy.revision, contract: structuredClone(r.policy.contract), trusted_keys: structuredClone(r.policy.trusted_keys), parent_revision: r.policy.parent_revision,
+      signed: { sequence: st.sequence, issued_at: st.issued_at, expires_at: st.expires_at, key_id: s.key_id, root_fingerprint: trustRoot.fingerprint } })
+    LOADED.add(policy); SIGNED.add(policy)
+    return { ok: true, policy }
+  } catch { return no('POLICY.LOAD_ERROR') }
+}
+/**
+ * P14: for the owner's SIGNING TOOL (ops/owner-signer/policy-cli.mjs), which holds the root's private key but no installed root: exactly the loader's checks (signedPolicyChecks, the same function)
+ * under a PLAIN root {key_id, public_key}. It returns FACTS only, never a policy object (nothing loaded, branded or usable as authority), so accepting an unbranded root here grants nothing.
+ * @returns {{ok:true, revision:string, parent_revision:string|null, sequence:number, issued_at:number, expires_at:number}|{ok:false, problems:string[]}}
+ */
+export function checkSignedPolicyDocument(envelopeIn, { root, previous = null, now = Date.now() } = {}) {
+  try {
+    const env = structuredClone(envelopeIn)
+    if (!exactKeys(root, ['key_id', 'public_key'])) return { ok: false, problems: ['POLICY.TRUST_ROOT_MISSING_OR_INVALID'] }
+    const c = signedPolicyChecks(env, { key_id: root.key_id, public_key: root.public_key }, previous, now); if (!c.ok) return { ok: false, problems: c.problems }
+    return { ok: true, revision: c.st.revision, parent_revision: c.st.parent_revision, sequence: c.st.sequence, issued_at: c.st.issued_at, expires_at: c.st.expires_at }
+  } catch { return { ok: false, problems: ['POLICY.LOAD_ERROR'] } }
+}
+/** Every check of a signed policy after the trust-root brand, on an envelope already read once (structuredClone). @returns {{ok:true, st:object, s:object, r:{ok:true, policy:object}}|{ok:false, problems:string[]}} */
+function signedPolicyChecks(env, trustRoot, previous, now) {
+  const no = (...problems) => ({ ok: false, problems })
+  { // a plain block: the reviewed check lines below keep their exact bytes and indentation (permanent mutation anchors M341-M343 match them)
+    if (!v.id(trustRoot.key_id) || ed25519KeyIdentity(trustRoot.public_key) === null) return no('POLICY.TRUST_ROOT_MISSING_OR_INVALID')
+    if (!exactKeys(env, ['schema', 'version', 'bundle', 'statement', 'signature']) || env.schema !== SIGNED_POLICY_SCHEMA) return no('POLICY.SIGNED_MALFORMED')
+    if (env.version !== SIGNED_POLICY_VERSION) return no('POLICY.SIGNED_VERSION_UNSUPPORTED')
     const st = env.statement; const s = env.signature
-    if (!exactKeys(st, ['revision', 'parent_revision', 'sequence', 'issued_at']) || !HEX64.test(st.revision) || !(st.parent_revision === null || HEX64.test(st.parent_revision)) || !Number.isSafeInteger(st.sequence) || st.sequence < 1 || !Number.isSafeInteger(st.issued_at) || st.issued_at <= 0) return no('POLICY.SIGNED_MALFORMED')
+    if (!statementOk(st)) return no('POLICY.SIGNED_MALFORMED')
+    if (st.expires_at - st.issued_at > MAX_POLICY_TTL_MS) return no('POLICY.SIGNED_TTL_TOO_LONG')
     if (!exactKeys(s, ['alg', 'key_id', 'value']) || s.alg !== 'ed25519' || typeof s.value !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(s.value)) return no('POLICY.SIGNED_MALFORMED')
     if (s.key_id !== trustRoot.key_id) return no('POLICY.SIGNER_NOT_TRUST_ROOT')
-    let ok = false; try { ok = edVerify(null, Buffer.from(`${POLICY_SIGNATURE_DOMAIN}${canonicalize(st)}`, 'utf8'), createPublicKey({ key: Buffer.from(trustRoot.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(s.value, 'base64')) } catch { ok = false }
+    let ok = false; try { ok = edVerify(null, policySigningMessage(st), createPublicKey({ key: Buffer.from(trustRoot.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(s.value, 'base64')) } catch { ok = false }
     if (!ok) return no('POLICY.SIGNATURE_INVALID')
     if (!isPlainObject(env.bundle) || env.bundle.parent_revision !== st.parent_revision) return no('POLICY.SIGNED_PARENT_MISMATCH')
     const root = env.bundle.contract?.owner_root_of_trust
     if (!isPlainObject(root) || root.key_id !== trustRoot.key_id || ed25519KeyIdentity(root.public_key) !== ed25519KeyIdentity(trustRoot.public_key)) return no('POLICY.ROOT_NOT_PINNED')
     const limitSkew = Number.isSafeInteger(env.bundle.contract?.limits?.evidence_clock_skew_seconds) ? env.bundle.contract.limits.evidence_clock_skew_seconds * 1000 : 0
     if (!Number.isSafeInteger(now) || st.issued_at > now + limitSkew) return no('POLICY.SIGNED_FROM_FUTURE')
+    if (now > st.expires_at) return no('POLICY.SIGNED_EXPIRED')
     if (previous !== null) {
       if (!exactKeys(previous, ['revision', 'sequence']) || !HEX64.test(previous.revision) || !Number.isSafeInteger(previous.sequence) || previous.sequence < 1) return no('POLICY.PREVIOUS_INVALID')
       const same = st.sequence === previous.sequence && st.revision === previous.revision
       if (!same && !(st.sequence === previous.sequence + 1 && st.parent_revision === previous.revision)) return no(st.sequence <= previous.sequence ? 'POLICY.SIGNED_ROLLBACK' : 'POLICY.SIGNED_CHAIN_BREAK')
     }
     const r = loadPolicy(env.bundle, st.revision); if (!r.ok) return r
-    const policy = deepFreeze({ revision: r.policy.revision, contract: structuredClone(r.policy.contract), trusted_keys: structuredClone(r.policy.trusted_keys), parent_revision: r.policy.parent_revision,
-      signed: { sequence: st.sequence, issued_at: st.issued_at, key_id: s.key_id } })
-    LOADED.add(policy); SIGNED.add(policy)
-    return { ok: true, policy }
-  } catch { return no('POLICY.LOAD_ERROR') }
+    return { ok: true, st, s, r }
+  }
 }

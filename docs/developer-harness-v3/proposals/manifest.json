@@ -472,6 +472,36 @@
       ],
       "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
       "verified": "Gamma remaining engineering (2026-12-15/16, scratch clone only, uncommitted): git diff of contract.mjs on the Gamma tree (contract.mjs LF sha256 8c51487d... -> 67bccdbe...); the chain ... -> P12r2c1 -> R57T2 -> P12r3 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals); regression suite v3g-signed-policy. Synthetic trust roots only. NOT independently reviewed. Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "P14",
+      "file": "P14-d39-installed-trust-root-expiry-key-custody.patch",
+      "sha256": "9db04f8bdef6b9b4ee42053ba5c0996c4390e65dddaae21ac1b8662a0e1c5788",
+      "size_bytes": 46967,
+      "touches": [
+        "scripts/developer-harness-v3/authority/contract.mjs",
+        "scripts/developer-harness-v3/authority/trust-root.mjs (new)",
+        "scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs"
+      ],
+      "protected_class": "V3 authority loader, owner trust root and issuer key custody (owner-only; root of trust)",
+      "purpose": "Track 1 PR-2 (independent security review of the signed-policy foundation on main 23333331, 2026-12-20): (1) H2 installed trust root: new authority/trust-root.mjs readInstalledTrustRoot() reads ONLY %ProgramFiles%\\PatelRep\\dh3-trust\\owner-root.json (Windows): no reparse point on the path, the file and every directory up to PatelRep owned by an administrative principal with no non-admin write (the infra/worker-code.mjs rule; aclProblems exported for the native-helper pin check M4), one descriptor <= 4 KiB, exact schema in canonical text, canonical Ed25519 SPKI, never a test- key id; it returns a frozen root {key_id, public_key, fingerprint} under a module-private brand. testTrustRoot() brands synthetic test- roots under a separate brand. contract.mjs loadSignedPolicy refuses every unbranded root (POLICY.TRUST_ROOT_NOT_INSTALLED), records signed.root_fingerprint, and its comment no longer claims a DH-01 pin; (2) M1 expiry: the statement gains expires_at with issued_at < expires_at <= issued_at + MAX_POLICY_TTL_MS (owner decision 2026-12-20: 30 days), refused on every load once now > expires_at (a restart included); envelope version 2 (version 1 refused); policySigningMessage(statement) is the one function that builds the signed bytes for the loader and the signing tool; (3) M3 / L3 issuer key custody (key-custody.mjs): the key id is validated wherever it names a file; a REAL key needs an existing, prepared key directory with no reparse point on any ancestor whose ACL (owner admin; access only for administrators and the generating account) is verified BEFORE the key is written (Windows only); aclPlan has two phases, prepare (owner Administrators, issuer modify, controller deny) and seal (issuer read only, children reset, Administrators own everything: the issuer cannot delete the owner's deactivation marker), and refuses an IPC directory (no controller grant).",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2",
+        "P12r3"
+      ],
+      "activation_prerequisite": "G-ISSUER-KEYS",
+      "verified": "Track 1 PR-2 (2026-12-21, worktree PatelRep-track1b from main 6b6ff38d): cut LF-exact from the three files against main; contract.mjs LF sha256 67bccdbe... -> see orchestrator/sim/authority-state.mjs post_integration; key-custody.mjs acc6d8a3... -> see the same pins; trust-root.mjs created. The chain ... -> R57T2 -> P12r3 -> P14 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals); regression suites v3y-trust-root, v3y-key-custody, v3y-policy-tool, v3g-signed-policy, d34-issuer. Synthetic test roots only. INDEPENDENT REVIEW (2026-12-21, read-only security reviewer): first frozen digest 4b82680a... NO-GO (H-1 blocking: the seal acted through junctions the issuer could plant; plus M-1, M-2, L-1..L-5); all fixed in this digest (M-2 outside the patch: issuer-core refuses to issue after expires_at); delta re-review of this digest: GO WITH CONDITIONS — C1 mutation anchors and new mutations (in this PR), C2 the ceremony follows the aclPlan steps in order, stops at any STOP and stops every issuer process before the seal, C3 the residuals below are recorded, C4 confirm on the host that icacls /L acts on a junction or link itself. Residuals: N-2 'stop the issuer processes' is not enforced in code (impact limited to the issuer's own key); N-3 the volume root is excluded from the ancestor rule (a non-default root ACL granting a non-admin DELETE_CHILD or WRITE_DAC would allow a first-level folder swap; default C:\\ grants neither); N-4 the emptiness check precedes the ACL read (plant-then-hide needs change-permission rights on a prepared directory); N-5 prepare grants the issuer DELETE on its own directory (denial of service only); L-1 ProgramFiles and SYSTEMROOT come from the consumer environment (drive-letter only; an attacker-controlled environment is already code execution); L-2 .NET skips conditional (callback) ACEs; M-2 a future long-running consumer other than the issuer (the live controller) needs the same expiry check. Info (implementer notes, not security): emergencyDeactivate refuses a Windows device-name key id as KEY.DEACTIVATION_FAILED:KEY.BAD_KEY_ID rather than KEY.BAD_KEY_ID (nothing is written); keyDirAclProblems evaluates the ancestors it is given (the production collector collectAcl refuses an item count that differs from the requested chain; only an injected in-process collector could omit them). The owner applies it byte-for-byte (git apply -p1). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -580,7 +610,8 @@
       "R57T1t",
       "P12r2c1",
       "R57T2",
-      "P12r3"
+      "P12r3",
+      "P14"
     ],
     "requires": {
       "P9": [
@@ -657,6 +688,19 @@
         "R57T1t",
         "P12r2c1",
         "R57T2"
+      ],
+      "P14": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2",
+        "P12r3"
       ]
     },
     "never_substitute": {
