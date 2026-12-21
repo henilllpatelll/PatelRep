@@ -39,12 +39,16 @@ export function verifyAcceptedSignedPolicy(envelope, { trustRoot, stateFile, boo
   return r
 }
 
+/** A lock whose holder claims an acquisition older than this (or in the future, or with no readable time) cannot be a live concurrent start: the critical section takes milliseconds. */
+export const LOCK_MAX_AGE_MS = 5 * 60_000
+const lockFresh = (holder, now) => { const age = now - Date.parse(holder?.acquired_at); return Number.isFinite(age) && Math.abs(age) <= LOCK_MAX_AGE_MS }
 /**
- * The refusal code of a failed strict lock acquisition. HELD is a live concurrent start (harmless: try again); IO_ERROR is a state directory that cannot be written; everything else the lock primitive can report
- * (HELD_UNREADABLE, TAKEOVER_BUSY, AMBIGUOUS) is a STALE or ambiguous lock that nothing breaks automatically: OPERATOR ACTION. After confirming that no issuer or controller start is running, remove `<state file>.lock`
- * (and a leftover `<state file>.lock.takeover`) by hand — exactly as for the other strict lock holders (lib/atomic.mjs acquireLock).
+ * The refusal code of a failed strict lock acquisition. HELD with a FRESH holder is a live concurrent start (harmless: try again); IO_ERROR is a state directory that cannot be written; everything else the lock primitive
+ * can report (HELD_UNREADABLE, TAKEOVER_BUSY, AMBIGUOUS) is a STALE or ambiguous lock that nothing breaks automatically: OPERATOR ACTION. HELD is judged by the holder's PID alone (lib/atomic.mjs), so a crashed holder whose
+ * PID was REUSED by another process reads as live for ever: a HELD lock whose recorded acquisition time is missing, unreadable, in the future or older than LOCK_MAX_AGE_MS is therefore reported as STALE too, never as
+ * "try again". After confirming that no issuer or controller start is running, remove `<state file>.lock` (and a leftover `<state file>.lock.takeover`) by hand — exactly as for the other strict lock holders (lib/atomic.mjs acquireLock).
  */
-export const policyLockProblem = (code) => (code === 'LOCK.HELD' ? 'POLICY.STATE_BUSY' : code === 'LOCK.IO_ERROR' ? 'POLICY.STATE_UNWRITABLE' : 'POLICY.STATE_LOCK_STALE')
+export const policyLockProblem = (code, holder = null, now = Date.now()) => (code === 'LOCK.HELD' ? (lockFresh(holder, now) ? 'POLICY.STATE_BUSY' : 'POLICY.STATE_LOCK_STALE') : code === 'LOCK.IO_ERROR' ? 'POLICY.STATE_UNWRITABLE' : 'POLICY.STATE_LOCK_STALE')
 
 /**
  * Commit a VERIFIED result: under the strict lock, re-read the state. The same statement already stored (a concurrent start that verified the same revision) is a no-op success. Otherwise the state must still be exactly
@@ -58,7 +62,7 @@ export function commitAcceptedPolicy(verified, { now = null, hook = null } = {})
   if (!plan || verified.ok !== true) return { ok: false, problems: ['POLICY.NOT_VERIFIED'] }
   const lockFile = `${plan.stateFile}.lock`; let lock
   try { lock = acquireLock(lockFile, { execution_id: 'policy-state', acquired_at: new Date().toISOString() }, { isHolderAlive: holderAlive, strict: true }) } catch { return { ok: false, problems: ['POLICY.STATE_UNWRITABLE'] } } // strict: a leftover takeover mutex is never broken automatically
-  if (!lock.ok) return { ok: false, problems: [policyLockProblem(lock.code)] }
+  if (!lock.ok) return { ok: false, problems: [policyLockProblem(lock.code, lock.holder)] }
   let result
   try { result = commitUnderLock(plan, now) } catch { result = { ok: false, problems: ['POLICY.STATE_UNWRITABLE'] } } finally {
     try { hook?.('release'); const r = releaseLock(lockFile, { execution_id: 'policy-state', nonce: lock.nonce }); if (r?.ok === false && result?.ok === true) result = { ...result, release_warning: 'POLICY.STATE_LOCK_RELEASE_FAILED' } } catch { if (result?.ok === true) result = { ...result, release_warning: 'POLICY.STATE_LOCK_RELEASE_FAILED' } }

@@ -3,12 +3,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { commitAcceptedPolicy, loadAcceptedSignedPolicy, policyLockProblem, verifyAcceptedSignedPolicy } from '../lib/policy-revision-store.mjs'
+import { commitAcceptedPolicy, loadAcceptedSignedPolicy, policyLockProblem, verifyAcceptedSignedPolicy, LOCK_MAX_AGE_MS } from '../lib/policy-revision-store.mjs'
 import { acquireLock, releaseLock } from '../lib/atomic.mjs'
 import { openLedgerForStart } from '../orchestrator/recovery.mjs'
 import { createLedgerRecoveryOperations } from '../ops/live-recovery-transport.mjs'
@@ -75,14 +74,15 @@ test('Track 1 policy store, verify / commit split: verify writes NOTHING (not ev
 })
 
 test('Track 1 policy store, lock failure codes: a live concurrent start is POLICY.STATE_BUSY, an unwritable state directory is POLICY.STATE_UNWRITABLE, and every stale or ambiguous lock (unreadable lock, leftover takeover mutex, ambiguous takeover) is the distinct POLICY.STATE_LOCK_STALE; a dead holder is taken over', () => {
-  for (const [code, want] of [['LOCK.HELD', 'POLICY.STATE_BUSY'], ['LOCK.IO_ERROR', 'POLICY.STATE_UNWRITABLE'], ['LOCK.HELD_UNREADABLE', 'POLICY.STATE_LOCK_STALE'], ['LOCK.TAKEOVER_BUSY', 'POLICY.STATE_LOCK_STALE'], ['LOCK.AMBIGUOUS', 'POLICY.STATE_LOCK_STALE'], ['LOCK.SOMETHING_ELSE', 'POLICY.STATE_LOCK_STALE']]) assert.equal(policyLockProblem(code), want, code)
-  const s1 = makeSignedPolicy(); const tr = s1.trustRoot; const boot = { revision: s1.revision, sequence: 1 }; const dir = tmp(); const dead = spawnSync(process.execPath, ['-e', '']).pid; assert.ok(Number.isSafeInteger(dead))
+  const fresh0 = { acquired_at: new Date().toISOString() }; for (const [code, want, holder] of [['LOCK.HELD', 'POLICY.STATE_BUSY', fresh0], ['LOCK.HELD', 'POLICY.STATE_LOCK_STALE', null], ['LOCK.HELD', 'POLICY.STATE_LOCK_STALE', { acquired_at: 'not a time' }], ['LOCK.HELD', 'POLICY.STATE_LOCK_STALE', { acquired_at: new Date(Date.now() + 3600_000).toISOString() }], ['LOCK.IO_ERROR', 'POLICY.STATE_UNWRITABLE'], ['LOCK.HELD_UNREADABLE', 'POLICY.STATE_LOCK_STALE'], ['LOCK.TAKEOVER_BUSY', 'POLICY.STATE_LOCK_STALE'], ['LOCK.AMBIGUOUS', 'POLICY.STATE_LOCK_STALE'], ['LOCK.SOMETHING_ELSE', 'POLICY.STATE_LOCK_STALE']]) assert.equal(policyLockProblem(code, holder), want, `${code} ${JSON.stringify(holder ?? null)}`)
+  const s1 = makeSignedPolicy(); const tr = s1.trustRoot; const boot = { revision: s1.revision, sequence: 1 }; const dir = tmp(); const dead = 2147483646 /* above every platform's PID range (Windows, Linux pid_max 4194304, macOS 99999): kill(pid, 0) reports ESRCH and no process can reuse it */; assert.throws(() => process.kill(dead, 0), (e) => e.code === 'ESRCH', 'the dead PID is dead')
   const fresh = (name) => { const file = path.join(dir, name); const v = verifyAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: file, bootstrap: boot, now: NOW }); assert.equal(v.ok, true); return { file, v } }
-  const record = (pid) => JSON.stringify({ pid, nonce: 'n'.repeat(24), execution_id: 'policy-state', acquired_at: '2026-12-16T00:00:00.000Z' })
+  const record = (pid, at = new Date().toISOString()) => JSON.stringify({ pid, nonce: 'n'.repeat(24), execution_id: 'policy-state', acquired_at: at })
   { const { file, v } = fresh('garbage.json'); writeFileSync(`${file}.lock`, '{not json'); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_LOCK_STALE'], 'an unreadable lock file'); assert.equal(existsSync(file), false, 'nothing was written') }
   { const { file, v } = fresh('mutex.json'); writeFileSync(`${file}.lock`, record(dead)); writeFileSync(`${file}.lock.takeover`, record(dead)); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_LOCK_STALE'], 'a dead holder AND a leftover takeover mutex: never broken automatically'); assert.equal(existsSync(file), false) }
   { const { file, v } = fresh('dead.json'); writeFileSync(`${file}.lock`, record(dead)); assert.deepEqual(commitAcceptedPolicy(v), { ok: true, written: true }, 'a lock whose holder is verifiably gone is taken over'); assert.equal(existsSync(`${file}.lock`), false) }
-  { const { file, v } = fresh('live.json'); writeFileSync(`${file}.lock`, record(process.pid)); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_BUSY'], 'a live holder'); assert.equal(existsSync(file), false) }
+  { const { file, v } = fresh('live.json'); writeFileSync(`${file}.lock`, record(process.pid)); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_BUSY'], 'a live holder with a fresh acquisition time'); assert.equal(existsSync(file), false) }
+  for (const [name, at] of [['old', new Date(Date.now() - LOCK_MAX_AGE_MS - 60_000).toISOString()], ['unreadable', 'sometime']]) { const { file, v } = fresh(`reused-${name}.json`); writeFileSync(`${file}.lock`, record(process.pid, at)); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_LOCK_STALE'], `a live PID with an ${name} acquisition time is a reused PID, not a concurrent start`); assert.equal(existsSync(file), false); assert.equal(existsSync(`${file}.lock`), true, 'the lock is never broken automatically') }
   { const blocker = path.join(dir, 'a-file'); writeFileSync(blocker, 'x'); const file = path.join(blocker, 'state.json'); const v = verifyAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: file, bootstrap: boot, now: NOW })
     if (v.ok) assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_UNWRITABLE'], 'a state directory that cannot be created') // Windows reports ENOENT for a path below a file
     else assert.deepEqual(v.problems, ['POLICY.STATE_UNREADABLE'], 'POSIX reports ENOTDIR: refused already at verify (still never the bootstrap)') }
