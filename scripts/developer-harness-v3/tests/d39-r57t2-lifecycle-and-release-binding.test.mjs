@@ -135,3 +135,25 @@ test('C-7 RETRY: after a dispatch PROVEN absent (P10 fence), the re-admitted req
     assert.ok(c.out.some((r) => r.status === 'refused' && ((r.decision?.reason_codes ?? []).includes('EVIDENCE.MISSING:security_review') || /security_review|EVIDENCE\.INVALIDATED/.test(r.code ?? ''))), JSON.stringify(c.out.slice(-2)).slice(0, 400))
   } finally { h.close() }
 })
+
+test('P15 R57T2: a waived task waiting with resume_to security_review resumes INTO the review with the requirement recorded, and can then go security_review -> publishing -> ci_running', () => {
+  for (const [state, extra] of [['waiting_external', {}], ['paused', {}], ['blocked', { owner_hold: true }]]) {
+    const waiting = Object.freeze({ ...createTask({ task_id: 'task-1' }), state, resume_to: 'security_review', security_review_required: false, ...extra })
+    const resumed = step(waiting, 'security_review', extra.owner_hold ? { owner_action_id: 'own-1' } : {}); assert.equal(resumed.state, 'security_review', state)
+    assert.equal(resumed.security_review_required, true, `${state}: the resume INTO the security review clears the waiver (as the forward edge does)`); assert.equal(resumed.resume_to, null)
+    assert.equal(walk(resumed, ['publishing', 'ci_running']).state, 'ci_running', `${state}: and the task can then move forward`)
+  }
+  // a resume to any OTHER state does not touch the flag (it is not entering the review)
+  const other = Object.freeze({ ...createTask({ task_id: 'task-1' }), state: 'waiting_external', resume_to: 'testing', security_review_required: false }); assert.equal(step(other, 'testing').security_review_required, false)
+})
+
+test('P15 R57T2: applyEvent treats a missing flag, the string "true" and the number 1 as a waiver too — every forward move after the security review is TASK.SECURITY_REVIEW_WAIVER_STATE', () => {
+  const noFlag = (state) => { const { security_review_required: _drop, ...rest } = createTask({ task_id: 'task-1' }); return Object.freeze({ ...rest, state }) }
+  const forms = { missing: noFlag, string_true: (state) => Object.freeze({ ...createTask({ task_id: 'task-1' }), state, security_review_required: 'true' }), one: (state) => Object.freeze({ ...createTask({ task_id: 'task-1' }), state, security_review_required: 1 }) }
+  assert.equal('security_review_required' in noFlag('publishing'), false)
+  for (const [name, mk] of Object.entries(forms)) for (const [state, to] of [['publishing', 'ci_running'], ['ci_running', 'staging_verification'], ['staging_verification', 'merge_eligible'], ['merge_eligible', 'merged']]) {
+    const t = mk(state); assert.deepEqual(applyEvent(LC, t, lev(t, { to })).problems, ['TASK.SECURITY_REVIEW_WAIVER_STATE'], `${name}: ${state} -> ${to}`)
+  }
+  const atReview = forms.one('independent_review'); assert.deepEqual(applyEvent(LC, atReview, lev(atReview, { to: 'publishing' })).problems, ['TRANSITION.SECURITY_REVIEW_REQUIRED'])
+  assert.equal(step(forms.string_true('independent_review'), 'security_review').security_review_required, true, 'entering the review still repairs it')
+})

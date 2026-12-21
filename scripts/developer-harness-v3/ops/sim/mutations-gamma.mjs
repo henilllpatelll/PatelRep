@@ -324,8 +324,18 @@ export const GAMMA_MUTATIONS = [
   ["M579 Track 1 PR-2 (M-2): an issuer issues under an expired signed policy", "orchestrator/issuer/issuer-core.mjs", "if (Number.isSafeInteger(expiresAt) && this.clock() > expiresAt) return refuse('ISSUER.POLICY_EXPIRED')", "if (false) return refuse('ISSUER.POLICY_EXPIRED')", "d34-issuer"],
   ["M580 Track 1 PR-2 (H-1): the owner check-prepare / check-seal commands report OK whatever the directory holds", "ops/custody/issuer-keygen.mjs", "if (!problems.length) { data('OK'); return EXIT.OK }", "if (true) { data('OK'); return EXIT.OK }", "v3y-policy-tool"],
   ["M581 Track 1 PR-2 (L-4): root-keygen accepts a Windows device name as the root key id", "ops/owner-signer/policy-cli.mjs", " || RESERVED_DEVICE.test(keyId.split('.')[0])", "", "v3y-policy-tool"],
+  // ---- P15 (independent review of P12r3 + R57T2; chain entry P15, protected files mutated only in the checker's disposable copy)
+  ["M582 P15 (M-1): one key may be listed under two revocation key ids", "authority/contract.mjs", "if (new Set(revocationKeys).size !== revocationKeys.length) p.push(", "if (false && new Set(revocationKeys).size !== revocationKeys.length) p.push(", "v3g-signed-policy"],
+  ["M583 P15 (L-1): the three native helpers may pin one digest (one program for several roles)", "authority/contract.mjs", "if (new Set([nh.job.sha256, nh.exclusion.sha256, nh.pipe.sha256]).size !== 3) return bad(", "if (false && new Set([nh.job.sha256, nh.exclusion.sha256, nh.pipe.sha256]).size !== 3) return bad(", "v3g-signed-policy"],
+  ["M584 P15 (L-3): the evidence clock skew is no longer capped", "authority/contract.mjs", "c.limits.evidence_clock_skew_seconds > MAX_EVIDENCE_CLOCK_SKEW_SECONDS) p.push(", "c.limits.evidence_clock_skew_seconds > Infinity) p.push(", "v3g-signed-policy"],
+  ["M585 P15 (L-5): two policies signed at one sequence are no longer equivocation", "authority/contract.mjs", "if (st.sequence === previous.sequence && st.revision !== previous.revision) return no('POLICY.SIGNED_EQUIVOCATION')", "if (false) return no('POLICY.SIGNED_EQUIVOCATION')", "v3g-signed-policy"],
+  ["M586 P15 (R57T2 Low): resuming from a waiting state into the security review keeps a recorded waiver", "lifecycle/lifecycle.mjs", "blocker_reason: null, owner_hold: false, ...(to === 'security_review' ? { security_review_required: true } : {}) })", "blocker_reason: null, owner_hold: false })", "d39-r57t2-lifecycle-and-release-binding"],
+  ["M587 P15 (R-57): a forward-fix task copies the original's (possibly waived) security-review flag", "orchestrator/release/release-recovery.mjs", "security_review_required: true, dependencies: [{ task_id: orig.task_id, requires: 'merged' }]", "security_review_required: orig.lifecycle.security_review_required, dependencies: [{ task_id: orig.task_id, requires: 'merged' }]", "d39-exclusion-and-derivation"],
+  ["M588 P15 (review gap): a DER with trailing bytes or a non-minimal length has a key identity (the re-export check is gone)", "authority/contract.mjs", "    if (!k.export({ type: 'spki', format: 'der' }).equals(der)) return null\n", "", "v3g-signed-policy"],
+  ["M589 P15 (review gap): a live authority key may equal the predecessor reader key", "authority/contract.mjs", "a.key === rootKey || a.key === predKey || trusted.some((k) => k.key === a.key)", "a.key === rootKey || trusted.some((k) => k.key === a.key)", "v3g-signed-policy"],
+  ["M590 P15 (L-5 order): the equivocation check runs BEFORE the signature validity check (a forged statement raises POLICY.SIGNED_EQUIVOCATION)", "authority/contract.mjs", "    if (!ok) return no('POLICY.SIGNATURE_INVALID')\n", "    if (!ok) return no(isPlainObject(previous) && st.sequence === previous.sequence && st.revision !== previous.revision ? 'POLICY.SIGNED_EQUIVOCATION' : 'POLICY.SIGNATURE_INVALID')\n", "v3g-signed-policy"],
 ]
-const S = (...t) => Object.freeze(t)
+const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
   M319: S('C-1: key identity is the parsed raw key'), M320: S('C-1: the owner root of trust cannot double'), M321: S('C-1: the predecessor reader key is never trusted'),
   M322: S('R57T2: no waiver can be constructed'), M323: S('R57T2: an EXISTING task that records a waiver'),
@@ -397,4 +407,8 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M568: S('P14 aclPlan'), M569: S('P14 aclPlan'), M570: S('P14 aclPlan'), M571: S('P14 aclPlan'), M572: S('P14 aclPlan'), M573: S('P14 keyDirAclProblems'), M574: S('P14 generateIssuerKey, real key'), M575: S('P14 key ids'),
   M576: S('P14 malformed ACL records'), M577: S('P14 DRIVE_PATH and collectAcl'), M578: S('P14 prepare and seal checks'), M579: S('P14 M-2'),
   M580: S('issuer-keygen check-prepare: OK on an empty plain directory'), M581: S('root-keygen: refuses an out dir inside a git repository'),
+  // P15 (independent review of P12r3 + R57T2)
+  M582: S('P15 M-1'), M583: S('P15 L-1'), M584: S('P15 L-3'), M585: S('P15 L-5: two different policies'), M586: S('P15 R57T2: a waived task waiting'), M587: S('P15 R-55 / R-57'),
+  M588: S('P15 review gap: a DER with trailing bytes'), M589: S('P15 review gap: a live authority key'),
+  M590: S('P15 L-5 order'),
 })

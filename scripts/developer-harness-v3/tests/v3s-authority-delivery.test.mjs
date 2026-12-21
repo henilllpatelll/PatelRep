@@ -34,7 +34,7 @@ test('A1 signed-policy rollback: the consumer\'s own last accepted revision gate
   assert.deepEqual(load(s1.envelope).problems, ['POLICY.SIGNED_ROLLBACK'], 'the older revision (whose keys s2 may have removed or revoked) never loads again')
   assert.deepEqual(verifyAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: file, now: NOW }).problems, ['POLICY.SIGNED_ROLLBACK'], 'verification ALONE refuses it (the commit step is only a second line of defence)')
   assert.deepEqual(load(s1.envelope, { revision: s1.revision, sequence: 1 }).problems, ['POLICY.SIGNED_ROLLBACK'], 'a bootstrap pin never overrides the stored state')
-  assert.deepEqual(load(fork.envelope).problems, ['POLICY.SIGNED_ROLLBACK'], 'a fork at the same sequence is refused')
+  assert.deepEqual(load(fork.envelope).problems, ['POLICY.SIGNED_EQUIVOCATION'], 'a fork at the same sequence is refused as equivocation (P15, L-5: two different statements signed at one sequence)')
   writeFileSync(file, '{"revision":"x"}'); assert.deepEqual(load(s2.envelope).problems, ['POLICY.STATE_CORRUPT'])
   assert.deepEqual(loadAcceptedSignedPolicy(s1.envelope, { trustRoot: tr }).problems, ['POLICY.STATE_NOT_CONFIGURED'])
 })
@@ -188,7 +188,7 @@ test('P14 policy store, root fingerprint (review H2): the stored state records t
     assert.deepEqual(verifyAcceptedSignedPolicy(b2.envelope, { trustRoot: b2.trustRoot, stateFile: f, bootstrap: { revision: b2.revision, sequence: 2, root_fingerprint: fpB }, now: NOW }).ok, true, 'the exact bootstrap verifies')
     assert.equal(stateOf(f).sequence, 1, 'verify wrote nothing'); assert.equal(stateOf(f).root_fingerprint, fpA)
     assert.equal(load(f, b2, { revision: b2.revision, sequence: 2, root_fingerprint: fpB }).ok, true); assert.deepEqual({ r: stateOf(f).revision, s: stateOf(f).sequence, f: stateOf(f).root_fingerprint }, { r: b2.revision, s: 2, f: fpB }, 'the stored fingerprint is the new root')
-    assert.equal(load(f, b2).ok, true, 'a restart on the new root needs no bootstrap'); assert.deepEqual(load(f, a2).problems, ['POLICY.SIGNED_ROLLBACK'], 'the old root cannot sign the next statement of the old chain any more')
+    assert.equal(load(f, b2).ok, true, 'a restart on the new root needs no bootstrap'); assert.deepEqual(load(f, a2).problems, ['POLICY.SIGNED_EQUIVOCATION'], 'the old root cannot sign the next statement of the old chain any more (same sequence as the stored one, a different revision: equivocation, P15 L-5)')
     assert.deepEqual(load(f, a).problems, ['POLICY.SIGNED_ROLLBACK']) }
   // the same root with the same bootstrap shape never counts as a rotation (nothing changes, nothing extra is needed)
   { const f = path.join(dir, 'same.json'); assert.equal(load(f, a, { revision: a.revision, sequence: 1 }).ok, true); assert.equal(load(f, a2).ok, true, 'the same root, the next statement'); assert.equal(stateOf(f).root_fingerprint, fpA) }
