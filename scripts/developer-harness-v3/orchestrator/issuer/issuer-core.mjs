@@ -45,6 +45,8 @@ export class IssuerCore {
   handle(op, params) {
     if (op === 'status') return { ok: true, identity: this.identity, key_id: this.keyId, operations: OPS[this.identity], policy_revision: this.policy.revision }
     if (!OPS[this.identity].includes(op)) return refuse('ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
+    // P14 (review M-2): a signed policy that has EXPIRED authorizes no issuing (status stays answerable); the owner signs the next one
+    const expiresAt = this.policy.signed?.expires_at; if (Number.isSafeInteger(expiresAt) && this.clock() > expiresAt) return refuse('ISSUER.POLICY_EXPIRED')
     try {
       if (op === 'issue_test_results') return this.issueTestResults(params)
       if (op === 'issue_review') return this.issueReview(params)

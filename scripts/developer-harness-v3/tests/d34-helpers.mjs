@@ -12,9 +12,10 @@ import { createIssuerClient } from '../orchestrator/issuer/issuer-client.mjs'
 import { generateIssuerKey } from '../orchestrator/issuer/key-custody.mjs'
 import { ISSUER_ROLE_OF_IDENTITY } from '../orchestrator/live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
-import { SIGNED_POLICY_SCHEMA, buildPolicyBundle, loadSignedPolicy, policyRevision } from '../authority/contract.mjs'
+import { MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, buildPolicyBundle, loadSignedPolicy, policyRevision } from '../authority/contract.mjs'
+import { testTrustRoot } from '../authority/trust-root.mjs'
 import { makeTestPolicy } from '../orchestrator/sim/harness.mjs'
-import { SYNTH_ACCOUNTS, keyPair, liveAuthorityFixture, signStatement } from './support/signed-policy.mjs'
+import { SYNTH_ACCOUNTS, TEST_ROOT_KEY_ID, keyPair, liveAuthorityFixture, signStatement } from './support/signed-policy.mjs'
 import { kernelPipeStub } from './support/pipe-stub.mjs'
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -34,23 +35,24 @@ export function signedTestPolicy(root) {
     const tag = randomBytes(3).toString('hex'); const accounts = structuredClone(SYNTH_ACCOUNTS); for (const r of Object.values(accounts.roles)) r.handle_id = `${r.handle_id}-${tag}`
     const stub = kernelPipeStub(root, { sids: Object.fromEntries(Object.values(accounts.roles).map((r) => [r.handle_id, r.sid])), controllerSid: accounts.controller_sid })
     const contract = structuredClone(base.bundle.contract); const ownerRoot = keyPair()
-    contract.owner_root_of_trust = { key_id: 'owner-root-1', alg: 'ed25519', public_key: ownerRoot.spki }; contract.owner_actions = { release_reservation_disposition: { issuer: 'owner', single_use: true } }
+    contract.owner_root_of_trust = { key_id: TEST_ROOT_KEY_ID, alg: 'ed25519', public_key: ownerRoot.spki }; contract.owner_actions = { release_reservation_disposition: { issuer: 'owner', single_use: true } }
     contract.live_authority = liveAuthorityFixture({ trusted_keys, accounts }).liveAuthority; contract.live_authority.native_helpers.pipe = { ...stub }
-    const bundle = buildPolicyBundle({ contract, trusted_keys, parent_revision: null }); const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: Date.parse('2026-12-01T00:00:00Z') }
-    const envelope = { schema: SIGNED_POLICY_SCHEMA, version: 1, bundle, statement, signature: signStatement(statement, ownerRoot) }
-    writeFileSync(file, JSON.stringify({ envelope, trustRoot: { key_id: 'owner-root-1', public_key: ownerRoot.spki }, keyIds }))
+    const bundle = buildPolicyBundle({ contract, trusted_keys, parent_revision: null }); const issuedAt = Date.now() - 60_000; const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: issuedAt, expires_at: issuedAt + MAX_POLICY_TTL_MS } // from the clock at creation: a fixed date is a time bomb (the issuer loads it with the real clock)
+    const envelope = { schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, ownerRoot) }
+    writeFileSync(file, JSON.stringify({ envelope, trustRoot: { key_id: TEST_ROOT_KEY_ID, public_key: ownerRoot.spki }, keyIds }))
   }
-  const saved = JSON.parse(readFileSync(file, 'utf8')); const sp = loadSignedPolicy(saved.envelope, { trustRoot: saved.trustRoot }); if (!sp.ok) throw new Error(`signed test policy: ${sp.problems.join()}`)
+  const saved = JSON.parse(readFileSync(file, 'utf8')); const testRoot = testTrustRoot(saved.trustRoot); const sp = loadSignedPolicy(saved.envelope, { trustRoot: testRoot }); // the saved JSON lost the brand: re-brand
+  if (!sp.ok) throw new Error(`signed test policy: ${sp.problems.join()}`)
   const la = liveAuthorityFromPolicy(sp.policy, { roles: ['issuer_tests', 'issuer_independent_review', 'issuer_security_review', 'delivery_verifier'] }); if (!la.ok) throw new Error(la.problems.join())
   const envelopeFile = path.join(root, 'signed-envelope.json'); writeFileSync(envelopeFile, JSON.stringify(saved.envelope))
   const endpointFor = (h) => issuerEndpoint(h, { baseDir: root })
   return { policy: sp.policy, revision: sp.policy.revision, keyIds: saved.keyIds, trustRoot: saved.trustRoot, envelopeFile, authority: la.authority, endpointFor, launcher: process.execPath, endpointDir: root,
     makePolicy: () => ({ policy: sp.policy, bundle: saved.envelope.bundle, revision: sp.policy.revision, keyIds: saved.keyIds }),
     client: () => createIssuerClient({ authority: la.authority, launcher: process.execPath, endpointFor }),
-    controllerConfig: () => ({ signed_policy_file: envelopeFile, policy_state_file: path.join(root, 'controller-policy-state.json'), policy_bootstrap: { revision: sp.policy.revision, sequence: sp.policy.signed.sequence }, trust_root: saved.trustRoot, key_ids: saved.keyIds, helper_launcher: process.execPath, endpoint_dir: root }) }
+    controllerConfig: () => ({ signed_policy_file: envelopeFile, policy_state_file: path.join(root, 'controller-policy-state.json'), policy_bootstrap: { revision: sp.policy.revision, sequence: sp.policy.signed.sequence }, test_trust_root: saved.trustRoot, key_ids: saved.keyIds, helper_launcher: process.execPath, endpoint_dir: root }) }
 }
 /** The issuer-main configuration of one identity for a harness on a signed test policy (no secret: the custody account is authenticated by the pipe helper). */
-export const issuerConfig = (h, sp, role, over = {}) => ({ identity: role, key_id: h.pol.keyIds[role], key_dir: h.dirs.keys, ledger_file: h.dirs.ledger, store_file: path.join(h.dirs.issuer, `p-${role}-${randomBytes(2).toString('hex')}.sqlite`), signed_policy_file: sp.envelopeFile, trust_root: sp.trustRoot,
+export const issuerConfig = (h, sp, role, over = {}) => ({ identity: role, key_id: h.pol.keyIds[role], key_dir: h.dirs.keys, ledger_file: h.dirs.ledger, store_file: path.join(h.dirs.issuer, `p-${role}-${randomBytes(2).toString('hex')}.sqlite`), signed_policy_file: sp.envelopeFile, test_trust_root: sp.trustRoot,
   policy_pin: sp.revision, policy_state_file: path.join(h.dirs.issuer, `policy-state-${role}-${randomBytes(3).toString('hex')}.json`), policy_bootstrap: { revision: sp.revision, sequence: sp.policy.signed.sequence }, custody_role: ISSUER_ROLE_OF_IDENTITY[role], allow_test_keys: true, helper_launcher: process.execPath, endpoint_dir: sp.endpointDir, facts_module: path.join(ORCH, 'sim', 'facts-sim.mjs'), sim_world_dir: h.dirs.world, ...over })
 /** Start REAL issuer processes (one per identity, own key, own custody account served through the pipe helper) for a harness on `sp` (signedTestPolicy). */
 export async function startIssuers(h, sp) {

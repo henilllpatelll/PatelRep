@@ -2,13 +2,16 @@
 // under that account, activation gate G-ISSUER-ACCOUNTS). D3.4 / Gamma development runs it only with test keys, synthetic signed policies and a stub pipe helper.
 //
 //   node issuer-main.mjs <config.json>
-// The config is OWNER-controlled (never in a candidate checkout) and names: identity, key_id, key_dir, ledger_file (opened READ-ONLY), store_file, signed_policy_file, trust_root {key_id, public_key} (pinned out of
-// band), policy_pin (the signed policy's revision, pinned out of band), custody_role, facts_module (absolute path exporting createFacts(config)). There is NO ipc secret: the process serves its IPC only through
-// the policy-pinned native pipe helper, which admits only the policy's controller account (ipc.mjs). Test-only, and only with allow_test_keys: helper_launcher (this Node executable), endpoint_dir (non-Windows).
+// The config is OWNER-controlled (never in a candidate checkout) and names: identity, key_id, key_dir, ledger_file (opened READ-ONLY), store_file, signed_policy_file, policy_pin (the signed policy's revision, pinned out of
+// band), custody_role, facts_module (absolute path exporting createFacts(config)). There is NO ipc secret: the process serves its IPC only through
+// the policy-pinned native pipe helper, which admits only the policy's controller account (ipc.mjs). The config carries NO trust root (P14, review H2): the owner root is read from the file the owner installed
+// (authority/trust-root.mjs readInstalledTrustRoot), never from this configuration (`trust_root` is retired). Test-only, and only with allow_test_keys (which also requires a test- issuer key id): test_trust_root
+// {key_id (test-...), public_key}, helper_launcher (this Node executable), endpoint_dir (non-Windows).
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 import { commitAcceptedPolicy, verifyAcceptedSignedPolicy } from '../../lib/policy-revision-store.mjs'
+import { readInstalledTrustRoot, testTrustRoot } from '../../authority/trust-root.mjs'
 import { ISSUER_ROLE_OF_IDENTITY } from '../live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../live/policy-authority.mjs'
 import { Ledger } from '../ledger/ledger.mjs'
@@ -20,13 +23,18 @@ const cfgPath = process.argv[2]
 if (!cfgPath || process.argv.length !== 3) fail('ISSUER.USAGE')
 let cfg; try { cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) } catch { fail('ISSUER.CONFIG_UNREADABLE') }
 for (const k of ['identity', 'key_id', 'key_dir', 'ledger_file', 'store_file', 'signed_policy_file', 'policy_pin', 'policy_state_file', 'custody_role', 'facts_module']) if (typeof cfg[k] !== 'string') fail(`ISSUER.CONFIG_MISSING:${k}`)
-for (const k of ['ipc_secret_file', 'ipc_path', 'policy_bundle_file']) if (Object.hasOwn(cfg, k)) fail(`ISSUER.CONFIG_RETIRED:${k}`) // Gamma E-5: no shared secret, no self-chosen endpoint, no unsigned policy
+for (const k of ['ipc_secret_file', 'ipc_path', 'policy_bundle_file', 'trust_root']) if (Object.hasOwn(cfg, k)) fail(`ISSUER.CONFIG_RETIRED:${k}`) // Gamma E-5: no shared secret, no self-chosen endpoint, no unsigned policy
 if (/^test-/.test(cfg.key_id) && cfg.allow_test_keys !== true) fail('ISSUER.TEST_KEY_REFUSED')
-if ((Object.hasOwn(cfg, 'helper_launcher') || Object.hasOwn(cfg, 'endpoint_dir')) && cfg.allow_test_keys !== true) fail('ISSUER.TEST_OPTION_REFUSED')
+if ((Object.hasOwn(cfg, 'helper_launcher') || Object.hasOwn(cfg, 'endpoint_dir') || Object.hasOwn(cfg, 'test_trust_root')) && cfg.allow_test_keys !== true) fail('ISSUER.TEST_OPTION_REFUSED')
+let trustRoot // the root that verifies the signed policy: the owner-installed file, or (allow_test_keys with a test- issuer key only) a branded synthetic test root
+if (cfg.allow_test_keys === true) {
+  if (!/^test-/.test(cfg.key_id)) fail('ISSUER.TEST_OPTION_REQUIRES_TEST_KEY')
+  try { trustRoot = testTrustRoot(cfg.test_trust_root) } catch { fail('ISSUER.TEST_ROOT_REFUSED') }
+} else { const installed = readInstalledTrustRoot(); if (!installed.ok) fail(`ISSUER.TRUST_ROOT_REFUSED:${installed.code}`); trustRoot = installed.root }
 if (!path.isAbsolute(cfg.facts_module)) fail('ISSUER.FACTS_MODULE_MUST_BE_ABSOLUTE')
 if (ISSUER_ROLE_OF_IDENTITY[cfg.identity] !== cfg.custody_role) fail('ISSUER.CUSTODY_ROLE_MISMATCH') // one identity, one account class
 let envelope; try { envelope = JSON.parse(readFileSync(cfg.signed_policy_file, 'utf8')) } catch { fail('ISSUER.POLICY_UNREADABLE') }
-const loaded = verifyAcceptedSignedPolicy(envelope, { trustRoot: cfg.trust_root, stateFile: cfg.policy_state_file, bootstrap: cfg.policy_bootstrap ?? null }) // Gamma S8 (A1): never an older revision than the last accepted; Track 1: verification writes nothing
+const loaded = verifyAcceptedSignedPolicy(envelope, { trustRoot, stateFile: cfg.policy_state_file, bootstrap: cfg.policy_bootstrap ?? null }) // Gamma S8 (A1): never an older revision than the last accepted; Track 1: verification writes nothing
 if (!loaded.ok) fail(`ISSUER.POLICY_REJECTED:${loaded.problems[0]}`)
 if (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')
 const la = liveAuthorityFromPolicy(loaded.policy, { roles: [cfg.custody_role] }); if (!la.ok) fail(`ISSUER.LIVE_AUTHORITY_REFUSED:${la.problems[0]}`)

@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { LIVE_AUTHORITY_FIELDS, LIVE_AUTHORITY_ISSUER_ROLES, LIVE_AUTHORITY_PORTS, LIVE_AUTHORITY_SHARED_MODULES, LIVE_AUTHORITY_WORKER_FIELDS, isLoadedPolicy, isSignedPolicy, loadContractFile, loadSignedPolicy } from '../authority/contract.mjs'
+import { MAX_POLICY_TTL_MS, POLICY_SIGNATURE_DOMAIN, LIVE_AUTHORITY_FIELDS, LIVE_AUTHORITY_ISSUER_ROLES, LIVE_AUTHORITY_PORTS, LIVE_AUTHORITY_SHARED_MODULES, LIVE_AUTHORITY_WORKER_FIELDS, isLoadedPolicy, isSignedPolicy, loadContractFile, loadSignedPolicy } from '../authority/contract.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { SHARED_TRANSPORT_MODULES, reviewedTransportIdentity } from '../orchestrator/live/reviewed-transports.mjs'
 import { WORKER_PIN_FIELDS } from '../orchestrator/live/worker-admission.mjs'
@@ -29,6 +29,9 @@ import { RestoreAdmissionAuthority } from '../orchestrator/issuer/restore-admiss
 import { ReleaseController } from '../orchestrator/release/release-controller.mjs'
 import { buildPolicy, makeKeys } from './helpers.mjs'
 import { keyPair, makeSignedPolicy, sid, signStatement } from './support/signed-policy.mjs'
+import { testTrustRoot, trustRootFingerprint } from '../authority/trust-root.mjs'
+import { canonicalize } from '../lib/canonical.mjs'
+import { sign as edSign } from 'node:crypto'
 
 const sha = (b) => createHash('sha256').update(b).digest('hex')
 const problemsOf = (s) => (s.policy ? [] : s.problems.join(' | '))
@@ -47,9 +50,10 @@ test('E-3 authenticated loading: only the out-of-band pinned root signs; the bun
   const s = makeSignedPolicy(); assert.ok(s.policy, problemsOf(s)); assert.ok(isSignedPolicy(s.policy) && isLoadedPolicy(s.policy)); assert.equal(s.policy.signed.sequence, 1); assert.ok(Object.isFrozen(s.policy.contract.live_authority))
   assert.equal(isSignedPolicy(buildPolicy().policy), false, 'loadPolicy alone (a merely pinned revision) is never a signed policy')
   const other = keyPair()
-  assert.deepEqual(s.load({ trustRoot: { key_id: 'owner-root-1', public_key: other.spki } }).problems, ['POLICY.SIGNATURE_INVALID'], 'another root (same key id) does not verify')
-  assert.deepEqual(s.load({ trustRoot: { key_id: 'owner-root-2', public_key: s.trustRoot.public_key } }).problems, ['POLICY.SIGNER_NOT_TRUST_ROOT'])
-  assert.deepEqual(s.load({ trustRoot: { key_id: 'owner-root-1', public_key: s.trustRoot.public_key.replace(/=+$/, '') } }).problems, ['POLICY.TRUST_ROOT_MISSING_OR_INVALID'], 'a non-canonical trust root is no root')
+  assert.deepEqual(s.load({ trustRoot: testTrustRoot({ key_id: 'test-owner-root-1', public_key: other.spki }) }).problems, ['POLICY.SIGNATURE_INVALID'], 'another root (same key id) does not verify')
+  assert.deepEqual(s.load({ trustRoot: testTrustRoot({ key_id: 'test-owner-root-2', public_key: s.trustRoot.public_key }) }).problems, ['POLICY.SIGNER_NOT_TRUST_ROOT'])
+  assert.throws(() => testTrustRoot({ key_id: 'test-owner-root-1', public_key: s.trustRoot.public_key.replace(/=+$/, '') }), /TRUST_ROOT\.KEY_INVALID/, 'a non-canonical trust root is no root (it cannot even be branded)')
+  assert.deepEqual(s.load({ trustRoot: { key_id: 'test-owner-root-1', public_key: s.trustRoot.public_key.replace(/=+$/, '') } }).problems, ['POLICY.TRUST_ROOT_NOT_INSTALLED'], 'and a plain object is no root whatever it holds')
   const tamper = (f) => { const e = structuredClone(s.envelope); f(e); return loadSignedPolicy(e, { trustRoot: s.trustRoot, now: Date.parse('2026-12-02T00:00:00Z') }) }
   assert.deepEqual(tamper((e) => { e.statement.sequence = 2 }).problems, ['POLICY.SIGNATURE_INVALID'], 'the statement is signed')
   assert.deepEqual(tamper((e) => { e.bundle.contract.limits.max_changed_paths += 1 }).problems, ['POLICY.REVISION_MISMATCH'], 'the bundle is bound by its revision')
@@ -68,7 +72,7 @@ test('E-3 authenticated loading: only the out-of-band pinned root signs; the bun
   const fork = makeSignedPolicy({ root: s.root, keys: s.keys, parent: 'b'.repeat(64), sequence: 2 }); assert.deepEqual(fork.load({ previous: prev }).problems, ['POLICY.SIGNED_CHAIN_BREAK'], 'a sibling of the accepted revision is refused')
   assert.deepEqual(s.load({ previous: { revision: 'x', sequence: 1 } }).problems, ['POLICY.PREVIOUS_INVALID'])
   // the signature helper signs exactly the statement (sanity: a re-signed statement with another time still verifies only as that statement)
-  const st = { ...s.envelope.statement, issued_at: s.envelope.statement.issued_at - 1 }; const e2 = { ...structuredClone(s.envelope), statement: st, signature: signStatement(st, s.root) }
+  const st = { ...s.envelope.statement, issued_at: s.envelope.statement.issued_at - 1, expires_at: s.envelope.statement.expires_at - 1 }; const e2 = { ...structuredClone(s.envelope), statement: st, signature: signStatement(st, s.root) }
   assert.equal(loadSignedPolicy(e2, { trustRoot: s.trustRoot, now: Date.parse('2026-12-02T00:00:00Z') }).ok, true)
 })
 
@@ -255,4 +259,29 @@ test('E-3 owner decisions: under a SIGNED live policy the revocation authority i
   const good = od({ revocationChain: chain(ra, witnessOf(ra.publicKeys, 'good')) }); ra.revoke('owner-key-1', { at: L.now() })
   const r = good.reconcileRevocations(); assert.equal(r.ok, true, why(r).join()); assert.equal(r.merged, 1, 'the policy authority\'s revocation is merged')
   L.close()
+})
+
+test('P14 signed policy expiry (owner decision 2026-12-20: 30 days): version 2 only, expires_at is signed, checked on EVERY load (a restart after expiry refuses), never above 30 days, and the root fingerprint is recorded', () => {
+  const s = makeSignedPolicy(); assert.ok(s.policy, problemsOf(s)); const st = s.envelope.statement; const at = (t) => ({ now: t })
+  assert.equal(s.envelope.version, 2); assert.equal(s.policy.signed.expires_at, st.expires_at); assert.equal(st.expires_at - st.issued_at, MAX_POLICY_TTL_MS)
+  assert.equal(s.load(at(st.expires_at)).ok, true, 'valid up to and including expires_at'); assert.deepEqual(s.load(at(st.expires_at + 1)).problems, ['POLICY.SIGNED_EXPIRED'], 'one millisecond later it is expired')
+  assert.deepEqual(s.load({ now: st.expires_at + 1, previous: { revision: s.revision, sequence: 1 } }).problems, ['POLICY.SIGNED_EXPIRED'], 'a RESTART (the same statement, loaded against the stored previous) after expiry refuses again')
+  const short = makeSignedPolicy({ expiresAt: Date.parse('2026-12-01T00:00:00Z') + 60_000 }); assert.ok(short.policy); assert.deepEqual(short.load({ now: Date.parse('2026-12-01T00:02:00Z') }).problems, ['POLICY.SIGNED_EXPIRED'])
+  const issued = Date.parse('2026-12-01T00:00:00Z'); assert.ok(makeSignedPolicy({ expiresAt: issued + MAX_POLICY_TTL_MS }).policy, 'exactly 30 days is accepted')
+  assert.deepEqual(makeSignedPolicy({ expiresAt: issued + MAX_POLICY_TTL_MS + 1 }).problems, ['POLICY.SIGNED_TTL_TOO_LONG'], 'above 30 days is refused')
+  const tamper = (f) => { const e = structuredClone(s.envelope); f(e); return loadSignedPolicy(e, { trustRoot: s.trustRoot, now: st.issued_at + 1000 }) }
+  assert.deepEqual(tamper((e) => { e.statement.expires_at = e.statement.issued_at }).problems, ['POLICY.SIGNED_MALFORMED'], 'expires_at equal to issued_at')
+  assert.deepEqual(tamper((e) => { e.statement.expires_at = e.statement.issued_at - 1 }).problems, ['POLICY.SIGNED_MALFORMED'], 'expires_at before issued_at')
+  assert.deepEqual(tamper((e) => { delete e.statement.expires_at }).problems, ['POLICY.SIGNED_MALFORMED'], 'a statement without expires_at')
+  { const e = structuredClone(short.envelope); e.statement.expires_at += 1; assert.deepEqual(loadSignedPolicy(e, { trustRoot: short.trustRoot, now: issued + 1000 }).problems, ['POLICY.SIGNATURE_INVALID'], 'expires_at is signed: extending it invalidates the signature') }
+  assert.deepEqual(tamper((e) => { e.version = 1 }).problems, ['POLICY.SIGNED_VERSION_UNSUPPORTED'], 'envelope version 1 (no expiry) is refused')
+  assert.deepEqual(tamper((e) => { e.version = 3 }).problems, ['POLICY.SIGNED_VERSION_UNSUPPORTED'])
+  // a signature over the OLD v1 message (domain + statement without expires_at) never verifies
+  const v1msg = Buffer.from(`${POLICY_SIGNATURE_DOMAIN}${canonicalize({ revision: st.revision, parent_revision: st.parent_revision, sequence: st.sequence, issued_at: st.issued_at })}`, 'utf8')
+  assert.deepEqual(tamper((e) => { e.signature.value = edSign(null, v1msg, s.root.privateKey).toString('base64') }).problems, ['POLICY.SIGNATURE_INVALID'], 'a v1-message signature is refused')
+  // the fingerprint of the root that signed it is recorded in the loaded policy
+  assert.equal(s.policy.signed.root_fingerprint, trustRootFingerprint(s.trustRoot.public_key)); assert.equal(s.policy.signed.root_fingerprint, s.trustRoot.fingerprint); assert.match(s.policy.signed.root_fingerprint, /^[0-9a-f]{64}$/)
+  assert.equal(makeSignedPolicy().policy.signed.root_fingerprint === s.policy.signed.root_fingerprint, false, 'another root, another fingerprint')
+  // an unbranded root is refused whatever it holds
+  assert.deepEqual(s.load({ trustRoot: s.plainRoot }).problems, ['POLICY.TRUST_ROOT_NOT_INSTALLED'])
 })

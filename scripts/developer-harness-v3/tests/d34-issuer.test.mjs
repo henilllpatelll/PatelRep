@@ -147,10 +147,14 @@ test('registration, rotation and revocation are PROPOSALS that diff as root-of-t
 })
 
 test('ACL plan: separate issuer and controller accounts, the controller denied on key material; the plan is data (never executed here)', () => {
-  const p = aclPlan({ keyDir: 'D:\\dh3\\keys\\orchestrator', ipcDir: 'D:\\dh3\\ipc', issuerAccount: 'dh3-iss-orch', controllerAccount: 'dh3-controller' }); assert.ok(p.ok)
-  const text = p.commands.map((c) => c.join(' ')).join('\n'); assert.match(text, /\/inheritance:r/); assert.match(text, /\/deny dh3-controller:\(OI\)\(CI\)\(R,W,X\)/); assert.match(text, /dh3-iss-orch:\(OI\)\(CI\)F/)
-  assert.equal(aclPlan({ keyDir: 'a', ipcDir: 'b', issuerAccount: 'same', controllerAccount: 'same' }).code, 'ACL.ISSUER_AND_CONTROLLER_MUST_DIFFER'); assert.equal(aclPlan({ keyDir: 'a', ipcDir: 'b', issuerAccount: 'x"; calc', controllerAccount: 'y' }).code, 'ACL.BAD_ACCOUNT')
-  // Gamma E-5 (AC-3): key-custody.mjs is a PROTECTED authority file; dropping the ipcDir / controller grant is the owner proposal out/owner-proposal/E5-ACL-no-controller-grant.patch (not applied here)
+  // P14 (review M3): two phases. PREPARE (before the key exists) gives the issuer MODIFY, never full control; SEAL (after) leaves it READ. The IPC directory is retired.
+  const p = aclPlan({ keyDir: 'D:\\dh3\\keys\\orchestrator', keyId: 'orch-real-1', issuerAccount: 'dh3-iss-orch', controllerAccount: 'dh3-controller', phase: 'prepare' }); assert.ok(p.ok)
+  const text = p.steps.filter((x) => x.run).map((x) => x.run.join(' ')).join('\n'); assert.match(text, /\/inheritance:r/); assert.match(text, /\/deny dh3-controller:\(OI\)\(CI\)\(R,W,X\)/); assert.match(text, /dh3-iss-orch:\(OI\)\(CI\)M/); assert.doesNotMatch(text, /dh3-iss-orch:\(OI\)\(CI\)F/, 'the issuer never holds full control')
+  const sealed = aclPlan({ keyDir: 'D:\\dh3\\keys\\orchestrator', keyId: 'orch-real-1', issuerAccount: 'dh3-iss-orch', controllerAccount: 'dh3-controller', phase: 'seal' }); assert.ok(sealed.ok); const sealText = sealed.steps.filter((x) => x.run).map((x) => x.run.join(' ')).join('\n')
+  assert.match(sealText, /dh3-iss-orch:\(OI\)\(CI\)R/); assert.doesNotMatch(sealText, /dh3-iss-orch:[^\s]*[MF]\b/, 'sealed: the issuer can read its key and nothing more'); assert.match(sealText, /\/deny dh3-controller:\(OI\)\(CI\)\(R,W,X\)/)
+  assert.equal(aclPlan({ keyDir: 'D:\\dh3\\ipc', keyId: 'orch-real-1', ipcDir: 'D:\\dh3\\ipc', issuerAccount: 'a', controllerAccount: 'b', phase: 'prepare' }).code, 'ACL.IPC_DIR_RETIRED', 'an IPC directory grant is retired'); assert.equal(aclPlan({ keyDir: 'D:\\k', keyId: 'orch-real-1', issuerAccount: 'a', controllerAccount: 'b' }).code, 'ACL.PHASE_REQUIRED')
+  assert.equal(aclPlan({ keyDir: 'D:\\k', keyId: 'orch-real-1', issuerAccount: 'same', controllerAccount: 'same', phase: 'prepare' }).code, 'ACL.ISSUER_AND_CONTROLLER_MUST_DIFFER'); assert.equal(aclPlan({ keyDir: 'D:\\k', keyId: 'orch-real-1', issuerAccount: 'x"; calc', controllerAccount: 'y', phase: 'prepare' }).code, 'ACL.BAD_ACCOUNT')
+  // Gamma E-5 (AC-3) / P14: the controller grant and the IPC directory are gone from the plan (proposal P14)
   assert.match(p.note, /cannot prove Windows enforced/)
 })
 
@@ -198,7 +202,7 @@ test('the issuer process refuses to start with a policy that does not match its 
   const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
   const start = (over) => { writeFileSync(path.join(h.dirs.root, 'c.json'), JSON.stringify(issuerConfig(h, sp, 'orchestrator', over))); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'c.json')], { encoding: 'utf8', timeout: 20000 }) }
   for (const [over, re] of [[{ key_id: 'test-not-the-policy-key' }, /ISSUER\.KEY_NOT_THE_POLICY_KEY/], [{ policy_bootstrap: null }, /ISSUER\.POLICY_REJECTED:POLICY\.STATE_MISSING/], [{ policy_pin: 'f'.repeat(64) }, /ISSUER\.POLICY_REJECTED:POLICY\.REVISION_MISMATCH/], [{ ipc_secret_file: 'x' }, /ISSUER\.CONFIG_RETIRED:ipc_secret_file/], [{ ipc_path: 'x' }, /ISSUER\.CONFIG_RETIRED:ipc_path/],
-    [{ policy_bundle_file: 'x' }, /ISSUER\.CONFIG_RETIRED:policy_bundle_file/], [{ custody_role: 'issuer_independent_review' }, /ISSUER\.CUSTODY_ROLE_MISMATCH/], [{ trust_root: { key_id: 'owner-root-1', public_key: keyPair().spki } }, /ISSUER\.POLICY_REJECTED:POLICY\.SIGNATURE_INVALID/]]) {
+    [{ policy_bundle_file: 'x' }, /ISSUER\.CONFIG_RETIRED:policy_bundle_file/], [{ custody_role: 'issuer_independent_review' }, /ISSUER\.CUSTODY_ROLE_MISMATCH/], [{ test_trust_root: { key_id: 'test-owner-root-1', public_key: keyPair().spki } }, /ISSUER\.POLICY_REJECTED:POLICY\.SIGNATURE_INVALID/]]) {
     const r = start(over); assert.equal(r.status, 2, JSON.stringify(over)); assert.match(r.stderr, re)
   }
   const rel = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'c.json'), 'extra'], { encoding: 'utf8', timeout: 20000 }); assert.equal(rel.status, 2); assert.match(rel.stderr, /ISSUER\.USAGE/)
@@ -283,7 +287,7 @@ test('Track 1: a refused issuer start never advances the stored policy revision 
   // a start refused at liveAuthorityFromPolicy (the signed policy provisions no custody account for the role) leaves no state either
   { const bad = makeSignedPolicy({ edit: (la) => { delete la.accounts.roles.issuer_tests } }); assert.ok(bad.policy, String(bad.problems)); const envFile = path.join(h.dirs.root, 'no-issuer-tests.json'); writeFileSync(envFile, JSON.stringify(bad.envelope))
     const state = path.join(h.dirs.issuer, `ord-live-${randomBytes(3).toString('hex')}.json`)
-    const lr = start({ signed_policy_file: envFile, trust_root: bad.trustRoot, policy_pin: bad.revision, policy_bootstrap: { revision: bad.revision, sequence: 1 }, policy_state_file: state })
+    const lr = start({ signed_policy_file: envFile, test_trust_root: bad.plainRoot, policy_pin: bad.revision, policy_bootstrap: { revision: bad.revision, sequence: 1 }, policy_state_file: state })
     assert.equal(lr.status, 2); assert.match(lr.stderr, /ISSUER\.LIVE_AUTHORITY_REFUSED:CUSTODY\.ROLE_NOT_PROVISIONED:issuer_tests/); assert.equal(existsSync(state), false, 'a start refused at the live authority left a stored revision behind') }
   // the positive half: an accepted start commits the revision (and only then serves)
   const okState = path.join(h.dirs.issuer, `ord-ok-${randomBytes(3).toString('hex')}.json`); const okCfg = path.join(h.dirs.root, 'ord-ok.json'); writeFileSync(okCfg, JSON.stringify(issuerConfig(h, sp, 'orchestrator', { policy_state_file: okState })))
@@ -302,4 +306,32 @@ test('a test-keyed issuer refuses to start without the explicit test flag; the g
   const { GATES, liveExecutionAllowed } = await import('../orchestrator/activation-gates.mjs'); assert.throws(() => { 'use strict'; GATES[0].status = 'closed' }, TypeError); assert.equal(liveExecutionAllowed().allowed, false)
   const g = gitOf(); const res = resolveGit({ candidates: [g] }); assert.ok(res.ok)
   assert.throws(() => trustedGit(g, process.cwd(), ['--version'], { expectSha256: '0'.repeat(64) }), /EXECUTABLE_CHANGED_AFTER_RESOLUTION/); assert.ok(trustedGit(g, process.cwd(), ['--version'], { expectSha256: res.sha256 }).length > 0)
+})
+
+test('P14: the issuer config carries NO trust root — trust_root is retired; a test root needs allow_test_keys AND a test- issuer key and must itself be a test- root; without the flag the owner-installed root is the only source', async () => {
+  const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
+  const start = (over, drop = []) => { const c = issuerConfig(h, sp, 'orchestrator', over); for (const k of drop) delete c[k]; const f = path.join(h.dirs.root, 'p14.json'); writeFileSync(f, JSON.stringify(c)); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000 }) }
+  const refused = (r, re, why) => { assert.equal(r.status, 2, why); assert.match(r.stderr, re, why) }
+  refused(start({ trust_root: sp.trustRoot }), /ISSUER\.CONFIG_RETIRED:trust_root/, 'a configured trust_root is retired (even the right key)')
+  refused(start({ trust_root: sp.trustRoot }, ['test_trust_root']), /ISSUER\.CONFIG_RETIRED:trust_root/, 'retired with or without a test root')
+  refused(start({ allow_test_keys: true, key_id: 'real-orchestrator' }), /ISSUER\.TEST_OPTION_REQUIRES_TEST_KEY/, 'allow_test_keys with a non-test issuer key id is refused')
+  refused(start({ allow_test_keys: false, key_id: 'real-orchestrator' }), /ISSUER\.TEST_OPTION_REFUSED/, 'a test_trust_root (and the test launcher) without allow_test_keys is refused')
+  { const { allow_test_keys: _a, helper_launcher: _l, endpoint_dir: _e, ...rest } = issuerConfig(h, sp, 'orchestrator', { key_id: 'real-orchestrator' }); const f = path.join(h.dirs.root, 'p14b.json'); writeFileSync(f, JSON.stringify(rest))
+    const r = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000 }); refused(r, /ISSUER\.TEST_OPTION_REFUSED/, 'test_trust_root alone is refused without the flag') }
+  refused(start({ test_trust_root: { key_id: 'owner-root-1', public_key: sp.trustRoot.public_key } }), /ISSUER\.TEST_ROOT_REFUSED/, 'a non-test root id is no test root')
+  refused(start({ test_trust_root: { key_id: 'test-owner-root-1', public_key: 'AAAA' } }), /ISSUER\.TEST_ROOT_REFUSED/, 'a non-canonical key is no test root')
+  refused(start({}, ['test_trust_root']), /ISSUER\.TEST_ROOT_REFUSED/, 'allow_test_keys without a test root')
+  h.close()
+})
+
+test('P14 M-2: an issuer refuses to ISSUE once its signed policy has expired (checked on every request, status stays answerable), and issues up to and including expires_at', async () => {
+  const root = tmp(); const sp = signedTestPolicy(root); const { h, id } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy, clock: new FixtureClock(Date.now()) }); const run = h.ledger.latestTestRun(id); const core = h.cores.orchestrator
+  const exp = sp.policy.signed.expires_at; assert.ok(Number.isSafeInteger(exp) && exp > Date.now(), 'the fixture policy is signed with an expiry in the future')
+  const params = { task_id: id, run_id: run.run_id }
+  core.clock = () => exp + 1; assert.deepEqual({ ok: false, code: 'ISSUER.POLICY_EXPIRED' }, { ok: false, code: core.handle('issue_test_results', params).code }, 'one millisecond past expires_at: refused')
+  assert.equal(core.handle('status', {}).ok, true, 'status stays answerable'); assert.equal(core.handle('issue_review', { task_id: id }).code, 'ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY', 'the operation check still comes first')
+  h.cores.independent_reviewer.clock = () => exp + 1; assert.equal(h.cores.independent_reviewer.handle('issue_review', { task_id: id, review_id: 'x' }).code, 'ISSUER.POLICY_EXPIRED', 'every issuing operation of every identity')
+  h.cores.delivery_verifier.clock = () => exp + 1; assert.equal(h.cores.delivery_verifier.handle('issue_isolation_attestation', { task_id: id, environment_id: 'vm-isolated-sim' }).code, 'ISSUER.POLICY_EXPIRED')
+  core.clock = () => exp; assert.notEqual(core.handle('issue_test_results', params).code, 'ISSUER.POLICY_EXPIRED', 'at expires_at the policy is still valid'); core.clock = () => Date.now(); const ok = core.handle('issue_test_results', params); assert.equal(ok.ok, true, JSON.stringify(ok))
+  h.close()
 })

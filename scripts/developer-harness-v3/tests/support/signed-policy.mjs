@@ -1,7 +1,7 @@
 // Gamma E-3 test support — SYNTHETIC signed policies only. Every call makes a fresh owner root, fresh authority keys and placeholder pins; nothing here is, or can stand for, a real owner key, account or pin.
 import { generateKeyPairSync, sign } from 'node:crypto'
-import { POLICY_SIGNATURE_DOMAIN, SIGNED_POLICY_SCHEMA, buildPolicyBundle, loadContractFile, loadSignedPolicy, policyRevision } from '../../authority/contract.mjs'
-import { canonicalize } from '../../lib/canonical.mjs'
+import { MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, buildPolicyBundle, loadContractFile, loadSignedPolicy, policyRevision, policySigningMessage } from '../../authority/contract.mjs'
+import { testTrustRoot } from '../../authority/trust-root.mjs'
 import { makeKeys } from '../helpers.mjs'
 
 export const sid = (n) => `S-1-5-21-1000-2000-3000-${1000 + n}`
@@ -49,16 +49,18 @@ export function liveAuthorityFixture({ trusted_keys, transportPins = null, runti
   return { liveAuthority, authorityKeys: { revocation: rev, generation: gen, restore: res } }
 }
 
-/** Sign a statement under `root` exactly as the owner device would (synthetic). */
-export function signStatement(statement, root, keyId = 'owner-root-1') {
-  return { alg: 'ed25519', key_id: keyId, value: sign(null, Buffer.from(`${POLICY_SIGNATURE_DOMAIN}${canonicalize(statement)}`, 'utf8'), root.privateKey).toString('base64') }
+/** The key id of the synthetic owner root: a test- id, the only kind a branded test root accepts (authority/trust-root.mjs testTrustRoot). */
+export const TEST_ROOT_KEY_ID = 'test-owner-root-1'
+/** Sign a statement (revision, parent_revision, sequence, issued_at, expires_at) under `root` exactly as the owner device would (synthetic): over policySigningMessage(statement). */
+export function signStatement(statement, root, keyId = TEST_ROOT_KEY_ID) {
+  return { alg: 'ed25519', key_id: keyId, value: sign(null, policySigningMessage(statement), root.privateKey).toString('base64') }
 }
 
 /**
  * Build a synthetic SIGNED policy. `edit(liveAuthority, contract)` may change the live authority / contract before signing; `parent` / `sequence` chain revisions.
- * @returns {{envelope:object, trustRoot:{key_id:string, public_key:string}, root:object, keys:object, authorityKeys:object, revision:string, load:(o?:object)=>object, policy:object|null, problems:string[]|null}}
+ * @returns {{envelope:object, trustRoot:object (a branded test root), plainRoot:{key_id:string, public_key:string}, root:object, keys:object, authorityKeys:object, revision:string, load:(o?:object)=>object, policy:object|null, problems:string[]|null}}
  */
-export function makeSignedPolicy({ edit = null, keys = makeKeys(), parent = null, sequence = 1, issuedAt = Date.parse('2026-12-01T00:00:00Z'), root = keyPair(), rootKeyId = 'owner-root-1', fixture = {}, withLiveAuthority = true } = {}) {
+export function makeSignedPolicy({ edit = null, keys = makeKeys(), parent = null, sequence = 1, issuedAt = Date.parse('2026-12-01T00:00:00Z'), expiresAt = issuedAt + MAX_POLICY_TTL_MS, root = keyPair(), rootKeyId = TEST_ROOT_KEY_ID, fixture = {}, withLiveAuthority = true } = {}) {
   const contract = structuredClone(loadContractFile())
   const f = liveAuthorityFixture({ trusted_keys: keys.trusted_keys, ...fixture })
   contract.owner_root_of_trust = { key_id: rootKeyId, alg: 'ed25519', public_key: root.spki }
@@ -67,10 +69,10 @@ export function makeSignedPolicy({ edit = null, keys = makeKeys(), parent = null
   if (edit) edit(contract.live_authority, contract)
   const bundle = buildPolicyBundle({ contract, trusted_keys: keys.trusted_keys, parent_revision: parent })
   const revision = policyRevision(bundle)
-  const statement = { revision, parent_revision: parent, sequence, issued_at: issuedAt }
-  const envelope = { schema: SIGNED_POLICY_SCHEMA, version: 1, bundle, statement, signature: signStatement(statement, root, rootKeyId) }
-  const trustRoot = { key_id: rootKeyId, public_key: root.spki }
+  const statement = { revision, parent_revision: parent, sequence, issued_at: issuedAt, expires_at: expiresAt }
+  const envelope = { schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, root, rootKeyId) }
+  const plainRoot = { key_id: rootKeyId, public_key: root.spki }; const trustRoot = testTrustRoot(plainRoot)
   const load = (o = {}) => loadSignedPolicy(envelope, { trustRoot, now: issuedAt + 1000, ...o })
   const r = load()
-  return { envelope, trustRoot, root, keys, authorityKeys: f.authorityKeys, revision, load, policy: r.ok ? r.policy : null, problems: r.ok ? null : r.problems }
+  return { envelope, trustRoot, plainRoot, root, keys, authorityKeys: f.authorityKeys, revision, load, policy: r.ok ? r.policy : null, problems: r.ok ? null : r.problems }
 }
