@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { MAX_POLICY_TTL_MS, POLICY_SIGNATURE_DOMAIN, LIVE_AUTHORITY_FIELDS, LIVE_AUTHORITY_ISSUER_ROLES, LIVE_AUTHORITY_PORTS, LIVE_AUTHORITY_SHARED_MODULES, LIVE_AUTHORITY_WORKER_FIELDS, isLoadedPolicy, isSignedPolicy, loadContractFile, loadSignedPolicy } from '../authority/contract.mjs'
+import { MAX_POLICY_TTL_MS, POLICY_SIGNATURE_DOMAIN, RESTORE_TRANSITION_DOMAIN, checkSignedPolicyDocument, ed25519KeyIdentity, validateContract, LIVE_AUTHORITY_FIELDS, LIVE_AUTHORITY_ISSUER_ROLES, LIVE_AUTHORITY_PORTS, LIVE_AUTHORITY_SHARED_MODULES, LIVE_AUTHORITY_WORKER_FIELDS, isLoadedPolicy, isSignedPolicy, loadContractFile, loadSignedPolicy } from '../authority/contract.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { SHARED_TRANSPORT_MODULES, reviewedTransportIdentity } from '../orchestrator/live/reviewed-transports.mjs'
 import { WORKER_PIN_FIELDS } from '../orchestrator/live/worker-admission.mjs'
@@ -28,7 +28,7 @@ import { createBackup, listBackups } from '../orchestrator/ledger/disaster-recov
 import { RestoreAdmissionAuthority } from '../orchestrator/issuer/restore-admission-authority.mjs'
 import { ReleaseController } from '../orchestrator/release/release-controller.mjs'
 import { buildPolicy, makeKeys } from './helpers.mjs'
-import { keyPair, makeSignedPolicy, sid, signStatement } from './support/signed-policy.mjs'
+import { TEST_ROOT_KEY_ID, keyPair, liveAuthorityFixture, makeSignedPolicy, sid, signStatement } from './support/signed-policy.mjs'
 import { testTrustRoot, trustRootFingerprint } from '../authority/trust-root.mjs'
 import { canonicalize } from '../lib/canonical.mjs'
 import { sign as edSign } from 'node:crypto'
@@ -284,4 +284,122 @@ test('P14 signed policy expiry (owner decision 2026-12-20: 30 days): version 2 o
   assert.equal(makeSignedPolicy().policy.signed.root_fingerprint === s.policy.signed.root_fingerprint, false, 'another root, another fingerprint')
   // an unbranded root is refused whatever it holds
   assert.deepEqual(s.load({ trustRoot: s.plainRoot }).problems, ['POLICY.TRUST_ROOT_NOT_INSTALLED'])
+})
+
+// ---- P15 (independent review of P12r3 + R57T2; chain entry P15, protected contract.mjs). Synthetic keys, roots and pins only.
+const P15_PARENT = 'a'.repeat(64)
+/** an owner-signed restore policy transition (routine) naming `predSpki` as the predecessor reader key; `over` members are signed too (so only the shape or the roles can refuse it) */
+const p15Transition = (root, predSpki, over = {}) => {
+  const t = { mode: 'routine', from_revision: P15_PARENT, from_policy_sha256: 'b'.repeat(64), ledger_identity: 'ledger-p15', restore_seq: 2,
+    continuation: { enumeration_digest: 'c'.repeat(64), entry_count: 2, merkle_root: 'd'.repeat(64), authority_log_seq: 9, witness_head: { count: 1, head_digest: 'e'.repeat(64) } },
+    predecessor_reader_key: { key_id: 'reader-old', spki: predSpki }, valid_until: 2_000_000_000_000, ...over }
+  return { ...t, owner_signature: { alg: 'ed25519', key_id: TEST_ROOT_KEY_ID, value: edSign(null, Buffer.from(`${RESTORE_TRANSITION_DOMAIN}${canonicalize(t)}`, 'utf8'), root.privateKey).toString('base64') } }
+}
+const p15Bad = (edit, re, label, o = {}) => { const s = makeSignedPolicy({ ...o, edit }); assert.equal(s.policy, null, label); assert.match(s.problems.join(' | '), re, label) }
+
+test('P15 M-1: one key listed under two revocation key ids is refused as AUTHORITY.ROLE_OVERLAP (revocation is by key id); two different keys pass', () => {
+  const k = keyPair()
+  p15Bad((la) => { la.revocation_authority.keys = [{ key_id: 'revocation-1', spki: k.spki }, { key_id: 'revocation-2', spki: k.spki }] }, /revocation_authority lists one key under two key ids \(AUTHORITY\.ROLE_OVERLAP\)/, 'one key, two ids')
+  p15Bad((la) => { la.revocation_authority.keys = [{ key_id: 'revocation-1', spki: keyPair().spki }, { key_id: 'revocation-2', spki: k.spki }, { key_id: 'revocation-3', spki: k.spki }] }, /revocation_authority lists one key under two key ids/, 'the duplicate need not be the first key')
+  const ok = makeSignedPolicy({ edit: (la) => { la.revocation_authority.keys = [{ key_id: 'revocation-1', spki: keyPair().spki }, { key_id: 'revocation-2', spki: keyPair().spki }] } }); assert.ok(ok.policy, problemsOf(ok))
+})
+
+test('P15 L-1: the three native helpers pin three different programs (distinct sha256), whatever spelling their paths have', () => {
+  const x = 'c'.repeat(64)
+  p15Bad((la) => { la.native_helpers.exclusion.sha256 = la.native_helpers.job.sha256 }, /three different programs \(distinct sha256\)/, 'exclusion = job digest (different paths)')
+  p15Bad((la) => { la.native_helpers.pipe.sha256 = la.native_helpers.exclusion.sha256 }, /three different programs \(distinct sha256\)/, 'pipe = exclusion digest (different paths)')
+  p15Bad((la) => { la.native_helpers.exclusion = { path: 'C:/x/h.exe', sha256: x }; la.native_helpers.pipe = { path: 'C:\\x\\h.exe', sha256: x } }, /three different programs \(distinct sha256\)/, 'two spellings of one path, one digest (the path check alone does not see them as equal)')
+  const ok = makeSignedPolicy({ edit: (la) => { la.native_helpers.exclusion = { path: 'C:/x/h.exe', sha256: x }; la.native_helpers.pipe = { path: 'C:\\x\\h2.exe', sha256: 'd'.repeat(64) } } }); assert.ok(ok.policy, problemsOf(ok))
+})
+
+test('P15 L-3: the evidence clock skew is at most 300 s, and a signed policy issued more than that into the future is refused', () => {
+  p15Bad((la, c) => { c.limits.evidence_clock_skew_seconds = 301 }, /evidence_clock_skew_seconds: at most 300/, 'skew 301')
+  p15Bad((la, c) => { c.limits.evidence_clock_skew_seconds = 86_400 }, /evidence_clock_skew_seconds: at most 300/, 'a day of skew would make the 30-day policy lifetime a fiction')
+  const s = makeSignedPolicy({ edit: (la, c) => { c.limits.evidence_clock_skew_seconds = 300 } }); assert.ok(s.policy, `300 is accepted: ${problemsOf(s)}`)
+  const issued = s.envelope.statement.issued_at
+  assert.equal(s.load({ now: issued - 300_000 }).ok, true, 'issued exactly 300 s ahead of now: accepted'); assert.deepEqual(s.load({ now: issued - 300_001 }).problems, ['POLICY.SIGNED_FROM_FUTURE'], 'one millisecond more: refused')
+})
+
+test('P15 L-5: two different policies signed at ONE sequence are POLICY.SIGNED_EQUIVOCATION; the same statement still loads, an older sequence is still a rollback and a skip a chain break', () => {
+  const s = makeSignedPolicy(); const prev = { revision: s.revision, sequence: 1 }
+  const twin = makeSignedPolicy({ root: s.root, keys: s.keys, sequence: 1 }); assert.notEqual(twin.revision, s.revision, 'a different policy at the same sequence')
+  assert.deepEqual(twin.load({ previous: prev }).problems, ['POLICY.SIGNED_EQUIVOCATION'], 'same sequence, different revision (same parent)')
+  const next = makeSignedPolicy({ root: s.root, keys: s.keys, parent: s.revision, sequence: 2 }); const nextTwin = makeSignedPolicy({ root: s.root, keys: s.keys, parent: s.revision, sequence: 2 })
+  assert.deepEqual(nextTwin.load({ previous: { revision: next.revision, sequence: 2 } }).problems, ['POLICY.SIGNED_EQUIVOCATION'], 'also beyond the first sequence')
+  assert.deepEqual(makeSignedPolicy({ root: s.root, keys: s.keys, parent: 'b'.repeat(64), sequence: 1 }).load({ previous: prev }).problems, ['POLICY.SIGNED_EQUIVOCATION'], 'a different parent at the same sequence is equivocation too')
+  assert.equal(s.load({ previous: prev }).ok, true, 'the same statement again (a restart) still loads'); assert.equal(next.load({ previous: prev }).ok, true, 'exactly the next one still loads')
+  assert.deepEqual(s.load({ previous: { revision: next.revision, sequence: 2 } }).problems, ['POLICY.SIGNED_ROLLBACK'], 'an older sequence stays a rollback')
+  assert.deepEqual(makeSignedPolicy({ root: s.root, keys: s.keys, parent: s.revision, sequence: 3 }).load({ previous: prev }).problems, ['POLICY.SIGNED_CHAIN_BREAK'], 'a skip stays a chain break')
+})
+
+// ---- P15 review gaps: tests for ALREADY integrated contract.mjs code that an independent reviewer found unexercised
+test('P15 review gap: a live authority key (generation, restore admission, revocation) equal to the predecessor reader key is AUTHORITY.ROLE_OVERLAP, with both the transition and the live authority present', () => {
+  const root = keyPair(); const pred = keyPair()
+  const mk = (editLa = () => {}, over = {}) => makeSignedPolicy({ root, parent: P15_PARENT, edit: (la, c) => { c.restore_policy_transition = p15Transition(root, pred.spki, over); editLa(la, c) } })
+  const control = mk(); assert.ok(control.policy, `control (a transition whose reader key is rotated out): ${problemsOf(control)}`)
+  for (const [role, set] of [['generation_authority', (la) => { la.generation_authority.spki = pred.spki }], ['restore_admission_authority', (la) => { la.restore_admission_authority.spki = pred.spki }], ['revocation_authority', (la) => { la.revocation_authority.keys[0].spki = pred.spki }]]) {
+    const r = mk(set); assert.equal(r.policy, null, role); assert.match(r.problems.join(' | '), new RegExp(`contract\\.live_authority: ${role} key is also an owner, reader or issuer key \\(AUTHORITY\\.ROLE_OVERLAP\\)`), role)
+  }
+})
+
+test('P15 review gap: predecessor_reader_key_retained is exactly boolean true — false, "true" and 1 are refused as a wrong member set (the transition is owner-signed with them)', () => {
+  const root = keyPair(); const pred = keyPair(); const mk = (over) => makeSignedPolicy({ root, parent: P15_PARENT, edit: (la, c) => { c.restore_policy_transition = p15Transition(root, pred.spki, over) } })
+  for (const v of [false, 'true', 1, null]) { const r = mk({ predecessor_reader_key_retained: v }); assert.equal(r.policy, null, String(v)); assert.match(r.problems.join(' | '), /restore_policy_transition: wrong members/, String(v)) }
+})
+
+test('P15 review gap: a DER with trailing bytes or a non-minimal length has NO key identity (the re-export check), and such a key is refused wherever a key is used; so is an SPKI with NULL algorithm parameters', () => {
+  const k = keyPair(); const der = Buffer.from(k.spki, 'base64')
+  const variants = { trailing: Buffer.concat([der, Buffer.from([0])]), trailing_five: Buffer.concat([der, Buffer.from([5])]), long_length: Buffer.concat([Buffer.from([0x30, 0x81, 0x2a]), der.subarray(2)]),
+    long_length_2: Buffer.concat([Buffer.from([0x30, 0x82, 0x00, 0x2a]), der.subarray(2)]), null_params: Buffer.concat([Buffer.from('302c300706032b65700500032100', 'hex'), der.subarray(12)]) }
+  assert.match(ed25519KeyIdentity(k.spki), /^[0-9a-f]{64}$/, 'control: the canonical key has an identity')
+  for (const [name, v] of Object.entries(variants)) {
+    const b64 = v.toString('base64'); assert.equal(Buffer.from(b64, 'base64').equals(v), true, `${name}: a canonical BASE64 of a non-canonical DER (only the DER re-export can tell)`)
+    assert.equal(ed25519KeyIdentity(b64), null, `${name}: no identity`)
+    p15Bad((la) => { la.generation_authority.spki = b64 }, /generation_authority/, `${name}: an authority key`)
+    p15Bad((la, c) => { c.owner_root_of_trust.public_key = b64 }, /owner_root_of_trust|ROOT_NOT_PINNED/, `${name}: the owner root`)
+    assert.throws(() => testTrustRoot({ key_id: 'test-owner-root-1', public_key: b64 }), /TRUST_ROOT\.KEY_INVALID/, `${name}: a trust root`)
+    const keys = makeKeys(); const id = Object.keys(keys.trusted_keys)[0]; keys.trusted_keys[id] = { ...keys.trusted_keys[id], public_key: b64 }
+    const s = makeSignedPolicy({ keys }); assert.equal(s.policy, null, `${name}: a trusted issuer key`)
+  }
+})
+
+test('P15 review gap: the bundle must name the pinned root under the SAME key id — the same key under another key id is POLICY.ROOT_NOT_PINNED', () => {
+  const root = keyPair(); const s = makeSignedPolicy({ root, edit: (la, c) => { c.owner_root_of_trust.key_id = 'test-owner-root-9' } })
+  assert.deepEqual(s.problems, ['POLICY.ROOT_NOT_PINNED'], 'same public key, other key id'); assert.ok(makeSignedPolicy({ root }).policy, 'control: the same key under the pinned id')
+})
+
+test('P15 review gap: every live-authority sub-object is exact — an extra or a missing member refuses (containment, issuer_keys, owner_actions, worker, accounts)', () => {
+  p15Bad((la) => { la.containment.extra = 1 }, /containment must be exactly/, 'containment: extra member'); p15Bad((la) => { delete la.containment.switch_authority }, /containment must be exactly/, 'containment: missing member')
+  p15Bad((la) => { delete la.issuer_keys.orchestrator }, /issuer_keys must name one distinct key id for each issuer role/, 'issuer_keys: missing role'); p15Bad((la) => { la.issuer_keys.extra_role = 'k-extra' }, /issuer_keys must name one distinct key id for each issuer role/, 'issuer_keys: extra role')
+  p15Bad((la, c) => { c.owner_actions.extra = 1 }, /owner_actions: must be exactly/, 'owner_actions: extra member'); p15Bad((la, c) => { c.owner_actions.release_reservation_disposition.extra = 1 }, /owner_actions: must be exactly/, 'owner_actions: extra disposition member')
+  p15Bad((la, c) => { delete c.owner_actions.release_reservation_disposition.single_use }, /owner_actions: must be exactly/, 'owner_actions: missing disposition member')
+  p15Bad((la) => { la.worker.extra = 1 }, /worker must be exactly the isolated worker pin/, 'worker: extra field'); p15Bad((la) => { delete la.worker.cli_version }, /worker must be exactly the isolated worker pin/, 'worker: missing field')
+  p15Bad((la) => { la.accounts.extra = 1 }, /accounts: must be exactly/, 'accounts: extra field'); p15Bad((la) => { delete la.accounts.controller_sid }, /accounts: must be exactly/, 'accounts: missing field')
+  p15Bad((la) => { la.accounts.roles.controller.extra = 1 }, /accounts: role controller malformed/, 'accounts: extra role member')
+})
+
+test('P15 review gap: a live authority needs a VALID owner root of trust and the owner action (validateContract, which the signed loader reaches only after the root is pinned)', () => {
+  const mk = () => { const c = structuredClone(loadContractFile()); c.owner_root_of_trust = { key_id: 'test-owner-root-1', alg: 'ed25519', public_key: keyPair().spki }; c.owner_actions = { release_reservation_disposition: { issuer: 'owner', single_use: true } }
+    c.live_authority = liveAuthorityFixture({ trusted_keys: makeKeys().trusted_keys }).liveAuthority; return c }
+  assert.deepEqual(validateContract(mk()), [], 'control')
+  const REQ = /requires a valid contract\.owner_root_of_trust and contract\.owner_actions/
+  { const c = mk(); delete c.owner_root_of_trust; assert.match(validateContract(c).join(' | '), REQ, 'absent root') }
+  for (const edit of [(r) => { r.alg = 'rsa' }, (r) => { r.public_key = r.public_key.replace(/=+$/, '') }, (r) => { r.extra = 1 }, (r) => { delete r.key_id }]) { const c = mk(); edit(c.owner_root_of_trust); assert.match(validateContract(c).join(' | '), REQ, 'invalid root') }
+  { const c = mk(); delete c.owner_actions; assert.match(validateContract(c).join(' | '), REQ, 'absent owner action') }
+})
+
+test('P15 L-5 order: POLICY.SIGNED_EQUIVOCATION is reported only AFTER the signature, signer and root checks — a same-sequence, different-revision statement that is badly signed, signed under another key id or bound to another root gets THAT code', () => {
+  const s = makeSignedPolicy(); const prev = { revision: s.revision, sequence: 1 }; const issued = s.envelope.statement.issued_at
+  const twin = makeSignedPolicy({ root: s.root, keys: s.keys, sequence: 1 }); assert.notEqual(twin.revision, s.revision); assert.equal(twin.envelope.statement.sequence, prev.sequence)
+  const both = (env, label, codes) => {
+    assert.deepEqual(loadSignedPolicy(env, { trustRoot: s.trustRoot, previous: prev, now: issued + 1000 }).problems, codes, `${label}: loadSignedPolicy`)
+    assert.deepEqual(checkSignedPolicyDocument(env, { root: s.plainRoot, previous: prev, now: issued + 1000 }).problems, codes, `${label}: checkSignedPolicyDocument`)
+  }
+  both(twin.envelope, 'control: validly signed, pinned root', ['POLICY.SIGNED_EQUIVOCATION'])
+  const badSig = structuredClone(twin.envelope); badSig.signature = signStatement(badSig.statement, keyPair()); both(badSig, '(a) a signature by another key', ['POLICY.SIGNATURE_INVALID'])
+  const otherId = structuredClone(twin.envelope); otherId.signature = signStatement(otherId.statement, s.root, 'test-owner-root-2'); both(otherId, '(b) another signer key id', ['POLICY.SIGNER_NOT_TRUST_ROOT'])
+  const foreign = makeSignedPolicy({ root: s.root, keys: s.keys, sequence: 1, edit: (la, c) => { c.owner_root_of_trust.public_key = keyPair().spki } }); assert.notEqual(foreign.revision, s.revision)
+  both(foreign.envelope, '(c) correctly signed, the bundle names another root', ['POLICY.ROOT_NOT_PINNED'])
+  const otherKeyId = makeSignedPolicy({ root: s.root, keys: s.keys, sequence: 1, edit: (la, c) => { c.owner_root_of_trust.key_id = 'test-owner-root-9' } }); assert.notEqual(otherKeyId.revision, s.revision)
+  both(otherKeyId.envelope, '(c) correctly signed, the bundle names the same key under another key id', ['POLICY.ROOT_NOT_PINNED'])
 })

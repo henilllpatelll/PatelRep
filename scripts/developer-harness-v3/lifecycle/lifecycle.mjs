@@ -100,7 +100,8 @@ export function applyEvent(lc, task, event) {
       const target = task.via_remediation ? 'implementing' : task.resume_to
       if (to !== target) return fail('TRANSITION.MUST_RESUME_TO_RECORDED_STATE')
       if ((task.state === 'blocked' || held) && !event.owner_action_id) return fail('TRANSITION.OWNER_ACTION_REQUIRED')
-      return next({ state: to, resume_to: null, via_remediation: false, blocker_reason: null, owner_hold: false })
+      // P15 (review of R57T2, Low): entering the security review clears a recorded waiver on EVERY entry, a resume included (as on the forward edge below)
+      return next({ state: to, resume_to: null, via_remediation: false, blocker_reason: null, owner_hold: false, ...(to === 'security_review' ? { security_review_required: true } : {}) })
     }
     // re-verification back-edge (expired approvals): only from the declared state, only with the declared reason; the approvals it replaces are invalidated, never extended
     const rv = lc.reverification

@@ -53,3 +53,18 @@ test('R-55: a forward fix of a forward fix is NOT created automatically across r
   const tasks = { x: { task_id: 'x', requirements: { derived_from: { task_id: 'y' } } }, y: { task_id: 'y', requirements: { derived_from: { task_id: 'x' } } } }
   assert.equal(derivationRoot({ getTask: (id) => tasks[id] }, tasks.x).broken, true, 'a cycle fails closed'); assert.equal(derivationRoot({ getTask: () => null }, tasks.x).broken, true, 'a missing ancestor fails closed')
 })
+
+test('P15 R-55 / R-57: a forward fix derived from a LEGACY waived original is still created, and always WITH the security review required (it never copies the original\'s flag)', async () => {
+  const h = await rh({ prod: { deployPlan: ['regression', 'regression'] }, p9: true, forwardFix: { derivedTasks: true } }); const a = api(h)
+  try {
+    // the ledger refuses to create a task that waives the review, so a derived task that copied a legacy original's `false` would never be created: simulate the legacy row for exactly the duration of the forward-fix creation
+    const real = h.ledger.getTask.bind(h.ledger); const realStart = h.release.startForwardFix.bind(h.release); let waivedDuring = 0; let on = false
+    h.ledger.getTask = (id) => { const t = real(id); return on && id === a && t ? { ...t, lifecycle: { ...t.lifecycle, security_review_required: false } } : t }
+    h.release.startForwardFix = async (...args) => { on = true; waivedDuring += 1; try { return await realStart(...args) } finally { on = false } }
+    const fix = () => h.ledger.db.prepare("SELECT json_extract(detail_json,'$.corrective_task') t FROM production_recoveries WHERE strategy='forward_fix' ORDER BY created_at").all().map((r) => r.t)
+    await h.drive({ until: () => fix().length >= 1, maxRounds: 4000 })
+    assert.ok(waivedDuring >= 1, 'the forward fix ran against the legacy waived original'); const [f1] = fix(); assert.ok(f1, 'the derived task was created (it was not refused for a waiver)')
+    assert.equal(h.ledger.getTask(f1).lifecycle.security_review_required, true, 'the derived task requires the security review'); assert.deepEqual(h.ledger.getTask(f1).requirements.derived_from.task_id, a)
+    assert.equal(h.ledger.db.prepare("SELECT count(*) c FROM suspensions WHERE task_id=? AND cause LIKE 'FORWARD_FIX_SUBMIT_REFUSED%'").get(a)?.c ?? 0, 0, 'no FORWARD_FIX_SUBMIT_REFUSED suspension')
+  } finally { h.close() }
+})

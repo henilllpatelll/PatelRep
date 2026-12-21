@@ -502,6 +502,36 @@
       ],
       "activation_prerequisite": "G-ISSUER-KEYS",
       "verified": "Track 1 PR-2 (2026-12-21, worktree PatelRep-track1b from main 6b6ff38d): cut LF-exact from the three files against main; contract.mjs LF sha256 67bccdbe... -> see orchestrator/sim/authority-state.mjs post_integration; key-custody.mjs acc6d8a3... -> see the same pins; trust-root.mjs created. The chain ... -> R57T2 -> P12r3 -> P14 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals); regression suites v3y-trust-root, v3y-key-custody, v3y-policy-tool, v3g-signed-policy, d34-issuer. Synthetic test roots only. INDEPENDENT REVIEW (2026-12-21, read-only security reviewer): first frozen digest 4b82680a... NO-GO (H-1 blocking: the seal acted through junctions the issuer could plant; plus M-1, M-2, L-1..L-5); all fixed in this digest (M-2 outside the patch: issuer-core refuses to issue after expires_at); delta re-review of this digest: GO WITH CONDITIONS — C1 mutation anchors and new mutations (in this PR), C2 the ceremony follows the aclPlan steps in order, stops at any STOP and stops every issuer process before the seal, C3 the residuals below are recorded, C4 confirm on the host that icacls /L acts on a junction or link itself. Residuals: N-2 'stop the issuer processes' is not enforced in code (impact limited to the issuer's own key); N-3 the volume root is excluded from the ancestor rule (a non-default root ACL granting a non-admin DELETE_CHILD or WRITE_DAC would allow a first-level folder swap; default C:\\ grants neither); N-4 the emptiness check precedes the ACL read (plant-then-hide needs change-permission rights on a prepared directory); N-5 prepare grants the issuer DELETE on its own directory (denial of service only); L-1 ProgramFiles and SYSTEMROOT come from the consumer environment (drive-letter only; an attacker-controlled environment is already code execution); L-2 .NET skips conditional (callback) ACEs; M-2 a future long-running consumer other than the issuer (the live controller) needs the same expiry check. Info (implementer notes, not security): emergencyDeactivate refuses a Windows device-name key id as KEY.DEACTIVATION_FAILED:KEY.BAD_KEY_ID rather than KEY.BAD_KEY_ID (nothing is written); keyDirAclProblems evaluates the ancestors it is given (the production collector collectAcl refuses an item count that differs from the requested chain; only an injected in-process collector could omit them). The owner applies it byte-for-byte (git apply -p1). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "P15",
+      "file": "P15-d39-review-remediation-p12r3-r57t2.patch",
+      "sha256": "96ecf34a93856715c5fe9769171182a01cdfe8fb40b893b0f7f4617d732b6eff",
+      "size_bytes": 7295,
+      "touches": [
+        "scripts/developer-harness-v3/authority/contract.mjs",
+        "scripts/developer-harness-v3/lifecycle/lifecycle.mjs"
+      ],
+      "protected_class": "V3 authority loader and lifecycle reducer (owner-only; root of trust / authority-state files)",
+      "purpose": "Independent review (2026-12-21, read-only, main b35975db) of the integrated but never independently reviewed proposals P12r2c1, P12r3 and R57T2 — P12r2c1 GO, P12r3 GO WITH CONDITIONS, R57T2 GO WITH CONDITIONS. This proposal fixes the protected findings: (1) M-1: one Ed25519 key listed under two revocation_authority key ids is refused (AUTHORITY.ROLE_OVERLAP): revocation is by key id, so the second id would keep a revoked key trusted; (2) L-1: the three native helpers must pin three different programs (distinct sha256), whatever spelling their paths have; (3) L-3: contract.limits.evidence_clock_skew_seconds is at most MAX_EVIDENCE_CLOCK_SKEW_SECONDS (300): the skew also bounds how far ahead a signed policy may be issued, so an uncapped value stretched the 30-day policy lifetime; (4) L-5: a different revision signed at the SAME sequence as the last accepted policy is POLICY.SIGNED_EQUIVOCATION (reported only after the signature and root checks pass: an equivocating root, or a stale / rotated-out root that is still installed), no longer reported as an ordinary rollback; (5) R57T2 Low: a task that RESUMES into security_review gets security_review_required: true, as on the forward edge (a legacy or forged waiver no longer survives a resume).",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2",
+        "P12r3",
+        "P14"
+      ],
+      "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
+      "verified": "Track 1 review cycle (2026-12-21, worktree PatelRep-p15 from main b35975db): cut LF-exact from the two files against main; contract.mjs LF sha256 ba830492... -> 4b3476a3..., lifecycle.mjs 8d829a03... -> ccaf4bf9... (orchestrator/sim/authority-state.mjs post_integration). The chain ... -> P12r3 -> P14 -> P15 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals; d36-proposals replays P15's lifecycle section on its reconstruction); regression suites v3g-signed-policy, d39-r57t2-lifecycle-and-release-binding, d39-exclusion-and-derivation, v3s-authority-delivery; mutations M582-M590. Synthetic test roots only. INDEPENDENT REVIEW of this frozen digest (2026-12-21, read-only security reviewer): GO WITH CONDITIONS, no re-cut. C1 / C2 (digest, exact reproduction, green suites, mutations DETECTED) are evidence the reviewer could not produce read-only and are supplied in the PR; L-1 (no test pinned that the equivocation code is reported only after the signature, signer and root checks) is closed by an ordinary test and mutation M590; L-2 (the code also fires for a stale, still-installed root) is recorded in this entry and doc 81. Not changed: task-lifecycle.json keeps independent_review -> publishing (the reducer reads `forward`; R57T2 refuses that edge explicitly). Review record, residuals and pre-live conditions: doc 81. The owner applies it byte-for-byte (git apply -p1). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -611,7 +641,8 @@
       "P12r2c1",
       "R57T2",
       "P12r3",
-      "P14"
+      "P14",
+      "P15"
     ],
     "requires": {
       "P9": [
@@ -701,6 +732,20 @@
         "P12r2c1",
         "R57T2",
         "P12r3"
+      ],
+      "P15": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2",
+        "P12r3",
+        "P14"
       ]
     },
     "never_substitute": {

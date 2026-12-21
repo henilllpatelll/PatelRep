@@ -34,6 +34,8 @@ export const REQUIRED_PROHIBITED = Object.freeze(['push_to_main_directly', 'forc
  * (Ed25519 SPKI, never also a trusted issuer key), the exact transition shape, and the owner's signature over the transition (domain below, the same string as the T3 continuation verifier's TRANSITION_DOMAIN).
  */
 export const RESTORE_TRANSITION_DOMAIN = 'patelrep-developer-harness-v3-restore-policy-transition\n'
+/** P15 (independent review of P12r3, L-3): the evidence clock skew is bounded; it also bounds how far ahead of now a signed policy may be issued (loadSignedPolicy), so the 30-day policy lifetime stays a real bound. */
+export const MAX_EVIDENCE_CLOCK_SKEW_SECONDS = 300
 const HEX64 = /^[0-9a-f]{64}$/
 const exactKeys = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
 /**
@@ -124,6 +126,9 @@ function liveAuthorityProblems(la) {
   if (!runtimePinOk(la.runtime)) return bad('runtime must be exactly {node_version, exec_path (absolute), exec_sha256, exec_argv, env_allow, env_values, closure:{paths, digest}}')
   const nh = la.native_helpers
   if (!exactKeys(nh, ['job', 'exclusion', 'pipe']) || ![nh.job, nh.exclusion, nh.pipe].every(pinOk) || new Set([nh.job.path, nh.exclusion.path, nh.pipe.path].map((x) => x.toLowerCase())).size !== 3) return bad('native_helpers must be exactly {job, exclusion, pipe} each {path (absolute), sha256}, at distinct paths')
+  // P15 (review of P12r3, L-1): the three helpers are three different programs. Distinct digests hold whatever spelling a path has (C:/x, C:\x, \\?\C:\x, a short name, a link): one file has one digest, so
+  // its runtime digest check refuses it for every role but one, and no single binary can serve two roles
+  if (new Set([nh.job.sha256, nh.exclusion.sha256, nh.pipe.sha256]).size !== 3) return bad('native_helpers must pin three different programs (distinct sha256)')
   const ct = la.containment
   if (!exactKeys(ct, ['location', 'ledger_identity', 'switch_authority']) || !absPath(ct.location) || typeof ct.ledger_identity !== 'string' || !ct.ledger_identity || ct.ledger_identity.length > 200 || !HEX64.test(ct.switch_authority)) return bad('containment must be exactly {location (absolute), ledger_identity, switch_authority (sha256)}')
   const tp = la.transports
@@ -201,6 +206,7 @@ export function validateContract(c) {
   p.push(...validateGlobList(c.protected_paths, 'contract.protected_paths'), ...validateGlobList(c.root_of_trust_paths, 'contract.root_of_trust_paths'))
   p.push(...validateGlobList(c.credential_environment_patterns, 'contract.credential_environment_patterns', { allowSlash: false }), ...validateGlobList(c.worker_environment_allowlist, 'contract.worker_environment_allowlist', { allowSlash: false }))
   p.push(...checkShape(c.limits, { required: { max_incremental_usd: v.int, max_reasoning_sessions: v.int, evidence_clock_skew_seconds: v.int, max_changed_paths: v.int } }, 'contract.limits'))
+  if (isPlainObject(c.limits) && Number.isSafeInteger(c.limits.evidence_clock_skew_seconds) && c.limits.evidence_clock_skew_seconds > MAX_EVIDENCE_CLOCK_SKEW_SECONDS) p.push(`contract.limits.evidence_clock_skew_seconds: at most ${MAX_EVIDENCE_CLOCK_SKEW_SECONDS}`) // P15 (L-3)
   if (!isPlainObject(c.migrations) || typeof c.migrations.file_pattern !== 'string') p.push('contract.migrations: invalid')
   else { try { new RegExp(c.migrations.file_pattern) } catch { p.push('contract.migrations.file_pattern: not a regular expression') } }
   if (!isPlainObject(c.migrations) || typeof c.migrations.directory !== 'string' || !/^[a-z0-9_/.-]+$/i.test(c.migrations.directory)) p.push('contract.migrations.directory: invalid')
@@ -309,6 +315,9 @@ function roleSeparationProblems(bundle) {
     const auth = [...la.revocation_authority.keys.map((k) => ['revocation_authority', k]), ['generation_authority', la.generation_authority], ['restore_admission_authority', la.restore_admission_authority]]
       .map(([role, k]) => ({ role, key: isPlainObject(k) ? ed25519KeyIdentity(k.spki) : null }))
     const seen = new Map()
+    // P15 (review of P12r3, M-1): revocation is by key id, so one key listed under two revocation key ids would stay trusted after one of them is revoked: every revocation key is a different key
+    const revocationKeys = auth.filter((a) => a.role === 'revocation_authority' && a.key !== null).map((a) => a.key)
+    if (new Set(revocationKeys).size !== revocationKeys.length) p.push('contract.live_authority: revocation_authority lists one key under two key ids (AUTHORITY.ROLE_OVERLAP)')
     for (const a of auth) {
       if (a.key === null) continue
       if (seen.has(a.key) && seen.get(a.key) !== a.role) p.push(`contract.live_authority: ${a.role} key is also the ${seen.get(a.key)} key (AUTHORITY.ROLE_OVERLAP)`)
@@ -425,6 +434,7 @@ function signedPolicyChecks(env, trustRoot, previous, now) {
     if (previous !== null) {
       if (!exactKeys(previous, ['revision', 'sequence']) || !HEX64.test(previous.revision) || !Number.isSafeInteger(previous.sequence) || previous.sequence < 1) return no('POLICY.PREVIOUS_INVALID')
       const same = st.sequence === previous.sequence && st.revision === previous.revision
+      if (st.sequence === previous.sequence && st.revision !== previous.revision) return no('POLICY.SIGNED_EQUIVOCATION') // P15 (review of P12r3, L-5): two different policies signed at one sequence = a compromised root
       if (!same && !(st.sequence === previous.sequence + 1 && st.parent_revision === previous.revision)) return no(st.sequence <= previous.sequence ? 'POLICY.SIGNED_ROLLBACK' : 'POLICY.SIGNED_CHAIN_BREAK')
     }
     const r = loadPolicy(env.bundle, st.revision); if (!r.ok) return r

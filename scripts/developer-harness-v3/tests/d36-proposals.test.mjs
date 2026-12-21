@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { loadContractFile } from '../authority/contract.mjs'
 import { validateEvidence as realValidate, signingMessage } from '../authority/evidence.mjs'
 import { loadLifecycle } from '../lifecycle/lifecycle.mjs'
+import { resolveGit, trustedGit } from '../authority/trusted-git.mjs'
 import { GATES, liveExecutionAllowed } from '../orchestrator/activation-gates.mjs'
 import { APPROVED_CLOSED, closedIds } from './d36-closure-fixture.mjs'
 import { EXPECTED_FILES, checkRegistry } from '../ci/run-v3-suites.mjs'
@@ -124,6 +125,9 @@ test('D3.6 remediation: P6v3 superseded P6v2 — pinned, LF-only; P6v2 and its d
   // Gamma (C-7 / D-9): the reducer additionally carries the chain entry R57T2 (lifecycle.mjs only; the contract JSON is unchanged)
   const p9 = by.P9.file; const c = disposableCopy([by.P6v3.file, p9, by.R57T2.file], files, 'dh36-p6v3-p9-cmp-', { preIntegration: true })
   assert.deepEqual(loadLifecycle(), loadLifecycle(path.join(c, files[0])), 'the authoritative lifecycle contract is exactly base + P6v3 + P9')
-  assert.equal(norm(path.join(ROOT, files[1])), norm(path.join(c, files[1])), 'and the reducer is exactly base + P6v3 + P9 + R57T2')
+  // P15 (independent review of R57T2): the chain entry P15 also changes the reducer (the waiver flag on a RESUME into the security review). It is a combined patch (authority/contract.mjs too), and this copy holds only the
+  // lifecycle files, so exactly its lifecycle.mjs section is applied on top of base + P6v3 + P9 + R57T2 (git apply --include; the contract hunk is asserted by the authority suites)
+  const g = resolveGit(); assert.ok(g.ok, g.code); trustedGit(g.exe, c, ['-c', 'core.autocrlf=false', 'apply', '-p1', `--include=${files[1]}`, path.join(DIR, by.P15.file)])
+  assert.equal(norm(path.join(ROOT, files[1])), norm(path.join(c, files[1])), 'and the reducer is exactly base + P6v3 + P9 + R57T2 + P15 (lifecycle section)')
   assert.notDeepEqual(loadLifecycle(), loadLifecycle(path.join(b, files[0])), 'P9 is part of the repository lifecycle (the pre-P9 contract is a different, historical one)')
 })
