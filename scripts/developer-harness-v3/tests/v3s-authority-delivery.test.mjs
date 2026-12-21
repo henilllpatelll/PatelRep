@@ -3,11 +3,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { loadAcceptedSignedPolicy } from '../lib/policy-revision-store.mjs'
+import { commitAcceptedPolicy, loadAcceptedSignedPolicy, policyLockProblem, verifyAcceptedSignedPolicy, LOCK_MAX_AGE_MS } from '../lib/policy-revision-store.mjs'
+import { acquireLock, releaseLock } from '../lib/atomic.mjs'
 import { openLedgerForStart } from '../orchestrator/recovery.mjs'
 import { createLedgerRecoveryOperations } from '../ops/live-recovery-transport.mjs'
 import { V3_ROOT, mintReviewedTransports } from '../transports/registry.mjs'
@@ -31,10 +32,73 @@ test('A1 signed-policy rollback: the consumer\'s own last accepted revision gate
   assert.equal(load(s1.envelope, { revision: s1.revision, sequence: 1 }).ok, true, 'the owner-pinned first revision')
   assert.equal(load(s1.envelope).ok, true, 'a restart / replay of the same statement'); assert.equal(load(s2.envelope).ok, true, 'exactly the next revision')
   assert.deepEqual(load(s1.envelope).problems, ['POLICY.SIGNED_ROLLBACK'], 'the older revision (whose keys s2 may have removed or revoked) never loads again')
+  assert.deepEqual(verifyAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: file, now: NOW }).problems, ['POLICY.SIGNED_ROLLBACK'], 'verification ALONE refuses it (the commit step is only a second line of defence)')
   assert.deepEqual(load(s1.envelope, { revision: s1.revision, sequence: 1 }).problems, ['POLICY.SIGNED_ROLLBACK'], 'a bootstrap pin never overrides the stored state')
   assert.deepEqual(load(fork.envelope).problems, ['POLICY.SIGNED_ROLLBACK'], 'a fork at the same sequence is refused')
   writeFileSync(file, '{"revision":"x"}'); assert.deepEqual(load(s2.envelope).problems, ['POLICY.STATE_CORRUPT'])
   assert.deepEqual(loadAcceptedSignedPolicy(s1.envelope, { trustRoot: tr }).problems, ['POLICY.STATE_NOT_CONFIGURED'])
+})
+
+test('Track 1 policy store, strict read: ONLY ENOENT means absent — a directory in the way, an unreadable path or a symlink at the state path is POLICY.STATE_UNREADABLE, never the bootstrap fallback, and nothing is written', (t) => {
+  const s1 = makeSignedPolicy(); const tr = s1.trustRoot; const boot = { revision: s1.revision, sequence: 1 }; const dir = tmp()
+  const verify = (file) => verifyAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: file, bootstrap: boot, now: NOW })
+  const absent = path.join(dir, 'absent.json'); assert.equal(verify(absent).ok, true, 'ENOENT: the owner-pinned first revision'); assert.equal(existsSync(absent), false, 'verify never writes')
+  const asDir = path.join(dir, 'state-is-a-directory.json'); mkdirSync(asDir); assert.deepEqual(verify(asDir).problems, ['POLICY.STATE_UNREADABLE'], 'a directory at the state path')
+  assert.deepEqual(loadAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: asDir, bootstrap: boot, now: NOW }).problems, ['POLICY.STATE_UNREADABLE'])
+  const invalid = `${path.join(dir, 'x')}\u0000y.json`; assert.deepEqual(verify(invalid).problems, ['POLICY.STATE_UNREADABLE'], 'a path the file system cannot stat (not ENOENT)')
+  const real = path.join(dir, 'real.json'); assert.equal(loadAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: real, bootstrap: boot, now: NOW }).ok, true)
+  const link = path.join(dir, 'link.json'); let linked = true; try { symlinkSync(real, link, 'file') } catch (e) { if (!['EPERM', 'EACCES', 'ENOSYS'].includes(e.code)) throw e; linked = false }
+  if (linked) assert.deepEqual(verify(link).problems, ['POLICY.STATE_UNREADABLE'], 'a symlink at the state path (even to a valid state)')
+  else t.diagnostic('SYMLINK_CASE_NOT_EXERCISED: creating a file symlink needs a privilege this host account lacks (EPERM / EACCES); the junction and directory cases below still ran')
+  const jdir = path.join(dir, 'junction-target'); mkdirSync(jdir); const j = path.join(dir, 'junction.json'); symlinkSync(jdir, j, 'junction'); assert.deepEqual(verify(j).problems, ['POLICY.STATE_UNREADABLE'], 'a junction / directory reparse point at the state path')
+})
+
+test('Track 1 policy store, verify / commit split: verify writes NOTHING (not even for the bootstrap), commit advances the state exactly once under the strict lock, a stale writer never lowers the stored sequence, the same revision is a no-op and a held lock is refused', () => {
+  const s1 = makeSignedPolicy(); const s2 = makeSignedPolicy({ root: s1.root, parent: s1.revision, sequence: 2 }); const s3 = makeSignedPolicy({ root: s1.root, parent: s2.revision, sequence: 3 }); const tr = s1.trustRoot; const boot = { revision: s1.revision, sequence: 1 }
+  const file = path.join(tmp(), 'policy-state.json'); const o = (extra = {}) => ({ trustRoot: tr, stateFile: file, bootstrap: boot, now: NOW, ...extra }); const stored = () => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null)
+  const v1 = verifyAcceptedSignedPolicy(s1.envelope, o()); assert.equal(v1.ok, true); assert.equal(stored(), null, 'verify wrote nothing'); assert.deepEqual(verifyAcceptedSignedPolicy(s2.envelope, o()).problems, ['POLICY.BOOTSTRAP_MISMATCH'], 'the bootstrap rule is part of verify')
+  assert.equal(stored(), null)
+  assert.deepEqual(commitAcceptedPolicy({ ok: true, policy: v1.policy }).problems, ['POLICY.NOT_VERIFIED'], 'only a result the store verified can be committed')
+  const stale = verifyAcceptedSignedPolicy(s1.envelope, o()) // a second process verified the same first revision against the SAME (absent) state
+  assert.deepEqual(commitAcceptedPolicy(v1), { ok: true, written: true }); assert.deepEqual({ r: stored().revision, s: stored().sequence }, { r: s1.revision, s: 1 })
+  const v2 = verifyAcceptedSignedPolicy(s2.envelope, o()); assert.equal(v2.ok, true); assert.equal(stored().sequence, 1, 'verifying the next revision does not advance the state')
+  assert.deepEqual(commitAcceptedPolicy(v2), { ok: true, written: true }); assert.equal(stored().sequence, 2)
+  const before = readFileSync(file, 'utf8'); assert.deepEqual(commitAcceptedPolicy(stale).problems, ['POLICY.STATE_MOVED'], 'the stale writer (verified against the absent state) is refused'); assert.equal(readFileSync(file, 'utf8'), before, 'the stored sequence was not lowered')
+  const v2again = verifyAcceptedSignedPolicy(s2.envelope, o({ now: NOW + 5000 })); assert.deepEqual(commitAcceptedPolicy(v2again), { ok: true, written: false }); assert.equal(readFileSync(file, 'utf8'), before, 'the same revision again rewrites nothing')
+  const v3 = verifyAcceptedSignedPolicy(s3.envelope, o()); const v2b = verifyAcceptedSignedPolicy(s2.envelope, o()); assert.equal(commitAcceptedPolicy(v3).ok, true); assert.equal(stored().sequence, 3)
+  assert.deepEqual(commitAcceptedPolicy(v2b).problems, ['POLICY.STATE_MOVED'], 'a writer that verified revision 2 before revision 3 was committed cannot lower the state'); assert.equal(stored().sequence, 3)
+  const v4 = verifyAcceptedSignedPolicy(s3.envelope, o()); const lockFile = `${file}.lock`; const held = acquireLock(lockFile, { execution_id: 'other', acquired_at: new Date().toISOString() }, { isHolderAlive: () => true, strict: true }); assert.equal(held.ok, true)
+  try { assert.deepEqual(commitAcceptedPolicy(v4).problems, ['POLICY.STATE_BUSY'], 'a live holder of the strict lock is never broken') } finally { releaseLock(lockFile, { execution_id: 'other', nonce: held.nonce }) }
+  assert.equal(existsSync(lockFile), false, 'no lock is left behind after a commit'); assert.deepEqual(commitAcceptedPolicy(v4), { ok: true, written: false })
+  assert.equal(existsSync(lockFile), false, 'the commit released its own lock (nonce-checked)')
+})
+
+test('Track 1 policy store, lock failure codes: a live concurrent start is POLICY.STATE_BUSY, an unwritable state directory is POLICY.STATE_UNWRITABLE, and every stale or ambiguous lock (unreadable lock, leftover takeover mutex, ambiguous takeover) is the distinct POLICY.STATE_LOCK_STALE; a dead holder is taken over', () => {
+  const fresh0 = { acquired_at: new Date().toISOString() }; for (const [code, want, holder] of [['LOCK.HELD', 'POLICY.STATE_BUSY', fresh0], ['LOCK.HELD', 'POLICY.STATE_LOCK_STALE', null], ['LOCK.HELD', 'POLICY.STATE_LOCK_STALE', { acquired_at: 'not a time' }], ['LOCK.HELD', 'POLICY.STATE_LOCK_STALE', { acquired_at: new Date(Date.now() + 3600_000).toISOString() }], ['LOCK.IO_ERROR', 'POLICY.STATE_UNWRITABLE'], ['LOCK.HELD_UNREADABLE', 'POLICY.STATE_LOCK_STALE'], ['LOCK.TAKEOVER_BUSY', 'POLICY.STATE_LOCK_STALE'], ['LOCK.AMBIGUOUS', 'POLICY.STATE_LOCK_STALE'], ['LOCK.SOMETHING_ELSE', 'POLICY.STATE_LOCK_STALE']]) assert.equal(policyLockProblem(code, holder), want, `${code} ${JSON.stringify(holder ?? null)}`)
+  const s1 = makeSignedPolicy(); const tr = s1.trustRoot; const boot = { revision: s1.revision, sequence: 1 }; const dir = tmp(); const dead = 2147483646 /* above every platform's PID range (Windows, Linux pid_max 4194304, macOS 99999): kill(pid, 0) reports ESRCH and no process can reuse it */; assert.throws(() => process.kill(dead, 0), (e) => e.code === 'ESRCH', 'the dead PID is dead')
+  const fresh = (name) => { const file = path.join(dir, name); const v = verifyAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: file, bootstrap: boot, now: NOW }); assert.equal(v.ok, true); return { file, v } }
+  const record = (pid, at = new Date().toISOString()) => JSON.stringify({ pid, nonce: 'n'.repeat(24), execution_id: 'policy-state', acquired_at: at })
+  { const { file, v } = fresh('garbage.json'); writeFileSync(`${file}.lock`, '{not json'); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_LOCK_STALE'], 'an unreadable lock file'); assert.equal(existsSync(file), false, 'nothing was written') }
+  { const { file, v } = fresh('mutex.json'); writeFileSync(`${file}.lock`, record(dead)); writeFileSync(`${file}.lock.takeover`, record(dead)); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_LOCK_STALE'], 'a dead holder AND a leftover takeover mutex: never broken automatically'); assert.equal(existsSync(file), false) }
+  { const { file, v } = fresh('dead.json'); writeFileSync(`${file}.lock`, record(dead)); assert.deepEqual(commitAcceptedPolicy(v), { ok: true, written: true }, 'a lock whose holder is verifiably gone is taken over'); assert.equal(existsSync(`${file}.lock`), false) }
+  { const { file, v } = fresh('live.json'); writeFileSync(`${file}.lock`, record(process.pid)); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_BUSY'], 'a live holder with a fresh acquisition time'); assert.equal(existsSync(file), false) }
+  for (const [name, at] of [['old', new Date(Date.now() - LOCK_MAX_AGE_MS - 60_000).toISOString()], ['unreadable', 'sometime']]) { const { file, v } = fresh(`reused-${name}.json`); writeFileSync(`${file}.lock`, record(process.pid, at)); assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_LOCK_STALE'], `a live PID with an ${name} acquisition time is a reused PID, not a concurrent start`); assert.equal(existsSync(file), false); assert.equal(existsSync(`${file}.lock`), true, 'the lock is never broken automatically') }
+  { const blocker = path.join(dir, 'a-file'); writeFileSync(blocker, 'x'); const file = path.join(blocker, 'state.json'); const v = verifyAcceptedSignedPolicy(s1.envelope, { trustRoot: tr, stateFile: file, bootstrap: boot, now: NOW })
+    if (v.ok) assert.deepEqual(commitAcceptedPolicy(v).problems, ['POLICY.STATE_UNWRITABLE'], 'a state directory that cannot be created') // Windows reports ENOENT for a path below a file
+    else assert.deepEqual(v.problems, ['POLICY.STATE_UNREADABLE'], 'POSIX reports ENOTDIR: refused already at verify (still never the bootstrap)') }
+})
+
+test('Track 1 policy store, concurrent and failing commits: the same statement verified by two starts is a no-op success for the second; a failing lock release after the write is a warning on an ok result (never an exception or a refusal); the verified statement is a frozen snapshot', () => {
+  const s1 = makeSignedPolicy(); const tr = s1.trustRoot; const boot = { revision: s1.revision, sequence: 1 }; const dir = tmp(); const o = (file) => ({ trustRoot: tr, stateFile: file, bootstrap: boot, now: NOW })
+  { const file = path.join(dir, 'two.json'); const a = verifyAcceptedSignedPolicy(s1.envelope, o(file)); const b = verifyAcceptedSignedPolicy(s1.envelope, o(file)); assert.deepEqual(commitAcceptedPolicy(a), { ok: true, written: true }); const before = readFileSync(file, 'utf8')
+    assert.deepEqual(commitAcceptedPolicy(b), { ok: true, written: false }, 'the second concurrent start verified exactly what is stored'); assert.equal(readFileSync(file, 'utf8'), before) }
+  // the hook fires right before the release: it either throws (what a Windows EPERM / EBUSY looks like to the caller) or replaces the lock under another nonce (the REAL releaseLock then refuses it with LOCK.NOT_HOLDER)
+  for (const [name, mk] of [['throws', () => () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) }], ['refuses', (file) => () => writeFileSync(`${file}.lock`, JSON.stringify({ pid: process.pid, nonce: 'x'.repeat(24), execution_id: 'policy-state' }))]]) {
+    const file = path.join(dir, `release-${name}.json`); const v = verifyAcceptedSignedPolicy(s1.envelope, o(file)); let r; assert.doesNotThrow(() => { r = commitAcceptedPolicy(v, { hook: (n) => { if (n === 'release') mk(file)() } }) }, name)
+    assert.deepEqual(r, { ok: true, written: true, release_warning: 'POLICY.STATE_LOCK_RELEASE_FAILED' }, name); assert.equal(JSON.parse(readFileSync(file, 'utf8')).revision, s1.revision, 'the write happened'); rmSync(`${file}.lock`, { force: true })
+  }
+  { const file = path.join(dir, 'snap.json'); const v = verifyAcceptedSignedPolicy(s1.envelope, o(file)); assert.ok(v.ok); v.policy = { revision: 'f'.repeat(64), signed: { sequence: 9 } } // a caller swapping the policy after verification changes nothing
+    assert.equal(commitAcceptedPolicy(v).ok, true); const st = JSON.parse(readFileSync(file, 'utf8')); assert.deepEqual({ r: st.revision, s: st.sequence }, { r: s1.revision, s: 1 }, 'the commit used the statement verified, not the result as it is now') }
 })
 
 test('A2 policy-bound recovery authority: a live start and a live ledger recovery exist only with the verified policy\'s authority; simulation is explicit; the registry injects the policy authority and refuses a caller\'s', async () => {

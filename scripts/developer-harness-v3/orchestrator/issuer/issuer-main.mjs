@@ -8,7 +8,7 @@
 import { readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
-import { loadAcceptedSignedPolicy } from '../../lib/policy-revision-store.mjs'
+import { commitAcceptedPolicy, verifyAcceptedSignedPolicy } from '../../lib/policy-revision-store.mjs'
 import { ISSUER_ROLE_OF_IDENTITY } from '../live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../live/policy-authority.mjs'
 import { Ledger } from '../ledger/ledger.mjs'
@@ -26,11 +26,13 @@ if ((Object.hasOwn(cfg, 'helper_launcher') || Object.hasOwn(cfg, 'endpoint_dir')
 if (!path.isAbsolute(cfg.facts_module)) fail('ISSUER.FACTS_MODULE_MUST_BE_ABSOLUTE')
 if (ISSUER_ROLE_OF_IDENTITY[cfg.identity] !== cfg.custody_role) fail('ISSUER.CUSTODY_ROLE_MISMATCH') // one identity, one account class
 let envelope; try { envelope = JSON.parse(readFileSync(cfg.signed_policy_file, 'utf8')) } catch { fail('ISSUER.POLICY_UNREADABLE') }
-const loaded = loadAcceptedSignedPolicy(envelope, { trustRoot: cfg.trust_root, stateFile: cfg.policy_state_file, bootstrap: cfg.policy_bootstrap ?? null }) // Gamma S8 (A1): never an older revision than the last accepted
+const loaded = verifyAcceptedSignedPolicy(envelope, { trustRoot: cfg.trust_root, stateFile: cfg.policy_state_file, bootstrap: cfg.policy_bootstrap ?? null }) // Gamma S8 (A1): never an older revision than the last accepted; Track 1: verification writes nothing
 if (!loaded.ok) fail(`ISSUER.POLICY_REJECTED:${loaded.problems[0]}`)
 if (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')
 const la = liveAuthorityFromPolicy(loaded.policy, { roles: [cfg.custody_role] }); if (!la.ok) fail(`ISSUER.LIVE_AUTHORITY_REFUSED:${la.problems[0]}`)
 if (la.authority.issuerKeyIds[cfg.identity] !== cfg.key_id) fail('ISSUER.KEY_NOT_THE_POLICY_KEY') // Gamma S8 (A3, P12.4): only the key the signed policy names for this identity signs (absent, superseded or revoked ids refused)
+const committed = commitAcceptedPolicy(loaded); if (!committed.ok) fail(`ISSUER.POLICY_REJECTED:${committed.problems[0]}`) // Track 1: the stored revision advances only now, after the pin, the live authority and the key were accepted: a refused start never advances it
+if (committed.release_warning) process.stderr.write(`${committed.release_warning}\n`) // the state was committed; only the lock file could not be removed (a dead holder's lock is taken over by the next start)
 const { createFacts } = await import(pathToFileURL(cfg.facts_module).href)
 const core = new IssuerCore({ identity: cfg.identity, keyId: cfg.key_id, keyDir: cfg.key_dir, ledger: Ledger.openReadOnly(cfg.ledger_file), policy: loaded.policy, facts: createFacts(cfg), storeFile: cfg.store_file })
 const srv = await startIssuerServer({ authority: la.authority, role: cfg.custody_role, core, launcher: cfg.helper_launcher ?? null, endpointFor: (h) => issuerEndpoint(h, cfg.endpoint_dir ? { baseDir: cfg.endpoint_dir } : {}) })

@@ -15,17 +15,19 @@ const SID = /^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$/
 export const ROLE_ACCOUNTS = Object.freeze({
   worker_supervisor: 'dh3-worker', review_supervisor: 'dh3-worker', delivery_verifier: 'dh3-reader', publisher: 'dh3-publisher', merge: 'dh3-merger', production_release: 'dh3-releaser',
   production_recovery: 'dh3-recovery', controller: 'dh3-controller', notifier: 'dh3-notifier',
-  // Gamma E-5 (AC-2): the SIX independent issuer custody classes — each its own account, never shared with another class or the controller (not in SHAREABLE). Delivery verification stays in dh3-reader.
+  // Gamma E-5 (AC-2): the independent issuer custody classes (six, then Track 1: eight) — each its own account, never shared with another class or the controller (not in SHAREABLE). Delivery verification stays in dh3-reader.
   issuer_tests: 'dh3-iss-tests', issuer_independent_review: 'dh3-iss-review', issuer_security_review: 'dh3-iss-security', issuer_generation: 'dh3-iss-generation',
   issuer_restore_admission: 'dh3-iss-restore', issuer_revocation: 'dh3-iss-revocation',
+  // Track 1 (owner decision): task_ingress and trusted_publisher each get their OWN issuer custody account (never the publisher broker account dh3-publisher, never another issuer class)
+  issuer_task_ingress: 'dh3-iss-ingress', issuer_trusted_publisher: 'dh3-iss-publication',
   // Gamma E-13 (correction 2): the owner-run ACCEPTANCE principal — its own non-admin account holding no secret, never the controller and never a service account; services accept an owner-signed acceptance
   // grant only from this SID, at their separate acceptance surface (transports/acceptance-service.mjs). It owns no port.
   acceptance_client: 'dh3-acceptance',
 })
 /** Gamma E-5 (AC-2): the issuer custody roles every live provisioning record must list (live-assembly.mjs refuses a record without them). */
-export const ISSUER_CUSTODY_ROLES = Object.freeze(['issuer_tests', 'issuer_independent_review', 'issuer_security_review', 'issuer_generation', 'issuer_restore_admission', 'issuer_revocation'])
+export const ISSUER_CUSTODY_ROLES = Object.freeze(['issuer_tests', 'issuer_independent_review', 'issuer_security_review', 'issuer_generation', 'issuer_restore_admission', 'issuer_revocation', 'issuer_task_ingress', 'issuer_trusted_publisher'])
 /** evidence-issuing identity -> the custody role (account) whose service holds its key; the reader's delivery_verifier key stays with dh3-reader */
-export const ISSUER_ROLE_OF_IDENTITY = Object.freeze({ orchestrator: 'issuer_tests', independent_reviewer: 'issuer_independent_review', security_reviewer: 'issuer_security_review', delivery_verifier: 'delivery_verifier' })
+export const ISSUER_ROLE_OF_IDENTITY = Object.freeze({ orchestrator: 'issuer_tests', independent_reviewer: 'issuer_independent_review', security_reviewer: 'issuer_security_review', task_ingress: 'issuer_task_ingress', trusted_publisher: 'issuer_trusted_publisher', delivery_verifier: 'delivery_verifier' })
 /**
  * classes whose roles legitimately run in ONE account (the worker supervisor runs both session kinds inside the isolated VM). V3 activation (notifier custody reconciliation): the notifier is its OWN account class
  * `dh3-notifier` holding the bot token; doc 63 §1/§8 had the controller hold it, which contradicted "the controller process never holds a secret" (CUSTODY.SECRET_IN_CONTROLLER). The controller holds only a scope token.

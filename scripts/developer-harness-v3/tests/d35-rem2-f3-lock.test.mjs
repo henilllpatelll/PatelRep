@@ -199,7 +199,7 @@ test('every production lock caller acquires in STRICT mode and releases with its
   const root = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/(\w:)/, '$1')), '..'); const found = []
   const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) { if (e.name !== 'tests') walk(p) } else if (e.name.endsWith('.mjs')) { const rel = path.relative(root, p).replace(/\\/g, '/'); if (rel !== 'lib/atomic.mjs' && /\bacquireLock\(/.test(readFileSync(p, 'utf8').replace(/\/\/[^\n]*/g, ''))) found.push(rel) } } }
   walk(root)
-  assert.deepEqual(found.sort(), ['ci/resumable-runner.mjs', 'orchestrator/exclusion/broker-fence-store.mjs', 'orchestrator/issuer/checkpoint-signer.mjs', 'orchestrator/ledger/disaster-recovery.mjs', 'orchestrator/recovery.mjs', 'runtime/launcher.mjs'], 'the complete caller list')
+  assert.deepEqual(found.sort(), ['ci/resumable-runner.mjs', 'lib/policy-revision-store.mjs', 'orchestrator/exclusion/broker-fence-store.mjs', 'orchestrator/issuer/checkpoint-signer.mjs', 'orchestrator/ledger/disaster-recovery.mjs', 'orchestrator/recovery.mjs', 'runtime/launcher.mjs'], 'the complete caller list')
   for (const rel of found) {
     const src = readFileSync(path.join(root, rel), 'utf8').split('\n').map((l) => l.replace(/\/\/.*$/, ''))
     const acquires = src.filter((l) => /\bacquireLock\(/.test(l)); const releases = src.filter((l) => /\breleaseLock\(/.test(l))

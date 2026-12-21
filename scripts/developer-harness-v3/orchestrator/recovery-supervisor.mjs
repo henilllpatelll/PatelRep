@@ -14,6 +14,7 @@ import { executeCleanup, planTaskCleanup } from './cleanup.mjs'
 import { reconcileSlot } from './recovery.mjs'
 import { suspendTechnically } from './suspension.mjs'
 import { holdWorker, preserveWorkerWide } from './worker-custody.mjs'
+import { enqueueOutbox } from './ledger/intents.mjs'
 
 export const SUPERVISOR_DEFAULTS = Object.freeze({
   maxAttempts: Object.freeze({ worker_replace: 3, unverified_termination: 5, checkpoint_restore: 4, provider_wait: 12, disk_pressure: 4 }),
@@ -82,6 +83,20 @@ function reportTermination(L, lease, r) {
 /** the task went to the owner for this lease (held work, or the bound): nothing re-checks it automatically until the owner resolves the task (Engine.ownerResolve starts a fresh epoch) */
 const escalated = (L, lease, code) => L.setMeta(terminationKey(lease.task_id), JSON.stringify({ lease_id: lease.lease_id, owner: true, code }))
 /**
+ * Track 1 (liveness): a CANCELLED task has no owner package, so its unverified lease used to hold the single reasoning slot, re-probe every circuitOpenMs forever and tell the owner nothing. The bounded
+ * re-probe stays (it is the only way to free the slot without new authority); on the FIRST exhaustion of a lease the owner gets exactly ONE system notice (genuine_blocker, dedupe key orphan-lease:<lease id>, so a
+ * later exhaustion of the same lease, a restart or a replay never sends a second one; a different lease is a different epoch with its own notice). The held slot is also shown by the governors projection.
+ * @returns {boolean} true only when this call enqueued the notice
+ */
+function orphanLeaseNotice(L, lease, a) {
+  const fresh = enqueueOutbox(L, { taskId: lease.task_id, kind: 'genuine_blocker', dedupeKey: `orphan-lease:${lease.lease_id}`, payload: { scope: 'the single reasoning slot (all AI work waits behind a cancelled task\'s lease)', reason: 'ORPHAN_LEASE_HELD', codes: ['ISOLATION.WORKER_TERMINATION_UNPROVABLE'],
+    task_id: lease.task_id, lease_id: lease.lease_id, attempts: a.attempts, next_reprobe_at: a.next_at, cancelled_task: true,
+    owner_step: 'A cancelled task\'s session could not be proven stopped; its lease holds the only AI slot. The controller re-checks about every 2 h and frees it once the session is proven ended. To free it sooner, end that session on the host. Warning: dh3 stop halts the SHARED worker and can put OTHER tasks\' unpreserved work under a custody hold only you can release; check dh3 status first.',
+    why_not_automatic: 'The controller never frees a slot on a guess: it needs proof that the session ended, and a cancelled task has no other path to supply it.' } })
+  if (fresh) L.recordRecovery(lease.task_id, 'orphan_lease_owner_notified', { lease_id: lease.lease_id, attempts: a.attempts, reopen_at: a.next_at })
+  return fresh
+}
+/**
  * Gamma S11 (Sonnet S10 F1) — the ONE coordinated retry path of an ORPHANED live lease (one this controller is not running), shared by Engine.tick and the scheduler round (engine.reconcileOrphans) and by the
  * start-up reconciliation (recovery.mjs recoverOnStart). Before S11 those reconciled every held lease on every call and returned `held`: superviseIncident (reached only from advance) never ran for a lease
  * holder, so the documented bound and the S9 N1 owner routing were unreachable.
@@ -94,9 +109,12 @@ const escalated = (L, lease, code) => L.setMeta(terminationKey(lease.task_id), J
  */
 export async function superviseOrphan(e, lease, { reason = 'WORKER_TERMINATED' } = {}) {
   const L = e.ledger; const taskId = lease.task_id; const cfg = cfgOf(e); const t = L.getTask(taskId)
-  const st = terminationState(L, taskId); const bound = st?.lease_id === lease.lease_id
+  let st = terminationState(L, taskId); let bound = st?.lease_id === lease.lease_id
   const live = () => L.liveLeases().some((x) => x.lease_id === lease.lease_id)
   const row = () => attemptsOf(L, taskId, TERMINATION)
+  // Track 1 (M1): a lease escalated to the owner (blocked for a decision) whose task was THEN cancelled has no decision left to wait for (cancel is the owner's answer, and a cancelled task is never resolved): it starts a
+  // fresh CANCELLED epoch — the escalation and its attempts are forgotten and the bounded re-probe runs again (its one notice follows at its exhaustion), instead of returning below for ever
+  if (bound && st.owner === true && (!t || t.cancelled)) { L.recordRecovery(taskId, 'orphan_lease_cancelled_after_escalation', { lease_id: lease.lease_id, escalation: st.code ?? null }); resetTermination(L, taskId); st = null; bound = false }
   if (bound && st.owner === true) return { cleared: false, code: st.code ?? 'RECOVERY.OWNER_DECISION_REQUIRED', next_at: null }
   if (bound && row() && L.now() < row().next_at) return { cleared: false, code: row().last_code ?? 'RECOVERY.HOST_TERMINATION_UNVERIFIED', next_at: row().next_at }
   const inc = pendingIncident(L, taskId)
@@ -109,7 +127,7 @@ export async function superviseOrphan(e, lease, { reason = 'WORKER_TERMINATED' }
   const r = await reconcileSlot(e, { reason, lease })
   if (r.cleared) { if (st) resetTermination(L, taskId); if (inc?.kind === TERMINATION && inc.detail?.lease_id === lease.lease_id) clearIncident(L, taskId); return r }
   if (!bound) { resetTermination(L, taskId); L.setMeta(terminationKey(taskId), JSON.stringify({ lease_id: lease.lease_id })) } // the count belongs to THIS lease, bound before anything is counted
-  if (!t || t.cancelled) { const a = attempt(L, taskId, TERMINATION, cfg, r.code ?? null); if (a.exhausted) L.recordRecovery(taskId, 'recovery_circuit_open', { incident: TERMINATION, attempts: a.attempts, reopen_at: a.next_at, cancelled: true }); return { ...r, next_at: a.next_at } }
+  if (!t || t.cancelled) { const a = attempt(L, taskId, TERMINATION, cfg, r.code ?? null); if (a.exhausted) { L.recordRecovery(taskId, 'recovery_circuit_open', { incident: TERMINATION, attempts: a.attempts, reopen_at: a.next_at, cancelled: true }); orphanLeaseNotice(L, lease, a) } return { ...r, next_at: a.next_at } }
   const held = reportTermination(L, lease, r)
   if (r.held) { heldForOwner(e, taskId, held, r.problems ?? []); escalated(L, lease, r.code ?? 'RECOVERY.WORK_PRESERVATION_UNVERIFIED'); return { ...r, next_at: null } } // S9 N1: the owner's decision, never counted
   const a = attempt(L, taskId, TERMINATION, cfg, r.code ?? null)

@@ -50,7 +50,7 @@ export async function run({ argv, stdin, stdout, stderr, nowMs = Date.now() }) {
   const o = parseArgs(argv); if (!o || !o['--challenge'] || !o['--key-dir'] || !o['--key-id']) return refuse('SIGNER_CLI.USAGE', EXIT.USAGE)
   let now = nowMs; if (o['--now'] !== undefined) { if (!/^\d{10,16}$/.test(o['--now'])) return refuse('SIGNER_CLI.USAGE', EXIT.USAGE); now = Number(o['--now']); say('NOTE: SIMULATED CLOCK in use (--now); never use this for a real decision.') }
   if (o['--expect-id'] !== undefined && !/^oa-[0-9a-f]{40}$/.test(o['--expect-id'])) return refuse('SIGNER_CLI.USAGE', EXIT.USAGE)
-  const issuer = o['--issuer'] ?? 'task_ingress'
+  const issuer = o['--issuer'] ?? 'owner'
 
   // one line reader serves both the (optional) document line and the confirmation line, so `-` and an interactive confirmation can share stdin
   const rl = createInterface({ input: stdin, crlfDelay: Infinity }); const lines = []; let ended = false; let wake = null

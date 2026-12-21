@@ -7,7 +7,7 @@ const short = (x) => (typeof x === 'string' && /^[0-9a-f]{40}$/.test(x) ? x.slic
 const F = {
   delivery_status: ['pr_number', 'candidate_sha', 'merge_commit_sha', 'method', 'release_id', 'version', 'target_sha', 'decision', 'code', 'strategy', 'failure_class', 'restored_version', 'corrective_task', 'action', 'cause', 'scope'],
   completion: ['outcome', 'release_id', 'version'],
-  genuine_blocker: ['reason', 'scope', 'waiting_tasks', 'head_sha'],
+  genuine_blocker: ['reason', 'scope', 'waiting_tasks', 'head_sha', 'lease_id'],
   production_incident: ['release_id', 'code', 'state'],
   technical_suspension: ['disposition', 'epoch', 'automatic_resume_at'],
   maintenance_alert: ['job', 'code', 'state', 'opens', 'reopens', 'last_code'],

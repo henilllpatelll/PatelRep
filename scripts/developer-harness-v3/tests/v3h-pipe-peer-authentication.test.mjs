@@ -14,6 +14,7 @@ import { createAccountService } from '../transports/account-service.mjs'
 import { accountEndpoint, createIpcClient } from '../transports/ipc-client.mjs'
 import { clientIdentityOf, createPipeConnector, endpointOk, pipeClientVerifier, serverIdentityOf, servePipe, servePipeAccountService } from '../transports/pipe-helper.mjs'
 import { makeSignedPolicy, sid, SYNTH_ACCOUNTS } from './support/signed-policy.mjs'
+import { LIVE_AUTHORITY_ISSUER_ROLES } from '../authority/contract.mjs'
 import { ISSUER_CUSTODY_ROLES, ISSUER_ROLE_OF_IDENTITY, ROLE_ACCOUNTS, provisioningProblems, secretMaterialProblems } from '../orchestrator/live/custody.mjs'
 import { assembleLive } from '../orchestrator/live/live-assembly.mjs'
 
@@ -172,10 +173,17 @@ test('E-4 pin and authority: only a SIGNED policy authority supplies the helper;
 })
 
 // ---- Gamma E-5 (AC-2 / AC-3): independent issuer custody and a secret-free controller
-test('E-5 custody classes (AC-2): six independent issuer classes, each a distinct account that is never the controller nor shared with another class; delivery verification stays with dh3-reader; the live assembly refuses a record without them', () => {
-  assert.deepEqual([...ISSUER_CUSTODY_ROLES].sort(), ['issuer_generation', 'issuer_independent_review', 'issuer_restore_admission', 'issuer_revocation', 'issuer_security_review', 'issuer_tests'])
-  assert.equal(new Set(ISSUER_CUSTODY_ROLES.map((r) => ROLE_ACCOUNTS[r])).size, 6, 'six account classes'); assert.equal(ROLE_ACCOUNTS.delivery_verifier, 'dh3-reader'); assert.equal(ISSUER_ROLE_OF_IDENTITY.delivery_verifier, 'delivery_verifier')
+test('E-5 custody classes (AC-2): eight independent issuer classes (Track 1: task_ingress and trusted_publisher have their own), each a distinct account that is never the controller nor shared with another class; delivery verification stays with dh3-reader; the live assembly refuses a record without them', () => {
+  assert.deepEqual([...ISSUER_CUSTODY_ROLES].sort(), ['issuer_generation', 'issuer_independent_review', 'issuer_restore_admission', 'issuer_revocation', 'issuer_security_review', 'issuer_task_ingress', 'issuer_tests', 'issuer_trusted_publisher'])
+  assert.equal(new Set(ISSUER_CUSTODY_ROLES.map((r) => ROLE_ACCOUNTS[r])).size, 8, 'eight account classes'); assert.equal(ROLE_ACCOUNTS.delivery_verifier, 'dh3-reader'); assert.equal(ISSUER_ROLE_OF_IDENTITY.delivery_verifier, 'delivery_verifier')
   assert.deepEqual(provisioningProblems(SYNTH_ACCOUNTS, ISSUER_CUSTODY_ROLES), [])
+  const rec0 = (f) => { const r = structuredClone(SYNTH_ACCOUNTS); f(r.roles, r); return provisioningProblems(r, [...ISSUER_CUSTODY_ROLES, 'publisher']) }
+  // Track 1 (owner decision): every evidence identity the signed policy names an issuer key for has its own custody role and account; task_ingress and trusted_publisher are NOT in the publisher broker account
+  for (const id of LIVE_AUTHORITY_ISSUER_ROLES) { const role = ISSUER_ROLE_OF_IDENTITY[id]; assert.ok(typeof role === 'string' && Object.hasOwn(ROLE_ACCOUNTS, role), `${id} has a custody role`) }
+  assert.deepEqual([ISSUER_ROLE_OF_IDENTITY.task_ingress, ISSUER_ROLE_OF_IDENTITY.trusted_publisher], ['issuer_task_ingress', 'issuer_trusted_publisher']); assert.deepEqual([ROLE_ACCOUNTS.issuer_task_ingress, ROLE_ACCOUNTS.issuer_trusted_publisher], ['dh3-iss-ingress', 'dh3-iss-publication'])
+  assert.ok(![ROLE_ACCOUNTS.issuer_task_ingress, ROLE_ACCOUNTS.issuer_trusted_publisher].includes(ROLE_ACCOUNTS.publisher), 'not the publisher broker account')
+  assert.ok(rec0((R) => { delete R.issuer_task_ingress }).includes('CUSTODY.ROLE_NOT_PROVISIONED:issuer_task_ingress')); assert.ok(rec0((R) => { delete R.issuer_trusted_publisher }).includes('CUSTODY.ROLE_NOT_PROVISIONED:issuer_trusted_publisher'))
+  assert.ok(rec0((R) => { R.issuer_trusted_publisher.sid = R.publisher.sid }).some((p) => p.startsWith('CUSTODY.ACCOUNT_SHARED')), 'the trusted_publisher issuer in the publisher broker account'); assert.ok(rec0((R) => { R.issuer_trusted_publisher.account = 'dh3-publisher' }).includes('CUSTODY.ROLE_WRONG_ACCOUNT:issuer_trusted_publisher'))
   const rec = (f) => { const r = structuredClone(SYNTH_ACCOUNTS); f(r.roles, r); return provisioningProblems(r, ISSUER_CUSTODY_ROLES) }
   assert.ok(rec((R) => { R.issuer_security_review.sid = R.issuer_independent_review.sid }).some((p) => p.startsWith('CUSTODY.ACCOUNT_SHARED')), 'the review and security-review issuers in one account')
   assert.ok(rec((R, r) => { R.issuer_revocation.sid = r.controller_sid }).includes('CUSTODY.ROLE_IN_CONTROLLER_ACCOUNT:issuer_revocation'), 'an issuer in the controller account')
@@ -183,6 +191,7 @@ test('E-5 custody classes (AC-2): six independent issuer classes, each a distinc
   assert.ok(rec((R) => { delete R.issuer_restore_admission }).includes('CUSTODY.ROLE_NOT_PROVISIONED:issuer_restore_admission'))
   const s = makeSignedPolicy({ edit: (la) => { delete la.accounts.roles.issuer_tests } }); assert.ok(s.policy, s.problems?.join())
   assert.ok(assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: s.policy }).problems.includes('CUSTODY.ROLE_NOT_PROVISIONED:issuer_tests'), 'a live record without the issuer custody classes is refused')
+  for (const role of ['issuer_task_ingress', 'issuer_trusted_publisher']) { const t = makeSignedPolicy({ edit: (la) => { delete la.accounts.roles[role] } }); assert.ok(t.policy, t.problems?.join()); assert.ok(assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: t.policy }).problems.includes(`CUSTODY.ROLE_NOT_PROVISIONED:${role}`), `a live record without ${role} is refused`) }
 })
 
 test('E-5 controller secret isolation (AC-3): the controller-side issuer client, issuer IPC and pipe driver read no secret file and hold no secret; the policy-derived live configuration carries no secret material', () => {

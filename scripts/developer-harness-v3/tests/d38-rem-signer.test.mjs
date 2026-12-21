@@ -10,6 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ownerHarness, api, st } from './d38-helpers.mjs'
 import { decodeEnvelope, encodeEnvelope, renderChallenge, challengeIdOf } from '../ops/owner/document.mjs'
+import { GAMMA_MUTATIONS } from '../ops/sim/mutations-gamma.mjs'
 import { signOwnerDecision } from '../ops/owner-signer/signer.mjs'
 import { confirmationPhrase, EXIT } from '../ops/owner-signer/cli.mjs'
 import { deactivationMarker } from '../orchestrator/issuer/key-custody.mjs'
@@ -114,9 +115,9 @@ test('refusals each carry a FIXED code and exit status, and never an envelope: e
   assert.equal(h.ledger.db.prepare("SELECT COUNT(*) c FROM evidence WHERE evidence_type='owner_decision'").get().c, 0); assert.ok(existsSync(s.file)); h.close()
 })
 
-test('issuerIdentity is a parameter of the signer (today task_ingress, P11 moves it to owner); it is a validated label, never taken from the document, and the controller still verifies the key against its policy', async () => {
+test('issuerIdentity is a parameter of the signer (the default is owner, the only issuer authority-contract.json owner_decision names; a pre-P11 controller passes task_ingress); it is a validated label, never taken from the document, and the controller still verifies the key against its policy', async () => {
   const h = await ownerHarness(); const a = api(h, 'iss'); h.block(a); const ch = h.ask(a, 'unblock'); const base = { document: ch.document, claimedId: ch.challenge.challenge_id, keyDir: h.dirs.keys, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now() }
-  assert.equal(signOwnerDecision(base).envelope.payload.issuer_identity, 'task_ingress', 'default unchanged')
+  assert.equal(signOwnerDecision(base).envelope.payload.issuer_identity, 'owner', 'the default issuer is owner (Track 1)')
   const other = h.ownerIdentity === 'owner' ? 'task_ingress' : 'owner' // the identity the controller does NOT pin for the owner key in the current mode
   const o = signOwnerDecision({ ...base, issuerIdentity: other }); assert.ok(o.ok); assert.equal(o.envelope.payload.issuer_identity, other)
   const right = signOwnerDecision({ ...base, issuerIdentity: h.ownerIdentity }); assert.ok(right.ok); assert.equal(right.envelope.payload.issuer_identity, h.ownerIdentity)
@@ -125,6 +126,8 @@ test('issuerIdentity is a parameter of the signer (today task_ingress, P11 moves
   // the controller pins the owner key under ONE identity (task_ingress today, `owner` with P11): an envelope issued under the other identity is NOT accepted
   const rej = h.od.submit(o.envelope, { channel: 'test' }); assert.equal(rej.ok, false); assert.equal(st(h, a), 'blocked')
   const s = await setup(); const r = await runCli(s.args(['--issuer', other]), { stdin: `${confirmationPhrase(s.ch.document)}\n` }); assert.equal(r.code, 0, r.stderr); assert.equal(decodeEnvelope(r.stdout.trim()).envelope.payload.issuer_identity, other, 'the CLI passes --issuer through')
+  const noFlag = s.args(); const at = noFlag.indexOf('--issuer'); if (at >= 0) noFlag.splice(at, 2); assert.ok(!noFlag.includes('--issuer'))
+  const d = await runCli(noFlag, { stdin: `${confirmationPhrase(s.ch.document)}\n` }); assert.equal(d.code, 0, d.stderr); assert.equal(decodeEnvelope(d.stdout.trim()).envelope.payload.issuer_identity, 'owner', 'the CLI default issuer is owner')
   refusedWith(await runCli(s.args(['--issuer', 'Not Valid']), { stdin: `${confirmationPhrase(s.ch.document)}\n` }), 'SIGNER.BAD_ISSUER_IDENTITY', EXIT.CHALLENGE); s.h.close(); h.close()
 })
 
@@ -133,7 +136,16 @@ test('the signing client stays independent: it imports only the document module,
   assert.deepEqual(imports, ['../../orchestrator/issuer/key-custody.mjs', '../owner/document.mjs', './signer.mjs', 'node:fs', 'node:readline', 'node:url'])
   for (const m of imports) assert.ok(!/ledger|engine|projection|notify|telegram|dashboard|decision\.mjs|challenge\.mjs|controller/.test(m), m)
   const walk = (d, out = []) => { for (const e of readdirSync(path.join(V3, d), { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p, out); else if (e.name.endsWith('.mjs')) out.push(p) } return out }
-  for (const f of [...walk('ops'), ...walk('orchestrator'), ...walk('runtime')].filter((x) => !x.includes('owner-signer'))) assert.ok(!/owner-signer/.test(src(f).replace(/\/\/.*$/gm, '')), `${f} must not import the signer or its client`)
+  // Track 1: the ONE exempt file is the Gamma mutation registry, by EXACT path (precedent: d38-final-owner lists registry files by path): it must name the signer files it mutates, as DATA. Any other ops/ or orchestrator/ file naming
+  // the signer (and any new registry) still fails. Compensating checks below keep the exemption honest: the registry has no import of any kind and every mention is the target path of a mutation tuple.
+  const REGISTRY = 'ops/sim/mutations-gamma.mjs'; const norm = (x) => x.replace(/\\/g, '/'); const exempt = (x) => norm(x) === REGISTRY; const namesSigner = (text) => /owner-signer/.test(text.replace(/\/\/.*$/gm, ''))
+  const offenders = (files, read) => files.filter((x) => !norm(x).includes('ops/owner-signer') && !exempt(x) && namesSigner(read(x)))
+  assert.deepEqual(['ops/sim/mutations-gamma.mjs', 'ops\\sim\\mutations-gamma.mjs'].map(exempt), [true, true]); assert.deepEqual(['ops/sim/mutations-d39.mjs', 'ops/sim/mutations-gamma2.mjs', 'ops/sim/sub/mutations-gamma.mjs', 'orchestrator/sim/mutations-gamma.mjs', 'ops/notify/policy.mjs'].map(exempt), [false, false, false, false, false], 'exactly one path is exempt')
+  assert.deepEqual(offenders(['ops/notify/planted.mjs', 'orchestrator/planted.mjs', 'ops/sim/mutations-d39.mjs', REGISTRY], () => "const p = 'ops/owner-signer/signer.mjs'"), ['ops/notify/planted.mjs', 'orchestrator/planted.mjs', 'ops/sim/mutations-d39.mjs'], 'a planted mention in any other file (a new registry included) is caught'); assert.equal(namesSigner("// owner-signer in a comment only\nconst a = 1"), false)
+  for (const f of [...walk('ops'), ...walk('orchestrator'), ...walk('runtime')]) assert.deepEqual(offenders([f], src), [], `${f} must not import the signer or its client`)
+  { const reg = src(REGISTRY) /* RAW text: stripping `//...` would let a 'http://' string hide an import on the same line */; const targets = GAMMA_MUTATIONS.filter((m) => m[1].startsWith('ops/owner-signer/')).length
+    assert.ok(!/^\s*import\b/m.test(reg) && !/\bimport\s*\(/.test(reg) && !/\brequire\s*\(/.test(reg), 'the exempt registry has no static import, no dynamic import and no require'); assert.ok(targets >= 2, 'the registry mutates the signer files')
+    assert.equal(reg.split('owner-signer').length - 1, targets, 'every mention of the signer in the registry is the target path of a mutation tuple') }
   const sg = src('ops/owner-signer/signer.mjs'); for (const m of sg.matchAll(/from '([^']+)'/g)) assert.ok(!/ledger|engine|orchestrator\/(?!issuer\/key-custody)|projection|notify|telegram|dashboard|decision\.mjs|challenge\.mjs/.test(m[1]), m[1])
   // the module is inert when imported (this very test imported it): importing started no prompt and read no stdin
   assert.equal(typeof confirmationPhrase, 'function'); assert.equal(Object.isFrozen(EXIT), true); assert.deepEqual(Object.values(EXIT).sort(), [0, 2, 3, 4, 5, 6, 7])
