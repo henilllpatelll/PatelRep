@@ -363,6 +363,27 @@
           "to": "dd8b99f125eed098aeba3b804ddd6b9831afb390a1030671e2ee5b6f87365d0d"
         }
       ]
+    },
+    {
+      "id": "PT-0017",
+      "pull_request": 329,
+      "head_sha": "b97f3b2541e1a7ea8952badef02002427a8ec8d7",
+      "approved_by": "owner",
+      "approved_on": "2026-12-21",
+      "expires_on": "2026-12-28",
+      "reason": "Pre-merge dh3-d33 re-pin inside PR 329 (Track 1 review cycle: owner-applied protected proposal P15, digest 96ecf34a, independent review GO WITH CONDITIONS): reviewed source 8ede3716, closure 253 files (5 changed), plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "c51f12ed7c2ef2b3442c8119c3009a1dbd2aa1fa304d4871d88e790e869767f8",
+          "to": "75c8de2ed84093d31afed292c0996f2787e3bc1b8b42091bbe08d431b7b8744e"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "dd8b99f125eed098aeba3b804ddd6b9831afb390a1030671e2ee5b6f87365d0d",
+          "to": "69a37a00cb73a7a415b02376e4dfdb34faa1860879e7df03100fd0f4f9db07b8"
+        }
+      ]
     }
   ]
 }
