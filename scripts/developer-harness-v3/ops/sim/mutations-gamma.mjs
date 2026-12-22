@@ -531,7 +531,7 @@ export const GAMMA_MUTATIONS = [
   ["M784 G-WORKER-ACCOUNT stage 2 (round 5 D3): no plan sets the module path first","infra/accounts.mjs","  '  $env:PSModulePath = \"$w0\\\\System32\\\\WindowsPowerShell\\\\v1.0\\\\Modules\"',","  '  $w9 = 0',","v3z-accounts"],
   ["M785 G-WORKER-ACCOUNT stage 2 (round 5 D5): a collector without a link check is skipped, not refused","transports/service-entry.mjs","typeof collect.chainOk !== 'function' ||","","v3z-service-entry"],
   ["M786 G-WORKER-ACCOUNT stage 2 (round 5 D5): the service gate does not look for links on the way to what it executes","transports/service-entry.mjs","|| !collect.chainOk(things.map(([, p]) => p))","|| false","v3z-service-entry"],
-  ["M787 G-WORKER-ACCOUNT stage 2 (round 5 worker root): the account is not disabled first","infra/accounts.mjs","    '    Disable-LocalUser -SID $sid',\n","","v3z-accounts"],
+  ["M787 G-WORKER-ACCOUNT stage 2 (round 5 worker root): the account is not disabled first","infra/accounts.mjs","    '      Disable-LocalUser -SID $sid',\n","","v3z-accounts"],
   ["M788 G-WORKER-ACCOUNT stage 2 (round 5 worker root): processes of the SID are not refused after the disable","infra/accounts.mjs","    \"    if ($left.Count) { throw 'processes of dh3-worker still run' }\",\n","","v3z-accounts"],
   ["M789 G-WORKER-ACCOUNT stage 2 (round 5 worker root): another scheduled task of the SID is not refused","infra/accounts.mjs","    \"  if ($odd.Count) { throw 'another scheduled task runs as dh3-worker' }\",\n","","v3z-accounts"],
   ["M790 G-WORKER-ACCOUNT stage 2 (round 5 worker root): the account is not re-enabled in the finally","infra/accounts.mjs","    '      try { Enable-LocalUser -SID $sid }',","    '      try { $y = 0 }',","v3z-accounts"],
@@ -541,6 +541,12 @@ export const GAMMA_MUTATIONS = [
   ["M794 G-WORKER-ACCOUNT stage 2 (round 5 worker root): the verification does not require a protected DACL","infra/accounts.mjs","    \"    if (-not $a.AreAccessRulesProtected) { throw 'root not protected' }\",\n","","v3z-accounts"],
   ["M795 G-WORKER-ACCOUNT stage 2 (round 5 worker root): the verification does not require an empty new root","infra/accounts.mjs","    \"    if ($inside.Count) { throw 'the new root is not empty' }\",\n","","v3z-accounts"],
   ["M796 G-WORKER-ACCOUNT stage 2 (round 5 worker root): no recovery step after a failed move","infra/accounts.mjs","    '      \"  2. Rename $old back to dh3\"',\n","","v3z-accounts"],
+  ["M797 G-WORKER-ACCOUNT stage 2 (round 6 process check): a process that exited after a failed owner query still stops the plan","infra/accounts.mjs","    '        continue',\n","","v3z-accounts"],
+  ["M798 G-WORKER-ACCOUNT stage 2 (round 6 process check): a failed owner query of a process that still exists is skipped","infra/accounts.mjs","    '        if ($still) {',","    '        if ($false) {',","v3z-accounts"],
+  ["M799 G-WORKER-ACCOUNT stage 2 (round 6 process check): a missing Sid property is not handled under StrictMode","infra/accounts.mjs","    '      if ($sp -and $sp.Value -eq $sid) { $left += $wp0 }',","    '      if ($o.Sid -eq $sid) { $left += $wp0 }',","v3z-accounts"],
+  ["M800 G-WORKER-ACCOUNT stage 2 (round 6 enabled state): the account is disabled and re-enabled although it was disabled before","infra/accounts.mjs","    '    if ($wasOn) {',","    '    if ($true) {',","v3z-accounts"],
+  ["M801 G-WORKER-ACCOUNT stage 2 (round 6 enabled state): the previous state is not recorded","infra/accounts.mjs","    '  $wasOn = [bool]$u.Enabled',\n","    '  $wasOn = $true',\n","v3z-accounts"],
+  ["M802 G-WORKER-ACCOUNT stage 2 (round 6 header): the re-enable command is not printed for a closed window","infra/accounts.mjs","    '# it with: Enable-LocalUser -Name dh3-worker',\n","","v3z-accounts"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -825,4 +831,10 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M794: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
   M795: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
   M796: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
+  M797: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
+  M798: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
+  M799: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
+  M800: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
+  M801: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
+  M802: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
 })
