@@ -408,7 +408,13 @@ jobs:
       - name: Scan Python deps
         run: |
           pip install pip-audit
-          cd apps/api && pip-audit -r requirements.txt --strict
+          cd apps/api
+          # TEMPORARY, owner-approved 2026-12-22, ends by itself after 2027-01-05 (UTC): CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9
+          # (Pillow <= 13.0.0, crash in ImageMath integer division). No fixed release exists yet; 13.1.0 is planned for 2027-01-02.
+          # PatelRep never calls ImageMath. Remove this block once 13.1.0 is out. Pinned by scripts/security-scan-contract.test.mjs.
+          exception=()
+          if [ "$(date -u +%Y%m%d)" -le 20270105 ]; then exception=(--ignore-vuln CVE-2026-137940); fi
+          pip-audit -r requirements.txt --strict "${exception[@]}"
       - name: Install web deps
         run: cd apps/web && npm ci
       - name: Scan Node deps

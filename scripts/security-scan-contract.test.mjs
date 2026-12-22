@@ -29,10 +29,45 @@ test('Security Scan audits cannot be masked by continue-on-error', () => {
   assert.doesNotMatch(securityJob(), /continue-on-error/)
 })
 
-test('Security Scan carries no vulnerability ignore exceptions', () => {
-  const job = securityJob()
-  assert.doesNotMatch(job, /--ignore-vuln|--ignore\b/)
-  assert.doesNotMatch(job, /audit-level=(critical|none)/)
+// The ONLY permitted exception (owner decision 2026-12-22): one advisory, with a fixed end date. Another id, a later date or a second
+// exception needs a reviewed change here. Once Pillow 13.1.0 is released, delete the workflow block and this constant.
+const PILLOW_EXCEPTION = '          if [ "$(date -u +%Y%m%d)" -le 20270105 ]; then exception=(--ignore-vuln CVE-2026-137940); fi\n'
+
+test('Security Scan carries no vulnerability ignore exception except the single dated Pillow one', () => {
+  const job = securityJob().replace(/\r\n/g, '\n')
+  assert.equal(job.split(PILLOW_EXCEPTION).length, 2, 'exactly the reviewed line, once')
+  const rest = job.replace(PILLOW_EXCEPTION, '')
+  assert.doesNotMatch(rest, /--ignore-vuln|--ignore\b/)
+  assert.doesNotMatch(rest, /audit-level=(critical|none)/)
+  assert.deepEqual(job.match(/\bexception\+?=/g), ['exception=', 'exception='], 'the list starts empty and is set only by that line')
+})
+
+test('the Pillow exception ends by itself, ignores only its own advisory and never hides an audit failure', () => {
+  const job = securityJob().replace(/\r\n/g, '\n')
+  const from = job.indexOf('          pip install pip-audit\n')
+  const script = job.slice(from, job.indexOf('      - name: Install web deps')).split('\n').map((l) => l.replace(/^ {10}/, '')).join('\n')
+  const audit = (day, status = 0) => {
+    const stubs = `pip() { :; }; cd() { :; }; date() { echo ${day}; }; pip-audit() { echo "AUDIT $*"; return ${status}; }\n`
+    const run = spawnSync('bash', ['-e', '-c', stubs + script], { env: { PATH: process.env.PATH }, encoding: 'utf8' })
+    return { status: run.status, out: run.stdout.trim() }
+  }
+  for (const day of ['20261222', '20270105']) assert.deepEqual(audit(day), { status: 0, out: 'AUDIT -r requirements.txt --strict --ignore-vuln CVE-2026-137940' }, day)
+  for (const day of ['20270106', '20280101']) assert.deepEqual(audit(day), { status: 0, out: 'AUDIT -r requirements.txt --strict' }, day)
+  assert.equal(audit('20261222', 1).status, 1, 'any other finding still fails the job')
+})
+
+test('PatelRep does not call the feature the Pillow exception is about (ImageMath)', () => {
+  const hits = []
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === '.venv' || e.name === '__pycache__') continue
+      const p = path.join(dir, e.name)
+      if (e.isDirectory()) walk(p)
+      else if (e.name.endsWith('.py') && fs.readFileSync(p, 'utf8').includes('ImageMath')) hits.push(p)
+    }
+  }
+  walk(path.join(ROOT, 'apps', 'api'))
+  assert.deepEqual(hits, [])
 })
 
 test('pip-audit fails when a dependency cannot be audited', () => {
