@@ -1,0 +1,54 @@
+# Developer Harness V3 — 82 Native helpers, controller account and the worker service entry (G-WORKER-ACCOUNT stage 2 preparation)
+
+**Status.** Implementation and owner procedure (2026-12-22). It closes no gate and activates nothing: V3 stays **inactive**, and no real key, policy, account or task
+exists because of it. Owner decisions 2026-12-21: the scheduled task uses an S4U logon (no stored password); one reviewed change for the whole batch.
+
+## 1. What it adds
+| Part | Files | Purpose |
+|---|---|---|
+| Native helpers | `infra/native-helpers.mjs` (`build`, `plan`, `install`, `verify`, `pins`) | a repeatable build of `native/dh3-{job,exclusion,pipe}-helper.cs` and an elevated install to `%ProgramFiles%\PatelRep\dh3-native\<reviewed sha>\` |
+| Launch check (M4) | `native-helper-driver.mjs`, `policy-authority.mjs` | a helper pinned by a real (non-test) signed policy runs only from that directory, and only while the file and its directories are administrator-only |
+| Pipe acceptance | `native/acceptance-pipe-windows.mjs`, `native/acceptance-pipe-peer-windows.mjs` | local Windows acceptance of the pipe helper; phase B needs a second account |
+| Accounts | `infra/accounts.mjs` (`plan`, `worker-root-plan`, `check`) | owner commands for `dh3-controller`, the worker root change of doc 78, and a strict read-only check |
+| Service entry | `transports/service-entry.mjs`, `transports/supervisor/supervisor-main.mjs` | the production start of the worker supervisor |
+| Scheduled task | `infra/service-task.mjs` (`plan`, `check`) | the S4U task for `dh3-worker` and a strict check of its exported definition |
+
+## 2. Helper build and trust
+The Roslyn compiler with `/deterministic` gives byte-identical output; the legacy Framework compiler does not and is not used. A build in the owner's account proves
+that the result is repeatable, not that nobody tampered with it. The elevated `install` therefore runs only from the administrator-only `dh3-code` copy, checks that
+copy against the closure digest the owner takes from the merged pull request, rebuilds the helpers in an administrator-only staging directory and refuses unless the
+result equals the recorded digests.
+
+## 3. Service entry
+Fixed refusal order: configuration (an administrator-only file under `%ProgramFiles%\PatelRep\dh3-service\`), account root, trust root, signed policy and its pin, live
+authority, runtime, fences and custody, VM image. Before the key ceremony it always refuses. The accepted policy revision is stored only after serving succeeds. While
+serving, an expired policy refuses every request, ends running ones and stops the service. The VM image must equal the signed policy's `worker.image_sha256` at start and
+before every boot; previously nothing compared the two before the boot. Session planning and attestation facts stay explicit refusals (G-LIVE-ADAPTER).
+
+## 4. Owner procedure (after merge and re-pin; one step at a time)
+1. Re-install the pinned code (doc 78 step 2) and compare its closure digest with the pull request.
+2. `native-helpers.mjs build`, review the record, then the block printed by `native-helpers.mjs plan`; then `verify`.
+3. The block printed by `accounts.mjs plan`; then `accounts.mjs check` (elevated).
+4. The Windows acceptance runs, phase B with `dh3-controller`.
+5. Only before going live: `worker-root-plan`, re-provision and `verify-isolation`, then the scheduled task.
+
+Elevated steps started from the owner's everyday account inherit that session's environment, so they do not resist malware already running there. A separate
+administrator account used only for these steps avoids that. The commands start from `powershell.exe -NoProfile`.
+
+## 5. Reviews
+Independent, read-only AI reviews of the uncommitted batch, not an external audit. Round 1: NO-GO (build tampering) for the helpers, GO WITH CONDITIONS for accounts and
+service entry. Round 2: conditions. Round 3: helpers and pipe acceptance GO; the accounts part not fit for owner use until the worker-root command was hardened. Every
+finding was fixed or is recorded in §6; the review of the last fixes is recorded in the pull request.
+
+## 6. Not proven yet, and residuals
+- **Not run:** the elevated install and its launch check on installed files; the printed owner commands; phase B; S4U behaviour (batch logon right, profile, WHPX, `Global\`
+  objects); a real task export.
+- Installing `dh3-code` itself still runs from the owner's checkout (doc 78). Administrators can replace installed files. The .NET runtime is not pinned.
+- The VM image is hashed and then opened by QEMU: the worker account itself could swap it in between.
+- Any local account can create the controller's mutex name first; this blocks the controller but cannot take it over.
+- An ACL read can stall its process for up to 120 s; it then refuses.
+- Reader, notifier and controller entries are not included.
+
+## 7. Gates
+None closes. `G-WORKER-ACCOUNT` still needs the signed policy, initialized fences and a scheduled-task run with an admitted controller. `G-CONTROLLER-EXCLUSION` still needs a
+policy-pinned helper, the generation authority and a live acquire, kill and reconcile run as `dh3-controller`.
