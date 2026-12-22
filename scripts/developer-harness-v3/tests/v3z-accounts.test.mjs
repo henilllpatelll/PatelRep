@@ -2,7 +2,7 @@
 // or ACL is touched: every collector below is a literal.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, RIGHTS_LINES, rightsProblems, rootProblems, runPowerShell } from '../infra/accounts.mjs'
@@ -214,11 +214,16 @@ test('accounts check: the user-rights lines are read as plain strings (Get-Conte
   assert.equal(parseRights([{ value: 'SeDebugPrivilege = *S-1-5-32-544', PSChildName: 'x.inf' }]), null, 'what Get-Content produced: refused, never guessed')
 })
 
-test('accounts check: the user-rights reader, run by the real Windows PowerShell on a secedit-style file, parses', { skip: process.platform !== 'win32' }, () => {
+// CI is Linux and allows no skips: off Windows the reader's own line filter is applied by node; the real Windows PowerShell runs only on Windows.
+test('accounts check: the user-rights reader parses a secedit-style file (real Windows PowerShell on Windows, the same line filter elsewhere)', (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'dh3-rights-'))
   try {
     const f = path.join(dir, 'r.inf'); writeFileSync(f, '\ufeff[Unicode]\r\nUnicode=yes\r\n[Privilege Rights]\r\nSeDebugPrivilege = *S-1-5-32-544\r\nSeBackupPrivilege = *S-1-5-32-544,*S-1-5-32-551\r\n', 'utf16le')
-    const out = runPowerShell(`$ErrorActionPreference='Stop'; $f=$env:DH3_FILE; $l=${RIGHTS_LINES}; [pscustomobject]@{ lines=$l } | ConvertTo-Json -Compress -Depth 3`, { DH3_FILE: f })
-    assert.deepEqual(parseRights(JSON.parse(out).lines), { SeDebugPrivilege: ['*S-1-5-32-544'], SeBackupPrivilege: ['*S-1-5-32-544', '*S-1-5-32-551'] })
+    const filter = new RegExp(/-match '([^']+)'/.exec(RIGHTS_LINES)[1])
+    const lines = process.platform === 'win32'
+      ? JSON.parse(runPowerShell(`$ErrorActionPreference='Stop'; $f=$env:DH3_FILE; $l=${RIGHTS_LINES}; [pscustomobject]@{ lines=$l } | ConvertTo-Json -Compress -Depth 3`, { DH3_FILE: f })).lines
+      : readFileSync(f, 'utf16le').split('\r\n').filter((l) => filter.test(l))
+    if (process.platform !== 'win32') t.diagnostic('REAL_POWERSHELL_NOT_EXERCISED: not Windows; only the line filter was checked')
+    assert.deepEqual(parseRights(lines), { SeDebugPrivilege: ['*S-1-5-32-544'], SeBackupPrivilege: ['*S-1-5-32-544', '*S-1-5-32-551'] })
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
