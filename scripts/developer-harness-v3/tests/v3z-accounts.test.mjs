@@ -2,7 +2,11 @@
 // or ACL is touched: every collector below is a literal.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, rightsProblems, rootProblems } from '../infra/accounts.mjs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, RIGHTS_LINES, rightsProblems, rootProblems, runPowerShell } from '../infra/accounts.mjs'
+import { planLines as taskPlanLines } from '../infra/service-task.mjs'
 
 const SID = 'S-1-5-21-1000-2000-3000-1501'; const OWNER = 'S-1-5-21-1000-2000-3000-1001'; const WORKER = 'S-1-5-21-1000-2000-3000-1502'
 const PROFILE = 'C:\\Users\\dh3-controller'; const ROOT = `${PROFILE}\\AppData\\Local\\PatelRep\\dh3`
@@ -112,7 +116,7 @@ test('accounts plan (M3): ONE script block, stop on first failure, refuse existi
   assert.equal(lines.filter((l) => /& \$ic \$r/.test(l)).length, 3); assert.ok(lines.filter((l) => /^  & \$chk$/.test(l)).length >= 5, 'a chain check before every step'); assert.ok(lines.filter((l) => /& \$ic \$r '/.test(l)).every((l) => /'\/L'$/.test(l)), '/L on every changing icacls')
   assert.ok(at(/'\/grant:r'/) < at(/New-Item -ItemType Directory -Path \$c/) && at(/New-Item -ItemType Directory -Path \$r/) < at(/'\/inheritance:r'/), 'create and secure the root first, controller after')
   assert.ok(text.includes('$chain = $p, "$p\\AppData", "$p\\AppData\\Local", $pp, $r') && at(/^  & \$chk$/) < at(/New-Item -ItemType Directory -Path \$r/), 'every existing component from the profile to dh3 is checked before anything is created')
-  assert.ok(text.includes('$node = "$pb\\node-v24.24.0-win-x64\\node.exe"') && text.includes(`dh3-code\\${SHA}`) && /& \$node \$chk check @o/.test(text), 'the exact check command: pinned node, installed copy')
+  assert.ok(text.includes('$node = "$pb\\node-v24.24.0-win-x64\\node.exe"') && text.includes(`dh3-code\\${SHA}`) && /& \$node \$tool check @o/.test(text), 'the exact check command: pinned node, installed copy')
   assert.ok(text.includes('Get-LocalUser -Name \'dh3-worker\'') && text.includes("'--other-sid'"), 'the worker SID is passed to the distinctness check')
 })
 
@@ -185,4 +189,36 @@ test('accounts check (C-L1): every built-in privileged group is covered', () => 
     assert.deepEqual(membershipProblems(members({ [sid2]: undefined }), SID), [`ACCOUNT.MEMBERSHIP_UNREADABLE:${k}`], 'a missing entry is never a pass')
   }
   assert.equal(GROUP_SIDS.hyperv_administrators, 'S-1-5-32-578'); assert.equal(GROUP_SIDS.network_configuration_operators, 'S-1-5-32-556'); assert.equal(GROUP_SIDS.power_users, 'S-1-5-32-547')
+})
+
+test('elevated plans: a variable that holds a script block is assigned once, so the tool path of the final check is still a path', () => {
+  const task = taskPlanLines({ codeSha: SHA, config: 'C:\\Program Files\\PatelRep\\dh3-service\\worker.json', programFiles: 'C:\\Program Files' })
+  for (const [name, lines] of [['accounts', planLines({ codeSha: SHA })], ['worker root', workerRootPlanLines()], ['service task', task]]) {
+    const assigned = lines.map((l) => /^\s*\$([A-Za-z0-9]+) \+?= (.*)$/.exec(l)).filter(Boolean).map((m) => [m[1].toLowerCase(), m[2]]) // PowerShell names are case-insensitive
+    for (const [v, value] of assigned) if (value.startsWith('{')) assert.equal(assigned.filter(([x]) => x === v).length, 1, `${name}: $${v} holds a script block and is assigned again`)
+  }
+  const plan = planLines({ codeSha: SHA }); const uses = plan.filter((l) => /\$tool\b/.test(l))
+  assert.equal(uses.length, 4); assert.ok(uses[0].endsWith(`dh3-code\\${SHA}"`) && uses[1].endsWith('infra\\accounts.mjs"') && /Test-Path -LiteralPath \$tool/.test(uses[2]) && uses[3] === '  & $node $tool check @o')
+})
+
+test('accounts plan: "password required" is switched on after New-LocalUser, its exit code checked and the flag read back, before anything else uses the account', () => {
+  const lines = planLines({ codeSha: SHA }); const i = lines.indexOf('  & "$wd\\System32\\net.exe" user $n /passwordreq:yes | Out-Null')
+  assert.ok(i > lines.indexOf('  $created = $true'), 'a failure here is a half-created account and prints the recovery steps')
+  assert.equal(lines[i + 1], "  if ($LASTEXITCODE -ne 0) { throw 'passwordreq failed' }")
+  assert.equal(lines[i + 2], '  $req = (Get-LocalUser -Name $n).PasswordRequired'); assert.equal(lines[i + 3], "  if (-not $req) { throw 'password is still not required' }")
+  assert.ok(i < lines.findIndex((l) => /Add-LocalGroupMember/.test(l)))
+})
+
+test('accounts check: the user-rights lines are read as plain strings (Get-Content would make ConvertTo-Json write objects)', () => {
+  assert.ok(RIGHTS_LINES.includes('[IO.File]::ReadAllLines($f)') && !/Get-Content/.test(RIGHTS_LINES))
+  assert.equal(parseRights([{ value: 'SeDebugPrivilege = *S-1-5-32-544', PSChildName: 'x.inf' }]), null, 'what Get-Content produced: refused, never guessed')
+})
+
+test('accounts check: the user-rights reader, run by the real Windows PowerShell on a secedit-style file, parses', { skip: process.platform !== 'win32' }, () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dh3-rights-'))
+  try {
+    const f = path.join(dir, 'r.inf'); writeFileSync(f, '\ufeff[Unicode]\r\nUnicode=yes\r\n[Privilege Rights]\r\nSeDebugPrivilege = *S-1-5-32-544\r\nSeBackupPrivilege = *S-1-5-32-544,*S-1-5-32-551\r\n', 'utf16le')
+    const out = runPowerShell(`$ErrorActionPreference='Stop'; $f=$env:DH3_FILE; $l=${RIGHTS_LINES}; [pscustomobject]@{ lines=$l } | ConvertTo-Json -Compress -Depth 3`, { DH3_FILE: f })
+    assert.deepEqual(parseRights(JSON.parse(out).lines), { SeDebugPrivilege: ['*S-1-5-32-544'], SeBackupPrivilege: ['*S-1-5-32-544', '*S-1-5-32-551'] })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })
