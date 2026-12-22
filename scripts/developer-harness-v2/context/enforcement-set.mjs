@@ -165,7 +165,7 @@ export const PINS = Object.freeze({
   '.wolf/hooks/shared.js': 'f5777fcb2c16d15adeb913393f1e6e73b810fa617404109fcf410ac4ea5b29e9',
   '.wolf/hooks/stop.js': 'a3087628cd762fd73182947f4d3cbced3f904623c961e94e0a15968f560dbedf',
   'AGENTS.md': '7172523d4ddb3c3771f39cb7db48515bd575a3435520a5d5fba1add8e6391753',
-  'docs/developer-harness-v2/bypass-scopes.json': '75c8de2ed84093d31afed292c0996f2787e3bc1b8b42091bbe08d431b7b8744e',
+  'docs/developer-harness-v2/bypass-scopes.json': '0b543700bcb67382b9aa28f12bec84dce4bf2193c5ebbd7fe43f0ace604a6449',
   'docs/developer-harness-v2/contract.json': '73943d13b1b0cba256fb8a8233e0b3ffe5e195e08b895f82dbc9dd24c5bf7803',
   'docs/developer-harness-v2/historical-provenance.json': 'f89abf65953044c1f2849300d06aed77564892168798a09b9802336db7988c0d',
   'docs/developer-harness-v2/phase-3-archive-manifest.json': '401df6c4d836d05b45e625da572d3cff98f9d377289107371eff911540f52c44',
