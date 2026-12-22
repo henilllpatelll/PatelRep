@@ -43,8 +43,10 @@ export function expiryGuard({ fence, handlers, notAfter, clock = Date.now }) {
         if (expired()) throw refuse()
         const ac = new AbortController(); const upstream = ctx.signal
         if (upstream?.aborted) ac.abort(); else upstream?.addEventListener('abort', () => ac.abort(), { once: true })
-        const timer = setTimeout(() => ac.abort(), Math.min(Math.max(0, notAfter - clock()), 2 ** 31 - 1)); timer.unref?.()
-        try { const r = await h(args, { ...ctx, signal: ac.signal }); if (expired()) throw refuse(); return r } finally { clearTimeout(timer) }
+        // the timer may fire just before clock() reads notAfter: its firing IS the expiry (unless the delay was cut to the setTimeout limit)
+        const left = Math.max(0, notAfter - clock()); let cut = false
+        const timer = setTimeout(() => { cut = left <= 2 ** 31 - 1; ac.abort() }, Math.min(left, 2 ** 31 - 1)); timer.unref?.()
+        try { const r = await h(args, { ...ctx, signal: ac.signal }); if (cut || expired()) throw refuse(); return r } finally { clearTimeout(timer) }
       }
     }
   }
