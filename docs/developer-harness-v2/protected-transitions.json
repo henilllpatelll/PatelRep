@@ -384,6 +384,27 @@
           "to": "69a37a00cb73a7a415b02376e4dfdb34faa1860879e7df03100fd0f4f9db07b8"
         }
       ]
+    },
+    {
+      "id": "PT-0018",
+      "pull_request": 332,
+      "head_sha": "c27b293d28aa79ebac0585158e4cf682432e9701",
+      "approved_by": "owner",
+      "approved_on": "2026-12-22",
+      "expires_on": "2026-12-29",
+      "reason": "Dated Pillow exception in PR 332 (owner decision 2026-12-22): the Security Scan ignores exactly CVE-2026-137940 through 2027-01-05 UTC. Protected changes: the ci.yml digest in the workflow guard and the matching enforcement-set digest of that guard. Digests computed from git objects; trusted staging must report exactly these two changes.",
+      "changes": [
+        {
+          "path": "scripts/developer-harness-v2-ci-workflow.test.mjs",
+          "from": "bafce638a54542491743b7abe37c5af4b33ef6f6ed7a8b8b14262289087e75ee",
+          "to": "26998e996599a96ea2d17934b81c66d3136c0929124f90cfab94f4c8af03d7d4"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "69a37a00cb73a7a415b02376e4dfdb34faa1860879e7df03100fd0f4f9db07b8",
+          "to": "2eac733dfcfdbcda14c03637854e26b0f15e950ac8a910cdbe3439d7f58477a6"
+        }
+      ]
     }
   ]
 }

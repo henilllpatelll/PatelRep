@@ -82,7 +82,8 @@ const BASELINE_RELEASE_BLOCK_SHA256 = '583248962c3c1185b4b3739bab699b02fdca7c19e
  */
 // R-38 (Track B, proposed PT transition): every checkout except the pinned release-workflow-contract job sets persist-credentials: false (previous pin 15a26663b9e07a0431b4dd11f4889d9c1029aa770b552f2497115b538307a243).
 // V3 activation PR-beta (INT-05): the release-workflow-contract checkout too, and the two P10 suites wired into that job (previous pin 0096920b012477db4ca800c3ba08ead7f6707fcfdfdae12afadfa0632fc8a190).
-const BASELINE_WORKFLOW_SHA256 = '0602bee1bffbfe46d12433add8f2bdfe8490c69dba355c7465fed530dbe46b02'
+// Dated Pillow exception (owner decision 2026-12-22): the ONLY ci.yml edit is the Security Scan job's Python audit step, which ignores CVE-2026-137940 through 2027-01-05 UTC (previous pin 0602bee1bffbfe46d12433add8f2bdfe8490c69dba355c7465fed530dbe46b02).
+const BASELINE_WORKFLOW_SHA256 = '7f2e9d4182e0ecfd07ea5228cf5c592a6a7c6d727e9d6384f8286e634259c160'
 /** V3 activation PR-beta: the P10 request verifier, claim and workflow contract suites run in the Release Workflow Contract job. */
 const P10_SUITES = Object.freeze(['scripts/production-v3-request.test.mjs', 'scripts/production-v3-request-workflow.test.mjs'])
 /** The ONLY workflow-wide permissions ci.yml may declare: a read-only default, between `concurrency:` and `jobs:`. */
