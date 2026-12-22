@@ -67,7 +67,7 @@
           },
           "reviewed_source": {
             "pr": 252,
-            "ref": "58d8822163728a8dfb8c0bcdc44b544deb3175ad",
+            "ref": "49054b717c59405d5f1471e75dbb1bc85cc21ebe",
             "pinned_at": "2026-12-22"
           },
           "digests": {
@@ -88,7 +88,7 @@
             "scripts/developer-harness-v3/ci/process-facts.mjs": "9f1f9271ea2d85e4a7b0a5dd778274cdd7adc859a484f71582fb60533e7b0ae7",
             "scripts/developer-harness-v3/ci/resumable-runner.mjs": "ebed51c1fb1e6e543510692e14124f28569bd864913bda7c238ed83b4aeb365b",
             "scripts/developer-harness-v3/ci/run-v3-suites.mjs": "d1797727e4aa4ac87cd75407613a36945798a1d8ebcfac3b047b5caf55adb9e2",
-            "scripts/developer-harness-v3/infra/accounts.mjs": "6b073d97fbdd5edba8b33e5d97f9ed291a355e16ce05b9bd0702dc95475f28ba",
+            "scripts/developer-harness-v3/infra/accounts.mjs": "7f3bbb085625cd9a97cd89ce941ba9bf725b4c2b3d717562583d707b86a4e79f",
             "scripts/developer-harness-v3/infra/artifacts.json": "c664d1e82423eb0ead43a47bf5cad4b107637f70c3a6a0229c88eb37dc4dd215",
             "scripts/developer-harness-v3/infra/cloud-init.mjs": "b0fa71ef96cc0c63bda7e8552fa692a8c493bffa8b6f28d253d0794ad8c00d53",
             "scripts/developer-harness-v3/infra/job-supervisor.ps1": "0d825d896be3ba5cb6e141e1f62f2090c6b2b83a62e1be8a59dac86ec37c6f29",
@@ -164,7 +164,7 @@
             "scripts/developer-harness-v3/ops/sim/mutations-d39r.mjs": "e531a2f35c41f2b1426fa18b86803fe4e311c04eb47fd53deb4de5ee43416e81",
             "scripts/developer-harness-v3/ops/sim/mutations-d39r2.mjs": "3d72c179577fca8865f92dbf7a0fd37de11a7f53548f5f716766c385afae9bcc",
             "scripts/developer-harness-v3/ops/sim/mutations-final.mjs": "c2735759e822d0f12932e123360f728c2778df6bbdbfa1cd02298ecec5a6e710",
-            "scripts/developer-harness-v3/ops/sim/mutations-gamma.mjs": "c31987c95f414f033449b6bce756aa0e3d6b44eaa2dfef0f16f0ef05777c3162",
+            "scripts/developer-harness-v3/ops/sim/mutations-gamma.mjs": "9cfa8d6c370bdfb92a19bde930a3b218b08b571702a8828a79d8d1bfd6acd570",
             "scripts/developer-harness-v3/ops/sim/provenance.mjs": "63dc5583fd4175c10fd4805b1c6fb41239b6b77cbb15c9553fccb630ccd7b144",
             "scripts/developer-harness-v3/ops/sim/repro-capture.mjs": "58d8800bfea26530549e4a25871c834e253b17b7ba14e219dccb02d079eff938",
             "scripts/developer-harness-v3/ops/telegram/bot.mjs": "693c8822d661ac7365b79627d18a7c091798f59d2cd63783c38757075dfdc45b",
