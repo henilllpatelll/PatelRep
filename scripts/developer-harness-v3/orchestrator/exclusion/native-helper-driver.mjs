@@ -14,6 +14,8 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { DRIVE_PATH, aclProblems, collectAcl, noReparsePoint } from '../../authority/trust-root.mjs'
+import { isInstallRequiredPin } from '../live/policy-authority.mjs'
 import { JOB_ID, evaluateJobResult } from './native-job-contract.mjs'
 import { evaluateExclusionResult } from './native-exclusion-contract.mjs'
 
@@ -34,18 +36,91 @@ const helperCode = (line) => (typeof line?.error === 'string' && HELPER_CODE.tes
 
 export const sha256File = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
 
+// ---- LAUNCH CHECK (review M4): a helper pinned by a REAL policy runs only from the owner-installed location.
+// A pin whose sha256 is marked install-required (policy-authority.mjs isInstallRequiredPin: the policy was accepted under the owner-installed root, not a test root) is refused unless, on EVERY call:
+//   win32; the path is exactly `<ProgramFiles>\PatelRep\dh3-native\<40-hex>\<one of the three helper file names>`; its real path equals the path (no reparse point on the way); it is a regular file with ONE
+//   link (a hard link from a writable place is a second name for the same bytes); and the ACL of the file, the version directory, dh3-native and PatelRep is clean (aclProblems of authority/trust-root.mjs: every
+//   owner and every write-capable ACE is Administrators, SYSTEM or TrustedInstaller; a reparse point anywhere is refused). A passed ACL read is cached for ACL_PASS_TTL_MS keyed by path and file identity
+//   (dev, ino, size, mtime, ctime), so a replaced file is read again; the digest check below is NEVER cached.
+// A pin copied or spread out of nativeHelperPin is still recognized (the mark is by digest, see policy-authority.mjs), so a copy that "lost its mark" is not a way around this check.
+// RESIDUALS (stated, not closed): an administrator can still replace the file or change an ACL; a swap between the hash and the spawn by an administrator is not detected before the helper reports its own image
+// digest (which the drivers compare to the pin); the .NET Framework runtime the helpers load is not pinned; the install root comes from the ProgramFiles value of this process's environment (a process whose
+// environment an attacker controls is already compromised, the same residual authority/trust-root.mjs states); a pin from a TEST-root policy is not marked and keeps the plain checks (tests only).
+// The ACL read is collectAcl of authority/trust-root.mjs, whose PowerShell child has a fixed 120 s timeout this module cannot shorten (trust-root.mjs is protected): on a cache miss a stalled PowerShell
+// blocks the caller (a launch, synchronously) for up to 120 s before the call refuses with NATIVE.HELPER_INSTALL_ACL_UNREADABLE. That is why a passed result is cached; the stall is a RESIDUAL, not a bypass (it refuses).
+// createPinVerifier is exported only so the tests can inject the Windows facts; a static test (v3z-helper-install-check) refuses any other source file that names it, because a verifier built with another installRequired
+// predicate would skip the launch check.
+export const NATIVE_INSTALL_RELATIVE = Object.freeze(['PatelRep', 'dh3-native'])
+export const NATIVE_HELPER_FILES = Object.freeze(['dh3-job-helper.exe', 'dh3-exclusion-helper.exe', 'dh3-pipe-helper.exe'])
+export const ACL_PASS_TTL_MS = 5 * 60_000
+const ACL_CACHE_MAX = 64
+const VERSION_DIR = /^[0-9a-f]{40}$/
+const refuseDetail = (code, detail) => Object.freeze({ ok: false, code, detail: String(detail).slice(0, 200) })
+
 /**
- * The pin is exactly `{path, sha256}`: an absolute, canonical path to a regular file (not a link) whose CURRENT bytes hash to `sha256`.
+ * The directory the owner installs the helpers under (never a parameter of a caller). The ProgramFiles value comes from this process's environment, which an owner-level process can plant. A WRONG value can only
+ * cause a REFUSAL here: the pin's path is fixed by the owner-signed policy, and a pin that is not exactly `<this root>\<40-hex>\<helper name>` is refused (NATIVE.HELPER_NOT_INSTALLED) before anything is read; a
+ * planted value cannot make any other location acceptable, because the policy, not the environment, names the file. (The elevated installer does not trust this value: it uses HKLM, see infra/native-helpers.mjs.)
+ */
+export const nativeInstallRoot = (env = process.env) => path.win32.join(env.ProgramFiles ?? 'C:\\Program Files', ...NATIVE_INSTALL_RELATIVE)
+
+/**
+ * Pure: the chain [file, version directory, dh3-native, PatelRep] when `file` is exactly `<root>\<40-hex>\<helper file name>` (case-insensitive prefix, lowercase version), else null.
+ * `api` / `local` are injectable so the check can be exercised on any host; the defaults are the Windows ones.
+ */
+export function installChain(file, root, { api = path.win32, local = (p) => DRIVE_PATH.test(p) } = {}) {
+  if (typeof file !== 'string' || typeof root !== 'string' || !local(file) || !local(root)) return null
+  const prefix = `${root}${api.sep}`
+  if (file.length <= prefix.length || file.slice(0, prefix.length).toLowerCase() !== prefix.toLowerCase()) return null
+  const parts = file.slice(prefix.length).split(api.sep)
+  if (parts.length !== 2 || !VERSION_DIR.test(parts[0]) || !NATIVE_HELPER_FILES.includes(parts[1].toLowerCase())) return null
+  const versionDir = api.dirname(file); const base = api.dirname(versionDir)
+  return [file, versionDir, base, api.dirname(base)]
+}
+const defaultHost = () => ({ platform: process.platform, installRoot: nativeInstallRoot(), api: path.win32, local: (p) => DRIVE_PATH.test(p), noReparse: noReparsePoint, collect: collectAcl, now: Date.now })
+
+/**
+ * A pin verifier. `installRequired(pin)` says which pins need the launch check; `host()` supplies the environment facts and collectors (injected by tests only).
+ * @returns {(pin:object)=>{ok:true, path:string, sha256:string}|{ok:false, code:string, detail?:string}}
+ */
+export function createPinVerifier({ installRequired = isInstallRequiredPin, host = defaultHost } = {}) {
+  const passed = new Map()
+  const installFacts = (pin, st, chain, h) => {
+    if (h.noReparse(pin.path) !== true) return refuse('NATIVE.HELPER_INSTALL_REPARSE')
+    if (st.nlink !== 1) return refuse('NATIVE.HELPER_INSTALL_MULTIPLE_LINKS')
+    const key = [pin.path.toLowerCase(), st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join('|'); const t = h.now()
+    if (passed.get(key) > t) return null
+    const acl = h.collect(chain)
+    if (acl === null || typeof acl !== 'object' || !Array.isArray(acl.items)) return refuse('NATIVE.HELPER_INSTALL_ACL_UNREADABLE')
+    // the facts must be about exactly these paths, in this order (never ACLs of something else)
+    if (acl.items.length !== chain.length || acl.items.some((it, i) => typeof it?.path !== 'string' || it.path.toLowerCase() !== chain[i].toLowerCase())) return refuse('NATIVE.HELPER_INSTALL_ACL_UNREADABLE')
+    const problems = aclProblems(acl.items); if (problems.length) return refuseDetail('NATIVE.HELPER_INSTALL_ACL_UNSAFE', problems[0])
+    if (passed.size >= ACL_CACHE_MAX) passed.clear()
+    passed.set(key, t + ACL_PASS_TTL_MS)
+    return null
+  }
+  return function verifyPinnedHelper(pin) {
+    if (!sameKeys(pin, ['path', 'sha256']) || typeof pin.path !== 'string' || typeof pin.sha256 !== 'string' || !HEX64.test(pin.sha256)) return refuse('NATIVE.HELPER_UNPINNED')
+    if (!canonicalAbsolute(pin.path)) return refuse('NATIVE.HELPER_PATH_NOT_ABSOLUTE')
+    const must = installRequired(pin) === true; let h = null; let chain = null
+    if (must) {
+      h = host()
+      if (h.platform !== 'win32') return refuse('NATIVE.HELPER_INSTALL_PLATFORM')
+      chain = installChain(pin.path, h.installRoot, h); if (chain === null) return refuse('NATIVE.HELPER_NOT_INSTALLED')
+    }
+    let st; try { st = lstatSync(pin.path) } catch { return refuse('NATIVE.HELPER_MISSING') }
+    if (st.isSymbolicLink() || !st.isFile()) return refuse('NATIVE.HELPER_NOT_REGULAR_FILE')
+    if (must) { const ip = installFacts(pin, st, chain, h); if (ip !== null) return ip }
+    let d; try { d = sha256File(pin.path) } catch { return refuse('NATIVE.HELPER_UNREADABLE') }
+    return d === pin.sha256 ? Object.freeze({ ok: true, path: pin.path, sha256: pin.sha256 }) : refuse('NATIVE.HELPER_DIGEST_MISMATCH')
+  }
+}
+
+/**
+ * The pin is exactly `{path, sha256}`: an absolute, canonical path to a regular file (not a link) whose CURRENT bytes hash to `sha256`; a pin from a real policy must also pass the launch check above.
  * @returns {{ok:true, path:string, sha256:string}|{ok:false, code:string}}
  */
-export function verifyPinnedHelper(pin) {
-  if (!sameKeys(pin, ['path', 'sha256']) || typeof pin.path !== 'string' || typeof pin.sha256 !== 'string' || !HEX64.test(pin.sha256)) return refuse('NATIVE.HELPER_UNPINNED')
-  if (!canonicalAbsolute(pin.path)) return refuse('NATIVE.HELPER_PATH_NOT_ABSOLUTE')
-  let st; try { st = lstatSync(pin.path) } catch { return refuse('NATIVE.HELPER_MISSING') }
-  if (st.isSymbolicLink() || !st.isFile()) return refuse('NATIVE.HELPER_NOT_REGULAR_FILE')
-  let d; try { d = sha256File(pin.path) } catch { return refuse('NATIVE.HELPER_UNREADABLE') }
-  return d === pin.sha256 ? Object.freeze({ ok: true, path: pin.path, sha256: pin.sha256 }) : refuse('NATIVE.HELPER_DIGEST_MISMATCH')
-}
+export const verifyPinnedHelper = createPinVerifier()
 
 const launcherProblem = (launcher) => (launcher === null || launcher === undefined || launcher === process.execPath ? null : 'NATIVE.LAUNCHER_REFUSED')
 const helperEnv = () => (process.platform === 'win32' ? Object.fromEntries(['SystemRoot', 'windir'].filter((k) => typeof process.env[k] === 'string').map((k) => [k, process.env[k]])) : {})

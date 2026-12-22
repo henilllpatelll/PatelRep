@@ -24,11 +24,39 @@ const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..',
 export const SUPERVISOR_ROLES = Object.freeze(['worker_supervisor', 'review_supervisor'])
 
 /**
+ * Policy EXPIRY, enforced here and not by clock arithmetic (account-service.mjs refuses only when clock() > the request's own deadline_at, and a frame may carry deadline_at = MAX_SAFE_INTEGER): once clock() >= notAfter
+ *   * a WRITE is refused BEFORE the generation fence admits it (the fence wrapper answers {ok:false, code:'SERVICE.EXPIRED'}, which account-service turns into a certain refusal; nothing is raised or stored);
+ *   * every handler (reads too) throws a certain refusal `SERVICE.EXPIRED` before it runs;
+ *   * a handler already running gets an AbortSignal that fires at notAfter (bounded by 2^31-1 ms, the setTimeout limit) and its answer, if it still returns one, is replaced by that refusal.
+ * @returns {{fence:object, handlers:object}} the wrapped pair; with notAfter === null both are returned unchanged
+ */
+export function expiryGuard({ fence, handlers, notAfter, clock = Date.now }) {
+  if (notAfter === null || notAfter === undefined) return { fence, handlers }
+  const expired = () => clock() >= notAfter
+  const refuse = () => Object.assign(new Error('SERVICE.EXPIRED'), { code: 'SERVICE.EXPIRED', certain: true })
+  const wrapFence = fence ? { admit: (token) => (expired() ? { ok: false, code: 'SERVICE.EXPIRED' } : fence.admit(token)) } : fence // the acceptance surface has no fence
+  const wrapped = {}
+  for (const [port, ops] of Object.entries(handlers)) {
+    wrapped[port] = {}
+    for (const [op, h] of Object.entries(ops)) {
+      wrapped[port][op] = async (args, ctx = {}) => {
+        if (expired()) throw refuse()
+        const ac = new AbortController(); const upstream = ctx.signal
+        if (upstream?.aborted) ac.abort(); else upstream?.addEventListener('abort', () => ac.abort(), { once: true })
+        const timer = setTimeout(() => ac.abort(), Math.min(Math.max(0, notAfter - clock()), 2 ** 31 - 1)); timer.unref?.()
+        try { const r = await h(args, { ...ctx, signal: ac.signal }); if (expired()) throw refuse(); return r } finally { clearTimeout(timer) }
+      }
+    }
+  }
+  return { fence: wrapFence, handlers: wrapped }
+}
+
+/**
  * @param {{authority:object, backend:object, testPlan:object, fenceFiles:{worker_supervisor:string, review_supervisor:string}, clock?:()=>number, launcher?:string|null, endpointFor?:Function, config?:object,
  *   acceptance?:{policy:object, storeFile:string, baseline:string}|null}} o  acceptance: the owner's C-19 configuration (the signed policy object, this account's acceptance store, M*)
  * @returns {Promise<{ok:true, close:()=>Promise<void>, handlers:object, acceptance:object|null}|{ok:false, code:string, problems?:string[]}>}
  */
-export async function serveSupervisors({ authority, backend, testPlan, fenceFiles, custodyFile, clock = Date.now, launcher = null, endpointFor = undefined, config = {}, acceptance = null } = {}) {
+export async function serveSupervisors({ authority, backend, testPlan, fenceFiles, custodyFile, clock = Date.now, launcher = null, endpointFor = undefined, config = {}, acceptance = null, notAfter = null } = {}) {
   if (!isPolicyAuthority(authority)) return { ok: false, code: 'SUPERVISOR.AUTHORITY_NOT_POLICY' }
   const rt = validateRuntime({ pin: authority.runtimePin, root: V3_ROOT }); if (!rt.ok) return { ok: false, code: 'RUNTIME.NOT_VALIDATED', problems: rt.problems.slice(0, 20) }
   const fences = {}
@@ -40,13 +68,14 @@ export async function serveSupervisors({ authority, backend, testPlan, fenceFile
   let handlers; try { handlers = createSupervisorHandlers({ authority, backend, clock, testPlan, config, custody }) } catch (e) { return { ok: false, code: String(e?.code ?? 'SUPERVISOR.INVALID') } }
   const served = []
   for (const role of SUPERVISOR_ROLES) {
-    const s = await servePipeAccountService({ authority, role, handlers: handlers[role], fence: fences[role], clock, launcher, ...(endpointFor ? { endpointFor } : {}) })
+    const g = expiryGuard({ fence: fences[role], handlers: handlers[role], notAfter, clock })
+    const s = await servePipeAccountService({ authority, role, handlers: g.handlers, fence: g.fence, clock, launcher, ...(endpointFor ? { endpointFor } : {}) })
     if (!s.ok) { for (const x of served) await x.close(); return s }
     served.push(s)
   }
   let acc = null
   if (acceptance !== null) {
-    acc = await serveAcceptance({ authority, policy: acceptance?.policy, role: 'worker_supervisor', handlers: handlers.worker_supervisor, storeFile: acceptance?.storeFile, baseline: acceptance?.baseline, clock, launcher, ...(endpointFor ? { endpointFor } : {}),
+    acc = await serveAcceptance({ authority, policy: acceptance?.policy, role: 'worker_supervisor', handlers: expiryGuard({ fence: null, handlers: handlers.worker_supervisor, notAfter, clock }).handlers, storeFile: acceptance?.storeFile, baseline: acceptance?.baseline, clock, launcher, ...(endpointFor ? { endpointFor } : {}),
       resourceGuard: () => handlers.acceptanceWindow(isAcceptanceTask) })
     if (!acc.ok) { for (const x of served) await x.close(); return acc }
     served.push(acc)

@@ -17,7 +17,7 @@
 //     3. stdout carries binary frames [type u8][conn u32 BE][len u32 BE][payload <= 65536]: L listening (conn 0, JSON), O open (JSON {client_sid, client_pid}), D data, C closed,
 //        A refused (JSON {refused}), X fatal (JSON {error}). stdin carries D (data to the client), E (flush, then end), K (kill). A per-connection writer queue is BOUNDED:
 //        a client that does not read is disconnected, never buffered without limit.
-//   Any refusal of `connect`: {"error":"<CODE>"} and exit 2.
+//   Any refusal of `connect` (or of an unknown mode): the line {"error":"<CODE>"} and exit 2. Any refusal of `serve`, including a bad argument, is an X frame (conn 0, JSON {"error":"<CODE>"}) and exit 2.
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -79,8 +79,14 @@ static class Dh3PipeHelper
             if (args.Length == 7 && args[0] == "serve" && args[1] == "--pipe" && args[3] == "--allow-sid" && args[5] == "--max-instances") return Serve(PipeName(args[2]), Sid(args[4]), Bounded(args[6], 1, 16));
             throw new Refusal("NATIVE.BAD_ARGUMENTS");
         }
-        catch (Refusal r) { Line("{\"error\":" + Str(r.Code) + "}"); return 2; }
-        catch (Exception) { Line("{\"error\":\"NATIVE.HELPER_INTERNAL\"}"); return 2; }
+        catch (Refusal r) { Refuse(args, r.Code); return 2; }
+        catch (Exception) { Refuse(args, "NATIVE.HELPER_INTERNAL"); return 2; }
+    }
+    // serve mode owns a FRAME stream on stdout (its driver reads 9-byte headers), so a serve refusal is an X frame, exactly like Fatal; connect and an unknown mode keep the one JSON text line
+    static void Refuse(string[] args, string code)
+    {
+        string json = "{\"error\":" + Str(code) + "}";
+        if (args.Length > 0 && args[0] == "serve") Frame('X', 0, Encoding.ASCII.GetBytes(json)); else Line(json);
     }
 
     // ---------------------------------------------------------------- client (controller side)

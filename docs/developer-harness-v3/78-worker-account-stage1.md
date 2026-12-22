@@ -67,6 +67,10 @@ The live worker supervisor service (`transports/supervisor/supervisor-service.mj
 through a **scheduled task** as `dh3-worker`. It needs the signed policy, the trusted-runtime pin (3.2 + this copy), the native pipe helper and the controller
 account. Open checks recorded for stage 2: the task logon type (S4U, no stored password, versus a stored password) and process lifetime under Task Scheduler.
 
+**Amendment (doc 82).** The owner's own entry on the `dh3-worker` root (section 2, item 2) is a stage 1 recovery convenience. Before the live supervisor service starts it is
+removed (`infra/accounts.mjs worker-root-plan`): the service refuses a root that grants anyone except the account, `SYSTEM` and Administrators. From then on the owner reads that
+root, evidence included, from an elevated window. The `dh3` CLI is unchanged.
+
 ## 4. Owner procedure (stage 1)
 
 Each block is for a PowerShell window; lines are short so a terminal does not wrap them.
