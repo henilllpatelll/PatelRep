@@ -16,16 +16,28 @@ import { runtimePinProblem } from './trusted-runtime.mjs'
 import { workerPinProblem } from './worker-admission.mjs'
 
 const AUTHORITIES = new WeakSet()
+// Review M4 (native helper launch check): the digest of every native helper pinned by a policy whose root is NOT a test root. verifyPinnedHelper (native-helper-driver.mjs) runs its INSTALL check on exactly the
+// pins whose sha256 is in here. The mark is by VALUE (the digest), not by object identity: a pin copied or spread out of nativeHelperPin (`{ ...pin }`, structuredClone, JSON) keeps the mark, and so does the same
+// helper binary pinned at another path, so dropping the mark by copying is not a way around the check. It only ever grows, only liveAuthorityFromPolicy adds to it, and no export removes from it.
+// ASSUMPTIONS: (1) a policy accepted under the owner-installed root has a key id that does not start with `test-` (readInstalledTrustRoot refuses a test- key id) and a policy accepted under a synthetic test root has
+// one that does (the test-root constructor accepts nothing else); (2) a digest the registry holds is a program a real policy pinned in THIS process; a hand-made pin for a DIFFERENT program is not
+// marked (it is not a real-policy pin; the drivers still hash it, and no live consumer takes a pin from anywhere but nativeHelperPin). (3) The mark can only make a pin stricter, so a caller that forges one gains nothing.
+const REAL_HELPER_DIGESTS = new Set()
+/** Does a policy signed by the root `keyId` need its helpers installed? Only a `test-` root does not; anything else (including a missing or non-string id) does (fail closed). */
+export const rootRequiresInstalledHelpers = (keyId) => !(typeof keyId === 'string' && keyId.startsWith('test-'))
+/** Is `pin` a helper pin that came from a real (non-test-root) policy in this process, so that it may run only from the owner-installed location? */
+export const isInstallRequiredPin = (pin) => typeof pin === 'object' && pin !== null && typeof pin.sha256 === 'string' && REAL_HELPER_DIGESTS.has(pin.sha256)
 /** the roles the live port set uses (the same set live-assembly.mjs ASSEMBLY_ROLES derives) */
 export const PORT_ROLES = Object.freeze([...new Set(Object.values(LIVE_PORTS).map((p) => p.role))])
 const deepFreeze = (o) => { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); for (const x of Object.values(o)) deepFreeze(x) } return o }
 const keyOf = (k) => ({ key_id: k.key_id, public_key: k.spki })
 
 /**
- * @param {object} policy  a policy from loadSignedPolicy  @param {{roles?:string[]}} [o]  the roles the consumer needs provisioned (default: every live port role)
+ * @param {object} policy  a policy from loadSignedPolicy  @param {{roles?:string[], requireInstalledHelpers?:boolean}} [o]  the roles the consumer needs provisioned (default: every live port role);
+ *   `requireInstalledHelpers: true` marks the helper pins install-required even under a test root (it can only tighten: the mark is otherwise decided by the signing root's key id, never by the caller)
  * @returns {{ok:true, authority:object}|{ok:false, problems:string[]}}
  */
-export function liveAuthorityFromPolicy(policy, { roles = PORT_ROLES } = {}) {
+export function liveAuthorityFromPolicy(policy, { roles = PORT_ROLES, requireInstalledHelpers = false } = {}) {
   if (!isSignedPolicy(policy)) return { ok: false, problems: ['POLICY.NOT_SIGNED'] }
   const la = policy.contract.live_authority
   if (!la || typeof la !== 'object') return { ok: false, problems: ['POLICY.LIVE_AUTHORITY_MISSING'] }
@@ -51,6 +63,7 @@ export function liveAuthorityFromPolicy(policy, { roles = PORT_ROLES } = {}) {
     nativeHelpers: structuredClone(la.native_helpers), provisioning: accounts, containment: { ...containment }, issuerKeyIds: { ...la.issuer_keys },
     derivedTasks: { ...la.derived_tasks }, reservationDisposition: policy.contract.owner_actions?.release_reservation_disposition?.issuer === 'owner',
   })
+  if (requireInstalledHelpers === true || rootRequiresInstalledHelpers(policy.signed.key_id)) for (const h of Object.values(la.native_helpers)) REAL_HELPER_DIGESTS.add(h.sha256)
   AUTHORITIES.add(authority)
   return { ok: true, authority }
 }
