@@ -44,7 +44,7 @@ PROTECTED_PRODUCTION_BRANCHES=main,master,production npm run ship
 - `Test / Web public smoke`
 - `Test / API`
 - `Database Migration Gate` (clean isolated Supabase rebuild, schema contracts, and focused API/database compatibility)
-- `Security Scan` (`pip-audit --strict` and `npm audit --audit-level=high`; no exceptions)
+- `Security Scan` (`pip-audit --strict` and `npm audit --audit-level=high`; no exceptions, apart from the single dated one below)
 - `Test / Web unit`
 - `Feature Flag Registry Gate` (backend/frontend feature-key registries agree; see [FEATURE_FLAGS.md](FEATURE_FLAGS.md))
 - `Frozen-File Guard`
@@ -53,6 +53,8 @@ PROTECTED_PRODUCTION_BRANCHES=main,master,production npm run ship
 - `Room-Board Pixel-Diff Regression`
 
 `Security Scan` is a required part of the `CI Gate` aggregate (it must finish `success`; `failure`, `cancelled` and `skipped` all block). Its dependency-audit steps carry no `continue-on-error` and no `--ignore-vuln` exceptions, so a known Python vulnerability (`pip-audit --strict`) or a high/critical npm vulnerability (`npm audit --audit-level=high`) fails the job, and therefore `CI Gate`, and therefore the required merge and staging checks. `scripts/security-scan-contract.test.mjs` pins both the job and its place in the gate.
+
+**Temporary exception (owner decision 2026-12-22, ends by itself after 2027-01-05 UTC):** `pip-audit` ignores exactly CVE-2026-137940 (Pillow 13.0.0 and earlier, a crash in `ImageMath`, which PatelRep does not call), because no fixed release existed when it blocked every merge. Every other finding still blocks. Remove it once Pillow 13.1.0 is released.
 
 ## GitHub main branch ruleset
 
