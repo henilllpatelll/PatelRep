@@ -547,6 +547,10 @@ export const GAMMA_MUTATIONS = [
   ["M800 G-WORKER-ACCOUNT stage 2 (round 6 enabled state): the account is disabled and re-enabled although it was disabled before","infra/accounts.mjs","    '    if ($wasOn) {',","    '    if ($true) {',","v3z-accounts"],
   ["M801 G-WORKER-ACCOUNT stage 2 (round 6 enabled state): the previous state is not recorded","infra/accounts.mjs","    '  $wasOn = [bool]$u.Enabled',\n","    '  $wasOn = $true',\n","v3z-accounts"],
   ["M802 G-WORKER-ACCOUNT stage 2 (round 6 header): the re-enable command is not printed for a closed window","infra/accounts.mjs","    '# it with: Enable-LocalUser -Name dh3-worker',\n","","v3z-accounts"],
+  ["M803 G-WORKER-ACCOUNT stage 2 (host run): the chain check overwrites the tool path again","infra/accounts.mjs","    '  $nr = {',\n    '    param($x)',\n    '    $i = Get-Item -LiteralPath $x -Force',\n    '    $rp = [IO.FileAttributes]::ReparsePoint',\n    '    if ($i.Attributes -band $rp) { throw \"reparse point: $x\" }',\n    '  }',\n    '  $ic = {',\n","    '  $tool = {',\n    '  }',\n    '  $nr = {',\n    '    param($x)',\n    '    $i = Get-Item -LiteralPath $x -Force',\n    '    $rp = [IO.FileAttributes]::ReparsePoint',\n    '    if ($i.Attributes -band $rp) { throw \"reparse point: $x\" }',\n    '  }',\n    '  $ic = {',\n","v3z-accounts"],
+  ["M804 G-WORKER-ACCOUNT stage 2 (host run): \"password required\" is never switched on","infra/accounts.mjs","    '  & \"$wd\\\\System32\\\\net.exe\" user $n /passwordreq:yes | Out-Null',\n","","v3z-accounts"],
+  ["M805 G-WORKER-ACCOUNT stage 2 (host run): \"password required\" is not read back","infra/accounts.mjs","    \"  if (-not $req) { throw 'password is still not required' }\",\n","","v3z-accounts"],
+  ["M806 G-WORKER-ACCOUNT stage 2 (host run): the user-rights lines are read with Get-Content again","infra/accounts.mjs","@([IO.File]::ReadAllLines($f) |","@(Get-Content -LiteralPath $f |","v3z-accounts"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -837,4 +841,8 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M800: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
   M801: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
   M802: S("elevated plans (C-M3, C-L2): known-folder Program Files, no "),
+  M803: S("elevated plans: a variable that holds a script block is assig"),
+  M804: S("accounts plan: \"password required\" is switched on after New-L"),
+  M805: S("accounts plan: \"password required\" is switched on after New-L"),
+  M806: S("accounts check: the user-rights lines are read as plain strin"),
 })

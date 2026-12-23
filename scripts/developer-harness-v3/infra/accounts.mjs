@@ -105,9 +105,9 @@ export function planLines({ codeSha } = {}) {
     '  Set-StrictMode -Version 2',
     `  $n = '${ACCOUNT}'`,
     ...guardLines(),
-    `  $chk = "$pb\\dh3-code\\${codeSha}"`,
-    '  $chk = "$chk\\scripts\\developer-harness-v3\\infra\\accounts.mjs"',
-    "  if (-not (Test-Path -LiteralPath $chk)) { throw 'installed code missing' }",
+    `  $tool = "$pb\\dh3-code\\${codeSha}"`,
+    '  $tool = "$tool\\scripts\\developer-harness-v3\\infra\\accounts.mjs"',
+    "  if (-not (Test-Path -LiteralPath $tool)) { throw 'installed code missing' }",
     '  $wi = [Security.Principal.WindowsIdentity]::GetCurrent()',
     '  $wp = New-Object Security.Principal.WindowsPrincipal($wi)',
     '  $ra = [Security.Principal.WindowsBuiltInRole]::Administrator',
@@ -136,6 +136,11 @@ export function planLines({ codeSha } = {}) {
     '  try {',
     '  New-LocalUser @a | Out-Null',
     '  $created = $true',
+    '  # New-LocalUser leaves "password required" off: set it, then read it back.',
+    '  & "$wd\\System32\\net.exe" user $n /passwordreq:yes | Out-Null',
+    "  if ($LASTEXITCODE -ne 0) { throw 'passwordreq failed' }",
+    '  $req = (Get-LocalUser -Name $n).PasswordRequired',
+    "  if (-not $req) { throw 'password is still not required' }",
     '',
     '  # 2. Standard user: member of Users (S-1-5-32-545) and nothing else.',
     `  Add-LocalGroupMember -SID ${GROUP_SIDS.users} -Member $n`,
@@ -191,7 +196,7 @@ export function planLines({ codeSha } = {}) {
     '  $o = @()',
     "  $w = Get-LocalUser -Name 'dh3-worker' -ErrorAction SilentlyContinue",
     "  if ($w) { $o = '--other-sid', $w.SID.Value }",
-    '  & $node $chk check @o',
+    '  & $node $tool check @o',
     '  "check exit code: $LASTEXITCODE"',
     '  } catch {',
     '    if ($created) {',
@@ -514,10 +519,12 @@ const MEMBERS_SCRIPT = "$ErrorActionPreference='Stop'; " +
   "if (-not $name) { $out[$gs]=@{ absent=$true; sids=@(); unresolved=0 }; continue }; $res=@{ sids=(New-Object System.Collections.ArrayList); unresolved=0 }; $seen=New-Object System.Collections.ArrayList; " +
   "try { Walk $name 0 $seen $res } catch { $res.unresolved++ }; $out[$gs]=@{ absent=$false; sids=@($res.sids); unresolved=$res.unresolved } }; $out | ConvertTo-Json -Compress -Depth 5"
 // user rights: `secedit /export` needs an ELEVATED token; a non-elevated or failed read says so (its own refusal), and the temporary file is the one this call created, deleted after
+// ReadAllLines, not Get-Content: Get-Content adds note properties (PSPath, ...) to every line, and Windows PowerShell's ConvertTo-Json then writes objects instead of strings
+export const RIGHTS_LINES = "@([IO.File]::ReadAllLines($f) | Where-Object { $_ -match '^Se[A-Za-z]+ *=' })"
 const RIGHTS_SCRIPT = "$ErrorActionPreference='Stop'; $id=[System.Security.Principal.WindowsIdentity]::GetCurrent(); $el=(New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator); " +
   "if (-not $el) { [pscustomobject]@{ elevated=$false; lines=@() } | ConvertTo-Json -Compress; exit 0 }; $f=Join-Path $env:TEMP ('dh3-rights-'+[guid]::NewGuid().ToString('N')+'.inf'); " +
   "try { & secedit.exe /export /cfg $f /areas USER_RIGHTS | Out-Null; if ($LASTEXITCODE -ne 0) { [pscustomobject]@{ elevated=$true; lines=@() } | ConvertTo-Json -Compress } else { " +
-  "$l=@(Get-Content -LiteralPath $f | Where-Object { $_ -match '^Se[A-Za-z]+ *=' }); [pscustomobject]@{ elevated=$true; lines=$l } | ConvertTo-Json -Compress -Depth 3 } } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }"
+  "$l=" + RIGHTS_LINES + "; [pscustomobject]@{ elevated=$true; lines=$l } | ConvertTo-Json -Compress -Depth 3 } } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }"
 
 /** The real collectors (Windows). Each returns facts or null; tests inject their own. */
 export const hostCollectors = Object.freeze({
