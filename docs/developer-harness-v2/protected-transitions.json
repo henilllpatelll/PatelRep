@@ -468,6 +468,27 @@
           "to": "cd187c16624165ffdc7ad661aa00445e057f7ee0742067df6872f572921e8f07"
         }
       ]
+    },
+    {
+      "id": "PT-0022",
+      "pull_request": 341,
+      "head_sha": "a295209f500b2eee5127d4d4ccac8e888cfe2409",
+      "approved_by": "owner",
+      "approved_on": "2026-12-24",
+      "expires_on": "2026-12-31",
+      "reason": "Pre-merge dh3-d33 re-pin inside PR 341 (accounts check can read the user rights in its reduced environment, with test and mutations; no gate closes): owner-run re-pin to source bde16994, closure 260 files (2 changed), plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "79b1c2d36fdfc19c38c0c4dfbb0f48d2fbadf635907ab30c255eb9bd1b09e8ab",
+          "to": "16a2c4c2cd6d477a0b1f44e33f872a1d3eef5d91fd135cc723e9dbb369f1d892"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "cd187c16624165ffdc7ad661aa00445e057f7ee0742067df6872f572921e8f07",
+          "to": "8c96f3805a7e536038c207877d363d5a2198be08e35fc35790902f912b770529"
+        }
+      ]
     }
   ]
 }
