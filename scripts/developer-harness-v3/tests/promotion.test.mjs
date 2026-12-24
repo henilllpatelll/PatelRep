@@ -22,6 +22,7 @@ test('diff classification: every weakening is recognized as weakening', () => {
   const weakening = {
     'downgrade prohibited action': (c) => { c.actions.self_approve_candidate = { class: 'safeguarded', identities: ['merger'], required_evidence: ['ci_gate'], checks: [], requires_activation: true } },
     'remove a prohibition': (c) => { delete c.actions.delete_task_evidence },
+    'new safeguarded action without a candidate binding': (c) => { c.actions.touch_remote = { class: 'safeguarded', identities: ['merger'], required_evidence: ['ci_gate', 'security_review'], checks: [], requires_activation: true } }, // P16
     'new allowed action': (c) => { c.actions.run_anything = { class: 'allowed', identities: ['implementer'], checks: [] } },
     'broaden identities': (c) => { c.actions.merge_pull_request.identities.push('implementer') },
     'wildcard identity': (c) => { c.actions.merge_pull_request.identities = ['*'] },
@@ -43,6 +44,14 @@ test('diff classification: every weakening is recognized as weakening', () => {
     'unclassified new top-level setting': (c) => { c.new_setting = true },
   }
   for (const [name, mutate] of Object.entries(weakening)) assert.ok(kinds(mutate).some((k) => k.startsWith('weakening:')), name)
+})
+
+test('P16: a new safeguarded action is a strengthening only when it is bound to the candidate; an unbound one that names the review itself loads but needs the owner ceremony, and one without any review does not load', () => {
+  const add = (checks, required_evidence) => propose((c) => { c.actions.touch_remote = { class: 'safeguarded', identities: ['merger'], required_evidence, checks, requires_activation: true } }).bundle
+  const promo = (b) => promotionCheck(ACTIVE.policy, b).codes
+  assert.deepEqual(diffPolicy(ACTIVE.policy, add(['candidate_binding'], ['ci_gate'])).changes, [{ severity: 'strengthening', code: 'ACTION_ADDED', ref: 'touch_remote' }]); assert.deepEqual(promo(add(['candidate_binding'], ['ci_gate'])), [])
+  assert.deepEqual(promo(add([], ['ci_gate', 'security_review'])), ['PROMOTION.WEAKENING_REQUIRES_OWNER_CEREMONY'])
+  assert.deepEqual(promo(add([], ['ci_gate'])), ['PROMOTION.PROPOSAL_INVALID'])
 })
 
 test('diff classification: trust-root changes are root_of_trust, never merely weakening', () => {

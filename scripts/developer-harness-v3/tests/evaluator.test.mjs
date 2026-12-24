@@ -270,7 +270,7 @@ test('unauthorized spending and paid authentication are refused; subscription-on
 })
 
 test('production access: only the right identity with the right scope, and never credentials in a worker environment', () => {
-  const cred = (id, scope, more = []) => run(ACTIVE, request('access_credential', { params: { credential_scope: scope } }), trustedFor(id), [ev('task_authority'), ...more])
+  const cred = (id, scope, more = []) => run(ACTIVE, request('access_credential', { params: { credential_scope: scope } }), trustedFor(id), [ev('task_authority'), ev('security_review'), ...more]) // P16: every credential needs the security review of the exact candidate (v3e4-authority-rules covers each scope without it)
   assert.deepEqual(codes(cred('production_releaser', 'production')), ['EVIDENCE.MISSING:delivery_verification'], 'a production credential needs the exact-candidate delivery verification')
   assert.equal(cred('production_releaser', 'production', [ev('delivery_verification')]).decision, 'allow')
   assert.equal(cred('production_releaser', 'production', [ev('delivery_verification', { over: { candidate_sha: 'a'.repeat(40) } })]).decision, 'deny')

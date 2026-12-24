@@ -532,6 +532,38 @@
       ],
       "activation_prerequisite": "G-OWNER-SIGNER-IDENTITY",
       "verified": "Track 1 review cycle (2026-12-21, worktree PatelRep-p15 from main b35975db): cut LF-exact from the two files against main; contract.mjs LF sha256 ba830492... -> 4b3476a3..., lifecycle.mjs 8d829a03... -> ccaf4bf9... (orchestrator/sim/authority-state.mjs post_integration). The chain ... -> P12r3 -> P14 -> P15 reverses to the pinned pre-integration digests (d39r-post-integration-harness, d34-proposals; d36-proposals replays P15's lifecycle section on its reconstruction); regression suites v3g-signed-policy, d39-r57t2-lifecycle-and-release-binding, d39-exclusion-and-derivation, v3s-authority-delivery; mutations M582-M590. Synthetic test roots only. INDEPENDENT REVIEW of this frozen digest (2026-12-21, read-only security reviewer): GO WITH CONDITIONS, no re-cut. C1 / C2 (digest, exact reproduction, green suites, mutations DETECTED) are evidence the reviewer could not produce read-only and are supplied in the PR; L-1 (no test pinned that the equivocation code is reported only after the signature, signer and root checks) is closed by an ordinary test and mutation M590; L-2 (the code also fires for a stale, still-installed root) is recorded in this entry and doc 81. Not changed: task-lifecycle.json keeps independent_review -> publishing (the reducer reads `forward`; R57T2 refuses that edge explicitly). Review record, residuals and pre-live conditions: doc 81. The owner applies it byte-for-byte (git apply -p1). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+    },
+    {
+      "id": "P16",
+      "file": "P16-d39-review-remediation-r57-r31r1.patch",
+      "sha256": "2eebecb95d75f8242295a8cb3e52b9de1a49d0139464f714718b7d1468272681",
+      "size_bytes": 6370,
+      "touches": [
+        "docs/developer-harness-v3/authority-contract.json",
+        "scripts/developer-harness-v3/authority/contract.mjs",
+        "scripts/developer-harness-v3/authority/policy-version.mjs"
+      ],
+      "protected_class": "V3 authority contract and loader (owner-only; root of trust / authority-state files)",
+      "purpose": "Remediation of the read-only reviews of the R-57 coverage and of R31r1 (2026-12-24, main 05633199; doc 85). (1) access_credential is candidate-bound, so the evaluator requires the security review of the exact candidate for every credential scope, as for every other candidate-bound safeguarded action; (2) validateContract refuses a safeguarded action that is neither candidate-bound nor names the security review; the one exception (PRE_CANDIDATE_ACTIONS: start_bypass_permissions_session) starts an isolated session before a candidate exists and must keep its isolation check and attestation; (3) validateContract refuses a delivery action (DELIVERY_TARGET_ACTIONS, the seven actions the evaluator defines target fields for) without the delivery_target check, so a signed contract cannot omit it; (4) diffPolicy classifies a new safeguarded action without a candidate binding as a weakening (owner ceremony). Tightening only: nothing is activated, no identity, evidence type or credential scope changes.",
+      "status": "proposed",
+      "mandatory_for_d34_completion": false,
+      "applies_after": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2",
+        "P12r3",
+        "P14",
+        "P15"
+      ],
+      "activation_prerequisite": "G-DELIVERY-AUTHORITY",
+      "verified": "Pre-signing batch (2026-12-24, disposable clone of feat/dh3-presign-batch): cut LF-exact; post-integration digests in orchestrator/sim/authority-state.mjs, which now also pins authority/policy-version.mjs (its pre-integration digest is the reviewed dh3 pin). Tests v3e4-authority-rules, evaluator, promotion, d36-proposals (exact contract delta) and d39r-post-integration-harness (chain replay and reversal); mutations M860-M866. Results and the independent review: doc 85. The owner applies it byte-for-byte (git apply -p1). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [
@@ -642,7 +674,8 @@
       "R57T2",
       "P12r3",
       "P14",
-      "P15"
+      "P15",
+      "P16"
     ],
     "requires": {
       "P9": [
@@ -746,6 +779,21 @@
         "R57T2",
         "P12r3",
         "P14"
+      ],
+      "P16": [
+        "P8v2",
+        "P9",
+        "P11",
+        "R31r1",
+        "R42R43",
+        "R57T1",
+        "P12r2c",
+        "R57T1t",
+        "P12r2c1",
+        "R57T2",
+        "P12r3",
+        "P14",
+        "P15"
       ]
     },
     "never_substitute": {

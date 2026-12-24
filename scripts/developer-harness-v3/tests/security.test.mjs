@@ -217,11 +217,10 @@ test('sec #13: signatures have one canonical encoding, and ISO timestamps must r
 
 test('sec: a candidate path that fails normalization is a denial inside the pattern checks, never silently skipped', () => {
   for (const check of ['protected_paths', 'control_plane_self_change']) {
-    const contract = structuredClone(C); contract.actions.mark_pull_request_ready.checks = [check]
-    const p = buildPolicy({ keys: KEYS, activate: ['mark_pull_request_ready'], mutate: (c) => { c.actions.mark_pull_request_ready.checks = [check] } })
+    const only = (...checks) => buildPolicy({ keys: KEYS, activate: ['mark_pull_request_ready'], mutate: (c) => { c.actions.mark_pull_request_ready.checks = ['candidate_binding', ...checks, 'delivery_target'] } }) // P16: the loader requires these two
     const t = trustedFor('trusted_publisher', { candidate: candidate({ changes: [{ status: 'M', path: 'apps/mobile/ok.ts' }, { status: 'M', path: '.github/workflows/ci.yml.' }] }) })
-    const d = evaluate({ policy: p.policy, request: request('mark_pull_request_ready'), trusted: t, evidence: [], now: NOW, ledger: new EvidenceLedger() })
-    assert.ok(codes(d).includes('PATH.WINDOWS_TRAILING_DOT_OR_SPACE'), check)
+    const judge = (p) => codes(evaluate({ policy: p.policy, request: request('mark_pull_request_ready'), trusted: t, evidence: [], now: NOW, ledger: new EvidenceLedger() }))
+    assert.ok(judge(only(check)).includes('PATH.WINDOWS_TRAILING_DOT_OR_SPACE'), check); assert.ok(!judge(only()).includes('PATH.WINDOWS_TRAILING_DOT_OR_SPACE'), 'control: the refusal comes from the pattern check itself')
   }
   assert.equal(normalizeRepoPath('apps/�x').ok, false)
   const bad = trustedFor('implementer'); bad.task.authority.denied_paths = [42]

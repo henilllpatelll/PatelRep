@@ -604,6 +604,13 @@ export const GAMMA_MUTATIONS = [
   ["M857 pre-signing batch (doc 85): an unreviewed CLI version inherits the plugins of the pinned one","runtime/session-telemetry.mjs","CLI_BUILTIN_PLUGINS[version] : []","CLI_BUILTIN_PLUGINS[version] : CLI_BUILTIN_PLUGINS['2.1.331']","d33-subscription"],
   ["M858 pre-signing batch (doc 85): the managed settings leave the AGENTS.md loader on","runtime/launcher.mjs","'cc-plugin-agents-md@builtin': false, ","","d33-launcher"],
   ["M859 pre-signing batch (doc 85): a live session does not say which CLI version it expects","transports/supervisor/supervisor-handlers.mjs","version: authority.workerPin.cli_version, mcpServers: []","mcpServers: []","v3i-supervisor-handlers"],
+  ["M860 pre-signing batch (doc 85), P16: access_credential is not bound to the candidate","../../docs/developer-harness-v3/authority-contract.json","\"checks\": [\"candidate_binding\", \"credential_scope\"], \"requires_activation\": true },\n    \"promote_policy\"","\"checks\": [\"credential_scope\"], \"requires_activation\": true },\n    \"promote_policy\"","v3e4-authority-rules"],
+  ["M861 pre-signing batch (doc 85), P16: an unreviewed safeguarded action loads","authority/contract.mjs","if (!reviewed && !preCandidate) p.push(","if (false) p.push(","v3e4-authority-rules"],
+  ["M862 pre-signing batch (doc 85), P16: any action may claim the pre-candidate exemption","authority/contract.mjs","PRE_CANDIDATE_ACTIONS.includes(name) && lists(a.checks, 'environment_isolation')","lists(a.checks, 'environment_isolation')","v3e4-authority-rules"],
+  ["M863 pre-signing batch (doc 85), P16: the exempt action does not need the isolation check","authority/contract.mjs","PRE_CANDIDATE_ACTIONS.includes(name) && lists(a.checks, 'environment_isolation') && ","PRE_CANDIDATE_ACTIONS.includes(name) && ","v3e4-authority-rules"],
+  ["M864 pre-signing batch (doc 85), P16: the exempt action does not need the isolation attestation","authority/contract.mjs"," && lists(a.required_evidence, 'isolation_attestation')","","v3e4-authority-rules"],
+  ["M865 pre-signing batch (doc 85), P16: a delivery action without the delivery_target check loads","authority/contract.mjs","if (DELIVERY_TARGET_ACTIONS.includes(name) && !lists(a.checks, 'delivery_target')) p.push(","if (false) p.push(","v3e4-authority-rules"],
+  ["M866 pre-signing batch (doc 85), P16: a new unbound safeguarded action counts as a strengthening","authority/policy-version.mjs","b.class === 'allowed' || (b.class === 'safeguarded' && !(b.checks ?? []).includes('candidate_binding')) ?","b.class === 'allowed' ?","promotion"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -951,4 +958,11 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M857: S("BUILT-IN PLUGINS: only the two guards of the exact pinned CL"),
   M858: S("BUILT-IN PLUGINS (probe path): the managed settings turn off"),
   M859: S("BUILT-IN PLUGINS (live path): a work or review unit whose CL"),
+  M860: S("CONTRACT INVARIANT (P16): a safeguarded action"),
+  M861: S("CONTRACT INVARIANT (P16): a safeguarded action"),
+  M862: S("CONTRACT INVARIANT (P16): a safeguarded action"),
+  M863: S("CONTRACT INVARIANT (P16): a safeguarded action"),
+  M864: S("CONTRACT INVARIANT (P16): a safeguarded action"),
+  M865: S("CONTRACT INVARIANT (P16): every delivery action"),
+  M866: S("P16: a new safeguarded action is a strengthening only"),
 })
