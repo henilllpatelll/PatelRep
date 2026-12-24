@@ -22,7 +22,7 @@ export function activationOf() {
   const by = (s) => GATES.filter((x) => x.status === s).length
   return { mode: 'SIMULATED', v3_active: false, live_execution_allowed: g.allowed, v2_authoritative: true,
     banner: 'Developer Harness V3 is SIMULATED and INACTIVE. V2 policy, DH-01 and the existing gates remain authoritative; nothing shown here authorizes a merge, release or activation.',
-    gates: { total: GATES.length, open: by('open'), prepared: by('prepared'), closed: by('closed') }, open_gate_ids: GATES.filter((x) => x.status !== 'closed').map((x) => x.id) }
+    gates: { total: GATES.length, open: by('open'), prepared: by('prepared'), closed: by('closed'), risk_accepted: by('risk_accepted') }, open_gate_ids: g.open }
 }
 
 /** Track 1: the cancelled-lease owner notice of one lease — QUEUED (the outbox row exists) is not DELIVERED: `owner_notice_delivery` is the telegram delivery state of that row (null: not classified or not sent yet). */

@@ -17,6 +17,7 @@ import { confirmResponse, observeEffect } from '../orchestrator/delivery/effect-
 import { fenceAbsenceProven } from '../orchestrator/delivery/observation.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from '../orchestrator/release/release-contract.mjs'
 import { claimDocument } from '../../production-v3-request.mjs'
+import { approvalWorld } from './support/approval-fixture.mjs'
 
 const REPO = 'acme/widgets'
 const SHA = (c) => c.repeat(40)
@@ -96,7 +97,10 @@ test('App installation tokens: RS256 JWT from the account key file, ONE reposito
 
 // ---------------------------------------------------------------- brokers
 const pull = (n, o = {}) => ({ number: n, state: 'open', node_id: `PR_node${n}`, head: { ref: 'dh3/task-1', sha: SHA('b'), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } }, ...o })
-const broker = (role, routes) => { const { f, c } = client(routes); return { f, h: createBrokerHandlers({ role, client: c }) } }
+// the brokers verify signed approval themselves (tests/v3e3-broker-approval.test.mjs has the refusal matrix); here every approval is valid for pull 7
+const APPROVED = approvalWorld({ repository: REPO, number: 7, branch: 'dh3/task-1', head_sha: SHA('b'), tree_sha: SHA('d'), main_sha: SHA('a') })
+const approvalFacts = (r) => (r.method !== 'GET' ? null : r.path.endsWith(`/git/commits/${SHA('b')}`) ? reply(200, { sha: SHA('b'), tree: { sha: SHA('d') } }) : r.path.endsWith('/git/ref/heads/main') ? reply(200, { object: { sha: SHA('a') } }) : null)
+const broker = (role, routes) => { const { f, c } = client(async (r) => approvalFacts(r) ?? routes(r)); return { f, h: createBrokerHandlers({ role, client: c, approvals: APPROVED.verifier }) } }
 
 test('publisher: dh3/* refs only, never forced (create-only or a move from EXACTLY the observed sha), V3 pull requests only; refusals are certain and send nothing', async () => {
   const world = { ref: SHA('1') }
@@ -127,24 +131,25 @@ test('publisher: dh3/* refs only, never forced (create-only or a move from EXACT
   assert.deepEqual((await P.create_pull({ head: 'dh3/x', base: 'main', draft: true, title: 'Task x', body_digest: 'a'.repeat(64) }, {})).body, { number: 9 }); assert.match(f.calls.at(-1).body.body, /body-digest: a{64}/)
   await rejectsCode(P.update_pull({ number: 8, title: 't', body_digest: 'a'.repeat(64) }, {}), 'BROKER.REFUSED:UPDATE_PULL.NOT_A_V3_PULL', { certain: true }); assert.ok(!f.calls.some((c) => c.method === 'PATCH' && c.path.endsWith('/pulls/8')))
   assert.deepEqual((await P.update_pull({ number: 7, title: 't', body_digest: 'a'.repeat(64) }, {})).body, { number: 7 })
-  assert.deepEqual((await P.mark_ready({ number: 7 }, {})).body, { number: 7 }); assert.deepEqual(f.calls.at(-1).body.variables, { id: 'PR_node7' }, 'the node id comes from GitHub, never from the caller')
+  assert.deepEqual((await P.mark_ready({ number: 7, approval: APPROVED.approval('mark_ready') }, {})).body, { number: 7 }); assert.deepEqual(f.calls.at(-1).body.variables, { id: 'PR_node7' }, 'the node id comes from GitHub, never from the caller')
   await rejectsCode(P.rerun_failed_jobs({ run_id: 55, attempt: 2 }, {}), 'BROKER.REFUSED:RERUN_FAILED_JOBS.ATTEMPT_CHANGED', { certain: true })
   assert.deepEqual((await P.rerun_failed_jobs({ run_id: 55, attempt: 1 }, {})).body, { run_id: 55, attempt: 2 })
 })
 
 test('merger: merge commits ONLY, with the head precondition; the answer carries the merge commit parents the controller confirms; GitHub refusals are certain', async () => {
-  const base = SHA('a'); const head = SHA('b'); const merge = SHA('e')
+  const base = SHA('a'); const head = SHA('b'); const merge = SHA('e'); const approval = APPROVED.approval('merge_pull'); let headMoved = false
   const { f, h } = broker('merge', async (r) => {
     if (r.method === 'GET' && r.path.endsWith('/pulls/7')) return reply(200, pull(7)); if (r.method === 'GET' && r.path.endsWith('/pulls/8')) return reply(200, pull(8, { base: { ref: 'release', repo: { full_name: REPO } } }))
-    if (r.method === 'PUT' && r.path.endsWith('/pulls/7/merge')) return r.body.sha === head ? reply(200, { merged: true, sha: merge, message: 'Pull Request successfully merged' }) : reply(409, { message: 'Head branch was modified. Review and try the merge again.' })
+    if (r.method === 'PUT' && r.path.endsWith('/pulls/7/merge')) return r.body.sha === head && !headMoved ? reply(200, { merged: true, sha: merge, message: 'Pull Request successfully merged' }) : reply(409, { message: 'Head branch was modified. Review and try the merge again.' })
     if (r.path.endsWith(`/git/commits/${merge}`)) return reply(200, { sha: merge, parents: [{ sha: base }, { sha: head }] })
     return null
   })
-  for (const m of ['squash', 'rebase', undefined]) await rejectsCode(h.merger.merge_pull({ number: 7, sha: head, merge_method: m }, {}), 'BROKER.REFUSED:MERGE_PULL.METHOD_NOT_MERGE_COMMIT', { certain: true })
+  for (const m of ['squash', 'rebase', undefined]) await rejectsCode(h.merger.merge_pull({ number: 7, sha: head, merge_method: m, approval }, {}), 'BROKER.REFUSED:MERGE_PULL.METHOD_NOT_MERGE_COMMIT', { certain: true })
   assert.equal(f.calls.length, 0, 'a non-merge-commit method sends nothing')
-  await rejectsCode(h.merger.merge_pull({ number: 8, sha: head, merge_method: 'merge' }, {}), 'BROKER.REFUSED:MERGE_PULL.NOT_A_V3_PULL')
-  await rejectsCode(h.merger.merge_pull({ number: 7, sha: SHA('c'), merge_method: 'merge' }, {}), 'GITHUB.HEAD_MODIFIED', { certain: true })
-  const r = await h.merger.merge_pull({ number: 7, sha: head, merge_method: 'merge' }, {})
+  await rejectsCode(h.merger.merge_pull({ number: 8, sha: head, merge_method: 'merge', approval }, {}), 'BROKER.REFUSED:MERGE_PULL.NOT_A_V3_PULL')
+  await rejectsCode(h.merger.merge_pull({ number: 7, sha: SHA('c'), merge_method: 'merge', approval }, {}), 'BROKER.REFUSED:MERGE_PULL.HEAD_MODIFIED', { certain: true }) // the broker's own read already disagrees
+  headMoved = true; await rejectsCode(h.merger.merge_pull({ number: 7, sha: head, merge_method: 'merge', approval }, {}), 'GITHUB.HEAD_MODIFIED', { certain: true }); headMoved = false // moved after that read: GitHub's own precondition refuses
+  const r = await h.merger.merge_pull({ number: 7, sha: head, merge_method: 'merge', approval }, {})
   assert.deepEqual(r.body, { sha: merge, merged: true, parents: [base, head] }); assert.deepEqual(f.calls.find((c) => c.method === 'PUT' && c.body.sha === head).body, { sha: head, merge_method: 'merge' })
   assert.equal(confirmResponse('merge_pull_request', { merge_method: 'merge', expected_base_sha: base, head_sha: head }, r.body).ok, true)
 })

@@ -7,6 +7,7 @@ import { digestOf } from '../../lib/canonical.mjs'
 import { matchesAny } from '../../lib/paths.mjs'
 import { consumerOf, enqueueOutbox, getIntent } from '../ledger/intents.mjs'
 import { packageOf } from '../delivery/eligibility.mjs'
+import { collectApproval } from '../delivery/approval.mjs'
 import { suspendTechnically, suspensionAllowsRun } from '../suspension.mjs'
 import { advanceBase, ensureDelivery, pollDue, schedulePoll } from '../delivery/state.mjs'
 import { verifyDocument } from './documents.mjs'
@@ -27,7 +28,7 @@ export class MergeController {
     this.effectGate = effectGate // D3.9-R A1: MANDATORY (createEffectGate bound to THIS controller's exclusion); absent = the tick is blocked and every dispatch refused
     this.d = delivery; this.cfg = { ...MERGE_DEFAULTS, ...cfg }; this.contract = contract; this.busy = false; this.exclusion = exclusion // D3.9 R-61: the merge path requires the same verified single-controller exclusion
     this.effects = new ReleaseEffects({ L: delivery.L, ctx: () => this.ctx(), observe: (op, p, e) => delivery.observe(op, p, e), adapter: merger, credentials: Object.freeze({ merge_pull_request: credential }),
-      api: Object.freeze({ merge_pull_request: Object.freeze({ op: 'merge_pull', args: (p) => ({ number: p.pr_number, sha: p.head_sha, merge_method: p.merge_method }) }) }),
+      api: Object.freeze({ merge_pull_request: Object.freeze({ op: 'merge_pull', args: (p, i) => ({ number: p.pr_number, sha: p.head_sha, merge_method: p.merge_method, approval: collectApproval(delivery.L, 'merge_pull', i.task_id, packageOf(delivery.L, i.task_id, p.head_sha)) }) }) }),
       validator: (a) => this.validator(a), evaluatorParams: (a, p) => this.evaluatorParams(a, p), cfg: this.cfg, generation: () => this.exclusion?.generationToken, guard: () => this.d.sealGate?.guard?.() ?? { ok: true }, gate: () => this.effectGate })
   }
   get L() { return this.d.L }

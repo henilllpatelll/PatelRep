@@ -3,16 +3,19 @@
 // refuses anything outside it before any request (a CERTAIN refusal: no effect):
 //   publisher  push_ref          dh3/* branch only; create (expected_old null: create-only ref) or move from EXACTLY expected_old to a fast-forward (`force:false`); never main, never a force push
 //              create_pull       head dh3/*, base main; the body carries only the controller's body digest
-//              update_pull / mark_ready   only for an open V3 pull request (head dh3/*, base main) of THIS repository
+//              update_pull / mark_ready   only for an open V3 pull request (head dh3/*, base main) of THIS repository; mark_ready also needs the SIGNED APPROVAL of that exact head (below)
 //              rerun_failed_jobs only a CI / Mobile CI run of a dh3/* branch, and only from the attempt the controller observed (the attempt is re-read; a moved attempt refuses)
 //              dispatch_staging  intent validated ({pr_number, head_sha} exactly), then CERTAINLY refused: see below
-//   merger     merge_pull        merge_method MUST be 'merge' (the owner requires merge commits), with the `sha` head precondition (GitHub refuses a moved head); the answer carries the merge commit's parents
+//   merger     merge_pull        merge_method MUST be 'merge' (the owner requires merge commits), with the `sha` head precondition (GitHub refuses a moved head) and the SIGNED APPROVAL of that exact head on the current main (below); the answer carries the merge commit's parents
 //   releaser   dispatch_workflow intent validated (production-release.yml, main, exactly the P10 V3 release inputs), then CERTAINLY refused
 //   recovery   dispatch_workflow intent validated (production-rollback.yml, main, exactly the P10 V3 rollback inputs), then CERTAINLY refused
 // Workflow dispatch: the V2 policy refuses developer-harness authorship of workflow-dispatch code (content.workflow_dispatch). The three dispatch operations therefore send NOTHING and answer
 // BROKER.DISPATCH_NOT_AUTHORED; their transport must be authored and reviewed by a human through the trusted path before the release / staging brokers can act.
+// Signed approval (doc 84 §5): the publisher and the merger are built ONLY with an approval verifier under their own signed policy (orchestrator/delivery/approval.mjs). The caller supplies signed envelopes; the pull
+// request, its head tree and main are read HERE. A missing, foreign, stale, duplicate or non-passing envelope is a CERTAIN refusal before the effect.
 // Answers are the normalized objects the controllers confirm (delivery/effect-subjects.mjs confirmResponse); they never contain a token or a GitHub message.
 import { githubError, repoPath } from './github-client.mjs'
+import { isApprovalVerifier } from '../../orchestrator/delivery/approval.mjs'
 
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const SHA = /^[0-9a-f]{40}$/
@@ -33,8 +36,11 @@ const INPUT_RULES = Object.freeze({
 })
 export const bodyForDigest = (digest) => `PatelRep Developer Harness V3 delivery.\n\nbody-digest: ${digest}\n`
 
-/** @param {{role:string, client:ReturnType<import('./github-client.mjs').createGitHubClient>}} o  @returns {Record<string, Record<string, Function>>} handlers for createAccountService */
-export function createBrokerHandlers({ role, client }) {
+/** The roles whose handlers verify signed approval; without a verifier they are never built. */
+const APPROVED_ROLES = Object.freeze(['publisher', 'merge'])
+/** @param {{role:string, client:ReturnType<import('./github-client.mjs').createGitHubClient>, approvals?:ReturnType<import('../../orchestrator/delivery/approval.mjs').createApprovalVerifier>}} o  @returns {Record<string, Record<string, Function>>} handlers for createAccountService */
+export function createBrokerHandlers({ role, client, approvals = null }) {
+  if (APPROVED_ROLES.includes(role) && !isApprovalVerifier(approvals)) throw githubError('BROKER.NO_APPROVAL_VERIFIER', { certain: true })
   const R = client.repository; const p = (...s) => repoPath(R, ...s)
   /** an OPEN V3 pull request of this repository (head dh3/*, base main) — everything the publisher may touch after creating it */
   async function v3Pull(number, op, signal) {
@@ -43,6 +49,14 @@ export function createBrokerHandlers({ role, client }) {
     const pr = r.json
     if (!plain(pr) || pr.number !== number || pr.state !== 'open' || !BRANCH.test(pr.head?.ref ?? '') || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== R || pr.base?.repo?.full_name !== R) throw refuse(op, 'NOT_A_V3_PULL')
     return pr
+  }
+  /** The signed approval of THIS pull request's exact head, checked against the broker's own reads (never against anything the caller says). */
+  async function requireApproval(op, a, pr, signal) {
+    const head = pr.head?.sha; if (!SHA.test(head ?? '')) throw refuse(op, 'HEAD')
+    const tree = (await client.request({ path: p('git', 'commits', head), signal })).json?.tree?.sha
+    const main = op === 'merge_pull' ? (await client.request({ path: p('git', 'ref', 'heads', 'main'), signal })).json?.object?.sha : null
+    const r = approvals.verify(op, a.approval, { repository: R, number: a.number, branch: pr.head.ref, head_sha: head, tree_sha: tree, main_sha: main })
+    if (!r.ok) throw refuse(op, `APPROVAL.${r.code}`)
   }
   const publisher = {
     async push_ref(a, { signal }) {
@@ -71,9 +85,10 @@ export function createBrokerHandlers({ role, client }) {
       return { status: 200, body: { number: r.json?.number === a.number ? a.number : null } }
     },
     async mark_ready(a, { signal }) {
-      if (!exactKeys(a, ['number'])) throw refuse('mark_ready', 'ARGS')
+      if (!exactKeys(a, ['number', 'approval'])) throw refuse('mark_ready', 'ARGS')
       const pr = await v3Pull(a.number, 'mark_ready', signal)
       if (typeof pr.node_id !== 'string' || !/^[A-Za-z0-9_=-]{1,100}$/.test(pr.node_id)) throw refuse('mark_ready', 'NODE_ID')
+      await requireApproval('mark_ready', a, pr, signal)
       // REST has no ready-for-review endpoint: ONE fixed GraphQL mutation, the id from the pull request read above (never from the caller)
       const r = await client.request({ method: 'POST', path: '/graphql', body: { query: 'mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { number isDraft } } }', variables: { id: pr.node_id } }, expect: [200], signal })
       if (Array.isArray(r.json?.errors) && r.json.errors.length) throw githubError('BROKER.REFUSED:MARK_READY.GRAPHQL', { certain: true }) // a GraphQL mutation that reports an error did not apply
@@ -100,10 +115,11 @@ export function createBrokerHandlers({ role, client }) {
   }
   const merger = {
     async merge_pull(a, { signal }) {
-      if (!exactKeys(a, ['number', 'sha', 'merge_method']) || !posInt(a.number) || !SHA.test(a.sha ?? '')) throw refuse('merge_pull', 'ARGS')
+      if (!exactKeys(a, ['number', 'sha', 'merge_method', 'approval']) || !posInt(a.number) || !SHA.test(a.sha ?? '')) throw refuse('merge_pull', 'ARGS')
       if (a.merge_method !== 'merge') throw refuse('merge_pull', 'METHOD_NOT_MERGE_COMMIT') // squash and rebase drop the reviewed commits from main's history (owner decision: merge commits only)
-      const pr = (await client.request({ path: p('pulls', String(a.number)), signal })).json
-      if (!plain(pr) || pr.number !== a.number || !BRANCH.test(pr.head?.ref ?? '') || pr.base?.ref !== 'main' || pr.head?.repo?.full_name !== R) throw refuse('merge_pull', 'NOT_A_V3_PULL')
+      const pr = await v3Pull(a.number, 'merge_pull', signal)
+      if (pr.head.sha !== a.sha) throw refuse('merge_pull', 'HEAD_MODIFIED')
+      await requireApproval('merge_pull', a, pr, signal)
       const r = await client.request({ method: 'PUT', path: p('pulls', String(a.number), 'merge'), body: { sha: a.sha, merge_method: 'merge' }, expect: [200], signal })
       if (r.json?.merged !== true || !SHA.test(r.json?.sha ?? '')) throw githubError('BROKER.UNCONFIRMED:MERGE_PULL')
       const c = (await client.request({ path: p('git', 'commits', r.json.sha), signal })).json // the merge commit's parents are read back (the controller checks [base, head])

@@ -21,8 +21,9 @@ import { EffectRefused, admitEffect, ensureEffectGate, isPreTransportRefusal, re
 import { revertUnsentDispatch } from '../ledger/intents.mjs'
 import { journalTransition } from '../restore/seal-inventory.mjs'
 import { stagingReleaseProblem } from './staging-binding.mjs'
-import { basisOf as resultBasis, clearWithdrawal, deliveryEligibility, recordBasis, recordBasisFromPackage, supersededResult, withdrawEligibility, withdrawalOf } from './eligibility.mjs'
+import { basisOf as resultBasis, clearWithdrawal, deliveryEligibility, packageOf, recordBasis, recordBasisFromPackage, supersededResult, withdrawEligibility, withdrawalOf } from './eligibility.mjs'
 import { PUBLISHER_AUTHOR } from '../issuer/delivery-issuer.mjs'
+import { buildEffectArgs, collectApproval } from './approval.mjs'
 
 export const DELIVERY_STATES = Object.freeze(['publishing', 'ci_running', 'staging_verification', 'merge_eligible'])
 export const DELIVERY_DEFAULTS = Object.freeze({ pollBaseMs: 60_000, pollMaxMs: 30 * 60_000, networkDeadlineMs: 120_000, ciMissingGraceMs: 30 * 60_000, stagingMissingGraceMs: 15 * 60_000,
@@ -158,12 +159,14 @@ export class DeliveryController {
     const r = await reauthorize(this.ctx(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
     { const g = this.admitEffect(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } } // after the ASYNCHRONOUS reauthorization
+    // the arguments (with the signed approval a broker verifies itself, doc 84 §5) are built and bounded BEFORE the linearization point: an unbuildable or oversized request is a PROVEN non-dispatch
+    const built = buildEffectArgs(() => apiArgs(i.action, params, () => collectApproval(L, 'mark_ready', i.task_id, packageOf(L, i.task_id, params.head_sha)))); if (!built.ok) { revertUnsentDispatch(L, i.intent_id, built.code); return { status: 'refused', code: built.code, intent_id: i.intent_id } }
     let out; let invoked = false
     try {
       const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {
         const g = this.admitEffect(i.action); if (!g.ok) throw refuseBeforeTransport(g.code) // the ADMISSION LINEARIZATION POINT: no await between this check and the call
         invoked = true // D3.9-R2 (N-5): from here on the transport MAY have run — nothing thrown after this line is ever "not sent"
-        return this.publisher.call(API[i.action], apiArgs(i.action, params), { signal, credential: this.credential, ...(g.generation ? { generation: g.generation } : {}) })
+        return this.publisher.call(API[i.action], built.args, { signal, credential: this.credential, ...(g.generation ? { generation: g.generation } : {}) })
       })
       // security review OPT-2 + F2: success needs the ACTION-SPECIFIC positive confirmation of the exact remote object (an empty or unrelated object is NOT proof); anything else is uncertain and is reconciled from authenticated reads
       out = w.timedOut ? { ok: false, code: 'WATCHDOG.NETWORK_TIMEOUT' } : confirmResponse(i.action, params, w.value)
@@ -515,12 +518,12 @@ export class DeliveryController {
   status(taskId, milestone, payload) { enqueueOutbox(this.L, { taskId, kind: 'delivery_status', dedupeKey: `delivery:${taskId}:${milestone}:${this.L.getTask(taskId).head_sha}${payload.package_digest ? `:${String(payload.package_digest).slice(0, 16)}` : ''}`, payload: { task_id: taskId, milestone, candidate_sha: this.L.getTask(taskId).head_sha, simulated: true, ...payload } }) }
 }
 
-function apiArgs(action, p) {
+function apiArgs(action, p, approval) {
   switch (action) {
     case 'publish_candidate_branch': return { branch: p.branch, sha: p.sha, expected_old: p.expected_old ?? null }
     case 'open_draft_pull_request': return { head: p.head, base: p.base, draft: p.draft === true, title: p.title, body_digest: p.body_digest }
     case 'update_pull_request_metadata': return { number: p.number, title: p.title, body_digest: p.body_digest }
-    case 'mark_pull_request_ready': return { number: p.number }
+    case 'mark_pull_request_ready': return { number: p.number, approval: approval() }
     case 'rerun_ci_jobs': return { run_id: p.run_id, attempt: p.attempt }
     case 'dispatch_staging_candidate': return { pr_number: p.pr_number, head_sha: p.head_sha } // R-25: the workflow_dispatch `head_sha` input — never omitted for a V3 dispatch
     default: return {}

@@ -24,13 +24,14 @@ import { observeEffect } from '../delivery/effect-subjects.mjs'
 import { branchFor } from '../delivery/state.mjs'
 import { acquisitionOf, checkIssuerParams, isReaderFactSource, isReaderGitFacts, isReaderView, viewProvenance } from '../reader/reader-facts.mjs'
 import { p10BlobFor } from '../release/release-contract.mjs'
+import { PACKAGE_DOMAIN } from '../delivery/approval.mjs'
 
 export const DELIVERY_OPS = Object.freeze({
   delivery_verifier: Object.freeze(['observe_intent', 'observe_delivery', 'observe_main', 'observe_merge_strategy', 'ci_failure_details', 'staging_failure_details', 'issue_ci_gate', 'issue_ci_failure_diagnosis', 'issue_staging_admission', 'issue_staging_gate', 'issue_delivery_verification']),
   trusted_publisher: Object.freeze(['issue_publication_receipt']),
   task_ingress: Object.freeze(['issue_task_authority']),
 })
-export const PACKAGE_DOMAIN = 'patelrep-developer-harness-v3-delivery-package\n'
+export { PACKAGE_DOMAIN }
 export const PUBLISHER_AUTHOR = 'patelrep-v3-publisher[bot]'
 const TTL_MS = { publication_receipt: 6 * 3600_000, ci_gate: 6 * 3600_000, staging_gate: 6 * 3600_000, delivery_verification: 3600_000, task_authority: 24 * 3600_000, ci_failure_diagnosis: 30 * 60_000, staging_admission: 15 * 60_000 }
 const refuse = (code, ...more) => ({ ok: false, code, more })
