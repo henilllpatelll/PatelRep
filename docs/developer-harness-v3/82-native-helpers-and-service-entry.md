@@ -35,6 +35,10 @@ before every boot; previously nothing compared the two before the boot. Session 
 Elevated steps started from the owner's everyday account inherit that session's environment, so they do not resist malware already running there. A separate
 administrator account used only for these steps avoids that. The commands start from `powershell.exe -NoProfile`.
 
+Host run of 2026-12-22 (code `58d88221`): steps 1-4 were done. Step 3 found three defects in `infra/accounts.mjs`, fixed afterwards: the plan overwrote the tool path, so
+its final check could not start; `New-LocalUser` left "password required" off (corrected by hand on the host); and `check` could not parse the user rights, so it always
+answered `ACCOUNT.RIGHTS_UNREADABLE`. A real `check` with `ok: true` is still open: it needs the fixed code merged, re-pinned and re-installed.
+
 ## 5. Reviews
 Independent, read-only AI reviews of the uncommitted batch, not an external audit. Round 1: NO-GO (build tampering) for the helpers, GO WITH CONDITIONS for accounts and
 service entry. Round 2: conditions. Round 3: helpers and pipe acceptance GO; the accounts part not fit for owner use until the worker-root command was hardened. Every
