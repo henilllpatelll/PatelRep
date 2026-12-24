@@ -20,8 +20,8 @@ import { inertWorker } from './support/inert-worker.mjs'
 const SUP = ['session_execution', 'review_execution', 'worker_lifecycle', 'worker_git', 'worker_tests']
 const fixtures = []; after(() => { for (const f of fixtures) f.close() })
 const UNIT_TEST = "import { test } from 'node:test'\ntest('a', () => {})\ntest('b', () => {})\n"
-function setup(knobs, config = {}) {
-  const f = inertWorker({ knobs }); fixtures.push(f)
+function setup(knobs, config = {}, edit = null) {
+  const f = inertWorker({ knobs, edit }); fixtures.push(f)
   const testPlan = { units: { 'unit-a': { argv: [process.execPath, '--test', '--test-reporter=spec', 'u.test.mjs'], cwd: 'tests', timeout_ms: 60_000 } } }
   const h = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan, config, custody: f.custody() })
   const port = (p) => (p === 'review_execution' ? h.review_supervisor : h.worker_supervisor)[p]
@@ -116,6 +116,18 @@ test('Gamma E-6 sessions: run_unit runs the reviewed launcher inside the executi
   const rn = await call('session_execution', 'renew_context', { task_id: 't1', execution_id: 'x4' }); assert.notEqual(rn.session.context_id, st.session.context_id)
   const stop = await call('session_execution', 'stop_session', { task_id: 't1', execution_id: 'x1' }); assert.deepEqual(terminationProof(stop, { pinnedHelperSha256: f.authority.workerPin.native_job_helper_sha256, expectedJobId: jobIdForExecution('x1') }), { verified: true, host: true })
   await assert.rejects(port('session_execution').run_unit(unit('t1', 'x1', { resume: true }), { generation: 1 }), /SESSION_ENDED/)
+})
+
+test('BUILT-IN PLUGINS (live path): a work or review unit whose CLI lists a foreign, look-alike or switched-off plugin, or no plugin list, fails; the two guards of the pinned version pass', async () => {
+  const { f, call } = setup({}, {}, (la) => { la.worker.cli_version = '2.1.331' }); await call('worker_lifecycle', 'ensure_worker', { task_id: 't1' }); await call('worker_git', 'prepare_worktree', { task_id: 't1', snapshot_ref: null, readonly: false })
+  const guards = ['sec-default', 'privacy'].map((n) => ({ name: `cc-plugin-${n}`, source: `cc-plugin-${n}@builtin` })); const prompt = (plugins) => `do it\nINIT:${JSON.stringify({ claude_code_version: '2.1.331', plugins })}`
+  const run = (x, plugins, o = {}) => call(...(o.readonly ? ['review_execution', 'run_review_unit'] : ['session_execution', 'run_unit']), unit('t1', x, { prompt: prompt(plugins), ...o })); let n = 0
+  assert.equal((await run('ok', guards)).unit_status, 'work_complete')
+  for (const plugins of [[...guards, { name: 'x', source: 'x@market' }], [{ ...guards[0], source: 'cc-plugin-sec-default@market' }], [{ name: 'cc-plugin-agents-md', source: 'cc-plugin-agents-md@builtin' }], null]) {
+    const r = await run(`bad${n += 1}`, plugins); assert.equal(r.unit_status, 'failed'); assert.equal(r.code, 'LAUNCH.INIT_MISMATCH:SESSION.UNEXPECTED_PLUGIN', JSON.stringify(plugins))
+  }
+  commit(f, 't1', 'a.txt', 'work'); const review = { stage: 'security_review', readonly: true }
+  assert.equal((await run('r1', [{ name: 'x', source: 'x@market' }], review)).code, 'LAUNCH.INIT_MISMATCH:SESSION.UNEXPECTED_PLUGIN'); assert.equal((await run('r2', guards, review)).unit_status, 'work_complete')
 })
 
 test('Gamma E-6 review: a review unit is fresh, read-only by measurement, in a context the task never used; a modified worktree fails the unit; the context never renews', async () => {

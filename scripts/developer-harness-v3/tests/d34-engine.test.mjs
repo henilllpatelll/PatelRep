@@ -115,7 +115,7 @@ test('mandatory security review is NEVER downgraded: a substituted (wrong) actua
 })
 
 test('missing/invalid session telemetry: a missing init, a wrong permission mode or API-key auth source ends the session; nothing from it is accepted', async () => {
-  for (const [spec, code] of [[{ version: '9.9.9' }, 'SESSION.VERSION_MISMATCH']]) {
+  for (const [spec, code] of [[{ version: '9.9.9' }, 'SESSION.VERSION_MISMATCH'], [{ plugins: [{ name: 'x', source: 'x@market' }] }, 'SESSION.UNEXPECTED_PLUGIN']]) {
     const h = H({ scenario: { stages: { planning: [spec] } } }); const id = h.submit(); await drive(h)
     assert.ok(h.ledger.recoveryHistory(id).some((x) => x.kind === 'stage_failure' && x.detail.code === code), code); assert.equal(h.ledger.db.prepare('SELECT COUNT(*) c FROM plans WHERE task_id=?').get(id).c, 0); assert.notEqual(h.ledger.getTask(id).state, 'blocked', 'a version mismatch is technical'); assert.equal(h.ledger.getSuspension(id).disposition, 'terminal'); h.close()
   }

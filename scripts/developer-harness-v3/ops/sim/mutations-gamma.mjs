@@ -598,6 +598,12 @@ export const GAMMA_MUTATIONS = [
   ["M851 pre-signing batch (doc 85): mark ready validates another head than the candidate","orchestrator/delivery/controller.mjs","action === 'mark_pull_request_ready' && p.head_sha !== t.head_sha","false","v3e3-broker-approval"],
   ["M852 pre-signing batch (doc 85): evidence the evaluator did not name is not added","orchestrator/delivery/authorize.mjs","for (const type of [...(DELIVERY_EXTRA[action] ?? []), ...riskRequiredEvidence(t)])","for (const type of [])","v3e3-broker-approval"],
   ["M853 pre-signing batch (doc 85): delivery continues without a current security review","orchestrator/delivery/controller.mjs","if (['test_results', 'independent_review', ...riskRequiredEvidence(t)].some(","if (['test_results', 'independent_review'].some(","v3e3-broker-approval"],
+  ["M854 pre-signing batch (doc 85): the plugin list of a session is not checked","runtime/session-telemetry.mjs","if (!pluginsAllowed(init.plugins, expect.version))","if (false)","v3i-supervisor-handlers"],
+  ["M855 pre-signing batch (doc 85): the source of a built-in plugin is not compared","runtime/session-telemetry.mjs"," && p.source === `${p.name}@builtin`)",")","d33-subscription"],
+  ["M856 pre-signing batch (doc 85): a repeated plugin entry is accepted","runtime/session-telemetry.mjs","new Set(plugins.map((p) => p.name)).size === plugins.length && ","","d33-subscription"],
+  ["M857 pre-signing batch (doc 85): an unreviewed CLI version inherits the plugins of the pinned one","runtime/session-telemetry.mjs","CLI_BUILTIN_PLUGINS[version] : []","CLI_BUILTIN_PLUGINS[version] : CLI_BUILTIN_PLUGINS['2.1.331']","d33-subscription"],
+  ["M858 pre-signing batch (doc 85): the managed settings leave the AGENTS.md loader on","runtime/launcher.mjs","'cc-plugin-agents-md@builtin': false, ","","d33-launcher"],
+  ["M859 pre-signing batch (doc 85): a live session does not say which CLI version it expects","transports/supervisor/supervisor-handlers.mjs","version: authority.workerPin.cli_version, mcpServers: []","mcpServers: []","v3i-supervisor-handlers"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -939,4 +945,10 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M851: S("MARK READY DISPATCH: an intent made for one head is never se"),
   M852: S("DELIVERY STRENGTHENING: an evaluator that forgets the securi"),
   M853: S("DELIVERY STRENGTHENING: an evaluator that forgets the securi"),
+  M854: S("BUILT-IN PLUGINS (live path): a work or review unit whose CL"),
+  M855: S("BUILT-IN PLUGINS: only the two guards of the exact pinned CL"),
+  M856: S("BUILT-IN PLUGINS: only the two guards of the exact pinned CL"),
+  M857: S("BUILT-IN PLUGINS: only the two guards of the exact pinned CL"),
+  M858: S("BUILT-IN PLUGINS (probe path): the managed settings turn off"),
+  M859: S("BUILT-IN PLUGINS (live path): a work or review unit whose CL"),
 })

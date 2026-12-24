@@ -84,7 +84,18 @@ export function contextUtilization(t, { knownContextWindow = null } = {}) {
   return { utilization: Math.round((used / window) * 10000) / 10000, used_tokens: used, window_tokens: window, context_basis: basis, compactions: t.compactions }
 }
 
-/** Expected-vs-actual check of the init event against what the launcher configured. Any mismatch → kill the session. */
+/**
+ * The built-in plugins a session may list, by EXACT CLI version (doc 85). Both are the CLI's own guards; launcher.mjs MANAGED_SETTINGS turns the other
+ * built-ins off. A version without a row allows no plugin at all, so a CLI upgrade must be reviewed here first.
+ */
+export const CLI_BUILTIN_PLUGINS = Object.freeze({ '2.1.331': Object.freeze(['cc-plugin-privacy', 'cc-plugin-sec-default']) })
+/** Name AND source must match exactly and no entry may repeat. A subset is accepted: the provider can withhold a built-in remotely, which only removes it. */
+function pluginsAllowed(plugins, version) {
+  const allowed = typeof version === 'string' && Object.hasOwn(CLI_BUILTIN_PLUGINS, version) ? CLI_BUILTIN_PLUGINS[version] : []
+  return Array.isArray(plugins) && new Set(plugins.map((p) => p.name)).size === plugins.length && plugins.every((p) => allowed.includes(p.name) && p.source === `${p.name}@builtin`)
+}
+
+/** Expected-vs-actual check of the init event against what the launcher configured. Any mismatch → kill the session. The plugin check has no option: no caller can leave it out. */
 export function verifyInit(init, expect) {
   const codes = []
   if (!expect || typeof expect !== 'object') return ['SESSION.EXPECTATION_MISSING']
@@ -95,7 +106,7 @@ export function verifyInit(init, expect) {
   if (expect.version && init.claude_code_version !== expect.version) codes.push('SESSION.VERSION_MISMATCH')
   // A field the expectation constrains but the CLI did not report is a mismatch (fail closed), never "nothing unexpected".
   if (Array.isArray(expect.mcpServers) && (!Array.isArray(init.mcp_servers) || init.mcp_servers.some((m) => !expect.mcpServers.includes(m)))) codes.push('SESSION.UNEXPECTED_MCP_SERVER')
-  if (Array.isArray(expect.pluginSources) && (!Array.isArray(init.plugins) || init.plugins.some((p) => !expect.pluginSources.includes(p.source)))) codes.push('SESSION.UNEXPECTED_PLUGIN')
+  if (!pluginsAllowed(init.plugins, expect.version)) codes.push('SESSION.UNEXPECTED_PLUGIN')
   if (Array.isArray(expect.tools) && (!Array.isArray(init.tools) || init.tools.some((x) => !expect.tools.includes(x)))) codes.push('SESSION.UNEXPECTED_TOOL')
   return codes
 }

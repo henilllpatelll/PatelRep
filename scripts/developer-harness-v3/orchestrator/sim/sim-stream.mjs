@@ -5,11 +5,11 @@ export const MODEL_IDS = Object.freeze({ sonnet: 'claude-sonnet-5-5', opus: 'cla
 
 /**
  * @param {{model:string, version?:string, turns?:number, contextTokens?:number, contextWindow?:number|null, subtype?:string, rate?:'allowed'|'rejected', resetsAtSec?:number, apiErrorStatus?:number|null,
- *   permissionMode?:string, apiKeySource?:string, omitUsage?:boolean, compact?:boolean}} o
+ *   permissionMode?:string, apiKeySource?:string, plugins?:object[], omitUsage?:boolean, compact?:boolean}} o
  */
 export function streamLines(o) {
   const model = o.model; const lines = []
-  lines.push({ type: 'system', subtype: 'init', cwd: '/work/task', session_id: '00000000-0000-4000-8000-000000000000', tools: [], mcp_servers: [], model, permissionMode: o.permissionMode ?? 'dontAsk', apiKeySource: o.apiKeySource ?? 'none', claude_code_version: o.version ?? '2.1.331', plugins: [], served_by_anthropic: true })
+  lines.push({ type: 'system', subtype: 'init', cwd: '/work/task', session_id: '00000000-0000-4000-8000-000000000000', tools: [], mcp_servers: [], model, permissionMode: o.permissionMode ?? 'dontAsk', apiKeySource: o.apiKeySource ?? 'none', claude_code_version: o.version ?? '2.1.331', plugins: o.plugins ?? [], served_by_anthropic: true })
   if (o.compact) lines.push({ type: 'system', subtype: 'compact_boundary' })
   const turns = o.turns ?? 1
   for (let i = 1; i <= turns && !o.omitUsage; i += 1) {
