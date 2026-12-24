@@ -903,7 +903,7 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M830: S("BROKER APPROVAL: the package is reader-signed, never simulate"),
   M831: S("BROKER APPROVAL: the package is reader-signed, never simulate"),
   M832: S("BROKER APPROVAL: a complete signed approval of the exact head"),
-  M833: S("BROKER APPROVAL: a complete signed approval of the exact head"),
+  M833: S("BROKER APPROVAL: exactly the required evidence types, one en"),
   M834: S("UNBUILDABLE REQUEST (merge): an oversized request is never se"),
   M835: S("UNBUILDABLE REQUEST (retry): a proven-absent intent keeps its"),
   M836: S("UNBUILDABLE REQUEST (retry): a proven-absent intent keeps its"),
