@@ -52,8 +52,11 @@ Now each broker also verifies the signed evidence itself (`orchestrator/delivery
   delivery verification must be the one issued for exactly that package.
 - The broker reads the pull request, the head tree and `main` from GitHub itself. For a merge the package base must be the current `main`; for marking ready the package's own base is used.
 - The two reviews must come from different sessions.
-- Every refusal is certain: it happens before the effect. The controller builds and bounds the arguments (64 KB) before the dispatch linearization point, so an oversized or incomplete
-  request is never recorded as uncertain. Envelopes travel in the arguments only, never in the recorded intent parameters.
+- At the broker every refusal happens before the effect. The controller does not rely on that: a refusal that reaches it after the dispatch linearization point is recorded as uncertain and
+  settled by reconciliation from authenticated reads.
+- The controller builds and bounds the arguments (64 KB) before anything is marked dispatched, and again after reauthorization. A request that cannot be built is never sent and never recorded
+  as uncertain; it counts against a retry budget, and the task is suspended when the budget is used up.
+- Envelopes travel in the arguments only, never in the recorded intent parameters.
 No protected authority file changes. No broker process is deployed: the service entry that loads the signed policy for a broker is separate work.
 
 ## 6. Owner steps corrected
@@ -77,7 +80,9 @@ refuse those operations, and a human must author and review them.
 - `main` can move between the broker's read and GitHub's merge. The strict ruleset on `main` is what refuses such a merge.
 - GitHub offers no head precondition for marking a pull request ready.
 - The broker keeps no record of used approvals. Single use stays with the controller's ledger and the generation fence.
-- A negative review issued after the package is not visible to the broker until the package's delivery verification expires (at most one hour).
+- A negative review issued after the package is not visible to the broker. For a merge that lasts until the delivery verification expires (at most one hour); for marking ready, which needs no
+  delivery verification, until the named envelopes expire (reviews at most 24 hours, CI gate at most 12 hours).
+- A broker refusal that is reconciled as absent can end in a suspension that needs the owner, for example when evidence expires in between. That is fail closed, not a lost task.
 - The broker does not prove that a reviewer is independent of the author; it checks only that the two reviews differ. That stays with `G-ISSUER-INDEPENDENT-FACTS`.
 - The delivery verifier marks every package it issues today as simulated, so a live broker refuses them. The live issuance has to state its real provenance before a live merge is possible
   (`G-REMOTE-READER`).

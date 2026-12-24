@@ -128,7 +128,7 @@ test('APPROVED CLOSURES (doc 77 D3.6 formal closure, doc 79 worker gates, doc 80
   for (const x of GATES) for (const s of ['open', 'prepared']) { const r = liveExecutionAllowed(GATES.map((y) => ({ ...y, status: y.id === x.id ? s : 'closed' }))); assert.equal(r.allowed, false, `${x.id} ${s}`); assert.deepEqual(r.open, [x.id]) }
   assert.equal(liveExecutionAllowed(GATES.map((y) => ({ ...y, status: 'closed' }))).allowed, true, 'only an all-closed register would allow it')
   // 10. no delivery / credential / production boundary is weakened: every live port still waits on at least one UNCLOSED gate of its own (the publisher keeps G-DELIVERY-AUTHORITY prepared)
-  for (const [name, p] of Object.entries(LIVE_PORTS)) assert.ok(p.gates.some((id) => byId(id).status !== 'closed'), `${name} still has an unclosed gate`)
+  for (const [name, p] of Object.entries(LIVE_PORTS)) assert.ok(p.gates.some((id) => !gateSatisfied(byId(id))), `${name} still has a blocking gate`)
   assert.equal(byId('G-DELIVERY-AUTHORITY').status, 'prepared'); assert.ok(LIVE_PORTS.publisher.gates.includes('G-DELIVERY-AUTHORITY'))
 })
 

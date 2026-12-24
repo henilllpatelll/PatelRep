@@ -40,7 +40,7 @@ export class ReleaseEffects {
     if (n >= this.cfg.maxEffectAttempts) return { status: 'exhausted', intent_id: i.intent_id, code: 'DELIVERY.EFFECT_ATTEMPTS_EXHAUSTED' }
     this.L.setMeta(`effect_attempts:${i.intent_id}`, n + 1)
     const r = await this.dispatch(i, 'retry')
-    if (r.status !== 'refused' || i.superseded_by) return r
+    if (r.status !== 'refused' || r.unbuildable || i.superseded_by) return r // an unbuildable request is not an expired authorization: a superseding intent would carry the same arguments
     const a = await authorizeIntent(this.context(), { taskId: i.task_id, action: i.action, idempotencyKey: `${i.idempotency_key}#s${n + 1}`, params, evaluatorParams: this.evaluatorParams(i.action, params), validateParams: this.validator(i.action), supersedes: i.intent_id })
     return a.ok ? this.dispatch(a.intent, 'dispatch') : { status: 'refused', code: a.code, decision: a.decision }
   }
@@ -54,13 +54,16 @@ export class ReleaseEffects {
     if (!api) return { status: 'refused', code: 'RELEASE.ACTION_HAS_NO_ADAPTER', intent_id: i.intent_id }
     if (L.meta(`intent_retired:${i.intent_id}`)) return { status: 'refused', code: 'RELEASE.INTENT_RETIRED', intent_id: i.intent_id } // D3.9-R A9 (REL-1): a retired never-sent intent is never dispatched
     { const e = await ensureEffectGate(this.gate?.()); const g = e.ok ? this.#admit(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate BEFORE reauthorization marks anything dispatched — the intent stays `intended`, nothing is sent
+    const build = () => buildEffectArgs(() => api.args(params, i))
+    // review M-2: a request that cannot be built is refused BEFORE reauthorization, so the intent keeps its status and its attempt budget. An ineligible task keeps its ordinary eligibility refusal; only an ELIGIBLE one is `unbuildable` (counted by the caller).
+    { const b = build(); if (!b.ok) { const v = await this.validator(i.action)?.(params, L.getTask(i.task_id)); return v && !v.ok ? { status: 'refused', code: v.code, intent_id: i.intent_id } : { status: 'refused', code: b.code, unbuildable: true, intent_id: i.intent_id } } }
     // the dispatch boundary: the evaluator AND the exact-target validator run again NOW (for a merge the validator re-reads currentEligibility(task))
     const r = await reauthorize(this.context(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
     // D3.9-R A1 (SEC-01): everything awaited during reauthorization may have changed — the gate runs AGAIN, and once more at the transport itself (gatedCall). A refusal here is a PROVEN non-dispatch.
     { const g = this.#admit(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } }
     // the arguments (with the signed approval a broker verifies itself, doc 84 §5) are built and bounded BEFORE the linearization point: an unbuildable or oversized request is a PROVEN non-dispatch
-    const built = buildEffectArgs(() => api.args(params, i)); if (!built.ok) { revertUnsentDispatch(L, i.intent_id, built.code); return { status: 'refused', code: built.code, intent_id: i.intent_id } }
+    const built = build(); if (!built.ok) { revertUnsentDispatch(L, i.intent_id, built.code); return { status: 'refused', code: built.code, unbuildable: true, intent_id: i.intent_id } }
     let out; let invoked = false
     try {
       const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {

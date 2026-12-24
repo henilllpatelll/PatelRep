@@ -146,7 +146,7 @@ export class DeliveryController {
     if (n >= this.cfg.maxEffectAttempts) return { status: 'exhausted', intent_id: i.intent_id, code: 'DELIVERY.EFFECT_ATTEMPTS_EXHAUSTED' }
     this.L.setMeta(`effect_attempts:${i.intent_id}`, n + 1)
     const r = await this.dispatch(i, 'retry')
-    if (r.status !== 'refused' || i.superseded_by) return r
+    if (r.status !== 'refused' || r.unbuildable || i.superseded_by) return r // an unbuildable request is not an expired authorization: a superseding intent would carry the same arguments
     const key = `${i.idempotency_key}#s${n + 1}`
     const a = await authorizeIntent(this.ctx(), { taskId: i.task_id, action: i.action, idempotencyKey: key, params, evaluatorParams: this.evaluatorParams(i.action, params), validateParams: this.validator(i.action), supersedes: i.intent_id })
     return a.ok ? this.dispatch(a.intent, 'dispatch') : { status: 'refused', code: a.code, decision: a.decision }
@@ -156,11 +156,14 @@ export class DeliveryController {
   async dispatch(i, mode) {
     const L = this.L; const params = JSON.parse(i.params_json)
     { const e = await ensureEffectGate(this.effectGate); const g = e.ok ? this.admitEffect(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate (seal re-verified with the reader) BEFORE anything is marked dispatched
+    const build = () => buildEffectArgs(() => apiArgs(i.action, params, () => collectApproval(L, 'mark_ready', i.task_id, packageOf(L, i.task_id, params.head_sha))))
+    // review M-2: a request that cannot be built is refused BEFORE reauthorization, so the intent keeps its status and its attempt budget. An ineligible task keeps its ordinary eligibility refusal; only an ELIGIBLE one is `unbuildable` (counted by the caller).
+    { const b = build(); if (!b.ok) { const v = await this.validator(i.action)?.(params, L.getTask(i.task_id)); return v && !v.ok ? { status: 'refused', code: v.code, intent_id: i.intent_id } : { status: 'refused', code: b.code, unbuildable: true, intent_id: i.intent_id } } }
     const r = await reauthorize(this.ctx(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }
     { const g = this.admitEffect(i.action); if (!g.ok) { revertUnsentDispatch(L, i.intent_id, g.code); return { status: 'refused', code: g.code, intent_id: i.intent_id } } } // after the ASYNCHRONOUS reauthorization
     // the arguments (with the signed approval a broker verifies itself, doc 84 §5) are built and bounded BEFORE the linearization point: an unbuildable or oversized request is a PROVEN non-dispatch
-    const built = buildEffectArgs(() => apiArgs(i.action, params, () => collectApproval(L, 'mark_ready', i.task_id, packageOf(L, i.task_id, params.head_sha)))); if (!built.ok) { revertUnsentDispatch(L, i.intent_id, built.code); return { status: 'refused', code: built.code, intent_id: i.intent_id } }
+    const built = build(); if (!built.ok) { revertUnsentDispatch(L, i.intent_id, built.code); return { status: 'refused', code: built.code, unbuildable: true, intent_id: i.intent_id } }
     let out; let invoked = false
     try {
       const w = await withDeadline(L, { opId: `effect:${i.intent_id}:${L.now()}`, taskId: i.task_id, kind: `effect:${i.action}`, ms: this.cfg.networkDeadlineMs }, (signal) => {
@@ -430,9 +433,10 @@ export class DeliveryController {
   // ------------------------------------------------------------------ merge_eligible: monitored, never merged
   async mergeEligible(t, d) {
     const L = this.L; const id = t.task_id
-    const pr = d.pr; if (pr?.draft) { const r = await this.ensureReady(t); if (r && r.status !== 'succeeded') return this.afterEffect(id, 'mark_ready', r) }
     // F1: after a withdrawal (authoritative lifecycle: the task stays here with NO valid evidence) or an expiry, re-verify the LATEST green results into a FRESH package
     if (withdrawalOf(L, id) || deliveryEligibility(L, this.policy, id).problems.some((p) => /^(EVIDENCE_NOT_CURRENT|PACKAGE_|MILESTONE_NOT_CURRENT|RESULT_BASIS_MISSING)/.test(p))) return this.restore(t, d)
+    // review L-5: only with a CURRENT package — marking ready carries it as its approval, so a stale one is renewed above instead of using up the retry budget
+    const pr = d.pr; if (pr?.draft) { const r = await this.ensureReady(t); if (r && r.status !== 'succeeded') return this.afterEffect(id, 'mark_ready', r) }
     return this.wait(id, 'MERGE_ELIGIBLE_AWAITING_D37', { at: L.now() + this.cfg.mergeEligibleRecheckMs })
   }
   /** Latest results not green: wait, BOUNDED (past 2 x ciMissingGraceMs a technical suspension, which also releases an unused shared-staging hold) — never an endless wait. */

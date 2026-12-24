@@ -5,7 +5,7 @@
 // base, freshness verified on its own read) — the ledger refuses a merged milestone without it. A refused merge never falls back to another publishing path.
 import { digestOf } from '../../lib/canonical.mjs'
 import { matchesAny } from '../../lib/paths.mjs'
-import { consumerOf, enqueueOutbox, getIntent } from '../ledger/intents.mjs'
+import { consumerOf, enqueueOutbox, getIntent, recordFailure } from '../ledger/intents.mjs'
 import { packageOf } from '../delivery/eligibility.mjs'
 import { collectApproval } from '../delivery/approval.mjs'
 import { suspendTechnically, suspensionAllowsRun } from '../suspension.mjs'
@@ -142,6 +142,10 @@ export class MergeController {
     if (r.status === 'conflict') return this.ownerBlock(taskId, 'MERGE_REMOTE_CONFLICT')
     const codes = r.decision?.reason_codes ?? []
     if (codes.some((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))) return this.suspend(taskId, 'MERGE_NOT_ACTIVATED', codes.filter((c) => /^ACTIVATION|^ACTION/.test(c)), { terminal: true, howToResume: 'merge_pull_request is INACTIVE by policy. The candidate is merge-eligible; merge it through the existing human review, or complete the P8 integration and the activation ceremony (D3.9).' })
+    if (r.unbuildable) { // review M-1: the task is eligible but its request cannot be built (oversized, or an envelope of the held package is gone): bounded, never polled forever
+      const f = recordFailure(this.L, { taskId, stage: 'merge:request', fingerprint: String(r.code).slice(0, 120), rng: this.e.rng })
+      return f.exhausted ? this.suspend(taskId, 'MERGE_REQUEST_UNBUILDABLE', [r.code]) : this.wait(taskId, r.code, { at: f.next_eligible_at })
+    }
     if (r.status === 'exhausted') return this.suspend(taskId, 'MERGE_EFFECT_ATTEMPTS_EXHAUSTED', [r.code ?? 'unknown'])
     if (/^MERGE\.(NOT_ELIGIBLE|REMOTE_MOVED|BASE_NOT_CURRENT|HEAD_NOT_CANDIDATE)/.test(r.code ?? '')) return this.wait(taskId, r.code) // the D3.6 controller withdraws / updates the base; we re-check next time
     if (r.decision) return this.suspend(taskId, 'MERGE_AUTHORITY_DENIED', codes.slice(0, 6), { terminal: true, howToResume: 'The authority evaluator refused the merge for this exact candidate. It is never retried around: inspect the reason codes.' })
