@@ -4,7 +4,7 @@
 //   * this module imports NO network, process or file-system module (a boundary test scans `orchestrator/live/**` for them): it cannot reach an external effect by itself;
 //   * `PortRuntime` always enforces the REAL register; tests exercise the enforcement logic with a synthetic register only through a subclass in tests/support (INT-03), which can never mint a real-port admission.
 // `evaluateAssembly()` is the pure decision a future live assembly must pass (exclusion, runtime pin, gates, ports); `assembleTrusted()` runs it against the REAL environment and therefore refuses.
-import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
+import { GATES, gateSatisfied, liveExecutionAllowed } from '../activation-gates.mjs'
 import { CONTAINMENT_BRAND, EFFECT_GATE_BRAND } from '../effects/brands.mjs'
 import { digestOf } from '../../lib/canonical.mjs'
 import { validateRuntime } from './trusted-runtime.mjs'
@@ -91,7 +91,7 @@ export class PortRuntime {
   register() { return GATES }
   /** @returns {{ok:true}|{ok:false, code:string}} every check that needs NO transport; the transport is touched only after all of them pass. */
   precheck(opName, args, { credential, generation, signal } = {}, gates = this.register()) {
-    const open = this.port.gates.filter((id) => (gates.find((g) => g.id === id)?.status ?? 'open') !== 'closed'); const g = liveExecutionAllowed(gates)
+    const open = this.port.gates.filter((id) => !gateSatisfied(gates.find((g) => g.id === id))); const g = liveExecutionAllowed(gates)
     if (!g.allowed || open.length) return { ok: false, code: 'ADAPTER.INACTIVE' }
     if (typeof this.transport !== 'function') return { ok: false, code: 'ADAPTER.NO_TRANSPORT' }
     if (!Object.hasOwn(this.port.ops, opName)) return { ok: false, code: 'ADAPTER.OPERATION_NOT_ALLOWED' }

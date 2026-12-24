@@ -8,7 +8,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GATES, liveExecutionAllowed } from '../orchestrator/activation-gates.mjs'
-import { APPROVED_CLOSED, closedIds, historicalCounts } from './d36-closure-fixture.mjs'
+import { APPROVED_CLOSED, closedIds, historicalCounts, RISK_ACCEPTED } from './d36-closure-fixture.mjs'
 import { Engine } from '../orchestrator/engine.mjs'
 import { Scheduler } from '../orchestrator/scheduler.mjs'
 import { D33_THRESHOLDS } from '../runtime/resource-governor.mjs'
@@ -56,11 +56,11 @@ test('protected files change ONLY through the reviewed, digest-pinned integratio
 
 test('inactive: live execution is refused; 43 activation gates (D3.6 added 3, D3.7 10, D3.8 2), only the reviewed closure sets closed (doc 77, doc 79; none by simulation); the D3.5 and D3.6 gates exist; simulation alone closes nothing', () => {
   // D3.6 formal closure (doc 77): before, every gate was unclosed (`g.open.length === GATES.length`, 0 closed — kept as the historical register). Then exactly the five reviewed gates were closed; the worker-gate closure (doc 79) closed two more; the other 36 still refuse live execution
-  const g = liveExecutionAllowed(); assert.equal(g.allowed, false); assert.deepEqual(g.open, GATES.filter((x) => !APPROVED_CLOSED.includes(x.id)).map((x) => x.id)); assert.equal(g.open.length, GATES.length - APPROVED_CLOSED.length); assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */ // D3.7: +10 (intentional, doc 47 §3; none closed); D3.6: +G-DELIVERY-AUTHORITY, G-REMOTE-READER, G-PUBLISHER-CREDENTIAL (doc 40)
+  const g = liveExecutionAllowed(); assert.equal(g.allowed, false); assert.deepEqual(g.open, GATES.filter((x) => !APPROVED_CLOSED.includes(x.id) && !Object.hasOwn(RISK_ACCEPTED, x.id)).map((x) => x.id)); assert.equal(g.open.length, GATES.length - APPROVED_CLOSED.length - Object.keys(RISK_ACCEPTED).length); assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */ // D3.7: +10 (intentional, doc 47 §3; none closed); D3.6: +G-DELIVERY-AUTHORITY, G-REMOTE-READER, G-PUBLISHER-CREDENTIAL (doc 40)
   assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED]); assert.equal(historicalCounts().closed, 0, 'D3.5 through D3.9 closed none (historical register)')
   for (const id of ['G-LIFECYCLE-P6', 'G-OWNER-ACTION-EVIDENCE', 'G-LEDGER-FRESHNESS-WITNESS', 'G-PARALLEL-REASONING', 'G-LIVE-RECOVERY-ADAPTERS', 'G-INTENT-EVALUATOR', 'G-ISSUER-INDEPENDENT-FACTS', 'G-LIVE-ADAPTER', 'G-TECH-SUSPENSION-STATE', 'G-UNATTENDED-LONG-WAIT', 'G-FULL-WORKER', 'G-WORKER-ACCOUNT', 'G-CRED-ISOLATION', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH', 'G-OWNER-AUTH', 'G-ISSUER-ACCOUNTS', 'G-ISSUER-KEYS', 'G-V3-CI', 'G-NEIGHBOR-TEST']) assert.ok(GATES.some((x) => x.id === id), id)
   const h = H(); try {
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:33 activation gates open/ /* D3.7: +10 gates; D3.6 formal closure (doc 77): 43 - 5 = 38; worker-gate closure (doc 79): 43 - 7 closed = 36 still unclosed */)
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:31 activation gates open/ /* D3.7: +10 gates; D3.6 formal closure (doc 77): 43 - 5 = 38; worker-gate closure (doc 79): 43 - 7 closed = 36 still unclosed */)
     assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false }, snapshotRoot: h.dirs.snapshots }), /SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS/)
   } finally { h.close() }
 })

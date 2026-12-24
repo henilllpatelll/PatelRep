@@ -40,7 +40,7 @@ export function layout({ title, body, view, csrf = null, refresh = 0 }) {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${T(title, 80)} · PatelRep engineering</title><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">${refresh ? `<meta http-equiv="refresh" content="${Math.max(5, Math.floor(refresh))}">` : ''}<link rel="stylesheet" href="/style.css"></head><body>`
     + `<div class="banner">SIMULATED · Developer Harness V3 is INACTIVE · V2 policy, DH-01 and the existing gates remain authoritative · nothing here can merge, release or activate</div>`
     + `<header><b>PatelRep engineering</b> <nav>${LINKS.map(([h, t]) => link(h, t)).join('')}${csrf ? form('/logout', csrf, '<button>log out</button>') : ''}</nav></header><main><h1>${T(title, 80)}</h1>`
-    + (view?.snapshot ? `<p class="note">snapshot ${e(iso(view.generated_at))} · authority seq ${e(view.snapshot.authority_seq)} · schema ${e(view.snapshot.schema_version)} · ledger ${T(view.snapshot.ledger_id, 12)}${a ? ` · gates open ${e(a.gates.open)} / prepared ${e(a.gates.prepared)} / closed ${e(a.gates.closed)}` : ''}</p>` : '')
+    + (view?.snapshot ? `<p class="note">snapshot ${e(iso(view.generated_at))} · authority seq ${e(view.snapshot.authority_seq)} · schema ${e(view.snapshot.schema_version)} · ledger ${T(view.snapshot.ledger_id, 12)}${a ? ` · gates open ${e(a.gates.open)} / prepared ${e(a.gates.prepared)} / closed ${e(a.gates.closed)} / risk-accepted ${e(a.gates.risk_accepted)}` : ''}</p>` : '')
     + `${body}</main></body></html>`
 }
 

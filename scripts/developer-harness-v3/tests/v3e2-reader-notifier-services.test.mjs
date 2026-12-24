@@ -19,6 +19,7 @@ import { createPortTransport } from '../transports/account-port-transport.mjs'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { ROLE_TOKEN_PERMISSIONS } from '../transports/github/app-token.mjs'
 import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
+import { approvalWorld } from './support/approval-fixture.mjs'
 import { createNotifierHandlers, isStaticNotice } from '../transports/notifier/telegram-notifier.mjs'
 import { assembleReader } from '../transports/reader/reader-assembly.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
@@ -135,13 +136,16 @@ test('END TO END (inert): controller IPC client -> loopback account services -> 
   const reader = assembleReader({ ...fx, clientVerifier: OK, fetchImpl: gh.fetchImpl }); assert.equal(reader.ok, true)
   // merger broker with its own fence
   const base = SHA('a'); const head = SHA('b'); const merge = SHA('e')
+  const approved = approvalWorld({ repository: REPO, number: 7, branch: 'dh3/task-1', head_sha: head, tree_sha: SHA('d'), main_sha: base }); const approval = approved.approval('merge_pull')
   const mergeFetch = async (url, o = {}) => { const p = new URL(url).pathname
     if (p === `/repos/${REPO}/pulls/7` && (o.method ?? 'GET') === 'GET') return reply(200, { number: 7, state: 'open', head: { ref: 'dh3/task-1', sha: head, repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } } })
     if (p === `/repos/${REPO}/pulls/7/merge`) return reply(200, { merged: true, sha: merge, message: 'merged' })
+    if (p === `/repos/${REPO}/git/commits/${head}`) return reply(200, { sha: head, tree: { sha: SHA('d') } })
+    if (p === `/repos/${REPO}/git/ref/heads/main`) return reply(200, { object: { sha: base } })
     if (p === `/repos/${REPO}/git/commits/${merge}`) return reply(200, { parents: [{ sha: base }, { sha: head }] })
     return reply(404, {}) }
   const fence = { admit: (g) => (g && g.gen === 7 ? { ok: true, generation: 7 } : { ok: false, code: 'GENERATION.STALE' }) }
-  const merger = createAccountService({ role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: createBrokerHandlers({ role: 'merge', client: createGitHubClient({ repository: REPO, token: async () => GH_TOKEN, fetchImpl: mergeFetch }) }) })
+  const merger = createAccountService({ role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: createBrokerHandlers({ role: 'merge', client: createGitHubClient({ repository: REPO, token: async () => GH_TOKEN, fetchImpl: mergeFetch }), approvals: approved.verifier }) })
   const tg = telegram(); const notifier = createAccountService({ role: 'notifier', account: 'dh3-notifier', fence, clientVerifier: OK, handlers: createNotifierHandlers({ botTokenFile: botFile(), chatId: 4242, fetchImpl: tg.fetchImpl }) })
   const eps = { r: endpoint(), m: endpoint(), n: endpoint() }
   await reader.service.listen(eps.r); await merger.listen(eps.m); await notifier.listen(eps.n)
@@ -151,9 +155,10 @@ test('END TO END (inert): controller IPC client -> loopback account services -> 
     const remote = createRemoteStateReader({ port: { call: (op, args) => rt(op, args, {}) }, custody: { credentialFor: () => ({ scope: 'delivery_verifier' }) }, clock: Date.now, repository: REPO })
     assert.equal((await remote.refresh()).ok, true, 'the controller-side reader accepts the reader account\'s answer'); assert.equal(remote.view().refs['dh3/task-1'], head)
     const mt = capture(createPortTransport({ portId: 'merger', ipc: createIpcClient({ endpoint: eps.m, role: 'merge', expectedSid: sid(5), peerVerifier: OK }), timeoutMs: 10_000 }))
-    await rejectsCode(mt('merge_pull', { number: 7, sha: head, merge_method: 'merge' }, {}), 'SERVICE.REFUSED.GENERATION_MISSING', { uncertain: false })
-    await rejectsCode(mt('merge_pull', { number: 7, sha: head, merge_method: 'squash' }, { generation: { gen: 7 } }), 'BROKER.REFUSED:MERGE_PULL.METHOD_NOT_MERGE_COMMIT', { uncertain: false })
-    const m = await mt('merge_pull', { number: 7, sha: head, merge_method: 'merge' }, { generation: { gen: 7 } })
+    await rejectsCode(mt('merge_pull', { number: 7, sha: head, merge_method: 'merge', approval }, {}), 'SERVICE.REFUSED.GENERATION_MISSING', { uncertain: false })
+    await rejectsCode(mt('merge_pull', { number: 7, sha: head, merge_method: 'squash', approval }, { generation: { gen: 7 } }), 'BROKER.REFUSED:MERGE_PULL.METHOD_NOT_MERGE_COMMIT', { uncertain: false })
+    await rejectsCode(mt('merge_pull', { number: 7, sha: head, merge_method: 'merge', approval: { ...approval, evidence: approval.evidence.slice(1) } }, { generation: { gen: 7 } }), 'BROKER.REFUSED:MERGE_PULL.APPROVAL.MISSING_DELIVERY_VERIFICATION', { uncertain: false })
+    const m = await mt('merge_pull', { number: 7, sha: head, merge_method: 'merge', approval }, { generation: { gen: 7 } })
     assert.equal(confirmResponse('merge_pull_request', { merge_method: 'merge', expected_base_sha: base, head_sha: head }, m.body).ok, true, 'the merge controller confirms the broker answer')
     const nt = capture(createPortTransport({ portId: 'owner_notifier', ipc: createIpcClient({ endpoint: eps.n, role: 'notifier', expectedSid: sid(8), peerVerifier: OK }), timeoutMs: 10_000 }))
     const n = await nt('send_notice', { text: notice(), dedupe_key: 'ev-9' }, { generation: { gen: 7 } }); assert.equal(validateResponse('owner_notifier', 'send_notice', n).ok, true); assert.equal(n.body.delivered, true)
