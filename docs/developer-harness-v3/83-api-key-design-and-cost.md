@@ -6,7 +6,7 @@ Prices and limits were read from the official pages in §7 on 2026-12-22. Token 
 ## 1. Summary
 - **Expected cost:** about $8 per average task. That is about $160 a month for 20 tasks, $480 for 60 and $1,190 for 150. Real usage could be twice that or more.
 - **Why consider it:** the Consumer Terms exception recorded in doc 20 covers access through an API key. That would remove the open question behind `G-PROVIDER-AUTH`. An owner decision is still needed.
-- **Recommendation:** keep waiting for the provider's human answer. If it is no, or too late, run a one-month pilot with a $200 monthly limit, prepaid credit and auto-reload off.
+- **Decision (owner, 2026-12-24):** subscription first (doc 20). API mode comes later as a separate build, and only the owner switches between the two, by hand and between tasks. It would start with a one-month pilot: $200 monthly limit, prepaid credit and auto-reload off.
 - **The cap is not exact.** The official pages do not say that a spend limit stops at the cent, so prepaid credit is the outer limit (§4).
 
 ## 2. What it would cost
@@ -91,7 +91,7 @@ Limits to know:
 5. One-month pilot. Compare the ledger with the Console every day.
 
 ## 6. Owner decisions
-1. Wait for the provider's answer, or start the API path now?
+1. Answered 2026-12-24: subscription first, API mode later (§1).
 2. Monthly amount: $200 for the pilot, or another figure?
 3. Is a separate Console organization acceptable?
 4. Does an API key close `G-PROVIDER-AUTH` for API mode? This document does not close it.

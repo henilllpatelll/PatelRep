@@ -2,6 +2,8 @@
 
 **Conclusion: provider authorization of the exact continuously-unattended architecture is NOT established. Owner consent is not provider authorization. Live unattended execution stays disabled (gate G-PROVIDER-AUTH).** Nothing here is legal advice; it records what the official pages say, when they were read, and what they leave open.
 
+**2026-12-24:** The provider has not given a determination. The owner decided to proceed on the subscription at their own risk. This is not provider authorization, and V3 stays inactive until the remaining gates are closed.
+
 Method: a research-only agent fetched the official Anthropic pages below on 2026-11-25 (WebFetch). Two fetches (Consumer Terms §3, Monthly API credits) came back **summarised**, so their sentence-level wording must be re-read on the live page before anyone relies on it. Support pages show only relative "updated N weeks ago".
 
 | Source | Date shown | What it says (short quotes) | Establishes |
