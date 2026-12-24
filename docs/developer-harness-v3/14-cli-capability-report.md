@@ -22,7 +22,7 @@ redacted by the script before printing and are not recorded anywhere.
 | `system/init.apiKeySource` | `none` | LIVE (values DOC) |
 | `system/init.served_by_anthropic` | `true` | LIVE, undocumented |
 | `system/init.permissionMode` | `auto` (from the owner's host user settings — the worker must pin its own) | LIVE |
-| `--safe-mode` + init `plugins` | installed plugins are still **listed** in init (6 entries) | LIVE — the worker has none installed, and the launcher kills a session whose init lists an unexpected plugin |
+| `--safe-mode` + init `plugins` | installed plugins are still **listed** in init (6 entries) | LIVE — the worker has none installed, and the launcher kills a session whose init lists an unexpected plugin. The CLI's own built-in plugins are listed too: only the two reviewed ones of the pinned version are accepted (doc 85 §4.2) |
 | `rate_limit_event.rate_limit_info` | `status:"allowed"`, `resetsAt` (epoch s), `rateLimitType:"five_hour"`, **`overageStatus:"rejected"`, `overageDisabledReason:"org_level_disabled"`, `isUsingOverage:false`**, `unifiedWindows.{five_hour,seven_day}.{utilization,resetsAt,status}` | LIVE; `status`/`resetsAt`/`utilization` DOC, the overage triple and `unifiedWindows` **undocumented** |
 | Subscription utilization at probe time | five-hour **0.08**, seven-day **0.01** | LIVE (provider-reported) |
 | `result.total_cost_usd` | `0.00049409`, with `modelUsage.*.costBasis:"list"` | LIVE — a **client-side list-price estimate, not a charge** (DOC: "client-side cost estimate"). Never used as billing. |
@@ -68,10 +68,12 @@ availability is from `--help` only, and invocation construction is proven with s
    tools, one-shot owner attestation that expires after 24 h) to obtain it; see 16 §2 O-3 and 17 §2. The verified-off fact expires after 6 h and is refreshed by every session's own stream.
 3. **`total_cost_usd` is never spend.** Spend authority stays `max_incremental_usd = 0`; `--max-budget-usd` is not used (it is a client estimate that "can pass the cap").
 4. **`--bare` is not used** (API-key only). The worker uses `--setting-sources ""` + `--strict-mcp-config` (+ `--safe-mode` for probes) + root-owned
-   managed settings, so repository/user settings, hooks, plugins and MCP servers cannot load, including after preflight.
+   managed settings, so repository/user settings, hooks, installed plugins and MCP servers cannot load, including after preflight. The CLI's own built-in plugins are a separate case: the managed settings turn
+   three of them off and two guards stay on (doc 85 §4.2; that this takes effect in the worker is proven only by the next probe).
 5. **`CLAUDE_CODE_RETRY_WATCHDOG` is not set**: an indefinitely retrying session would hold the single reasoning slot; the governor waits instead.
 6. **Runtime egress allow-list** = `api.anthropic.com`, `platform.claude.com` (token refresh). `claude.ai`/`claude.com` only in the owner-login profile.
-   Telemetry, updater, npm, GitHub and MCP-proxy hosts are denied (the binary is pinned and root-owned; auto-update cannot install). Measured login
+   Telemetry, updater, npm, GitHub and MCP-proxy hosts are denied (the binary is pinned and root-owned; auto-update cannot install). The CLI's built-in telemetry plugin sends to
+   `api.anthropic.com`, which is allowed, so the managed settings turn that plugin off instead (doc 85 §4.2). Measured login
    egress is recorded in `evidence/login-egress.json` when the owner logs in (**not yet measured**: the owner has not logged in inside the VM).
 
 ## 4. Context telemetry for D3.4 (70 % renewal)
