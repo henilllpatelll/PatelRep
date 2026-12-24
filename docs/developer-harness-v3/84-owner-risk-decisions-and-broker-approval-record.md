@@ -95,6 +95,7 @@ refuse those operations, and a human must author and review them.
 31 gates, the root-of-trust ceremony, the GitHub Apps, the issuer accounts and the owner login. Closing or accepting a gate here never activates anything.
 
 ## 9. Publication procedure
-As in doc 80 §8: implementation PR, CI Gate and Staging Gate, independent review, owner re-pin from the reviewed commit, a register-only PR with PT-0023, owner merges, installation of the
-new pin, and one `verify-isolation` run. The installation comes before the signing ceremony, because the signed live policy pins the installed code. Observed results are recorded only once
-observed (UNOBSERVED at writing).
+The order used since PR #325 (not the separate re-pin PR of doc 80 §8): implementation PR (draft) → independent review → the owner re-pins from the reviewed commit inside that PR → a
+register-only PR adds PT-0023 with the exact digests → the owner merges PT-0023 → an ordinary merge of `origin/main` into the implementation PR → fresh CI Gate and Staging Gate on its exact
+head → the owner merges it → installation of the new pin → one `verify-isolation` run. The installation comes before the signing ceremony, because the signed live policy pins the installed
+code. Until PT-0023 is on trusted `main`, Staging is expected to refuse the re-pinned PR. Observed results are recorded only once observed (UNOBSERVED at writing).
