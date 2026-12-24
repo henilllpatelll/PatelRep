@@ -552,6 +552,9 @@ export const GAMMA_MUTATIONS = [
   ["M805 G-WORKER-ACCOUNT stage 2 (host run): \"password required\" is not read back","infra/accounts.mjs","    \"  if (-not $req) { throw 'password is still not required' }\",\n","","v3z-accounts"],
   ["M806 G-WORKER-ACCOUNT stage 2 (host run): the user-rights lines are read with Get-Content again","infra/accounts.mjs","@([IO.File]::ReadAllLines($f) |","@(Get-Content -LiteralPath $f |","v3z-accounts"],
   ["M807 G-WORKER-ACCOUNT stage 2 (CI race): the expiry timer firing just before the clock reads the expiry is not treated as expired","transports/supervisor/supervisor-service.mjs","if (cut || expired()) throw refuse(); return r","if (expired()) throw refuse(); return r","v3z-service-entry"],
+  ["M808 G-WORKER-ACCOUNT stage 2 (host run): the check's PowerShell cannot run a native program (no PATHEXT)","infra/accounts.mjs","PATHEXT: '.EXE', ","","v3z-accounts"],
+  ["M809 G-WORKER-ACCOUNT stage 2 (host run): the elevated check looks secedit up on PATH","infra/accounts.mjs","& (Join-Path $env:SYSTEMROOT 'System32\\\\secedit.exe') /export","& secedit.exe /export","v3z-accounts"],
+  ["M810 G-WORKER-ACCOUNT stage 2 (host run): secedit runs without TMP and exports nothing","infra/accounts.mjs","$env:TMP=$env:TEMP; ","","v3z-accounts"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -847,4 +850,7 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M805: S("accounts plan: \"password required\" is switched on after New-L"),
   M806: S("accounts check: the user-rights lines are read as plain strin"),
   M807: S("expiry guard (timer race): a handler ended by the expiry timer"),
+  M808: S("accounts check: PowerShell can run a native program and read i"),
+  M809: S("accounts check: PowerShell can run a native program and read i"),
+  M810: S("accounts check: PowerShell can run a native program and read i"),
 })

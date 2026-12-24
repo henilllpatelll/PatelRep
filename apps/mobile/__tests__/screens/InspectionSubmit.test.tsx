@@ -17,7 +17,7 @@ import {
   room205,
   useAppStore,
 } from "../helpers/workspaceMocks";
-import { allStrings, en, es, flush, settle } from "../helpers/workspaceHarness";
+import { afterAutosave, allStrings, en, es, flush, settle } from "../helpers/workspaceHarness";
 import { readyRoom } from "../helpers/inspectionFixtures";
 import { createDraft } from "@/lib/inspections/draft";
 import { draftKey, writeDraft } from "@/lib/inspections/draftStore";
@@ -142,6 +142,7 @@ describe("a passed inspection", () => {
     mockComplete.mockImplementation(async (body) => recorded(body));
     const o = await open();
     await finishAllPass(o);
+    await afterAutosave(); // the draft is written after a short pause, not at once
     expect(await AsyncStorage.getItem(KEY)).not.toBeNull();
     await o.press("workspace-submit");
     await settle();
