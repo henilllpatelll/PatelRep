@@ -494,8 +494,8 @@ export const GAMMA_MUTATIONS = [
   ["M747 G-WORKER-ACCOUNT stage 2 (round 3 C-M1): expiry is not tested at all by the guard","transports/supervisor/supervisor-service.mjs","const expired = () => clock() >= notAfter","const expired = () => false","v3z-service-entry"],
   ["M748 G-WORKER-ACCOUNT stage 2 (round 3 C-M1): a write after expiry reaches the generation fence","transports/supervisor/supervisor-service.mjs","(expired() ? { ok: false, code: 'SERVICE.EXPIRED' } : fence.admit(token))","fence.admit(token)","v3z-service-entry"],
   ["M749 G-WORKER-ACCOUNT stage 2 (round 3 C-M1): a handler is entered after expiry","transports/supervisor/supervisor-service.mjs","        if (expired()) throw refuse()\n        const ac","        const ac","v3z-service-entry"],
-  ["M750 G-WORKER-ACCOUNT stage 2 (round 3 C-M1): a request in flight is not aborted at expiry","transports/supervisor/supervisor-service.mjs","const timer = setTimeout(() => ac.abort(), Math.min(","const timer = setTimeout(() => {}, Math.min(","v3z-service-entry"],
-  ["M751 G-WORKER-ACCOUNT stage 2 (round 3 C-M1): an answer produced after expiry is returned","transports/supervisor/supervisor-service.mjs","if (expired()) throw refuse(); return r","return r","v3z-service-entry"],
+  ["M750 G-WORKER-ACCOUNT stage 2 (round 3 C-M1): a request in flight is not aborted at expiry","transports/supervisor/supervisor-service.mjs","const timer = setTimeout(() => { cut = left <= 2 ** 31 - 1; ac.abort() }, Math.min(","const timer = setTimeout(() => {}, Math.min(","v3z-service-entry"],
+  ["M751 G-WORKER-ACCOUNT stage 2 (round 3 C-M1): an answer produced after expiry is returned","transports/supervisor/supervisor-service.mjs","if (cut || expired()) throw refuse(); return r","return r","v3z-service-entry"],
   ["M752 G-WORKER-ACCOUNT stage 2 (round 3 C-M2): the configuration is parsed without the file gate","transports/service-entry.mjs","if (cg) return { exit: 2, code: cg }","if (false) return { exit: 2, code: cg }","v3z-service-entry"],
   ["M753 G-WORKER-ACCOUNT stage 2 (round 3 C-M2): a configuration outside Program Files dh3-service is accepted","transports/service-entry.mjs","norm(P.dirname(file)) !== norm(dir) ||","false ||","v3z-service-entry"],
   ["M754 G-WORKER-ACCOUNT stage 2 (round 3 C-M2): a hard-linked configuration is accepted","transports/service-entry.mjs","st.nlink !== 1","false","v3z-service-entry"],
@@ -551,6 +551,7 @@ export const GAMMA_MUTATIONS = [
   ["M804 G-WORKER-ACCOUNT stage 2 (host run): \"password required\" is never switched on","infra/accounts.mjs","    '  & \"$wd\\\\System32\\\\net.exe\" user $n /passwordreq:yes | Out-Null',\n","","v3z-accounts"],
   ["M805 G-WORKER-ACCOUNT stage 2 (host run): \"password required\" is not read back","infra/accounts.mjs","    \"  if (-not $req) { throw 'password is still not required' }\",\n","","v3z-accounts"],
   ["M806 G-WORKER-ACCOUNT stage 2 (host run): the user-rights lines are read with Get-Content again","infra/accounts.mjs","@([IO.File]::ReadAllLines($f) |","@(Get-Content -LiteralPath $f |","v3z-accounts"],
+  ["M807 G-WORKER-ACCOUNT stage 2 (CI race): the expiry timer firing just before the clock reads the expiry is not treated as expired","transports/supervisor/supervisor-service.mjs","if (cut || expired()) throw refuse(); return r","if (expired()) throw refuse(); return r","v3z-service-entry"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -845,4 +846,5 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M804: S("accounts plan: \"password required\" is switched on after New-L"),
   M805: S("accounts plan: \"password required\" is switched on after New-L"),
   M806: S("accounts check: the user-rights lines are read as plain strin"),
+  M807: S("expiry guard (timer race): a handler ended by the expiry timer"),
 })

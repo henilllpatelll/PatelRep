@@ -370,6 +370,13 @@ test('expiry guard (C-M1): after the policy expires a request carrying deadline_
   } finally { await svcX.close({ graceMs: 50 }) }
 })
 
+test('expiry guard (timer race): a handler ended by the expiry timer is refused even when the clock still reads just before the expiry', async () => {
+  const now = 1_000_000; const g = expiryGuard({ fence: null, notAfter: now + 20, clock: () => now, handlers: { p: {
+    hang: async (a, ctx) => { await new Promise((r) => { ctx.signal.addEventListener('abort', r, { once: true }); setTimeout(r, 1000) }); return { status: 200 } }, quick: async () => ({ status: 200 }) } } })
+  await assert.rejects(g.handlers.p.hang({}), (e) => e.code === 'SERVICE.EXPIRED' && e.certain === true)
+  assert.deepEqual(await g.handlers.p.quick({}), { status: 200 }, 'an answer given before the timer fires is kept')
+})
+
 test('everything the service executes or trusts (F3) and the acceptance surface (F6): the gate checks QEMU, its DLL directory, the image and the seal; the acceptance handlers expire too', async () => {
   const tmp = tmpdir(); const root = path.join(tmp, 'AppData', 'Local', 'PatelRep', 'dh3'); const L = layout(root); mkdirSync(path.join(root, 'service'), { recursive: true }); mkdirSync(path.dirname(L.qemu), { recursive: true }); mkdirSync(path.dirname(L.worker('w1').golden), { recursive: true })
   writeFileSync(L.qemu, 'q'); writeFileSync(L.qemuImg, 'i'); writeFileSync(L.worker('w1').golden, 'g'); writeFileSync(path.join(root, 'service', 'golden-sealed.json'), '{}')
