@@ -11,6 +11,7 @@ import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { createPublicKey, verify as verifySignature } from 'node:crypto'
 import { canonicalize, digestOf } from '../lib/canonical.mjs'
 import { buildPolicy, makeKeys, iso } from './helpers.mjs'
+import { evaluate } from '../authority/evaluator.mjs'
 import { AT, approvalWorld } from './support/approval-fixture.mjs'
 import { observeEffect } from '../orchestrator/delivery/effect-subjects.mjs'
 import { DeliveryController } from '../orchestrator/delivery/controller.mjs'
@@ -223,4 +224,23 @@ test('MARK READY OBSERVATION: only the exact approved head proves the effect or 
   const see = (pr, p = {}) => observeEffect('mark_pull_request_ready', { number: 7, head_sha: F.head_sha, ...p }, { prs: [{ number: 7, state: 'open', updated_at: 1, head_sha: F.head_sha, ...pr }] }).state
   assert.equal(see({ draft: false }), 'present'); assert.equal(see({ draft: true }), 'absent')
   for (const draft of [true, false]) { assert.equal(see({ draft, head_sha: SHA('9') }), 'conflict'); assert.equal(see({ draft }, { head_sha: undefined }), 'conflict') }
+})
+
+test('MARK READY DISPATCH: an intent made for one head is never sent after the candidate moved; the validator compares the head itself', async () => {
+  const h = await rh(); const a = api(h, 'a'); const D = h.delivery; const real = D.ensureReady; D.ensureReady = async () => null; await toMergeEligible(h, a); D.ensureReady = real; const L = h.ledger
+  const t = L.getTask(a); const key = `delivery_package:${a}:${t.head_sha}`; const held = L.meta(key); L.db.prepare('DELETE FROM meta WHERE key=?').run(key); await D.ensureReady(t); L.setMeta(key, held) // an intent for this head, not sent yet
+  const i = intentsOf(h, 'mark_pull_request_ready')[0]; assert.equal(i.status, 'intended'); const p = JSON.parse(i.params_json); assert.deepEqual(await D.validator(i.action)(p, L.getTask(a)), { ok: true })
+  assert.deepEqual(await D.validator(i.action)({ ...p, head_sha: SHA('9') }, L.getTask(a)), { ok: false, code: 'DELIVERY.HEAD_NOT_CANDIDATE' })
+  L.db.prepare('UPDATE tasks SET head_sha=? WHERE task_id=?').run(SHA('9'), a) // test-only: the candidate moved
+  const r = await D.dispatch(i, 'dispatch'); assert.equal(r.status, 'refused'); assert.equal(r.code, 'DELIVERY.HEAD_NOT_CANDIDATE'); assert.equal(ghOps(h, 'mark_ready').length, 0); assert.equal(intentsOf(h, 'mark_pull_request_ready')[0].dispatched_at, null); h.close()
+})
+
+test('DELIVERY STRENGTHENING: an evaluator that forgets the security review does not remove it (cited when held, refused when not), and a task without a current one goes back for re-attestation', async () => {
+  const h = await rh(); const a = api(h, 'a'); const D = h.delivery; const real = D.ensureReady; D.ensureReady = async () => null; await toMergeEligible(h, a); D.ensureReady = real; const L = h.ledger
+  const typeOf = (id) => L.db.prepare('SELECT evidence_type FROM evidence WHERE evidence_id=?').get(id).evidence_type; const own = D.evaluateFn; const forget = (d) => ({ ...d, accepted_evidence: d.accepted_evidence.filter((id) => typeOf(id) !== 'security_review') })
+  D.evaluateFn = (x) => forget((own ?? evaluate)(x)); await D.ensureReady(L.getTask(a)); const i = intentsOf(h, 'mark_pull_request_ready')[0]
+  assert.ok(JSON.parse(i.evidence_ids_json).map(typeOf).includes('security_review'), 'cited although the decision did not name it')
+  L.db.prepare("UPDATE evidence SET invalidated_at=? WHERE task_id=? AND evidence_type='security_review'").run(L.now(), a); D.evaluateFn = () => ({ decision: 'allow', accepted_evidence: [], consumes: [], request_digest: 'a'.repeat(64) })
+  L.db.prepare('UPDATE action_intents SET idempotency_key=? WHERE intent_id=?').run('moved-aside', i.intent_id); const r = await D.ensureReady(L.getTask(a)); assert.equal(r.code, 'DELIVERY.REQUIRED_EVIDENCE_MISSING:security_review')
+  assert.deepEqual(await D.step(a), { progressed: true, action: 'approvals_reattestation' }); assert.equal(L.getTask(a).handoff_ready, 0); h.close()
 })

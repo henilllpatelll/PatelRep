@@ -592,6 +592,12 @@ export const GAMMA_MUTATIONS = [
   ["M845 pre-signing batch (doc 85): the publisher broker opens a pull request that is not a draft","transports/github/broker-handlers.mjs","a.draft !== true","typeof a.draft !== 'boolean'","v3e2-github-services"],
   ["M846 pre-signing batch (doc 85): the controller accepts a pull request intent that is not a draft","orchestrator/delivery/controller.mjs","action === 'open_draft_pull_request' && p.draft !== true","false","v3e3-broker-approval"],
   ["M847 pre-signing batch (doc 85): mark ready is observed on another head","orchestrator/delivery/effect-subjects.mjs","if (!sha40(p.head_sha) || pr.head_sha !== p.head_sha)","if (false)","v3e3-broker-approval"],
+  ["M848 pre-signing batch (doc 85): a candidate-bound action no longer needs a security review","authority/evaluator.mjs","if (action.class === 'safeguarded' && (action.checks ?? []).includes('candidate_binding')) extraEvidence.add('security_review')","","v3e4-authority-rules"],
+  ["M849 pre-signing batch (doc 85): a task skips the security review on its way to publishing","lifecycle/lifecycle.mjs","if (task.state === 'independent_review' && to === 'publishing') return fail('TRANSITION.SECURITY_REVIEW_REQUIRED')","","v3e4-authority-rules"],
+  ["M850 pre-signing batch (doc 85): the delivery repository is not compared with the candidate","authority/evaluator.mjs","got.repository !== want.repository || (candidate && got.repository !== candidate.repository)) codes.push('DELIVERY.WRONG_REPOSITORY')","got.repository !== want.repository) codes.push('DELIVERY.WRONG_REPOSITORY')","v3e4-authority-rules"],
+  ["M851 pre-signing batch (doc 85): mark ready validates another head than the candidate","orchestrator/delivery/controller.mjs","action === 'mark_pull_request_ready' && p.head_sha !== t.head_sha","false","v3e3-broker-approval"],
+  ["M852 pre-signing batch (doc 85): evidence the evaluator did not name is not added","orchestrator/delivery/authorize.mjs","for (const type of [...(DELIVERY_EXTRA[action] ?? []), ...riskRequiredEvidence(t)])","for (const type of [])","v3e3-broker-approval"],
+  ["M853 pre-signing batch (doc 85): delivery continues without a current security review","orchestrator/delivery/controller.mjs","if (['test_results', 'independent_review', ...riskRequiredEvidence(t)].some(","if (['test_results', 'independent_review'].some(","v3e3-broker-approval"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -927,4 +933,10 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M845: S("publisher: dh3/* refs only, never forced"),
   M846: S("PUBLISH APPROVAL PLUMBING: the controller sends the three curr"),
   M847: S("MARK READY OBSERVATION: only the exact approved head proves th"),
+  M848: S("SECURITY REVIEW IS ALWAYS REQUIRED: every candidate-bound sa"),
+  M849: S("SECURITY REVIEW IS ALWAYS REQUIRED: every candidate-bound sa"),
+  M850: S("DELIVERY TARGET: the repository is compared with the candida"),
+  M851: S("MARK READY DISPATCH: an intent made for one head is never se"),
+  M852: S("DELIVERY STRENGTHENING: an evaluator that forgets the securi"),
+  M853: S("DELIVERY STRENGTHENING: an evaluator that forgets the securi"),
 })
