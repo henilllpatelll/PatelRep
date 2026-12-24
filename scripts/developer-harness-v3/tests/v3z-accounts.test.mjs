@@ -218,6 +218,7 @@ test('accounts check: PowerShell can run a native program and read its exit code
   const env = powerShellEnv('C:\\Windows', { DH3_X: '1' })
   assert.deepEqual(env, { SYSTEMROOT: 'C:\\Windows', PATHEXT: '.EXE', PSModulePath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules', DH3_X: '1' })
   assert.ok(RIGHTS_SCRIPT.includes("& (Join-Path $env:SYSTEMROOT 'System32\\secedit.exe') /export"), 'secedit from System32, never looked up on PATH in an elevated process')
+  const tmp = RIGHTS_SCRIPT.indexOf('$env:TMP=$env:TEMP;'); assert.ok(tmp > 0 && tmp < RIGHTS_SCRIPT.indexOf('secedit.exe'), 'secedit fails without TMP: set before it runs')
   if (process.platform !== 'win32') { t.diagnostic('REAL_POWERSHELL_NOT_EXERCISED: not Windows; only the environment was checked'); return }
   assert.equal(runPowerShell("$ErrorActionPreference='Stop'; & (Join-Path $env:SYSTEMROOT 'System32\\cmd.exe') /c 'exit 7' | Out-Null; 'exit=' + $LASTEXITCODE; exit 0", {}), 'exit=7')
 })

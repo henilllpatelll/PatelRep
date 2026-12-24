@@ -523,8 +523,9 @@ const MEMBERS_SCRIPT = "$ErrorActionPreference='Stop'; " +
 // user rights: `secedit /export` needs an ELEVATED token; a non-elevated or failed read says so (its own refusal), and the temporary file is the one this call created, deleted after
 // ReadAllLines, not Get-Content: Get-Content adds note properties (PSPath, ...) to every line, and Windows PowerShell's ConvertTo-Json then writes objects instead of strings
 export const RIGHTS_LINES = "@([IO.File]::ReadAllLines($f) | Where-Object { $_ -match '^Se[A-Za-z]+ *=' })"
+// secedit fails ("An extended error has occurred", exit 1) when TMP is not set, and the reduced environment has only TEMP (host run of 2026-12-24)
 export const RIGHTS_SCRIPT = "$ErrorActionPreference='Stop'; $id=[System.Security.Principal.WindowsIdentity]::GetCurrent(); $el=(New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator); " +
-  "if (-not $el) { [pscustomobject]@{ elevated=$false; lines=@() } | ConvertTo-Json -Compress; exit 0 }; $f=Join-Path $env:TEMP ('dh3-rights-'+[guid]::NewGuid().ToString('N')+'.inf'); " +
+  "if (-not $el) { [pscustomobject]@{ elevated=$false; lines=@() } | ConvertTo-Json -Compress; exit 0 }; $f=Join-Path $env:TEMP ('dh3-rights-'+[guid]::NewGuid().ToString('N')+'.inf'); $env:TMP=$env:TEMP; " +
   "try { & (Join-Path $env:SYSTEMROOT 'System32\\secedit.exe') /export /cfg $f /areas USER_RIGHTS | Out-Null; if ($LASTEXITCODE -ne 0) { [pscustomobject]@{ elevated=$true; lines=@() } | ConvertTo-Json -Compress } else { " +
   "$l=" + RIGHTS_LINES + "; [pscustomobject]@{ elevated=$true; lines=$l } | ConvertTo-Json -Compress -Depth 3 } } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }"
 
