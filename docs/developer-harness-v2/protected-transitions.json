@@ -489,6 +489,27 @@
           "to": "8c96f3805a7e536038c207877d363d5a2198be08e35fc35790902f912b770529"
         }
       ]
+    },
+    {
+      "id": "PT-0023",
+      "pull_request": 344,
+      "head_sha": "b202092d0e81f5d388b6a7da15679c676a31f8df",
+      "approved_by": "owner",
+      "approved_on": "2026-12-24",
+      "expires_on": "2026-12-31",
+      "reason": "Pre-merge dh3-d33 re-pin inside PR 344 (gate batch, doc 84: provider risk accepted by the owner and not authorized; G-RESIDUALS closed by owner acceptance; brokers verify signed approval): owner-run re-pin to source c1f1cb68, closure 261 files (12 changed, 1 added), plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "16a2c4c2cd6d477a0b1f44e33f872a1d3eef5d91fd135cc723e9dbb369f1d892",
+          "to": "52bfe7b6abdf11d5d0a6854b464f09c3b30419b6f5949923d7cc81af25872931"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "8c96f3805a7e536038c207877d363d5a2198be08e35fc35790902f912b770529",
+          "to": "882e2f0a1b8f042fe2a00c96d1223a394cc3d2f592821624e2ee985f4f415d85"
+        }
+      ]
     }
   ]
 }
