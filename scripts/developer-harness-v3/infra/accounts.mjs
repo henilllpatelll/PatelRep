@@ -486,12 +486,14 @@ export function evaluateCheck({ account, acl, rootFacts, members, rights, ownerS
     scope: 'DACLs of the root and of controller are checked, not those of items below controller; reparse points are enumerated for the whole tree; user rights need an elevated check' }
 }
 
+/** The child's whole environment. PATHEXT must name .EXE: without it Windows PowerShell treats a native program as a document ("Cannot run a document in the middle of a pipeline") and reports no exit code. */
+export const powerShellEnv = (sysroot, extraEnv) => ({ SYSTEMROOT: sysroot, PATHEXT: '.EXE', PSModulePath: path.win32.join(sysroot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules'), ...extraEnv })
 /** PowerShell with a system module path only and the target in the environment (the hardening of authority/trust-root.mjs collectAcl). @returns {string|null} trimmed stdout */
 export function runPowerShell(script, extraEnv) {
   const sysroot = process.env.SYSTEMROOT; if (typeof sysroot !== 'string' || !DRIVE_PATH.test(sysroot)) return null
   const psHome = path.win32.join(sysroot, 'System32', 'WindowsPowerShell', 'v1.0')
   const r = spawnSync(path.win32.join(psHome, 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', windowsHide: true, timeout: 120000, maxBuffer: 4 * 1024 * 1024,
-    env: { SYSTEMROOT: sysroot, PSModulePath: path.win32.join(psHome, 'Modules'), ...extraEnv } })
+    env: powerShellEnv(sysroot, extraEnv) })
   return r.status === 0 ? r.stdout.trim() : null
 }
 function psJson(script, extraEnv) { const t = runPowerShell(script, extraEnv); if (t === null) return null; try { return JSON.parse(t) } catch { return null } }
@@ -521,9 +523,9 @@ const MEMBERS_SCRIPT = "$ErrorActionPreference='Stop'; " +
 // user rights: `secedit /export` needs an ELEVATED token; a non-elevated or failed read says so (its own refusal), and the temporary file is the one this call created, deleted after
 // ReadAllLines, not Get-Content: Get-Content adds note properties (PSPath, ...) to every line, and Windows PowerShell's ConvertTo-Json then writes objects instead of strings
 export const RIGHTS_LINES = "@([IO.File]::ReadAllLines($f) | Where-Object { $_ -match '^Se[A-Za-z]+ *=' })"
-const RIGHTS_SCRIPT = "$ErrorActionPreference='Stop'; $id=[System.Security.Principal.WindowsIdentity]::GetCurrent(); $el=(New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator); " +
+export const RIGHTS_SCRIPT = "$ErrorActionPreference='Stop'; $id=[System.Security.Principal.WindowsIdentity]::GetCurrent(); $el=(New-Object System.Security.Principal.WindowsPrincipal($id)).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator); " +
   "if (-not $el) { [pscustomobject]@{ elevated=$false; lines=@() } | ConvertTo-Json -Compress; exit 0 }; $f=Join-Path $env:TEMP ('dh3-rights-'+[guid]::NewGuid().ToString('N')+'.inf'); " +
-  "try { & secedit.exe /export /cfg $f /areas USER_RIGHTS | Out-Null; if ($LASTEXITCODE -ne 0) { [pscustomobject]@{ elevated=$true; lines=@() } | ConvertTo-Json -Compress } else { " +
+  "try { & (Join-Path $env:SYSTEMROOT 'System32\\secedit.exe') /export /cfg $f /areas USER_RIGHTS | Out-Null; if ($LASTEXITCODE -ne 0) { [pscustomobject]@{ elevated=$true; lines=@() } | ConvertTo-Json -Compress } else { " +
   "$l=" + RIGHTS_LINES + "; [pscustomobject]@{ elevated=$true; lines=$l } | ConvertTo-Json -Compress -Depth 3 } } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }"
 
 /** The real collectors (Windows). Each returns facts or null; tests inject their own. */
