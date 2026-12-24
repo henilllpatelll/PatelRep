@@ -143,7 +143,7 @@ test('UNBUILDABLE REQUEST (merge): an oversized request is never sent, never unc
   const s = h.ledger.getSuspension(a); assert.equal(s.cause, 'MERGE_REQUEST_UNBUILDABLE'); assert.deepEqual(s.diagnostics.failure_fingerprints, [{ attempts: 3, fingerprint: 'DELIVERY.EFFECT_ARGS_TOO_LARGE', stage: 'merge:request' }], 'after exactly three attempts'); assert.equal(st(h, a), 'technical_suspension'); h.close()
 })
 
-test('UNBUILDABLE REQUEST (retry): a proven-absent intent keeps its status and its attempt budget, and no superseding intent is created', async () => {
+test('UNBUILDABLE REQUEST (retry): a proven-absent intent keeps its status, every attempt counts against its budget, and no superseding intent is created', async () => {
   const h = await rh(); const a = api(h, 'a'); await toMergeEligible(h, a); const restore = oversizeMerge(h)
   await h.drive({ until: () => intentsOf(h, 'merge_pull_request').length > 0, maxRounds: 400 }); const id = intentsOf(h, 'merge_pull_request')[0].intent_id
   h.ledger.db.prepare("UPDATE action_intents SET status='reconciled_absent' WHERE intent_id=?").run(id) // test-only: as if an earlier send had been proven absent

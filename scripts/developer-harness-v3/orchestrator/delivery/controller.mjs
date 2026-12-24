@@ -157,7 +157,7 @@ export class DeliveryController {
     const L = this.L; const params = JSON.parse(i.params_json)
     { const e = await ensureEffectGate(this.effectGate); const g = e.ok ? this.admitEffect(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate (seal re-verified with the reader) BEFORE anything is marked dispatched
     const build = () => buildEffectArgs(() => apiArgs(i.action, params, () => collectApproval(L, 'mark_ready', i.task_id, packageOf(L, i.task_id, params.head_sha))))
-    // review M-2: a request that cannot be built is refused BEFORE reauthorization, so the intent keeps its status and its attempt budget. An ineligible task keeps its ordinary eligibility refusal; only an ELIGIBLE one is `unbuildable` (counted by the caller).
+    // review M-2: a request that cannot be built is refused BEFORE reauthorization, so the intent keeps its status; in a retry the attempt still counts, so the budget holds. An ineligible task keeps its ordinary eligibility refusal; only an ELIGIBLE one is `unbuildable` (counted by the caller).
     { const b = build(); if (!b.ok) { const v = await this.validator(i.action)?.(params, L.getTask(i.task_id)); return v && !v.ok ? { status: 'refused', code: v.code, intent_id: i.intent_id } : { status: 'refused', code: b.code, unbuildable: true, intent_id: i.intent_id } } }
     const r = await reauthorize(this.ctx(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
     if (!r.ok) return { status: 'refused', code: r.code, decision: r.decision, intent_id: i.intent_id }

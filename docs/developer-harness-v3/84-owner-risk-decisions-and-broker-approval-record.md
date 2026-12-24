@@ -83,6 +83,10 @@ refuse those operations, and a human must author and review them.
 - A negative review issued after the package is not visible to the broker. For a merge that lasts until the delivery verification expires (at most one hour); for marking ready, which needs no
   delivery verification, until the named envelopes expire (reviews at most 24 hours, CI gate at most 12 hours).
 - A broker refusal that is reconciled as absent can end in a suspension that needs the owner, for example when evidence expires in between. That is fail closed, not a lost task.
+- The early build check runs before the evaluator. If the authority for an intent was withdrawn in the meantime and its request also cannot be built, the task is suspended with the build
+  reason instead of the authority reason. Nothing is sent.
+- If evidence is invalidated between the two builds of a retry, the intent returns to `intended` and its next send is not counted as a retry. That send is fully reauthorized; for a merge the
+  new package has a new intent, and marking ready twice changes nothing.
 - The broker does not prove that a reviewer is independent of the author; it checks only that the two reviews differ. That stays with `G-ISSUER-INDEPENDENT-FACTS`.
 - The delivery verifier marks every package it issues today as simulated, so a live broker refuses them. The live issuance has to state its real provenance before a live merge is possible
   (`G-REMOTE-READER`).
