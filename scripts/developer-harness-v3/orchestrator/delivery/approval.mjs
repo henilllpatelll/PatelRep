@@ -1,14 +1,16 @@
-// Developer Harness V3 (gate batch 2026-12, doc 84 §5) — SIGNED APPROVAL at the broker: the merger and the publisher (`mark_ready`) verify the signed evidence of the exact candidate THEMSELVES, under their OWN
+// Developer Harness V3 (gate batch 2026-12, doc 84 §5) — SIGNED APPROVAL at the broker: the merger and the publisher (`push_ref`, `mark_ready`) verify the signed evidence of the exact candidate THEMSELVES, under their OWN
 // signed policy, before any effect. The controller only CARRIES the envelopes; nothing it says about them is believed.
 //   controller side  collectApproval (the held delivery package, its signature and the envelopes the package names) and buildEffectArgs (arguments built and size-checked BEFORE the dispatch linearization point,
 //                    so an unbuildable or oversized request is a CERTAIN refusal, never an uncertain effect)
 //   broker side      createApprovalVerifier (a signed policy or no verifier at all) -> verify(op, approval, facts): `facts` are the broker's own reads of GitHub
 // What it proves: exactly the required evidence types, one envelope each, authentic, fresh, passing, bound to this repository, policy, task, fencing token, base, head and tree, and to the reader-signed package that
-// names this pull request. What it does NOT prove (doc 84 §7): the independence of the reviewer from the author (G-ISSUER-INDEPENDENT-FACTS), single use, or a verdict issued after the package.
+// names this pull request. Publishing (`push_ref`, doc 85) happens before any package exists: the three envelopes themselves name the task, fence, base and patch, all three must agree, and the branch must be the one
+// that belongs to the SIGNED task. What it does NOT prove (doc 84 §7): the independence of the reviewer from the author (G-ISSUER-INDEPENDENT-FACTS), single use, or a verdict issued after the package.
 import { createPublicKey, verify as edVerify } from 'node:crypto'
 import { isSignedPolicy } from '../../authority/contract.mjs'
 import { isSatisfying, validateEvidence } from '../../authority/evidence.mjs'
 import { canonicalize, digestOf } from '../../lib/canonical.mjs'
+import { branchFor } from './state.mjs'
 
 export const PACKAGE_DOMAIN = 'patelrep-developer-harness-v3-delivery-package\n'
 export const PACKAGE_SCHEMA = 'patelrep.developer-harness-v3.delivery-verification-package'
@@ -16,6 +18,7 @@ export const PACKAGE_SCHEMA = 'patelrep.developer-harness-v3.delivery-verificati
 export const APPROVAL_EVIDENCE = Object.freeze({
   merge_pull: Object.freeze(['delivery_verification', 'independent_review', 'security_review', 'ci_gate', 'staging_gate']),
   mark_ready: Object.freeze(['independent_review', 'security_review', 'ci_gate']),
+  push_ref: Object.freeze(['test_results', 'independent_review', 'security_review']),
 })
 /** The argument bound of the live ports and account services (64 KB; a test keeps the three equal). */
 export const MAX_EFFECT_ARGS_BYTES = 64 * 1024
@@ -50,6 +53,10 @@ export function collectApproval(L, op, taskId, held) {
   })
   return { package: held.package, package_signature: held.signature, evidence }
 }
+/** The approval of a publication: the CURRENT envelope of each required type (`envelopeOf(type)`, the controller's own ledger view). Throws a coded error when one is missing. */
+export function collectPushApproval(envelopeOf) {
+  return { evidence: APPROVAL_EVIDENCE.push_ref.map((type) => { const e = envelopeOf(type); if (!plain(e)) throw coded(`DELIVERY.APPROVAL_EVIDENCE_MISSING:${type}`); return e }) }
+}
 /** Build an effect's arguments and bound them. Call it BEFORE the linearization point: a refusal here proves nothing was sent. @returns {{ok:true, args:object}|{ok:false, code:string}} */
 export function buildEffectArgs(build) {
   try {
@@ -75,12 +82,38 @@ export function createApprovalVerifier({ policy, clock = Date.now } = {}) {
     try { return edVerify(null, Buffer.from(`${PACKAGE_DOMAIN}${canonicalize(pkg)}`, 'utf8'), createPublicKey({ key: Buffer.from(key.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(s.value, 'base64')) } catch { return false }
   }
 
-  /** @returns {string|null} the first problem. `f` = {repository, number, branch, head_sha, tree_sha, main_sha} as the BROKER read them (main_sha only for a merge). */
+  /** Exactly the required types, one envelope each. @returns {{got:Map<string,object>}|{code:string}} */
+  const sorted = (op, evidence) => {
+    const got = new Map()
+    for (const e of evidence) { const type = e?.payload?.evidence_type; if (!APPROVAL_EVIDENCE[op].includes(type)) return { code: 'EVIDENCE_UNEXPECTED' }; if (got.has(type)) return { code: 'EVIDENCE_DUPLICATE' }; got.set(type, e) }
+    const missing = APPROVAL_EVIDENCE[op].find((type) => !got.has(type)); return missing ? { code: `MISSING_${missing.toUpperCase()}` } : { got }
+  }
+
+  /** A publication: every envelope is validated against the task, fence, base and patch the signed test results name, so the three can only pass together. */
+  function pushProblem(approval, f, now) {
+    if (!exactKeys(approval, ['evidence']) || !Array.isArray(approval.evidence)) return 'MALFORMED'
+    const s = sorted('push_ref', approval.evidence); if (s.code) return s.code
+    const t = s.got.get('test_results').payload
+    const binding = { repository: f.repository, base_sha: t.base_sha, candidate_sha: f.head_sha, tree_digest: f.tree_sha, patch_digest: t.patch_digest, policy_revision: policy.revision, environment_id: t.environment_id }
+    const contexts = []
+    for (const [type, e] of s.got) {
+      const label = type.toUpperCase()
+      const r = validateEvidence(e, { policy, now, binding, task: { task_id: t.task_id, fencing_token: t.fencing_token }, authorContextId: AUTHOR_CONTEXT_NOT_PROVEN_HERE })
+      if (!r.ok || r.payload.patch_digest === undefined) return `INVALID_${label}`
+      if (!isSatisfying(r.payload)) return `NOT_PASSING_${label}`
+      if (type !== 'test_results') contexts.push(r.payload.context_id)
+    }
+    if (new Set(contexts).size !== contexts.length) return 'REVIEWS_SHARE_CONTEXT'
+    return f.branch === branchFor(t.task_id) ? null : 'BRANCH_NOT_THIS_TASK'
+  }
+
+  /** @returns {string|null} the first problem. `f` = {repository, number, branch, head_sha, tree_sha, main_sha} as the BROKER read them (main_sha only for a merge; no number for a publication). */
   function problem(op, approvalIn, f) {
     if (!Object.hasOwn(APPROVAL_EVIDENCE, op)) return 'OPERATION'
     const now = clock(); if (!Number.isSafeInteger(now) || now > policy.signed.expires_at) return 'POLICY_EXPIRED'
     if (!plain(f) || !SHA.test(f.head_sha ?? '') || !SHA.test(f.tree_sha ?? '') || (op === 'merge_pull' && !SHA.test(f.main_sha ?? ''))) return 'FACTS'
     const approval = structuredClone(approvalIn) // read once
+    if (op === 'push_ref') return pushProblem(approval, f, now)
     if (!exactKeys(approval, ['package', 'package_signature', 'evidence']) || !Array.isArray(approval.evidence)) return 'MALFORMED'
     const pkg = approval.package
     if (!exactKeys(pkg, PACKAGE_KEYS) || pkg.schema !== PACKAGE_SCHEMA || pkg.version !== 1 || !Array.isArray(pkg.evidence) || !pkg.evidence.every(plain)) return 'PACKAGE_MALFORMED'
@@ -91,12 +124,11 @@ export function createApprovalVerifier({ policy, clock = Date.now } = {}) {
     if (pkg.base_sha !== pkg.main_at_verification) return 'PACKAGE_BASE'
     if (op === 'merge_pull' && pkg.base_sha !== f.main_sha) return 'MAIN_MOVED'
 
-    const need = APPROVAL_EVIDENCE[op]; const got = new Map()
-    for (const e of approval.evidence) { const type = e?.payload?.evidence_type; if (!need.includes(type)) return 'EVIDENCE_UNEXPECTED'; if (got.has(type)) return 'EVIDENCE_DUPLICATE'; got.set(type, e) }
+    const need = APPROVAL_EVIDENCE[op]; const s = sorted(op, approval.evidence); if (s.code) return s.code; const { got } = s
     const binding = { repository: f.repository, base_sha: pkg.base_sha, candidate_sha: f.head_sha, tree_digest: f.tree_sha, patch_digest: pkg.patch_digest, policy_revision: policy.revision }
     const contexts = []
     for (const type of need) {
-      const label = type.toUpperCase(); if (!got.has(type)) return `MISSING_${label}`
+      const label = type.toUpperCase()
       const r = validateEvidence(got.get(type), { policy, now, binding, task: { task_id: pkg.task_id, fencing_token: pkg.fencing_token }, authorContextId: AUTHOR_CONTEXT_NOT_PROVEN_HERE })
       if (!r.ok || r.payload.evidence_type !== type) return `INVALID_${label}`
       if (!isSatisfying(r.payload)) return `NOT_PASSING_${label}`

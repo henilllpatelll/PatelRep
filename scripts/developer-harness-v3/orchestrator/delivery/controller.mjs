@@ -23,7 +23,7 @@ import { journalTransition } from '../restore/seal-inventory.mjs'
 import { stagingReleaseProblem } from './staging-binding.mjs'
 import { basisOf as resultBasis, clearWithdrawal, deliveryEligibility, packageOf, recordBasis, recordBasisFromPackage, supersededResult, withdrawEligibility, withdrawalOf } from './eligibility.mjs'
 import { PUBLISHER_AUTHOR } from '../issuer/delivery-issuer.mjs'
-import { buildEffectArgs, collectApproval } from './approval.mjs'
+import { buildEffectArgs, collectApproval, collectPushApproval } from './approval.mjs'
 
 export const DELIVERY_STATES = Object.freeze(['publishing', 'ci_running', 'staging_verification', 'merge_eligible'])
 export const DELIVERY_DEFAULTS = Object.freeze({ pollBaseMs: 60_000, pollMaxMs: 30 * 60_000, networkDeadlineMs: 120_000, ciMissingGraceMs: 30 * 60_000, stagingMissingGraceMs: 15 * 60_000,
@@ -96,6 +96,7 @@ export class DeliveryController {
       const d = this.L.delivery(t.task_id)
       if (!p || p.repository !== t.repository || !d || p.branch !== d.branch || p.branch !== branchFor(t.task_id)) return { ok: false, code: 'DELIVERY.TARGET_NOT_TASK_OWNED' }
       if (t.cancelled) return { ok: false, code: 'TASK.CANCELLED' }
+      if (action === 'open_draft_pull_request' && p.draft !== true) return { ok: false, code: 'DELIVERY.PR_TARGET_INVALID' } // drafts only, as at the broker (doc 85)
       if (action === 'publish_candidate_branch') {
         if (p.sha !== t.head_sha) return { ok: false, code: 'DELIVERY.HEAD_NOT_CANDIDATE' }
         const o = await this.observeDelivery(t.task_id); if (!o.ok) return { ok: false, code: o.code }
@@ -156,7 +157,7 @@ export class DeliveryController {
   async dispatch(i, mode) {
     const L = this.L; const params = JSON.parse(i.params_json)
     { const e = await ensureEffectGate(this.effectGate); const g = e.ok ? this.admitEffect(i.action) : e; if (!g.ok) return { status: 'refused', code: g.code, intent_id: i.intent_id } } // the full gate (seal re-verified with the reader) BEFORE anything is marked dispatched
-    const build = () => buildEffectArgs(() => apiArgs(i.action, params, () => collectApproval(L, 'mark_ready', i.task_id, packageOf(L, i.task_id, params.head_sha))))
+    const build = () => buildEffectArgs(() => apiArgs(i.action, params, () => (i.action === 'publish_candidate_branch' ? collectPushApproval((type) => this.have(i.task_id, type)?.envelope) : collectApproval(L, 'mark_ready', i.task_id, packageOf(L, i.task_id, params.head_sha)))))
     // review M-2: a request that cannot be built is refused BEFORE reauthorization, so the intent keeps its status; in a retry the attempt still counts, so the budget holds. An ineligible task keeps its ordinary eligibility refusal; only an ELIGIBLE one is `unbuildable` (counted by the caller).
     { const b = build(); if (!b.ok) { const v = await this.validator(i.action)?.(params, L.getTask(i.task_id)); return v && !v.ok ? { status: 'refused', code: v.code, intent_id: i.intent_id } : { status: 'refused', code: b.code, unbuildable: true, intent_id: i.intent_id } } }
     const r = await reauthorize(this.ctx(), i.intent_id, { mode, validateParams: this.validator(i.action), evaluatorParams: this.evaluatorParams(i.action, params) })
@@ -524,7 +525,7 @@ export class DeliveryController {
 
 function apiArgs(action, p, approval) {
   switch (action) {
-    case 'publish_candidate_branch': return { branch: p.branch, sha: p.sha, expected_old: p.expected_old ?? null }
+    case 'publish_candidate_branch': return { branch: p.branch, sha: p.sha, expected_old: p.expected_old ?? null, approval: approval() }
     case 'open_draft_pull_request': return { head: p.head, base: p.base, draft: p.draft === true, title: p.title, body_digest: p.body_digest }
     case 'update_pull_request_metadata': return { number: p.number, title: p.title, body_digest: p.body_digest }
     case 'mark_pull_request_ready': return { number: p.number, approval: approval() }
