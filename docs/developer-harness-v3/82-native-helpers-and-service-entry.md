@@ -37,7 +37,12 @@ administrator account used only for these steps avoids that. The commands start 
 
 Host run of 2026-12-22 (code `58d88221`): steps 1-4 were done. Step 3 found three defects in `infra/accounts.mjs`, fixed afterwards: the plan overwrote the tool path, so
 its final check could not start; `New-LocalUser` left "password required" off (corrected by hand on the host); and `check` could not parse the user rights, so it always
-answered `ACCOUNT.RIGHTS_UNREADABLE`. A real `check` with `ok: true` is still open: it needs the fixed code merged, re-pinned and re-installed.
+answered `ACCOUNT.RIGHTS_UNREADABLE`. On the host it also needed `PATHEXT` and `TMP` in its reduced environment, because `secedit` could not run without them.
+
+Host run of 2026-12-24 (code `bde16994`, closure `4ceab1f8…`, 260 files; owner-run): with those fixes merged, re-pinned and re-installed, the elevated `accounts.mjs check`
+answered `ok: true` with no problems. `verify-isolation` as `dh3-worker` then gave PASS in all 13 scenarios (16:04:24Z to 16:06:48Z, WHPX, VM 3840 MB, above the 3072 MB
+full-size floor). No WSL distribution or Docker Desktop was running, so this run did not exercise an active neighbour network. The native helpers are still the ones built
+from `58d88221`.
 
 ## 5. Reviews
 Independent, read-only AI reviews of the uncommitted batch, not an external audit. Round 1: NO-GO (build tampering) for the helpers, GO WITH CONDITIONS for accounts and
@@ -45,7 +50,7 @@ service entry. Round 2: conditions. Round 3: helpers and pipe acceptance GO; the
 finding was fixed or is recorded in §6; the review of the last fixes is recorded in the pull request.
 
 ## 6. Not proven yet, and residuals
-- **Not run:** the elevated install and its launch check on installed files; the printed owner commands; phase B; S4U behaviour (batch logon right, profile, WHPX, `Global\`
+- **Not run:** the runtime launch check on the installed helpers; the block printed by `worker-root-plan`; S4U behaviour (batch logon right, profile, WHPX, `Global\`
   objects); a real task export.
 - Installing `dh3-code` itself still runs from the owner's checkout (doc 78). Administrators can replace installed files. The .NET runtime is not pinned.
 - The VM image is hashed and then opened by QEMU: the worker account itself could swap it in between.
