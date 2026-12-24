@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, RIGHTS_LINES, rightsProblems, rootProblems, runPowerShell } from '../infra/accounts.mjs'
+import { ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, powerShellEnv, RIGHTS_LINES, RIGHTS_SCRIPT, rightsProblems, rootProblems, runPowerShell } from '../infra/accounts.mjs'
 import { planLines as taskPlanLines } from '../infra/service-task.mjs'
 
 const SID = 'S-1-5-21-1000-2000-3000-1501'; const OWNER = 'S-1-5-21-1000-2000-3000-1001'; const WORKER = 'S-1-5-21-1000-2000-3000-1502'
@@ -212,6 +212,15 @@ test('accounts plan: "password required" is switched on after New-LocalUser, its
 test('accounts check: the user-rights lines are read as plain strings (Get-Content would make ConvertTo-Json write objects)', () => {
   assert.ok(RIGHTS_LINES.includes('[IO.File]::ReadAllLines($f)') && !/Get-Content/.test(RIGHTS_LINES))
   assert.equal(parseRights([{ value: 'SeDebugPrivilege = *S-1-5-32-544', PSChildName: 'x.inf' }]), null, 'what Get-Content produced: refused, never guessed')
+})
+
+test('accounts check: PowerShell can run a native program and read its exit code in the reduced environment (secedit needs both)', (t) => {
+  const env = powerShellEnv('C:\\Windows', { DH3_X: '1' })
+  assert.deepEqual(env, { SYSTEMROOT: 'C:\\Windows', PATHEXT: '.EXE', PSModulePath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules', DH3_X: '1' })
+  assert.ok(RIGHTS_SCRIPT.includes("& (Join-Path $env:SYSTEMROOT 'System32\\secedit.exe') /export"), 'secedit from System32, never looked up on PATH in an elevated process')
+  const tmp = RIGHTS_SCRIPT.indexOf('$env:TMP=$env:TEMP;'); assert.ok(tmp > 0 && tmp < RIGHTS_SCRIPT.indexOf('secedit.exe'), 'secedit fails without TMP: set before it runs')
+  if (process.platform !== 'win32') { t.diagnostic('REAL_POWERSHELL_NOT_EXERCISED: not Windows; only the environment was checked'); return }
+  assert.equal(runPowerShell("$ErrorActionPreference='Stop'; & (Join-Path $env:SYSTEMROOT 'System32\\cmd.exe') /c 'exit 7' | Out-Null; 'exit=' + $LASTEXITCODE; exit 0", {}), 'exit=7')
 })
 
 // CI is Linux and allows no skips: off Windows the reader's own line filter is applied by node; the real Windows PowerShell runs only on Windows.
