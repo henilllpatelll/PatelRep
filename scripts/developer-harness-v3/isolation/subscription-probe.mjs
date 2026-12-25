@@ -92,7 +92,7 @@ export async function probeSubscription(L, { id = 'w1', log = console.error } = 
       terminateRemote: async () => { killWorkerProcesses(W, cfg) },
       // A VM that is verifiably not running has no surviving session; otherwise every guest `worker` process must be gone.
       verifyStopped: async () => { const rec = readVmRecord(W); if (!rec || rec.state === 'exited') return true; const lv = liveness(rec); if (lv.qemu === false && lv.supervisor === false) return true; return killWorkerProcesses(W, cfg) },
-      argv, env, prompt: 'Reply with the single word OK.', expectInit: { permissionMode: 'dontAsk', version: prov.claude_version, mcpServers: [], pluginSources: [], tools: [] }, timeoutMs: 600000,
+      argv, env, prompt: 'Reply with the single word OK.', expectInit: { permissionMode: 'dontAsk', version: prov.claude_version, mcpServers: [], tools: [] }, timeoutMs: 600000,
       lockFile: L.sessionLock, executionsDir: L.executions, taskId: 'subscription-probe', fencingToken: 0,
     })
     if (!result.observation) return { ok: false, code: result.code ?? 'PROBE.NO_OBSERVATION', execution_id: result.execution_id }

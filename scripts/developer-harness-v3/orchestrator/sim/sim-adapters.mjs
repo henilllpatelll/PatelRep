@@ -108,7 +108,7 @@ export function createSimAdapters({ dir, clock, scenario = {}, ledger }) {
         const model = MODEL_IDS[spec.actualModel ?? route.model]
         const now = clock()
         const q = (sc.quota ?? []).find((x) => now >= x.from && now < x.to)
-        const lines = (extra = {}) => streamLines({ model, turns: sc.turnsPerUnit, contextTokens: mem.ctx, contextWindow: sc.contextWindow, version: spec.version, apiKeySource: spec.apiKeySource, permissionMode: spec.permissionMode, omitUsage: spec.omitUsage, ...extra })
+        const lines = (extra = {}) => streamLines({ model, turns: sc.turnsPerUnit, contextTokens: mem.ctx, contextWindow: sc.contextWindow, version: spec.version, apiKeySource: spec.apiKeySource, permissionMode: spec.permissionMode, plugins: spec.plugins, omitUsage: spec.omitUsage, ...extra })
         if (q) return { status: 'failed', code: 'PROVIDER.LIMIT', lines: lines({ rate: 'rejected', resetsAtSec: Math.ceil(q.to / 1000) }), exit: { code: 1 }, turns: 0 }
         if (spec.fail && mem.unit === 1) {
           const key = `fail:${task.task_id}:${stage}:${idx}`

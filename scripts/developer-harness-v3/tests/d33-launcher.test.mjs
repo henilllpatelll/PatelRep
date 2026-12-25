@@ -10,6 +10,7 @@ import { buildInvocation, buildTrustedLaunch, buildWorkerEnvironment, CLAUDE_INS
 import { checkCredentialEnvironment, checkLauncherControlled } from '../authority/spend.mjs'
 import { buildPolicy, evidence, ISOLATED_ENV, NOW, trustedFor } from './helpers.mjs'
 import { normalizeAuthStatus } from '../runtime/subscription-governor.mjs'
+import { CLI_BUILTIN_PLUGINS } from '../runtime/session-telemetry.mjs'
 
 const AUTH = normalizeAuthStatus({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max', planTier: 'max_5x', loginExpiresAt: '2026-12-22T08:46:11.014Z' }, { now: NOW })
 const OFF = { enabled: false, basis: 'test' }
@@ -116,9 +117,24 @@ function fakeChild(lines, { closeAfterMs = 20, hang = false } = {}) {
   return c
 }
 const FIX = readFileSync(new URL('./fixtures/stream-observed-shape.jsonl', import.meta.url), 'utf8').split('\n').filter(Boolean)
-const EXPECT = { permissionMode: 'dontAsk', version: '2.1.331', mcpServers: [], pluginSources: [], tools: [] }
+const EXPECT = { permissionMode: 'dontAsk', version: '2.1.331', mcpServers: [], tools: [] }
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'dh3-launch-'))
 const base = (dir, over = {}) => ({ argv: ['x'], env: { PATH: '/bin' }, prompt: 'PROMPT-SYNTHETIC-SECRET', expectInit: EXPECT, timeoutMs: 2000, lockFile: path.join(dir, 'lock'), executionsDir: path.join(dir, 'ex'), taskId: 'task-1', fencingToken: 3, ...over })
+
+test('BUILT-IN PLUGINS (probe path): the managed settings turn off every built-in that is not an allowed guard, and a session listing any other plugin is killed', async () => {
+  const off = Object.entries(MANAGED_SETTINGS.enabledPlugins); assert.ok(off.every(([, v]) => v === false)); assert.ok(Object.isFrozen(MANAGED_SETTINGS.enabledPlugins))
+  // the five the pinned CLI listed on 2026-12-24 are exactly the ones turned off plus the ones allowed
+  const allowed = CLI_BUILTIN_PLUGINS['2.1.331'].map((n) => `${n}@builtin`); assert.deepEqual([...off.map(([k]) => k), ...allowed].sort(), ['agents-md', 'plugin-authoring', 'privacy', 'sec-default', 'telemetry'].map((n) => `cc-plugin-${n}@builtin`))
+  assert.deepEqual(verifyEffectiveSettings({ managedText: JSON.stringify({ ...MANAGED_SETTINGS, enabledPlugins: undefined }), managedOwner: 'root:root 644' }).codes, ['SETTINGS.MANAGED_DRIFT'], 'a worker provisioned before this change is refused before any session')
+  const withPlugins = (ids) => FIX.map((l, i) => (i ? l : JSON.stringify({ ...JSON.parse(l), plugins: ids.map((s) => ({ name: s.split('@')[0], path: 'builtin', source: s })) })))
+  const dir = tmp()
+  try {
+    assert.equal((await runSession({ ...base(dir), spawnSession: () => fakeChild(withPlugins(allowed)) })).ok, true)
+    for (const extra of ['cc-plugin-agents-md@builtin', 'x@market', 'cc-plugin-privacy@market']) {
+      const r = await runSession({ ...base(dir), spawnSession: () => fakeChild(withPlugins([allowed[1], extra]), { hang: true }) }); assert.equal(r.ok, false); assert.equal(r.killed_reason, 'LAUNCH.INIT_MISMATCH:SESSION.UNEXPECTED_PLUGIN', extra)
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
 
 test('runSession: success path, sanitized record (no prompt, no output, no credential-shaped content), lock released', async () => {
   const dir = tmp()

@@ -91,6 +91,7 @@ export function observeEffect(action, params, view, { dispatchedAt = null, ...op
     case 'mark_pull_request_ready': {
       const pr = view.prs.find((x) => x.number === p.number && x.state === 'open')
       if (!pr) return { subject, state: 'conflict', details: { missing: true } }
+      if (!sha40(p.head_sha) || pr.head_sha !== p.head_sha) return { subject, state: 'conflict', remote_version: String(pr.updated_at), details: { head_moved: true } } // another head than the one this intent approved: neither its success nor its absence
       return { subject, state: pr.draft === false ? 'present' : 'absent', remote_version: String(pr.updated_at), details: {} }
     }
     case 'rerun_ci_jobs': {

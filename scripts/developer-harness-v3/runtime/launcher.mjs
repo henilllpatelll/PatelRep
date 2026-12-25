@@ -52,6 +52,8 @@ export const MANAGED_SETTINGS = Object.freeze({
   strictKnownMarketplaces: [],
   enableAllProjectMcpServers: false,
   cleanupPeriodDays: 7,
+  // doc 85: the CLI's built-in plugins the worker does not need are off (agents-md would load a candidate's AGENTS.md as instructions). Its two guards stay on: session-telemetry.mjs CLI_BUILTIN_PLUGINS.
+  enabledPlugins: Object.freeze({ 'cc-plugin-agents-md@builtin': false, 'cc-plugin-plugin-authoring@builtin': false, 'cc-plugin-telemetry@builtin': false }),
   // Until D3.9 activation (an owner root-of-trust ceremony that must change this pinned file), the official CLI itself rejects
   // --dangerously-skip-permissions inside the worker — an enforcement layer independent of the launcher and evaluator.
   permissions: Object.freeze({ disableBypassPermissionsMode: 'disable' }),

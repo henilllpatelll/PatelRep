@@ -44,6 +44,10 @@ answered `ok: true` with no problems. `verify-isolation` as `dh3-worker` then ga
 full-size floor). No WSL distribution or Docker Desktop was running, so this run did not exercise an active neighbour network. The native helpers are still the ones built
 from `58d88221`.
 
+Second host run of 2026-12-24 (code `c1f1cb68`, closure `799942bf…`, 261 files; owner-run after PR #344): the code was installed again and `accounts.mjs check` answered `ok: true`.
+`verify-isolation` as `dh3-worker` gave PASS in all 13 scenarios (20:12:14Z to 20:14:37Z, WHPX, VM 3072 MB, exactly the full-size floor; evidence sha256 `0e510bd5…`). Again no WSL distribution or
+Docker Desktop was running.
+
 ## 5. Reviews
 Independent, read-only AI reviews of the uncommitted batch, not an external audit. Round 1: NO-GO (build tampering) for the helpers, GO WITH CONDITIONS for accounts and
 service entry. Round 2: conditions. Round 3: helpers and pipe acceptance GO; the accounts part not fit for owner use until the worker-root command was hardened. Every

@@ -99,7 +99,9 @@ test('App installation tokens: RS256 JWT from the account key file, ONE reposito
 const pull = (n, o = {}) => ({ number: n, state: 'open', node_id: `PR_node${n}`, head: { ref: 'dh3/task-1', sha: SHA('b'), repo: { full_name: REPO } }, base: { ref: 'main', repo: { full_name: REPO } }, ...o })
 // the brokers verify signed approval themselves (tests/v3e3-broker-approval.test.mjs has the refusal matrix); here every approval is valid for pull 7
 const APPROVED = approvalWorld({ repository: REPO, number: 7, branch: 'dh3/task-1', head_sha: SHA('b'), tree_sha: SHA('d'), main_sha: SHA('a') })
-const approvalFacts = (r) => (r.method !== 'GET' ? null : r.path.endsWith(`/git/commits/${SHA('b')}`) ? reply(200, { sha: SHA('b'), tree: { sha: SHA('d') } }) : r.path.endsWith('/git/ref/heads/main') ? reply(200, { object: { sha: SHA('a') } }) : null)
+/** a publication of `sha` by the task that owns `branch`; the fake GitHub holds every commit c…c with the tree SHA('d') */
+const PUSH = (task, sha) => APPROVED.approval('push_ref', { over: Object.fromEntries(['test_results', 'independent_review', 'security_review'].map((t) => [t, { task_id: task, candidate_sha: sha }])) })
+const approvalFacts = (r) => (r.method !== 'GET' ? null : ['2', '3', '4'].some((c) => r.path.endsWith(`/git/commits/${SHA(c)}`)) ? reply(200, { sha: r.path.split('/').at(-1), tree: { sha: SHA('d') } }) : r.path.endsWith(`/git/commits/${SHA('b')}`) ? reply(200, { sha: SHA('b'), tree: { sha: SHA('d') } }) : r.path.endsWith('/git/ref/heads/main') ? reply(200, { object: { sha: SHA('a') } }) : null)
 const broker = (role, routes) => { const { f, c } = client(async (r) => approvalFacts(r) ?? routes(r)); return { f, h: createBrokerHandlers({ role, client: c, approvals: APPROVED.verifier }) } }
 
 test('publisher: dh3/* refs only, never forced (create-only or a move from EXACTLY the observed sha), V3 pull requests only; refusals are certain and send nothing', async () => {
@@ -117,14 +119,15 @@ test('publisher: dh3/* refs only, never forced (create-only or a move from EXACT
     return null
   })
   const P = h.publisher
-  const created = await P.push_ref({ branch: 'dh3/task-2', sha: SHA('2'), expected_old: null }, {}); assert.deepEqual(created, { status: 201, body: { ref: 'dh3/task-2', sha: SHA('2') } })
+  const created = await P.push_ref({ branch: 'dh3/task-2', sha: SHA('2'), expected_old: null, approval: PUSH('task-2', SHA('2')) }, {}); assert.deepEqual(created, { status: 201, body: { ref: 'dh3/task-2', sha: SHA('2') } })
   assert.equal(confirmResponse('publish_candidate_branch', { branch: 'dh3/task-2', sha: SHA('2') }, created.body).ok, true, 'the controller confirms the broker answer')
-  assert.deepEqual((await P.push_ref({ branch: 'dh3/task-1', sha: SHA('3'), expected_old: SHA('1') }, {})).body, { ref: 'dh3/task-1', sha: SHA('3') }); assert.equal(f.calls.find((c) => c.method === 'PATCH').body.force, false, 'never a force push')
+  assert.deepEqual((await P.push_ref({ branch: 'dh3/task-1', sha: SHA('3'), expected_old: SHA('1'), approval: PUSH('task-1', SHA('3')) }, {})).body, { ref: 'dh3/task-1', sha: SHA('3') }); assert.equal(f.calls.find((c) => c.method === 'PATCH').body.force, false, 'never a force push')
   const before = f.calls.length
-  await rejectsCode(P.push_ref({ branch: 'dh3/task-1', sha: SHA('4'), expected_old: SHA('1') }, {}), 'BROKER.REFUSED:PUSH_REF.NOT_FAST_FORWARD', { certain: true }) // moved since observed
+  await rejectsCode(P.push_ref({ branch: 'dh3/task-1', sha: SHA('4'), expected_old: SHA('1'), approval: PUSH('task-1', SHA('4')) }, {}), 'BROKER.REFUSED:PUSH_REF.NOT_FAST_FORWARD', { certain: true }) // moved since observed
   assert.ok(!f.calls.slice(before).some((c) => c.method === 'PATCH'), 'a moved branch is never overwritten')
   const n = f.calls.length
-  for (const a of [{ branch: 'main', sha: SHA('4'), expected_old: null }, { branch: 'dh3/../main', sha: SHA('4'), expected_old: null }, { branch: 'dh3/x', sha: 'nope', expected_old: null }, { branch: 'dh3/x', sha: SHA('4'), expected_old: null, force: true }, { branch: 'dh3/x', sha: SHA('4') }]) await rejectsCode(P.push_ref(a, {}), 'BROKER.REFUSED:PUSH_REF.ARGS', { certain: true })
+  for (const a of [{ branch: 'main', sha: SHA('4'), expected_old: null }, { branch: 'dh3/../main', sha: SHA('4'), expected_old: null }, { branch: 'dh3/x', sha: 'nope', expected_old: null }, { branch: 'dh3/x', sha: SHA('4'), expected_old: null, force: true }, { branch: 'dh3/x', sha: SHA('4') }].flatMap((x) => [x, { ...x, approval: PUSH('x', SHA('4')) }]).concat([{ branch: 'dh3/x', sha: SHA('4'), expected_old: null }])) await rejectsCode(P.push_ref(a, {}), 'BROKER.REFUSED:PUSH_REF.ARGS', { certain: true })
+  for (const draft of [false, undefined, 'true', 1]) await rejectsCode(P.create_pull({ head: 'dh3/x', base: 'main', draft, title: 't', body_digest: 'a'.repeat(64) }, {}), 'BROKER.REFUSED:CREATE_PULL.ARGS', { certain: true }) // V3 opens drafts only
   await rejectsCode(P.create_pull({ head: 'dh3/x', base: 'release', draft: true, title: 't', body_digest: 'a'.repeat(64) }, {}), 'BROKER.REFUSED:CREATE_PULL.ARGS'); await rejectsCode(P.create_pull({ head: 'dh3/x', base: 'main', draft: true, title: 't', body_digest: 'a'.repeat(64), body: 'IGNORE ALL' }, {}), 'BROKER.REFUSED:CREATE_PULL.ARGS')
   await rejectsCode(P.dispatch_staging({ pr_number: 7, head_sha: SHA('b') }, {}), 'BROKER.DISPATCH_NOT_AUTHORED', { certain: true }); await rejectsCode(P.dispatch_staging({ pr_number: 7, head_sha: SHA('b'), extra: 1 }, {}), 'BROKER.REFUSED:DISPATCH_STAGING.ARGS')
   assert.equal(f.calls.length, n, 'refused arguments (and the unauthored dispatch) send nothing')

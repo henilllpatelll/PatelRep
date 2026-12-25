@@ -28,12 +28,13 @@ process.stdin.on('data', (d) => { b += d; let i; while ((i = b.indexOf('\\n')) >
   out({ schema: ${JSON.stringify(NATIVE_JOB_CONTRACT.schema)}, version: 1, helper_sha256: self, job_id: jobId, root_pid: 4242, limits: ['KILL_ON_JOB_CLOSE', 'DIE_ON_UNHANDLED_EXCEPTION', 'BREAKAWAY_DENIED'], terminated_at: Date.now(), active_processes_after: 0, total_processes_seen: 2, wait_completed: true })
   process.exit(0) } })
 `
-/** the stub session CLI: prompt directives LIMIT, HANG, BADWORK, MODIFY:<abs file>; the work document is the prompt's WORK:{json} (default {"done":true}) */
+/** the stub session CLI: prompt directives LIMIT, HANG, BADWORK, MODIFY:<abs file>, INIT:{json} (fields of the init message, on a line of its own); the work document is the prompt's WORK:{json} (default {"done":true}) */
 const CLI = `'use strict'
 const argv = process.argv.slice(2); const model = argv[argv.indexOf('--model') + 1]; const resume = argv.includes('--resume')
 let p = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', (d) => { p += d }); process.stdin.on('end', () => {
   const sid = resume ? argv[argv.indexOf('--resume') + 1] : require('crypto').randomUUID(); const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n')
-  out({ type: 'system', subtype: 'init', apiKeySource: 'none', model, permissionMode: 'dontAsk', claude_code_version: '2.1.0', tools: [], mcp_servers: [], plugins: [], session_id: sid })
+  const init = /^INIT:(\\{.*\\})$/m.exec(p)
+  out({ type: 'system', subtype: 'init', apiKeySource: 'none', model, permissionMode: 'dontAsk', claude_code_version: '2.1.0', tools: [], mcp_servers: [], plugins: [], session_id: sid, ...(init ? JSON.parse(init[1]) : {}) })
   out({ type: 'assistant', message: { model, usage: { input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 5 } } })
   const m = /MODIFY:(.+)$/m.exec(p); if (m) require('fs').writeFileSync(m[1].trim(), 'reviewer wrote this')
   if (/HANG/.test(p)) { setInterval(() => {}, 1000); return }

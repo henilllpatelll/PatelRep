@@ -93,9 +93,6 @@ export const POST_CLOSURE_TEXT_AMENDMENTS = Object.freeze({
   'G-MERGE-RELEASE-AUTHORITY': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1, §9, §13 (Track 1 PR-2)', field: 'owner_step',
     historical: 'apply P8 through the owner-only authority change, re-run the D3.2 suites in place (incl. sec #2), re-pin the policy bootstrap and the dh3 closure',
     amended: 'P8v2 (which supersedes P8) is integrated in the D3.9 chain (doc 76, PR #291, with the owner re-pin); what remains is activation: the merge, release and recovery actions stay inactive until a signed live policy activates them, after G-MERGER-CREDENTIAL, G-RELEASER-CREDENTIAL, G-RECOVERY-CREDENTIAL and G-PRODUCTION-READER' }),
-  'G-LIFECYCLE-P9': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1, §9, §13 (Track 1 PR-2)', field: 'owner_step',
-    historical: 'apply P9 (lifecycle, root of trust) and re-pin',
-    amended: 'P9 is integrated in the D3.9 chain (doc 76, PR #291, with the owner re-pin); closing this gate is a separate owner closure decision with its own record' }),
   'G-RELEASE-WORKFLOW-V3-MODE': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1, §9, §13 (Track 1 PR-2)', field: 'owner_step',
     historical: 'a human-reviewed control-plane PR implementing P10 with workflow contract tests; environment approvals unchanged unless a separate ceremony decides otherwise',
     amended: 'P10 is implemented in .github/workflows/production-release.yml and production-rollback.yml (V3 request mode, PR #297); what remains: the V3 releaser and recovery credentials (G-RELEASER-CREDENTIAL, G-RECOVERY-CREDENTIAL); environment approvals unchanged unless a separate ceremony decides otherwise; closing this gate is a separate owner closure decision' }),
@@ -103,9 +100,9 @@ export const POST_CLOSURE_TEXT_AMENDMENTS = Object.freeze({
     historical: 'owner key generation on a separate device, registration through the root-of-trust ceremony, review and application of P11',
     amended: 'P11 is integrated in the D3.9 chain (doc 76, PR #291); what remains: owner key generation on a separate device and its registration as identity owner in the signed live policy through the root-of-trust ceremony (policy-cli.mjs sign-policy, P14)' }),
   // Owner risk decisions of 2026-12-24 (doc 84 §6): stale owner steps corrected to the integrated code, and the doc 81 conditions attached to the gate that must dispose of them (statuses unchanged)
-  'G-DELIVERY-AUTHORITY': Object.freeze({ record: 'docs/developer-harness-v3/84-owner-risk-decisions-and-broker-approval-record.md §6', field: 'owner_step',
+  'G-DELIVERY-AUTHORITY': Object.freeze({ record: 'docs/developer-harness-v3/85-pre-signing-batch-and-no-release-gate-closure-record.md §5.2', field: 'owner_step', // before: doc 84 §6
     historical: 'apply P7 through the owner-only authority change, re-pin the policy bootstrap and the dh3 closure; activation is still a separate ceremony',
-    amended: 'P7 (PR #258) and R31r1 (doc 76, PR #291) are integrated with the owner dh3 re-pin; what remains (doc 77 §4.6): item 1, the policy-bootstrap pin, which only the owner root-of-trust ceremony can create (G-ISSUER-KEYS); item 2, R-57 is implemented (R57T1, R57T2) and the closure record must cite an independent verification of its complete coverage; item 3, a dedicated independent semantic security review of R31r1 (none is recorded); activation is still a separate ceremony' }),
+    amended: 'P7 (PR #258), R31r1 (doc 76, PR #291) and P16 (doc 85 §4.3) are integrated with the owner dh3 re-pin; items 2 and 3 of doc 77 §4.6 are done (the R-57 coverage review and the semantic security review of R31r1, doc 85 §3); what remains is item 1, the policy-bootstrap pin, which only the owner root-of-trust ceremony can create (G-ISSUER-KEYS); activation is still a separate ceremony' }),
   'G-OWNER-ACTION-EVIDENCE': Object.freeze({ record: 'docs/developer-harness-v3/84-owner-risk-decisions-and-broker-approval-record.md §6', field: 'owner_step',
     historical: 'add an owner-decision evidence type and issuer (authority contract, root of trust) and require it for every owner_action_id',
     amended: 'the owner_decision evidence type (P7) and the owner identity (P11) are integrated in the authority contract, and a controller ledger denies every owner_action_id until a verifier is installed; what remains: the real owner key in the signed live policy (G-OWNER-SIGNER-IDENTITY), a live channel that carries signed owner decisions, and an independent review of the live configuration' }),
@@ -190,6 +187,13 @@ export const RISK_ACCEPTED = Object.freeze({ 'G-PROVIDER-AUTH': Object.freeze({
       statement: 'The provider has not authorized this use. On 2026-12-24 the owner accepted the risk of proceeding on their own subscription. The acceptance covers one session at a time with the unmodified official program, and is reconsidered if the provider objects or restricts the account.',
       residuals_carried: Object.freeze(['V3-T18']) }) })
 
+/**
+ * NO-RELEASE COMPLETION GATE (doc 85): G-LIFECYCLE-P9 closed from `prepared` by owner decision. Its owner step has its historical words again (doc 63 §13 had amended them while it was unclosed).
+ */
+export const P9_CLOSURE_RECORD = 'docs/developer-harness-v3/85-pre-signing-batch-and-no-release-gate-closure-record.md'
+export const P9_TRUSTED_MAIN = '0563319950c89ae4aba997e5907f26e4879f9ff3'
+export const P9_CLOSED = Object.freeze(['G-LIFECYCLE-P9'])
+
 /** Every owner-approved closure set in landing order: its record, the trusted main its evidence was read at, the status its gates were closed FROM, the section each closure cites,
  *  the residuals each keeps OPEN and the live evidence identifiers each must name. */
 export const CLOSURE_SETS = Object.freeze([
@@ -198,6 +202,8 @@ export const CLOSURE_SETS = Object.freeze([
   Object.freeze({ name: 'batch A gate closure', record: BATCH_A_CLOSURE_RECORD, trusted_main: BATCH_A_TRUSTED_MAIN, closed: BATCH_A_CLOSED, from: 'open', sections: BATCH_A_SECTIONS, residuals: BATCH_A_RESIDUALS, evidence_ids: BATCH_A_EVIDENCE_IDS }),
   Object.freeze({ name: 'owner risk decisions of 2026-12-24', record: RISK_RECORD, trusted_main: RISK_TRUSTED_MAIN, closed: RISK_CLOSED, from: 'open', sections: Object.freeze({ 'G-RESIDUALS': '§4.1' }),
     residuals: Object.freeze({ 'G-RESIDUALS': Object.freeze(['V3-T16', 'R-GUEST-RELAYED-FACTS']) }), evidence_ids: Object.freeze({ 'G-RESIDUALS': Object.freeze(['owner decision in chat 2026-12-24', 'accepted, not mitigated', 'doc 81 §7 row 1']) }) }),
+  Object.freeze({ name: 'no-release completion gate closure', record: P9_CLOSURE_RECORD, trusted_main: P9_TRUSTED_MAIN, closed: P9_CLOSED, from: 'prepared', sections: Object.freeze({ 'G-LIFECYCLE-P9': '§5.1' }),
+    residuals: Object.freeze({ 'G-LIFECYCLE-P9': Object.freeze(['G-REMOTE-READER', 'P9-TRIGGER-ROW-ONLY']) }), evidence_ids: Object.freeze({ 'G-LIFECYCLE-P9': Object.freeze(['owner decision in chat 2026-12-24', 'PR #291', 'PT-0004', 'NO_RELEASE_REQUIRED', 'no_false_completion', '51657745197']) }) }),
 ])
 /** The complete approved closed set, in register order. */
 export const APPROVED_CLOSED = Object.freeze(HISTORICAL_REGISTER.rows.map((r) => r[0]).filter((id) => CLOSURE_SETS.some((s) => s.closed.includes(id))))

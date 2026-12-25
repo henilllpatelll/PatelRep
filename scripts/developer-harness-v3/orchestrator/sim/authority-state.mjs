@@ -37,6 +37,9 @@ export const D39_CHAIN = Object.freeze([
   // Independent review of P12r2c1 / P12r3 / R57T2 (2026-12-21): duplicate revocation key, distinct native helper programs, bounded clock skew, signed-policy equivocation (contract.mjs) and the
   // security-review flag on a resume (lifecycle.mjs). APPENDED, so every reconstruction reverses it first.
   Object.freeze({ id: 'P15', file: 'P15-d39-review-remediation-p12r3-r57t2.patch' }),
+  // Reviews of the R-57 coverage and of R31r1 (2026-12-24, doc 85): the credential action needs the security review, and the loader requires the review binding and the delivery-target check (authority-contract.json,
+  // contract.mjs, policy-version.mjs). APPENDED, so every reconstruction reverses it first.
+  Object.freeze({ id: 'P16', file: 'P16-d39-review-remediation-r57-r31r1.patch' }),
 ])
 /** Historical proposals superseded by, or contained in, the chain: requesting them on a post-integration checkout means "on the pre-integration base", never "on top of the integrated chain". */
 export const D39_CHAIN_OR_SUPERSEDED = Object.freeze(['P8-d37-merge-release-recovery-authority.patch', ...D39_CHAIN.map((c) => c.file), 'R31-d39-publish-ready-delivery-target-after-chain.patch'])
@@ -49,16 +52,18 @@ export const AUTHORITY_STATE_PINS = Object.freeze({
     'docs/developer-harness-v3/authority-contract.json': '9de91ee11e48c3c62328afebced92c8aac632912e1d0d482f06b4e16eaebd903',
     'docs/developer-harness-v3/task-lifecycle.json': '5e6b82a04b9753a7187aea65a5483c7fb28e77f5bdf727b31ca2c5d8dd02e549',
     'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs': '51384ff5549dc57d3456df0daecc8f74c31e4181b297969b70e6c16e74b495d0',
+    'scripts/developer-harness-v3/authority/policy-version.mjs': '61b7a9f2bd4c9eca3d130892e79b8862f3afda97cbd8cf5c045cf7bb602a4805', // unchanged until P16
     'scripts/developer-harness-v3/authority/git-facts.mjs': 'af64c854d28597cb77b5d552f8339d927c57535373df755c0490efadc342d9a4', // = its D3.6 post-chain digest (the layers join)
   }),
   post_integration: Object.freeze({
-    'scripts/developer-harness-v3/authority/contract.mjs': '4b3476a3398c39d158fadc619e89ac5945ce106476e18f18ea2b9c623b2ebea2', // P15 applied (was ba830492... after P14, 67bccdbe... after P12r3, 8c51487d... after P12r2c1, 9cd90c80... after P12r2c, f37e5ba8... before P12r2c)
+    'scripts/developer-harness-v3/authority/contract.mjs': '7a6c2f72be905d03d19e4af5218cbd664b524739b9d7eaefe5820159daaeeee0', // P16 applied (was 4b3476a3... after P15, ba830492... after P14, 67bccdbe... after P12r3, 8c51487d... after P12r2c1, 9cd90c80... after P12r2c, f37e5ba8... before P12r2c)
     'scripts/developer-harness-v3/authority/evaluator.mjs': 'c4947bc52390e2468fb6434501d049e3f028d81f9ac6589fa12d9a1aee6edca3', // R57T1 applied (was 89db7ba0... after R31r1)
     'scripts/developer-harness-v3/authority/evidence.mjs': '39bb7f0e352472f79f21926a37417826b98386d1ca1af7909734e8d59a798800',
     'scripts/developer-harness-v3/lifecycle/lifecycle.mjs': 'ccaf4bf9f1a99f6df716b67132ea0a987f8f7e3f9fde6157f6b85b5eaa016332', // P15 applied (was 8d829a03... after R57T2, 0c4935c0... after P9)
-    'docs/developer-harness-v3/authority-contract.json': '11e57f1120333bae406e31af92ea6bf2836f87640aeb8d0ac78e942609475d7b',
+    'docs/developer-harness-v3/authority-contract.json': '9ce9a99b91be7f6e5e6ac2a92588d855b8ab1ae6450a5286e379461d830909b1', // P16 applied (was 11e57f11... after R31r1)
     'docs/developer-harness-v3/task-lifecycle.json': 'f9772831e7b1110623dd477c812c4ca34d276e0141be14722bd5acc33eecc9ac',
     'scripts/developer-harness-v3/orchestrator/issuer/key-custody.mjs': '1cbde5483459f65fdd6581e9ebcaea5da40f0fcd66af3a68675a5b31bf18da80', // P14 applied (was acc6d8a3... after P11)
+    'scripts/developer-harness-v3/authority/policy-version.mjs': 'a7dc2fc6b73073d0a73cf481eb1a1700e6d3ae7113e749fa0eef45e313a47bb7', // P16 applied
     'scripts/developer-harness-v3/authority/git-facts.mjs': '0184cf9e6821fc406ace064b7d7f656fb2f3708ff6a0dfdf88cdf5b2f49cabed', // R42R43 applied
   }),
 })

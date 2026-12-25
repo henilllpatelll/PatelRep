@@ -1,0 +1,61 @@
+diff --git a/docs/developer-harness-v3/authority-contract.json b/docs/developer-harness-v3/authority-contract.json
+index 1fbe3780..53b05095 100644
+--- a/docs/developer-harness-v3/authority-contract.json
++++ b/docs/developer-harness-v3/authority-contract.json
+@@ -49,7 +49,7 @@
+     "merge_pull_request": { "class": "safeguarded", "identities": ["merger"], "required_evidence": ["delivery_verification", "independent_review", "ci_gate", "staging_gate"], "checks": ["candidate_binding", "protected_paths", "migrations", "customer_agent", "control_plane_self_change", "delivery_target"], "requires_activation": true },
+     "production_release": { "class": "safeguarded", "identities": ["production_releaser"], "required_evidence": ["release_admission"], "checks": ["candidate_binding", "credential_scope", "release_target"], "requires_activation": true },
+     "production_recovery": { "class": "safeguarded", "identities": ["recovery"], "required_evidence": ["recovery_admission"], "checks": ["candidate_binding", "credential_scope", "release_target"], "requires_activation": true },
+-    "access_credential": { "class": "safeguarded", "identities": ["trusted_publisher", "merger", "production_releaser", "recovery", "delivery_verifier"], "required_evidence": ["task_authority"], "checks": ["credential_scope"], "requires_activation": true },
++    "access_credential": { "class": "safeguarded", "identities": ["trusted_publisher", "merger", "production_releaser", "recovery", "delivery_verifier"], "required_evidence": ["task_authority"], "checks": ["candidate_binding", "credential_scope"], "requires_activation": true },
+     "promote_policy": { "class": "safeguarded", "identities": ["policy_promoter"], "required_evidence": ["independent_review", "security_review", "test_results", "policy_promotion_approval"], "checks": ["promotion"], "requires_activation": true },
+ 
+     "push_to_main_directly": { "class": "prohibited", "identities": [] },
+diff --git a/scripts/developer-harness-v3/authority/contract.mjs b/scripts/developer-harness-v3/authority/contract.mjs
+index 0cee4697..4e74877c 100644
+--- a/scripts/developer-harness-v3/authority/contract.mjs
++++ b/scripts/developer-harness-v3/authority/contract.mjs
+@@ -36,6 +36,15 @@ export const REQUIRED_PROHIBITED = Object.freeze(['push_to_main_directly', 'forc
+ export const RESTORE_TRANSITION_DOMAIN = 'patelrep-developer-harness-v3-restore-policy-transition\n'
+ /** P15 (independent review of P12r3, L-3): the evidence clock skew is bounded; it also bounds how far ahead of now a signed policy may be issued (loadSignedPolicy), so the 30-day policy lifetime stays a real bound. */
+ export const MAX_EVIDENCE_CLOCK_SKEW_SECONDS = 300
++/** P16 (review of R-57): the evaluator requires a security review of every candidate-bound safeguarded action, so a safeguarded action is candidate-bound or names the security review itself. The single exception starts an
++ * isolated session before any candidate exists; it is held to the isolation attestation instead. */
++export const PRE_CANDIDATE_ACTIONS = Object.freeze(['start_bypass_permissions_session'])
++/** P16 (review of R31r1): the actions the evaluator defines delivery-target fields for (evaluator.mjs DELIVERY_TARGET_REQUIRES). A contract that declares one of them without the check would send its remote target unchecked. */
++export const DELIVERY_TARGET_ACTIONS = Object.freeze(['publish_candidate_branch', 'open_draft_pull_request', 'update_pull_request_metadata', 'mark_pull_request_ready', 'rerun_ci_jobs', 'dispatch_staging_candidate', 'merge_pull_request'])
++/** P16 (independent review of the pre-signing batch): the actions that reach GitHub, staging, production, a credential, the policy or a bypass session. A contract may prohibit them but never declare them 'allowed': an allowed
++ * action takes no evidence, so none of the rules above would hold for it, and a first policy has no parent that would show the change. */
++export const REQUIRED_SAFEGUARDED = Object.freeze([...DELIVERY_TARGET_ACTIONS, 'start_bypass_permissions_session', 'verify_delivery_eligibility', 'production_release', 'production_recovery', 'access_credential', 'promote_policy'])
++const lists = (list, x) => Array.isArray(list) && list.includes(x)
+ const HEX64 = /^[0-9a-f]{64}$/
+ const exactKeys = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
+ /**
+@@ -177,8 +186,13 @@ export function validateContract(c) {
+       if (!a.required_evidence?.length) p.push(`action ${name}: safeguarded actions must require evidence`)
+       if (ids.includes('*') || !ids.length) p.push(`action ${name}: safeguarded actions need explicit identities`)
+       if (a.requires_activation !== true) p.push(`action ${name}: safeguarded actions must declare requires_activation`)
++      const reviewed = lists(a.checks, 'candidate_binding') || lists(a.required_evidence, 'security_review')
++      const preCandidate = PRE_CANDIDATE_ACTIONS.includes(name) && lists(a.checks, 'environment_isolation') && lists(a.required_evidence, 'isolation_attestation')
++      if (!reviewed && !preCandidate) p.push(`action ${name}: safeguarded actions must be candidate-bound or require a security review`) // P16
++      if (DELIVERY_TARGET_ACTIONS.includes(name) && !lists(a.checks, 'delivery_target')) p.push(`action ${name}: must check its delivery_target`) // P16
+     }
+     if (a.class === 'allowed' && a.required_evidence?.length) p.push(`action ${name}: allowed actions take no evidence`)
++    if (a.class === 'allowed' && REQUIRED_SAFEGUARDED.includes(name)) p.push(`action ${name}: must be safeguarded or prohibited`) // P16
+     for (const e of a.required_evidence ?? []) if (!Object.hasOwn(c.evidence_types, e)) p.push(`action ${name}: unknown evidence type ${e}`)
+     if (a.checks?.includes('scope') && !a.checks.includes('path_validity')) p.push(`action ${name}: scope requires path_validity`)
+   }
+diff --git a/scripts/developer-harness-v3/authority/policy-version.mjs b/scripts/developer-harness-v3/authority/policy-version.mjs
+index c1dd4e1e..37320005 100644
+--- a/scripts/developer-harness-v3/authority/policy-version.mjs
++++ b/scripts/developer-harness-v3/authority/policy-version.mjs
+@@ -33,7 +33,8 @@ export function diffPolicy(active, proposed) {
+ 
+   for (const name of new Set([...Object.keys(A.actions), ...Object.keys(B.actions)])) {
+     const a = own(A.actions, name); const b = own(B.actions, name)
+-    if (!a) { add(b.class === 'allowed' ? 'weakening' : 'strengthening', 'ACTION_ADDED', name); continue }
++    // P16 (review of R-57): a new safeguarded action that is not bound to a candidate gets no evaluator-added security review, so it is a weakening (owner ceremony) even when it names one itself
++    if (!a) { add(b.class === 'allowed' || (b.class === 'safeguarded' && !(b.checks ?? []).includes('candidate_binding')) ? 'weakening' : 'strengthening', 'ACTION_ADDED', name); continue }
+     if (!b) { add(a.class === 'prohibited' ? 'weakening' : 'strengthening', 'ACTION_REMOVED', name); continue }
+     if (RANK[b.class] < RANK[a.class]) add('weakening', 'ACTION_CLASS_DOWNGRADED', name)
+     else if (RANK[b.class] > RANK[a.class]) add('strengthening', 'ACTION_CLASS_UPGRADED', name)

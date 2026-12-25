@@ -9,6 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GATES, liveExecutionAllowed } from '../orchestrator/activation-gates.mjs'
 import { APPROVED_CLOSED, closedIds, historicalCounts, RISK_ACCEPTED } from './d36-closure-fixture.mjs'
+import { AUTHORITY_STATE_PINS } from '../orchestrator/sim/authority-state.mjs'
 import { Engine } from '../orchestrator/engine.mjs'
 import { Scheduler } from '../orchestrator/scheduler.mjs'
 import { D33_THRESHOLDS } from '../runtime/resource-governor.mjs'
@@ -44,7 +45,9 @@ test('protected files change ONLY through the reviewed, digest-pinned integratio
   const chain = integratedChain(); const touched = new Set(chain.flatMap((c) => c.touches))
   assert.deepEqual(chain.map((c) => c.id), ['P1v2', 'P6v3', 'P7', 'P2', 'C1', 'C2', 'C3'])
   assert.deepEqual(chain.at(-1).touches, ['docs/developer-harness-v3/authority-contract.json'], 'C3 touches the authority contract only')
-  for (const [f, d] of Object.entries(PROTECTED)) if (!touched.has(f)) assert.equal(sha(readFileSync(path.join(ROOT, f))), d, `${f} is untouched by the integration`)
+  const P16_FILE = 'scripts/developer-harness-v3/authority/policy-version.mjs' // the one file outside the D3.6 chain that a D3.9 chain entry changes (P16, doc 85): from exactly the D3.5 bytes to exactly the reviewed digest
+  assert.equal(touched.has(P16_FILE), false); assert.equal(AUTHORITY_STATE_PINS.pre_integration[P16_FILE], PROTECTED[P16_FILE], 'P16 starts from the pinned D3.5 bytes')
+  for (const [f, d] of Object.entries(PROTECTED)) if (!touched.has(f)) assert.equal(sha(readFileSync(path.join(ROOT, f))), f === P16_FILE ? AUTHORITY_STATE_PINS.post_integration[f] : d, `${f} is untouched by the integration (or, for the P16 file, equals its reviewed digest)`)
   const created = createdByD39Chain(); assert.deepEqual([...created].sort(), ['scripts/developer-harness-v3/authority/trust-root.mjs'], 'exactly one file is created by the D3.9 chain (P14), and its patch bytes match the manifest digest')
   const base = disposableCopy([], [...Object.keys(PROTECTED), ...created], 'dh35-boundaries-', { preIntegration: true })
   for (const [f, d] of Object.entries(PROTECTED)) assert.equal(sha(readFileSync(path.join(base, f))), d, `${f}: the pre-integration bytes are exactly the pinned D3.5 bytes`)
@@ -60,7 +63,7 @@ test('inactive: live execution is refused; 43 activation gates (D3.6 added 3, D3
   assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED]); assert.equal(historicalCounts().closed, 0, 'D3.5 through D3.9 closed none (historical register)')
   for (const id of ['G-LIFECYCLE-P6', 'G-OWNER-ACTION-EVIDENCE', 'G-LEDGER-FRESHNESS-WITNESS', 'G-PARALLEL-REASONING', 'G-LIVE-RECOVERY-ADAPTERS', 'G-INTENT-EVALUATOR', 'G-ISSUER-INDEPENDENT-FACTS', 'G-LIVE-ADAPTER', 'G-TECH-SUSPENSION-STATE', 'G-UNATTENDED-LONG-WAIT', 'G-FULL-WORKER', 'G-WORKER-ACCOUNT', 'G-CRED-ISOLATION', 'G-EGRESS-FIREWALL', 'G-PROVIDER-AUTH', 'G-OWNER-AUTH', 'G-ISSUER-ACCOUNTS', 'G-ISSUER-KEYS', 'G-V3-CI', 'G-NEIGHBOR-TEST']) assert.ok(GATES.some((x) => x.id === id), id)
   const h = H(); try {
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:31 activation gates open/ /* D3.7: +10 gates; D3.6 formal closure (doc 77): 43 - 5 = 38; worker-gate closure (doc 79): 43 - 7 closed = 36 still unclosed */)
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:30 activation gates open/ /* D3.7: +10 gates; D3.6 formal closure (doc 77): 43 - 5 = 38; worker-gate closure (doc 79): 43 - 7 closed = 36 still unclosed */)
     assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false }, snapshotRoot: h.dirs.snapshots }), /SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS/)
   } finally { h.close() }
 })

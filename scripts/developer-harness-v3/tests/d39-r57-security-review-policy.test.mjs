@@ -19,12 +19,12 @@ import { harness, state, untilState } from './d36-helpers.mjs'
 const C = loadContractFile()
 export const CANDIDATE_BOUND = Object.entries(C.actions).filter(([, a]) => a.class === 'safeguarded' && (a.checks ?? []).includes('candidate_binding')).map(([k]) => k).sort()
 const IDENT = { publish_candidate_branch: 'trusted_publisher', open_draft_pull_request: 'trusted_publisher', update_pull_request_metadata: 'trusted_publisher', mark_pull_request_ready: 'trusted_publisher',
-  rerun_ci_jobs: 'trusted_publisher', dispatch_staging_candidate: 'trusted_publisher', verify_delivery_eligibility: 'delivery_verifier', merge_pull_request: 'merger', production_release: 'production_releaser', production_recovery: 'recovery' }
+  rerun_ci_jobs: 'trusted_publisher', dispatch_staging_candidate: 'trusted_publisher', verify_delivery_eligibility: 'delivery_verifier', merge_pull_request: 'merger', production_release: 'production_releaser', production_recovery: 'recovery', access_credential: 'trusted_publisher' }
 const TASK = (over = {}) => ({ repository: REPO, base_sha: BASE, requirements: { text: 'r57' }, scope: { allowed_paths: ['apps/mobile/**'] }, acceptance: { criteria: ['c1'], production_required: true }, risk_class: 'routine', ...over })
 function withLedger(fn) { const dir = mkdtempSync(path.join(os.tmpdir(), 'dh3-r57-')); let t = 1_000_000; const L = Ledger.openFixture(path.join(dir, 'l.sqlite'), { clock: () => (t += 1) }); try { return fn(L) } finally { L.close(); rmSync(dir, { recursive: true, force: true }) } }
 
-test('R-57 coverage: the contract has exactly the ten candidate-bound safeguarded actions the policy names', () => {
-  assert.deepEqual(CANDIDATE_BOUND, ['dispatch_staging_candidate', 'mark_pull_request_ready', 'merge_pull_request', 'open_draft_pull_request', 'production_recovery', 'production_release',
+test('R-57 coverage: the contract has exactly the eleven candidate-bound safeguarded actions the policy names', () => {
+  assert.deepEqual(CANDIDATE_BOUND, ['access_credential' /* P16 */, 'dispatch_staging_candidate', 'mark_pull_request_ready', 'merge_pull_request', 'open_draft_pull_request', 'production_recovery', 'production_release',
     'publish_candidate_branch', 'rerun_ci_jobs', 'update_pull_request_metadata', 'verify_delivery_eligibility'])
 })
 

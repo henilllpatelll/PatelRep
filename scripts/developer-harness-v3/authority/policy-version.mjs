@@ -33,7 +33,8 @@ export function diffPolicy(active, proposed) {
 
   for (const name of new Set([...Object.keys(A.actions), ...Object.keys(B.actions)])) {
     const a = own(A.actions, name); const b = own(B.actions, name)
-    if (!a) { add(b.class === 'allowed' ? 'weakening' : 'strengthening', 'ACTION_ADDED', name); continue }
+    // P16 (review of R-57): a new safeguarded action that is not bound to a candidate gets no evaluator-added security review, so it is a weakening (owner ceremony) even when it names one itself
+    if (!a) { add(b.class === 'allowed' || (b.class === 'safeguarded' && !(b.checks ?? []).includes('candidate_binding')) ? 'weakening' : 'strengthening', 'ACTION_ADDED', name); continue }
     if (!b) { add(a.class === 'prohibited' ? 'weakening' : 'strengthening', 'ACTION_REMOVED', name); continue }
     if (RANK[b.class] < RANK[a.class]) add('weakening', 'ACTION_CLASS_DOWNGRADED', name)
     else if (RANK[b.class] > RANK[a.class]) add('strengthening', 'ACTION_CLASS_UPGRADED', name)

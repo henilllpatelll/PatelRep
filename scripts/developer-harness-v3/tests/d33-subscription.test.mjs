@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { admitAiWork, classifyModel, classifyObservation, extraUsageFromRateLimits, GOVERNOR_DEFAULTS as G, lifecycleFor, nextGovernorState, normalizeAuthStatus, STATES } from '../runtime/subscription-governor.mjs'
-import { contextUtilization, createTelemetry, feedLine, verifyInit } from '../runtime/session-telemetry.mjs'
+import { CLI_BUILTIN_PLUGINS, contextUtilization, createTelemetry, feedLine, verifyInit } from '../runtime/session-telemetry.mjs'
 import { applyEvent, createTask, loadLifecycle } from '../lifecycle/lifecycle.mjs'
 
 const NOW = Date.parse('2026-11-24T21:00:00Z')
@@ -65,7 +65,7 @@ test('context utilization is never invented', () => {
 
 test('init verification kills on API-key source, wrong permission mode, unexpected MCP/plugin/tool, version drift', () => {
   const init = telemetryOf(FIXTURE).init
-  const expect = { permissionMode: 'dontAsk', version: '2.1.331', mcpServers: [], pluginSources: [], tools: [] }
+  const expect = { permissionMode: 'dontAsk', version: '2.1.331', mcpServers: [], tools: [] }
   assert.deepEqual(verifyInit(init, expect), [])
   assert.match(verifyInit({ ...init, apiKeySource: 'ANTHROPIC_API_KEY' }, expect)[0], /AUTH.API_KEY_SOURCE_ACTIVE/)
   assert.ok(verifyInit({ ...init, permissionMode: 'bypassPermissions' }, expect)[0].startsWith('SESSION.PERMISSION_MODE_MISMATCH'))
@@ -180,5 +180,18 @@ test('remediation: a stream without init is never "available"; neutral launcher 
   assert.equal(classifyObservation({ telemetry: telemetryOf(''), killedReason: 'LAUNCH.INIT_MISSING' }, { now: NOW }).state, 'unknown')
   assert.deepEqual(verifyInit(telemetryOf(FIXTURE).init, undefined), ['SESSION.EXPECTATION_MISSING'])
   assert.deepEqual(verifyInit({ ...telemetryOf(FIXTURE).init, mcp_servers: null }, { mcpServers: [] }), ['SESSION.UNEXPECTED_MCP_SERVER'], 'a missing field is a mismatch')
-  assert.deepEqual(verifyInit({ ...telemetryOf(FIXTURE).init, plugins: [{ name: 'x', source: 'evil@claude-plugins-official' }] }, { pluginSources: ['claude-plugins-official'] }), ['SESSION.UNEXPECTED_PLUGIN'], 'exact source match, not suffix')
+})
+
+test('BUILT-IN PLUGINS: only the two guards of the exact pinned CLI version, by name and source; every other, look-alike, repeated or unreported plugin is refused whatever the caller expects', () => {
+  const init = telemetryOf(FIXTURE).init; const guard = (n) => ({ name: `cc-plugin-${n}`, source: `cc-plugin-${n}@builtin` }); const both = [guard('sec-default'), guard('privacy')]
+  const see = (plugins, expect = { version: '2.1.331' }) => verifyInit({ ...init, plugins }, expect); const REFUSED = ['SESSION.UNEXPECTED_PLUGIN']
+  for (const ok of [[], both, [both[0]], [both[1]]]) assert.deepEqual(see(ok), [])
+  for (const n of ['agents-md', 'telemetry', 'plugin-authoring', 'easel']) assert.deepEqual(see([...both, guard(n)]), REFUSED, `${n} is off in the managed settings, so listing it is a mismatch`)
+  for (const p of [{ name: 'x', source: 'x@market' }, { ...both[0], source: 'cc-plugin-sec-default@market' }, { ...both[0], source: 'cc-plugin-sec-default@builtin2' }, { ...both[0], source: 'evil@cc-plugin-sec-default@builtin' }, { name: 'evil', source: both[0].source }, { ...both[0], source: both[1].source }, { ...both[0], source: '?' }]) assert.deepEqual(see([p]), REFUSED, JSON.stringify(p))
+  assert.deepEqual(see([both[0], both[0]]), REFUSED, 'a repeated entry hides a second plugin'); for (const missing of [null, undefined]) assert.deepEqual(see(missing), REFUSED, 'a missing field is a mismatch')
+  // the telemetry parser keeps 100 entries at most: nothing can hide behind them, because 100 entries must repeat an allowed name and a repeat is refused
+  const long = telemetryOf(JSON.stringify({ type: 'system', subtype: 'init', claude_code_version: '2.1.331', apiKeySource: 'none', plugins: [...Array(100).fill(both[0]), { name: 'x', source: 'x@market' }] })).init; assert.equal(long.plugins.length, 100); assert.deepEqual(verifyInit(long, { version: '2.1.331' }), REFUSED)
+  // another version, no version or an inherited name has no row: nothing is allowed there
+  for (const version of ['2.1.332', '2.1.33', undefined, 'constructor']) assert.deepEqual(verifyInit({ ...init, claude_code_version: version, plugins: both }, { version }), REFUSED, String(version))
+  assert.ok(Object.isFrozen(CLI_BUILTIN_PLUGINS) && Object.values(CLI_BUILTIN_PLUGINS).every(Object.isFrozen))
 })

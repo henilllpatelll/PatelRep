@@ -8,13 +8,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { SIGNED_POLICY_SCHEMA, buildPolicyBundle, checkSignedPolicyDocument, isSignedPolicy, loadContractFile, loadPolicy, loadSignedPolicy, policyRevision, policySigningMessage } from '../authority/contract.mjs'
+import { CONTRACT_PATH, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, buildPolicyBundle, checkSignedPolicyDocument, isSignedPolicy, loadContractFile, loadPolicy, loadSignedPolicy, policyRevision, policySigningMessage } from '../authority/contract.mjs'
 import { parseTrustRootText, testTrustRoot, trustRootFingerprint } from '../authority/trust-root.mjs'
 import { MAX_DEPTH, parseStrictJson } from '../lib/strict-json.mjs'
 import { run as policyRun } from '../ops/owner-signer/policy-cli.mjs'
 import { run as issuerRun } from '../ops/custody/issuer-keygen.mjs'
 import { makeKeys } from './helpers.mjs'
-import { liveAuthorityFixture } from './support/signed-policy.mjs'
+import { liveAuthorityFixture, signStatement } from './support/signed-policy.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const V3 = path.resolve(HERE, '..')
@@ -190,6 +190,31 @@ test('sign-policy: the chain must continue the parent exactly', async () => {
   // control
   const r = await cli(signArgs({ bundle: putJson('bundle.json', good), key, sequence: 2, parent: first.file, out: fresh('signed.json') }), [phraseFor(good, 2)]); assert.equal(r.code, 0, r.err)
 })
+test('sign-policy: a first policy is the reviewed contract plus only the owner fields; any other difference is refused before the key is read, also one the loader accepts', async () => {
+  const root = newRoot(); const attempt = async (edit) => {
+    const bundle = makeBundle({ root, edit }); assert.equal(loadPolicy(bundle, policyRevision(bundle)).ok, true, 'the loader alone accepts it'); const out = fresh('first.json')
+    const r = await cli(signArgs({ bundle: putJson('bundle.json', bundle), key: fresh('no-such-key.pem'), out }), [phraseFor(bundle, 1)]); assert.equal(existsSync(out), false); return r
+  }
+  const merge = (f) => (c) => f(c.actions.merge_pull_request)
+  for (const [field, edit] of [
+    ['actions', merge((a) => { a.checks = a.checks.filter((x) => x !== 'migrations') })], ['actions', merge((a) => { a.required_evidence = a.required_evidence.slice(1) })], ['actions', merge((a) => { a.identities = [...a.identities, 'implementer'] })],
+    ['actions', (c) => { delete c.actions.merge_pull_request }], ['limits', (c) => { c.limits.max_changed_paths += 1 }], ['limits', (c) => { c.limits.max_changed_paths -= 1 }], ['protected_paths', (c) => { c.protected_paths = c.protected_paths.slice(1) }], ['added_field', (c) => { c.added_field = true }],
+  ]) { const r = await attempt(edit); assert.equal(r.code, 3, r.err); assert.match(r.err, /REFUSED POLICY_CLI\.CONTRACT_NOT_REVIEWED/); assert.ok(r.err.includes(`differs in: ${field}`), r.err); assert.ok(!r.err.includes('To sign, type exactly')) }
+  for (const edit of [null, (c) => { delete c.live_authority }]) assert.match((await attempt(edit)).err, /REFUSED POLICY_CLI\.KEY_UNREADABLE/, 'the reviewed contract with the owner fields goes on to the key')
+})
+
+test('sign-policy: a parent under another owner root never hides a change; the new policy must be the reviewed contract again', async () => {
+  const root = newRoot(); const other = newRoot(); const weak = (c) => { c.actions.merge_pull_request.checks = c.actions.merge_pull_request.checks.filter((x) => x !== 'migrations') }
+  const parentOf = (by, edit) => { // signed by hand: the tool itself would refuse this first policy
+    const bundle = makeBundle({ root: by, edit }); const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: NOW - DAY, expires_at: NOW + DAY }
+    return { revision: statement.revision, file: putJson('parent.json', { schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, by, ROOT_ID) }) }
+  }
+  const next = async (parent, edit) => { const bundle = makeBundle({ root, parentRevision: parent.revision, edit }); const out = fresh('next.json'); const r = await cli(signArgs({ bundle: putJson('bundle.json', bundle), key: put('key.pem', root.pem), sequence: 2, parent: parent.file, out }), [phraseFor(bundle, 2)]); assert.equal(existsSync(out), r.code === 0); return r }
+  const hidden = await next(parentOf(other, weak), weak); assert.equal(hidden.code, 3, hidden.err); assert.match(hidden.err, /REFUSED POLICY_CLI\.CONTRACT_NOT_REVIEWED/); assert.ok(!hidden.err.includes('To sign, type exactly'))
+  const sha = createHash('sha256').update(readFileSync(CONTRACT_PATH)).digest('hex'); const clean = await next(parentOf(other, weak), null); assert.equal(clean.code, 0, clean.err); assert.match(clean.err, /ROOT CHANGE/); assert.ok(clean.err.includes(`REVIEWED CONTRACT SHA256 ${sha}`))
+  const own = await next(parentOf(root, null), weak); assert.equal(own.code, 0, own.err); assert.match(own.err, /weakening: YES/); assert.ok(!own.err.includes('REVIEWED CONTRACT'), 'under the same root the parent shows the change')
+})
+
 test('sign-policy: a bundle the loader would refuse, or that the strict reader refuses, is never signed', async () => {
   const root = newRoot(); const bundle = makeBundle({ root }); const key = put('key.pem', root.pem)
   const attempt = async (file, expect) => { const out = fresh('signed.json'); const r = await cli(signArgs({ bundle: file, key, out }), [phraseFor(bundle, 1)]); assert.equal(r.code, 3, r.err); assert.match(r.err, /REFUSED POLICY_CLI\.BUNDLE_INVALID/); if (expect) assert.ok(r.err.includes(expect), r.err); assert.equal(existsSync(out), false); assert.ok(!r.err.includes('To sign, type exactly')) }
