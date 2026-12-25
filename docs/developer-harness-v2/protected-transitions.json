@@ -510,6 +510,27 @@
           "to": "882e2f0a1b8f042fe2a00c96d1223a394cc3d2f592821624e2ee985f4f415d85"
         }
       ]
+    },
+    {
+      "id": "PT-0024",
+      "pull_request": 346,
+      "head_sha": "3095368da950c73b4b3fc5fb5627b4ab76f37c80",
+      "approved_by": "owner",
+      "approved_on": "2026-12-24",
+      "expires_on": "2026-12-31",
+      "reason": "Pre-merge dh3-d33 re-pin inside PR 346 (pre-signing batch, doc 85: signed approval for publishing, built-in plugin allowlist, owner-applied protected proposal P16, signing-tool check, G-LIFECYCLE-P9 closed): owner-run re-pin to source 44ea4cc8, closure 261 files (18 changed), plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "52bfe7b6abdf11d5d0a6854b464f09c3b30419b6f5949923d7cc81af25872931",
+          "to": "b1b386dc619d05f5b1da00168c778a3ed2f510064aea0e1b81c7d81c44a35e7a"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "882e2f0a1b8f042fe2a00c96d1223a394cc3d2f592821624e2ee985f4f415d85",
+          "to": "1c3592fee8549719dc819ca44e1a287530207a3ee2a2cdb6dfacf5c0e5a6fea0"
+        }
+      ]
     }
   ]
 }
