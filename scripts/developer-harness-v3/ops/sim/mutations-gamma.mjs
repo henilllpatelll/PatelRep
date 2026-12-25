@@ -619,6 +619,11 @@ export const GAMMA_MUTATIONS = [
   ["M872 pre-signing batch (doc 85): a first policy may change the actions of the reviewed contract","ops/owner-signer/policy-cli.mjs","!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k])","k !== 'actions' && (!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k]))","v3y-policy-tool"],
   ["M873 pre-signing batch (doc 85): a parent under another owner root hides a change of the reviewed contract","ops/owner-signer/policy-cli.mjs","if (parentBundle === null || rootChanged) {","if (parentBundle === null) {","v3y-policy-tool"],
   ["M874 update A: the short record form replaces the full observation, so a probe loses the usage windows and the reset time","runtime/launcher.mjs","telemetry: t, ...summary, observation }","telemetry: t, observation, ...summary }","d33-launcher"],
+  ["M875 update A: a measured low-memory host sample is retried until a better one comes","runtime/host-sampler.mjs","const usable = error === null && processError === null","const usable = error === null && processError === null && available > 1024","d33-sampler-retry"],
+  ["M876 update A: a host sample that no attempt measured is not a problem","isolation/acceptance-rules.mjs","if (accepted === 0) { flag('S9.HOST_SAMPLE_UNMEASURED');","if (accepted === 0) {","d33-sampler-retry"],
+  ["M877 update A: a retry hides a low-memory reading of the host sample","isolation/acceptance-rules.mjs","if (v <= 1024) flag(","if (a.outcome === 'accepted' && v <= 1024) flag(","d33-sampler-retry"],
+  ["M878 update A: a retry hides a sampler that timed out or could not start","isolation/acceptance-rules.mjs","if (ADVERSE_TOOL_ERRORS.includes(a.error) || ","if (","d33-sampler-retry"],
+  ["M879 update A: a retry hides a working set above the memory limit","isolation/acceptance-rules.mjs","if (!(a.working_set_mb <= o.memoryLimitMb)) flag(","if (a.outcome === 'accepted' && !(a.working_set_mb <= o.memoryLimitMb)) flag(","d33-sampler-retry"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -981,4 +986,9 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M872: S("sign-policy: a first policy is the reviewed contract"),
   M873: S("sign-policy: a parent under another owner root"),
   M874: S("runSession returns the FULL observation"),
+  M875: S("host sample after the allocation: only an unmeasured attempt is retried"),
+  M876: S("host sample after the allocation: \"not measured\" has its own code"),
+  M877: S("host sample after the allocation: a retry never removes"),
+  M878: S("host sample after the allocation: a retry never removes"),
+  M879: S("host sample after the allocation: a retry never removes"),
 })

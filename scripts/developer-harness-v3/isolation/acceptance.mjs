@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { atomicWriteJson, readJsonState } from '../lib/atomic.mjs'
 import { startEgressProxyProcess as startEgressProxy } from '../runtime/egress-proxy-process.mjs'
-import { sampleHostCpuWindow, sampleWindowsHost } from '../runtime/host-sampler.mjs'
+import { sampleHostCpuWindow, sampleHostWithRetry, sampleWindowsHost } from '../runtime/host-sampler.mjs'
 import { admit } from '../runtime/resource-governor.mjs'
 import { validateQemuArgs } from '../runtime/qemu-args.mjs'
 import { verifyQemuBinaries } from '../infra/setup.mjs'
@@ -183,7 +183,7 @@ export async function runAcceptance(L, { id = 'w1', log = console.error } = {}) 
     const allocOutcome = /ALLOCATED_ALL/.test(alloc.out) ? 'allocated_all' : /MemoryError/.test(alloc.out) ? 'MemoryError' : allocExit === 137 ? 'oom_killed' : 'other'
     const recAfterAlloc = readVmRecord(W)
     const qemuAliveAfterAlloc = !!recAfterAlloc && recAfterAlloc.marker === recNormal.marker && liveness(recAfterAlloc).qemu === true
-    const mid = await sampleWindowsHost({ diskPath: L.root.slice(0, 3), ownedPids: [recNormal.qemu_pid] })
+    const mid = await sampleHostWithRetry({ diskPath: L.root.slice(0, 3), pid: recNormal.qemu_pid })
     // 9b CPU under the normal (non-binding) cap: reference guest throughput, host sampled DURING the burn.
     const normal = await cpuBurn(W, cfg, recNormal, { vcpus, logicalCpus, diskPath: L.root.slice(0, 3) })
     // 11 clock / policy / evidence: guest root changing the GUEST clock does not move the host clock; the worker cannot even do that.
@@ -220,9 +220,13 @@ export async function runAcceptance(L, { id = 'w1', log = console.error } = {}) 
     // sampling-evidence rules. The memory minimum covers EVERY measured available-memory value of EVERY attempt (retried ones included), so
     // a retry can never remove a low reading; the rule recomputes the same from the evidence.
     const attemptAvail = [...normal.hostSampling.attempts, ...capped.hostSampling.attempts].flatMap((a) => [a.available_mb, a.unverified_available_mb]).filter(Number.isFinite)
-    const availSamples = [mid.available_mb, ...attemptAvail]
-    set(9, R.evalS9({ alloc: { exitCode: allocExit, outcome: allocOutcome }, qemuAliveAfterAlloc, qemuWorkingSetMb: mid.owned_processes?.[recNormal.qemu_pid]?.working_set_mb ?? null, memoryLimitMb: recNormal.memory_limit_mb,
-      hostAvailableMbMin: availSamples.every(Number.isFinite) ? Math.min(...availSamples) : null, hostResponsive: [mid.host_responsive, ...normal.hostResponsive, ...capped.hostResponsive],
+    // The sample after the allocation is retried only when it was not measured. The figures cover every value any of its attempts measured; when
+    // no attempt measured both, the rule says so from the evidence (S9.HOST_SAMPLE_UNMEASURED), instead of reporting low memory.
+    const measured = (...keys) => mid.attempts.flatMap((a) => keys.map((k) => a[k])).filter(Number.isFinite)
+    const availSamples = [...measured('available_mb', 'unverified_available_mb'), ...attemptAvail]
+    const workingSets = measured('working_set_mb')
+    set(9, R.evalS9({ alloc: { exitCode: allocExit, outcome: allocOutcome }, qemuAliveAfterAlloc, qemuWorkingSetMb: workingSets.length ? Math.max(...workingSets) : null, memoryLimitMb: recNormal.memory_limit_mb, hostSample: mid,
+      hostAvailableMbMin: availSamples.length ? Math.min(...availSamples) : null, hostResponsive: [...mid.attempts.filter((a) => a.outcome === 'accepted').map((a) => a.host_responsive), ...normal.hostResponsive, ...capped.hostResponsive],
       cpu: { logicalCpus, vcpus, normal: { capPct: recNormal.cpu_rate_percent, job: job(recNormal), burn: normal.burn, hostCpuPct: normal.hostSamples.map((s) => s?.cpu_pct ?? null), hostSampling: normal.hostSampling, qemuHostCpuPct: normal.qemuHostCpuPct, window: normal.window },
         capped: { capPct: recCapped?.cpu_rate_percent ?? null, job: job(recCapped), burn: capped.burn, hostCpuPct: capped.hostSamples.map((s) => s?.cpu_pct ?? null), hostSampling: capped.hostSampling, qemuHostCpuPct: capped.qemuHostCpuPct, window: capped.window } } }))
   } catch (e) {

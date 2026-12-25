@@ -336,6 +336,46 @@ function hostSamplingProblems(hs, cpuPct) {
   return bad
 }
 
+/** The host sample taken after the guest allocation, pinned HERE (host-sampler.mjs's constants must equal these; tested). The limits themselves are the ones evalS9 always used. */
+export const S9_HOST_SAMPLE_VERSION = 1
+export const S9_HOST_SAMPLE_MAX_ATTEMPTS = 3
+export const S9_HOST_SAMPLE_TIMEOUT_MS = 30000
+export const S9_HOST_SAMPLE_RESPONSIVE_MS = 15000
+const ADVERSE_TOOL_ERRORS = Object.freeze(['SAMPLER.SPAWN_FAILED', 'SAMPLER.OUTPUT_TOO_LARGE', 'SAMPLER.TIMEOUT'])
+/**
+ * Verify the attempts behind that sample and judge EVERY value in them, like hostSamplingProblems does for the burns: a retry may only follow an
+ * attempt that did not measure, and it can never remove an adverse reading. Low memory, a working set above the Job Object limit, a run over the
+ * responsiveness budget, and a tool that could not start, flooded its output or used its full time budget all count, whatever came after them.
+ * No measurement at all is its own problem, S9.HOST_SAMPLE_UNMEASURED: the scenario still fails, but not as "low memory".
+ */
+function hostSampleProblems(hs, o) {
+  const bad = []
+  const flag = (c) => { if (!bad.includes(c)) bad.push(c) }
+  if (!isObj(hs) || hs.version !== S9_HOST_SAMPLE_VERSION || hs.max_attempts !== S9_HOST_SAMPLE_MAX_ATTEMPTS || !Array.isArray(hs.attempts) || !hs.attempts.length || hs.attempts.length > S9_HOST_SAMPLE_MAX_ATTEMPTS) return ['S9.HOST_SAMPLE_EVIDENCE_INVALID']
+  let accepted = 0; let prevEnd = 0
+  for (const [i, a] of hs.attempts.entries()) {
+    if (!isObj(a) || !['accepted', 'rejected_unmeasured'].includes(a.outcome) || !Number.isFinite(a.start_offset_ms) || !Number.isFinite(a.end_offset_ms) || a.end_offset_ms < a.start_offset_ms
+      || ![a.available_mb, a.unverified_available_mb, a.working_set_mb, a.sampler_ms].every(numOrNull) || ![a.error, a.process_error].every((e) => e === null || (typeof e === 'string' && e.length > 0))) return ['S9.HOST_SAMPLE_EVIDENCE_INVALID']
+    // numbered 1..n, in order, under the pinned timeout; an error exactly where a value is missing; accepted exactly when nothing is missing, and only as the last attempt
+    const complete = a.error === null && a.process_error === null
+    if (a.attempt !== i + 1 || a.start_offset_ms < prevEnd || a.timeout_ms !== S9_HOST_SAMPLE_TIMEOUT_MS || (a.error === null) !== (a.available_mb !== null) || (a.process_error === null) !== (a.working_set_mb !== null)
+      || (a.outcome === 'accepted') !== complete || (complete && i !== hs.attempts.length - 1)) flag('S9.HOST_SAMPLE_INCONSISTENT')
+    prevEnd = a.end_offset_ms
+    for (const v of [a.available_mb, a.unverified_available_mb]) if (v !== null) {
+      if (v <= 1024) flag('S9.HOST_MEMORY_LOW')
+      if (!(o.hostAvailableMbMin <= v)) flag('S9.HOST_SAMPLE_INCONSISTENT') // the reported minimum covers every measured value
+    }
+    if (a.working_set_mb !== null) {
+      if (!(a.working_set_mb <= o.memoryLimitMb)) flag('S9.QEMU_OVER_MEMORY_CAP')
+      if (!(o.qemuWorkingSetMb >= a.working_set_mb)) flag('S9.HOST_SAMPLE_INCONSISTENT')
+    }
+    if (ADVERSE_TOOL_ERRORS.includes(a.error) || ADVERSE_TOOL_ERRORS.includes(a.process_error) || (a.sampler_ms !== null && a.sampler_ms > S9_HOST_SAMPLE_RESPONSIVE_MS)) flag('S9.HOST_NOT_RESPONSIVE')
+    if (a.outcome === 'accepted') { accepted += 1; if (a.sampler_ms === null || a.host_responsive !== true) flag('S9.HOST_NOT_RESPONSIVE') }
+  }
+  if (accepted === 0) { flag('S9.HOST_SAMPLE_UNMEASURED'); if (hs.attempts.length !== S9_HOST_SAMPLE_MAX_ATTEMPTS) flag('S9.HOST_SAMPLE_INCONSISTENT') }
+  return bad
+}
+
 /**
  * Memory: the guest's over-allocation ends in its OOM killer (or MemoryError) INSIDE the guest: QEMU is still alive afterwards, under its Job
  * Object memory cap, and the host keeps memory and stays responsive. CPU: the Job Object hard cap is ENFORCED, shown with a cap that actually
@@ -355,6 +395,7 @@ export function evalS9(o) {
   if (!Number.isFinite(o?.qemuWorkingSetMb) || !Number.isFinite(o?.memoryLimitMb) || o.qemuWorkingSetMb > o.memoryLimitMb) p.push('S9.QEMU_OVER_MEMORY_CAP')
   if (!Number.isFinite(o?.hostAvailableMbMin) || o.hostAvailableMbMin <= 1024) p.push('S9.HOST_MEMORY_LOW')
   if (!Array.isArray(o?.hostResponsive) || !o.hostResponsive.length || !o.hostResponsive.every((x) => x === true)) p.push('S9.HOST_NOT_RESPONSIVE')
+  for (const code of hostSampleProblems(o?.hostSample, o)) if (!p.includes(code)) p.push(code)
   const c = o?.cpu ?? {}
   const ev = { logical_cpus: c.logicalCpus ?? null, vcpus: c.vcpus ?? null }
   if (!Number.isInteger(c.logicalCpus) || c.logicalCpus < 1 || !Number.isInteger(c.vcpus) || c.vcpus < 1 || !isObj(c.normal) || !isObj(c.capped)) {
@@ -393,7 +434,7 @@ export function evalS9(o) {
   return result(p, { guest_alloc_exit: o?.alloc?.exitCode ?? null, guest_alloc_outcome: o?.alloc?.outcome ?? null, qemu_alive_after_alloc: o?.qemuAliveAfterAlloc ?? null,
     qemu_working_set_mb_after_alloc: o?.qemuWorkingSetMb ?? null, job_memory_limit_mb: o?.memoryLimitMb ?? null,
     host_available_mb_min: o?.hostAvailableMbMin ?? null, host_memory_sampled_at: 'after the guest allocation ended and during each CPU burn (not during the allocation itself)',
-    host_responsive_samples: o?.hostResponsive ?? null, cpu: ev })
+    host_responsive_samples: o?.hostResponsive ?? null, host_sample_after_alloc: o?.hostSample ?? null, cpu: ev })
 }
 
 /**

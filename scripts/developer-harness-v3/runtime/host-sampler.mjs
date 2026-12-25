@@ -165,10 +165,40 @@ export async function sampleWindowsHost({ diskPath, ownedPids = [], responsiveBu
   let disk = null
   try { const s = statfsSync(diskPath); disk = Number(s.bavail) * Number(s.bsize) } catch { disk = null }
   const metrics = deriveHostMetrics(parsed.values, { diskFreeBytes: disk })
-  let owned = {}
-  if (ownedPids.length) { const tl = await runner('tasklist', ['/FO', 'CSV', '/NH'], { timeoutMs: 15000 }); owned = tl.ok ? parseTasklist(tl.out, ownedPids) : {} }
+  let owned = {}; let ownedError = null
+  if (ownedPids.length) { const tl = await runner('tasklist', ['/FO', 'CSV', '/NH'], { timeoutMs: 15000 }); owned = tl.ok ? parseTasklist(tl.out, ownedPids) : {}; ownedError = tl.ok ? null : tl.code }
   return { at: new Date().toISOString(), source: 'windows_typeperf', sampler_ms: t.ms, sampler_error: t.code, sampler_exit_code: t.exit_code ?? null, counter_problems: t.ok ? parsed.problems : {}, unverified_cpu_pct: unverifiedCpu, unverified_available_mb: unverifiedAvailable,
-    host_responsive: t.ok && t.ms <= responsiveBudgetMs, ...metrics, owned_processes: owned }
+    host_responsive: t.ok && t.ms <= responsiveBudgetMs, ...metrics, owned_processes: owned, owned_error: ownedError }
+}
+
+export const HOST_SAMPLE_VERSION = 1
+export const HOST_SAMPLE_MAX_ATTEMPTS = 3
+/** The subprocess timeout and the responsiveness budget of `sampleWindowsHost`, passed explicitly so the evidence states them. */
+export const HOST_SAMPLE_TIMEOUT_MS = 30000
+export const HOST_SAMPLE_RESPONSIVE_MS = 15000
+/**
+ * ONE host sample (available memory plus the working set of process `pid`), retrying only what could not be MEASURED: a failed or malformed
+ * typeperf run, a failed tasklist run, or a process tasklist did not list. A measured value is accepted whatever it is (low memory, a large
+ * working set and a slow run are adverse evidence, never a reason to try again). Every attempt is recorded with its error and every value it
+ * did measure, so a retry can add evidence but never remove an adverse reading: the scenario 9 rule judges ALL attempts. When no attempt
+ * measured both values, no attempt is `accepted`; nothing is substituted.
+ */
+export async function sampleHostWithRetry({ diskPath, pid, maxAttempts = HOST_SAMPLE_MAX_ATTEMPTS, retryDelayMs = 1000, sample = sampleWindowsHost, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null)
+  const origin = now(); const attempts = []
+  for (let k = 1; k <= maxAttempts; k += 1) {
+    if (k > 1) await sleep(retryDelayMs)
+    const startedAt = now()
+    const s = await sample({ diskPath, ownedPids: [pid], typeperfTimeoutMs: HOST_SAMPLE_TIMEOUT_MS, responsiveBudgetMs: HOST_SAMPLE_RESPONSIVE_MS })
+    const available = num(s?.available_mb); const workingSet = num(s?.owned_processes?.[pid]?.working_set_mb)
+    const error = s?.sampler_error ?? (available !== null ? null : s?.counter_problems?.available_mb?.code ?? 'COUNTER.AVAILABLE_UNMEASURED')
+    const processError = s?.owned_error ?? (workingSet !== null ? null : 'PROCESS.NOT_LISTED')
+    const usable = error === null && processError === null
+    attempts.push({ attempt: k, start_offset_ms: startedAt - origin, end_offset_ms: now() - origin, sampler_ms: num(s?.sampler_ms), timeout_ms: HOST_SAMPLE_TIMEOUT_MS, error, exit_code: s?.sampler_exit_code ?? null,
+      process_error: processError, available_mb: available, unverified_available_mb: num(s?.unverified_available_mb), working_set_mb: workingSet, host_responsive: s?.host_responsive === true, outcome: usable ? 'accepted' : 'rejected_unmeasured' })
+    if (usable) break
+  }
+  return { version: HOST_SAMPLE_VERSION, max_attempts: maxAttempts, attempts }
 }
 
 export const HOST_CPU_SAMPLING_VERSION = 1
