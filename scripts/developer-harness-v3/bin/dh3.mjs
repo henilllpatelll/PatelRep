@@ -144,12 +144,14 @@ async function cmdStart() {
 
 async function cmdStop() { const cfg = readVmConfig(W); out(cfg ? await stopVm(W, cfg, { log: out }) : { stopped: true, method: 'not_running' }) }
 
-function cmdStatus() { const rec = readVmRecord(W); out({ provisioned: readProvisioned(W), vm: rec ? { ...rec, liveness: liveness(rec) } : null, config: readVmConfig(W) }) }
+function cmdStatus() { const rec = readVmRecord(W); out({ provisioned: readProvisioned(W), vm: rec ? { ...rec, liveness: liveness(rec) } : null, config: readVmConfig(W),
+  login_copy: existsSync(W.authCopy) ? 'PRESENT: verify-login-residue is running or was interrupted; when it is not running, `reset` deletes this copy of the login' : null }) }
 
 async function cmdReset() {
   const cfg = readVmConfig(W)
   const st = cfg ? await stopVm(W, cfg, { log: out }) : { stopped: true, method: 'not_running' }
   if (!st.stopped) { out({ reset: false, reason: 'VM termination not verified; overlay kept', stop: st }); process.exitCode = 1; return }
+  rmSync(W.authCopy, { force: true }) // a copy of the login that an interrupted verify-login-residue left behind
   rmSync(W.task, { force: true }); out({ reset: true, stop: st.method, note: 'task overlay discarded; golden image and persistent login untouched' })
 }
 

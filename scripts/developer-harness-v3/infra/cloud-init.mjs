@@ -55,6 +55,8 @@ def sanitize():
     if not stat.S_ISDIR(os.lstat(HOME).st_mode): raise ValueError("home is not a directory")
     h = os.open(HOME, os.O_RDONLY | os.O_DIRECTORY | NF)
     try:
+        for a in os.listxattr(h):
+            if a.startswith(("user.", "system.posix_acl_")): os.removexattr(h, a)   # the folder itself is never deleted: what a task can put on it (only these kinds) would outlive the wipe
         cj, cred = None, None
         names = os.listdir(h)
         if ".claude.json" in names:

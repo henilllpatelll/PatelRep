@@ -183,9 +183,11 @@ export async function startVm(L, W, { name, ramMb, cpus, accel, withSeed = false
   // (hidden, independent of this controller). Arguments are quoted with CommandLineToArgvW rules; single quotes are doubled for the -Command string.
   const supArgs = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(INFRA, 'job-supervisor.ps1'), '-Qemu', L.qemu, '-CommandLineFile', cmdFile,
     '-MemoryLimitMB', String(memLimit), '-CpuRatePercent', String(cpuRatePercent), '-RecordFile', W.record, '-Marker', marker].map(quoteWindowsArg).join(' ')
+  // Written BEFORE the launch: if this controller dies at any later moment, the config on disk still describes the VM that may be running (port, marker, login_copy).
+  writeFileSync(path.join(W.dir, 'vm-config.json'), JSON.stringify({ ...cfg, marker, memory_limit_mb: memLimit, cpu_rate_percent: cpuRatePercent }))
   const launch = run(POWERSHELL, ['-NoProfile', '-NonInteractive', '-Command', `Start-Process -WindowStyle Hidden -FilePath '${POWERSHELL}' -ArgumentList '${supArgs.replace(/'/g, "''")}'`], { timeoutMs: 60000 })
   if (launch.code !== 0) throw new Error(`VM.SUPERVISOR_LAUNCH_FAILED:${launch.err.slice(0, 200)}`)
-  for (let i = 0; i < 120; i += 1) { const rec = readVmRecord(W); if (rec?.marker === marker) { writeFileSync(path.join(W.dir, 'vm-config.json'), JSON.stringify({ ...cfg, marker, memory_limit_mb: memLimit, cpu_rate_percent: cpuRatePercent })); return { ...cfg, marker, memory_limit_mb: memLimit } } await sleep(500) }
+  for (let i = 0; i < 120; i += 1) { const rec = readVmRecord(W); if (rec?.marker === marker) return { ...cfg, marker, memory_limit_mb: memLimit }; await sleep(500) }
   throw new Error('VM.SUPERVISOR_DID_NOT_START')
 }
 
