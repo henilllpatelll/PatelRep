@@ -113,10 +113,11 @@ Only the text of the owner step changes. No delivery action is active.
 ## 7. Verification
 - New isolated tests cover the rules of §3 and §4, with 32 permanent mutations, M839 to M870. Each one was detected.
 - The complete V3 suite passed on `69927bcc`, before P16 was added: 1770 of 1770.
-- With P16, the suite can run on this branch only after the owner has applied the patch. It was therefore run in a disposable clone with P16 and this record applied: 1771 of 1774 passed. The three
+- With P16, the suite can run on this branch only after the owner has applied the patch. It was therefore run in a disposable clone with P16 and this record applied: 1774 of 1777 passed. The three
   failures belong to that setting: the owner re-pin is still missing (`d37-authority`), and two tests refuse a ledger outside the temporary directory, while the clone itself lies inside it. The complete
   run on the branch after the owner steps (§9) replaces this result.
-- One test runs the publisher's real verifier on the envelopes the controller really sends, under one signed test policy.
+- One test runs the publisher's real verifier on the envelopes the controller really sends, under one signed test policy. Under the next signed policy, with the same contract and keys, the
+  same envelopes are refused.
 - The first independent review asked for three changes and some corrections of this record; all are made. The review of the complete change is recorded in the pull request.
 
 ## 8. Limits and open work (recorded, not closed here)
