@@ -60,6 +60,7 @@ export function consumeOwnerAttestation(file, { now = Date.now(), nonce }) {
 export async function probeSubscription(L, { id = 'w1', log = console.error } = {}) {
   const W = L.worker(id); const cfg = readVmConfig(W)
   if (!cfg) return { ok: false, code: 'PROBE.WORKER_NOT_RUNNING' }
+  if (cfg.login_copy === true) return { ok: false, code: 'PROBE.WORKER_RUNS_ON_A_LOGIN_COPY', fix: 'dh3 stop, then dh3 start' } // before the one-shot attestation is consumed
   const contract = loadContractFile()
   const prev = readSubscriptionState(L.subscription)
   const ast = prev.ok ? attestationStatus(prev.value.owner_attestation, Date.now()) : { ok: false, code: `ATTESTATION.STATE_UNREADABLE:${prev.code}` }

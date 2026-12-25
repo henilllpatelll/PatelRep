@@ -111,8 +111,13 @@ export async function waitForSsh(W, cfg, { timeoutMs = 900000, log = () => {} } 
   return false
 }
 
-/** The ONLY guest egress path: a controller-held SSH remote forward from guest 127.0.0.1:3128 to the host proxy. Closing it cuts egress. */
+/**
+ * The ONLY guest egress path: a controller-held SSH remote forward from guest 127.0.0.1:3128 to the host proxy. Closing it cuts egress.
+ * A VM that runs on a COPY of the login disk (isolation/login-residue.mjs) never gets one: with network access the CLI could renew the login
+ * inside the copy, which is then thrown away, and the login on the real disk would no longer be valid.
+ */
 export function openEgressChannel(W, cfg, proxyPort) {
+  if (cfg?.login_copy === true) throw new Error('VM.LOGIN_COPY_HAS_NO_EGRESS')
   const child = spawn(SSH, [...sshArgs(W, cfg, { extra: ['-N', '-T', '-o', 'ExitOnForwardFailure=yes', '-R', `127.0.0.1:3128:127.0.0.1:${proxyPort}`] })], { env: sysEnv(), windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
   return child
 }
@@ -167,7 +172,7 @@ export async function startVm(L, W, { name, ramMb, cpus, accel, withSeed = false
   assertQemuBinary(L, 'qemu-system-x86_64.exe') // FIRST: an unverified binary is never launched, and nothing is written for it
   const existing = readVmRecord(W)
   if (existing && existing.state === 'running') { const lv = liveness(existing); if (lv.supervisor !== false || lv.qemu !== false) throw new Error('VM.ALREADY_RUNNING_OR_UNKNOWN') }
-  const cfg = { name, ssh_port: await freePort(), ram_mb: ramMb, cpus, accel, with_seed: withSeed }
+  const cfg = { name, ssh_port: await freePort(), ram_mb: ramMb, cpus, accel, with_seed: withSeed, ...(W.loginCopy === true ? { login_copy: true } : {}) }
   const args = buildQemuArgs({ name, ramMb, cpus, accel, taskDisk: W.task, authDisk: W.auth, seedIso: withSeed ? W.seed : null, sshPort: cfg.ssh_port })
   const cmdFile = path.join(W.dir, 'qemu-cmdline.txt')
   writeFileSync(cmdFile, args.map(quoteWindowsArg).join(' '))

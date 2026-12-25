@@ -28,7 +28,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..', '..', '..')
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const sha256 = (b) => createHash('sha256').update(b).digest('hex')
-const AS_WORKER = 'sudo -u worker -H env -i HOME=/home/worker USER=worker LOGNAME=worker PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8'
+export const AS_WORKER = 'sudo -u worker -H env -i HOME=/home/worker USER=worker LOGNAME=worker PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8'
 
 /** Host addresses the guest must NOT reach (private values stay in memory; the report masks them). */
 function hostTargets() {
@@ -290,7 +290,7 @@ function archived(dir, base, bytes) {
   for (let i = 1; i < 1000 && existsSync(suffixed(dir, base, i)); i += 1) if (readFileSync(suffixed(dir, base, i)).equals(bytes)) return true
   return false
 }
-function writeExclusive(dir, base, data) {
+export function writeExclusive(dir, base, data) {
   for (let i = 1; i < 1000; i += 1) {
     try { writeFileSync(suffixed(dir, base, i), data, { flag: 'wx' }); return } catch (e) { if (e.code !== 'EEXIST') throw e }
   }
@@ -299,7 +299,7 @@ function writeExclusive(dir, base, data) {
 export const runName = (iso) => `isolation-acceptance-${String(iso).replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.json`
 
 /** Fresh host sample → Resource Governor, repeated every 30 s until admitted or `waitMs` elapses. Returns the last decision. */
-async function admitWithin(L, prov, waitMs, log) {
+export async function admitWithin(L, prov, waitMs, log) {
   const deadline = Date.now() + waitMs
   for (;;) {
     const host = await sampleWindowsHost({ diskPath: L.root.slice(0, 3) })
