@@ -617,6 +617,7 @@ export const GAMMA_MUTATIONS = [
   ["M870 pre-signing batch (doc 85), P16: a delivery action declared allowed loads","authority/contract.mjs","if (a.class === 'allowed' && REQUIRED_SAFEGUARDED.includes(name)) p.push(","if (false) p.push(","v3e4-authority-rules"],
   ["M871 pre-signing batch (doc 85): a first policy that differs from the reviewed contract is signed","ops/owner-signer/policy-cli.mjs","if (differs.length) return refuse(","if (false) return refuse(","v3y-policy-tool"],
   ["M872 pre-signing batch (doc 85): a first policy may change the actions of the reviewed contract","ops/owner-signer/policy-cli.mjs","!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k])","k !== 'actions' && (!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k]))","v3y-policy-tool"],
+  ["M873 pre-signing batch (doc 85): a parent under another owner root hides a change of the reviewed contract","ops/owner-signer/policy-cli.mjs","if (parentBundle === null || rootChanged) {","if (parentBundle === null) {","v3y-policy-tool"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -977,4 +978,5 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M870: S("CONTRACT INVARIANT (P16): an action with a remote"),
   M871: S("sign-policy: a first policy is the reviewed contract"),
   M872: S("sign-policy: a first policy is the reviewed contract"),
+  M873: S("sign-policy: a parent under another owner root"),
 })

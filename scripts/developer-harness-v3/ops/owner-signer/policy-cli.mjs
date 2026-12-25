@@ -13,8 +13,8 @@
 //      the loader's own loadPolicy accepts it under its recomputed revision;
 //   3. --parent (the currently accepted signed envelope) passes the loader's checks (checkSignedPolicyDocument) under ITS OWN bundle's owner root, evaluated at its own issued_at (it may have expired by
 //      now: that is normal at renewal); the new bundle names it as its parent and --sequence is its sequence + 1 (else CHAIN_BREAK). Without --parent the bundle must have parent_revision null and
-//      --sequence 1 (else PARENT_REQUIRED), and its contract must be the reviewed authority-contract.json shipped with this tool plus only the owner's own fields (CEREMONY_FIELDS): a first policy has no
-//      parent that would show a change, so any other difference is refused (FIRST_POLICY_NOT_REVIEWED). A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
+//      --sequence 1 (else PARENT_REQUIRED). A first policy, and a policy whose parent stands under ANOTHER owner root, must be the reviewed authority-contract.json shipped with this tool plus only the owner's own
+//      fields (CEREMONY_FIELDS): no parent signed by this owner shows what changed, so any other difference is refused (CONTRACT_NOT_REVIEWED). A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
 //   4. the private key is read (an ENCRYPTED PKCS#8 key reads its passphrase as the FIRST stdin line, before anything else); the key it derives must be the bundle's contract.owner_root_of_trust (by
 //      key identity) and --key-id must be that root's key id (else ROOT_KEY_MISMATCH). This happens BEFORE the owner is asked to confirm anything;
 //   5. the statement {revision, parent_revision, sequence, issued_at: now, expires_at: now + days} is built and the owner is SHOWN (stderr) the revision, parent, sequence, both times, the root key id and
@@ -38,7 +38,7 @@ import { closeSync, existsSync, openSync, readFileSync, realpathSync, statSync, 
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
-import { MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, checkSignedPolicyDocument, ed25519KeyIdentity, loadContractFile, loadPolicy, policyRevision, policySigningMessage } from '../../authority/contract.mjs'
+import { CONTRACT_PATH, MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, checkSignedPolicyDocument, ed25519KeyIdentity, loadPolicy, policyRevision, policySigningMessage } from '../../authority/contract.mjs'
 import { diffPolicy } from '../../authority/policy-version.mjs'
 import { canonicalTrustRootText, trustRootFingerprint } from '../../authority/trust-root.mjs'
 import { digestOf, isPlainObject } from '../../lib/canonical.mjs'
@@ -57,7 +57,7 @@ const KEYGEN_OPTS = new Set(['--key-id', '--out-dir'])
 const KEYGEN_FLAGS = new Set(['--passphrase'])
 /** The only contract fields the owner ceremony adds to the reviewed contract. */
 export const CEREMONY_FIELDS = Object.freeze(['owner_root_of_trust', 'owner_actions', 'live_authority'])
-/** The top-level fields in which a first policy differs from the reviewed contract, apart from the added ceremony fields. */
+/** The top-level fields in which a contract differs from the reviewed one, apart from the added ceremony fields. */
 const notReviewed = (reviewed, contract) => [...new Set([...Object.keys(reviewed), ...Object.keys(contract)])].filter((k) => {
   if (!Object.hasOwn(reviewed, k)) return !CEREMONY_FIELDS.includes(k)
   return !Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k])
@@ -148,8 +148,6 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   let parent = null; let parentBundle = null; let rootChanged = false
   if (o['--parent'] === undefined) {
     if (bundle.parent_revision !== null || sequence !== 1) return refuse('PARENT_REQUIRED', EXIT.CHAIN, 'only a first policy has no parent: it needs parent_revision null and --sequence 1')
-    let differs; try { differs = notReviewed(loadContractFile(), bundle.contract) } catch { return refuse('REVIEWED_CONTRACT_UNREADABLE', EXIT.INPUT) }
-    if (differs.length) return refuse('FIRST_POLICY_NOT_REVIEWED', EXIT.INPUT, `a first policy must be the reviewed contract plus only ${CEREMONY_FIELDS.join(', ')}; it differs in: ${differs.slice(0, 10).map(safe).join(', ')}`)
   } else {
     let parentText; try { parentText = readFileSync(o['--parent'], 'utf8') } catch { return refuse('PARENT_INVALID', EXIT.INPUT, 'the parent file is unreadable') }
     const pp = parseStrictJson(parentText, { maxBytes: MAX_BUNDLE_BYTES + 4096 }); if (!pp.ok) return refuse('PARENT_INVALID', EXIT.INPUT, pp.code)
@@ -162,6 +160,11 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
     if (bundle.parent_revision !== pc.revision || sequence !== pc.sequence + 1) return refuse('CHAIN_BREAK', EXIT.CHAIN, `the parent is revision ${pc.revision.slice(0, 16)} sequence ${pc.sequence}: the new policy must name it as parent_revision and use --sequence ${pc.sequence + 1}`)
     parent = pc; parentBundle = penv.bundle
     rootChanged = proot.key_id !== root.key_id || ed25519KeyIdentity(proot.public_key) !== ed25519KeyIdentity(root.public_key)
+  }
+  let reviewedSha = null
+  if (parentBundle === null || rootChanged) {
+    let differs; try { const bytes = readFileSync(CONTRACT_PATH); reviewedSha = sha256(bytes); differs = notReviewed(parseStrictJson(bytes.toString('utf8'), { maxBytes: MAX_BUNDLE_BYTES }).value, bundle.contract) } catch { return refuse('REVIEWED_CONTRACT_UNREADABLE', EXIT.INPUT) }
+    if (differs.length) return refuse('CONTRACT_NOT_REVIEWED', EXIT.INPUT, `a first policy, or one under a new owner root, must be the reviewed contract plus only ${CEREMONY_FIELDS.join(', ')}; it differs in: ${differs.slice(0, 10).map(safe).join(', ')}`)
   }
 
   // 4. the private key (a passphrase, when needed, is the FIRST stdin line)
@@ -198,6 +201,7 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   say(`EXPIRES AT      ${new Date(statement.expires_at).toISOString()}  (${statement.expires_at} ms, ${days} day${days === 1 ? '' : 's'})`)
   say(`ROOT KEY ID     ${safe(root.key_id)}`)
   say(`ROOT FINGERPRINT ${fp}`)
+  if (reviewedSha !== null) say(`REVIEWED CONTRACT SHA256 ${reviewedSha}  (authority-contract.json shipped with this tool: compare it with the merged commit)`)
   if (rootChanged) {
     say('!!!!!!!! ROOT CHANGE !!!!!!!!')
     say(`The parent policy was signed under another owner root (${safe(parentBundle.contract.owner_root_of_trust.key_id)}, fingerprint ${trustRootFingerprint(parentBundle.contract.owner_root_of_trust.public_key) ?? 'unknown'}).`)
