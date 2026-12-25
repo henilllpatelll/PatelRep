@@ -40,6 +40,8 @@ Result: **PASS WITH CONDITIONS.** No high or medium finding in R31r1. Nothing wa
 Before this change the publisher broker verified signed approval only for marking a pull request ready (doc 84 §5). Now it also verifies it before it creates or moves a `dh3/*` branch:
 - it needs exactly one envelope each of test results, independent review and security review, passing and current under the broker's own signed policy;
 - the three must agree on one task, fencing token, base, commit, tree and patch, and the branch must be the one that belongs to the signed task;
+- "current" means not expired and signed under the policy revision the broker holds; the limits of this are in §8;
+- the branch name of a task is one-to-one with its id, so an approval signed for one task fits only that task's branch;
 - the broker reads the commit and its tree from GitHub itself; a commit GitHub does not hold is refused before any write;
 - the two reviews must come from different sessions.
 
@@ -64,12 +66,15 @@ the session (fail closed). What each one does was read from the pinned package; 
 - A real session may list another built-in plugin than the probe did. That is refused too and needs a review of the row.
 
 ### §4.3 Protected proposal P16
-`proposals/P16-d39-review-remediation-r57-r31r1.patch`, sha256 `2eebecb95d75f8242295a8cb3e52b9de1a49d0139464f714718b7d1468272681`. It touches `authority-contract.json`,
+`proposals/P16-d39-review-remediation-r57-r31r1.patch`, sha256 `b8e94337cb266b47e0fb51dcd8f06bf202f40852ccb2a9ecfd38215b52e7e408`. It touches `authority-contract.json`,
 `authority/contract.mjs` and `authority/policy-version.mjs`. Only the owner applies it, byte for byte. It only tightens:
-- `access_credential` is candidate-bound, so every credential scope needs the security review of the exact candidate;
+- `access_credential` is candidate-bound, so every credential scope needs the security review of the exact candidate. A security review is valid for at most 24 hours, so a credential for an
+  older candidate needs a fresh one; production recovery already had this rule. The V2 rollback does not use this contract and is not affected;
 - a safeguarded action loads only when it is candidate-bound or names the security review. One action is exempt by name, `start_bypass_permissions_session`, because no candidate exists yet;
   it must keep its isolation check and its isolation attestation;
 - each of the seven delivery actions the evaluator defines target fields for must check its `delivery_target`. This is wider than the approved plan, which named only publishing and marking ready;
+- the thirteen actions that are safeguarded today may be prohibited but never declared `allowed`. An allowed action takes no evidence, so the rules above would not reach it, and a first policy
+  has no parent that would show the change. The independent review asked for this rule; the patch was cut again before anyone applied it;
 - a new safeguarded action that is not candidate-bound counts as a weakening of the policy, so it needs the owner ceremony.
 
 `authority/policy-version.mjs` joins the pinned authority-state files. Until P16 is applied the V3 suites refuse to run on this change.
@@ -91,7 +96,8 @@ Verified on trusted `main` `05633199` by reading the code, which this change doe
 P9 was integrated by PR #291 (doc 76, PT-0004) with the owner re-pin. The owner decided the closure in chat on 2026-12-24.
 **Residuals kept open:** `G-REMOTE-READER`, `P9-TRIGGER-ROW-ONLY`.
 - G-REMOTE-READER: no live reader signs the release decision yet; every decision so far comes from the simulated reader.
-- P9-TRIGGER-ROW-ONLY: the ledger trigger checks that the decision is recorded, not its signature. The controller checks the signature.
+- P9-TRIGGER-ROW-ONLY: the ledger trigger checks that a no-release decision is recorded for the task. It checks neither the signature nor that the decision names the merged commit. The controller
+  checks both.
 
 **Disposition: CLOSED**
 
@@ -105,15 +111,18 @@ Only the text of the owner step changes. No delivery action is active.
 - Doc 82 §4: the owner's host run on `c1f1cb68` of 2026-12-24 is added.
 
 ## 7. Verification
-- New isolated tests cover the rules of §3 and §4, with 28 permanent mutations, M839 to M866. Each one was detected.
+- New isolated tests cover the rules of §3 and §4, with 32 permanent mutations, M839 to M870. Each one was detected.
 - The complete V3 suite passed on `69927bcc`, before P16 was added: 1770 of 1770.
 - With P16, the suite can run on this branch only after the owner has applied the patch. It was therefore run in a disposable clone with P16 and this record applied: 1771 of 1774 passed. The three
   failures belong to that setting: the owner re-pin is still missing (`d37-authority`), and two tests refuse a ledger outside the temporary directory, while the clone itself lies inside it. The complete
   run on the branch after the owner steps (§9) replaces this result.
-- The independent review of the complete change is recorded in the pull request.
+- One test runs the publisher's real verifier on the envelopes the controller really sends, under one signed test policy.
+- The first independent review asked for three changes and some corrections of this record; all are made. The review of the complete change is recorded in the pull request.
 
 ## 8. Limits and open work (recorded, not closed here)
 - At the publisher broker, the environment id, the base and the fencing token are signed values that the broker cannot check independently.
+- The limits of doc 84 §7 also hold for publishing: an approval is not single-use, and the broker does not see a negative review that is issued later. An approval ends when its envelopes expire, at
+  most 24 hours after they were issued.
 - The broker checks that the two reviews differ, not that a reviewer is independent of the author (`G-ISSUER-INDEPENDENT-FACTS`).
 - Opening a draft, updating its metadata and re-running failed jobs carry no signed approval at the broker. The controller authorizes them.
 - **Open work before publishing can be activated:** nothing uploads the Git objects of a candidate to GitHub. The broker only points a branch at a commit GitHub already holds, and refuses otherwise.

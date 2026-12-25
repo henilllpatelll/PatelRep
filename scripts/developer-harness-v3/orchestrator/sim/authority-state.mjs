@@ -56,7 +56,7 @@ export const AUTHORITY_STATE_PINS = Object.freeze({
     'scripts/developer-harness-v3/authority/git-facts.mjs': 'af64c854d28597cb77b5d552f8339d927c57535373df755c0490efadc342d9a4', // = its D3.6 post-chain digest (the layers join)
   }),
   post_integration: Object.freeze({
-    'scripts/developer-harness-v3/authority/contract.mjs': 'cb43c6ad1280535131395f115c08faafb2da1b17a87bb920d5e458d81fe472b0', // P16 applied (was 4b3476a3... after P15, ba830492... after P14, 67bccdbe... after P12r3, 8c51487d... after P12r2c1, 9cd90c80... after P12r2c, f37e5ba8... before P12r2c)
+    'scripts/developer-harness-v3/authority/contract.mjs': '7a6c2f72be905d03d19e4af5218cbd664b524739b9d7eaefe5820159daaeeee0', // P16 applied (was 4b3476a3... after P15, ba830492... after P14, 67bccdbe... after P12r3, 8c51487d... after P12r2c1, 9cd90c80... after P12r2c, f37e5ba8... before P12r2c)
     'scripts/developer-harness-v3/authority/evaluator.mjs': 'c4947bc52390e2468fb6434501d049e3f028d81f9ac6589fa12d9a1aee6edca3', // R57T1 applied (was 89db7ba0... after R31r1)
     'scripts/developer-harness-v3/authority/evidence.mjs': '39bb7f0e352472f79f21926a37417826b98386d1ca1af7909734e8d59a798800',
     'scripts/developer-harness-v3/lifecycle/lifecycle.mjs': 'ccaf4bf9f1a99f6df716b67132ea0a987f8f7e3f9fde6157f6b85b5eaa016332', // P15 applied (was 8d829a03... after R57T2, 0c4935c0... after P9)

@@ -611,6 +611,10 @@ export const GAMMA_MUTATIONS = [
   ["M864 pre-signing batch (doc 85), P16: the exempt action does not need the isolation attestation","authority/contract.mjs"," && lists(a.required_evidence, 'isolation_attestation')","","v3e4-authority-rules"],
   ["M865 pre-signing batch (doc 85), P16: a delivery action without the delivery_target check loads","authority/contract.mjs","if (DELIVERY_TARGET_ACTIONS.includes(name) && !lists(a.checks, 'delivery_target')) p.push(","if (false) p.push(","v3e4-authority-rules"],
   ["M866 pre-signing batch (doc 85), P16: a new unbound safeguarded action counts as a strengthening","authority/policy-version.mjs","b.class === 'allowed' || (b.class === 'safeguarded' && !(b.checks ?? []).includes('candidate_binding')) ?","b.class === 'allowed' ?","promotion"],
+  ["M867 pre-signing batch (doc 85): two task ids can derive one branch","orchestrator/delivery/state.mjs","  return `dh3/${words}--${createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 32)}`","  return `dh3/${words}`","v3e3-broker-approval"],
+  ["M868 pre-signing batch (doc 85): a task id may be spelled like the derived branch of another task","orchestrator/delivery/state.mjs","/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)","/^[a-z0-9-]+$/.test(id)","v3e3-broker-approval"],
+  ["M869 pre-signing batch (doc 85): the push approval is judged against another policy revision than the signed one","orchestrator/delivery/approval.mjs","patch_digest: t.patch_digest, policy_revision: policy.revision,","patch_digest: t.patch_digest, policy_revision: '0'.repeat(64),","v3e3-broker-approval"],
+  ["M870 pre-signing batch (doc 85), P16: a delivery action declared allowed loads","authority/contract.mjs","if (a.class === 'allowed' && REQUIRED_SAFEGUARDED.includes(name)) p.push(","if (false) p.push(","v3e4-authority-rules"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -965,4 +969,8 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M864: S("CONTRACT INVARIANT (P16): a safeguarded action"),
   M865: S("CONTRACT INVARIANT (P16): every delivery action"),
   M866: S("P16: a new safeguarded action is a strengthening only"),
+  M867: S("TASK BRANCH: the name is one-to-one"),
+  M868: S("TASK BRANCH: the name is one-to-one"),
+  M869: S("PUBLISH APPROVAL END TO END"),
+  M870: S("CONTRACT INVARIANT (P16): an action with a remote"),
 })

@@ -1,10 +1,15 @@
 // Developer Harness V3 (D3.6-C/G/H/J) — durable delivery state: the task-owned branch and PR, explicit milestones, the shared-staging reservation and persisted polling.
 // Everything here is ledger bookkeeping; nothing here performs or authorizes a remote effect.
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 // ------------------------------------------------------------------ the task-owned branch and PR
-/** Deterministic and collision-free per task (a task id is unique): two tasks can never own one branch, and a task can never get a second branch. */
-export const branchFor = (taskId) => `dh3/${String(taskId).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80)}`
+/** Deterministic and one-to-one per task: an id already in branch form (lower-case words joined by single dashes, at most 80 characters) IS the name; every other id gets readable words, `--` and 128 bits of its own
+ * digest. `--` never occurs in the first form, so the two forms never meet: every holder of a SIGNED task id (controller, issuer, broker) derives the branch of exactly that task. */
+export function branchFor(taskId) {
+  const id = String(taskId); if (id.length <= 80 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) return `dh3/${id}`
+  const words = id.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40).replace(/^-+|-+$/g, '') || 'task'
+  return `dh3/${words}--${createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 32)}`
+}
 export function ensureDelivery(L, taskId) {
   return L.tx(() => {
     const d = L.delivery(taskId); if (d) return d

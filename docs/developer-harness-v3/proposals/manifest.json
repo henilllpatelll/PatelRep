@@ -536,15 +536,15 @@
     {
       "id": "P16",
       "file": "P16-d39-review-remediation-r57-r31r1.patch",
-      "sha256": "2eebecb95d75f8242295a8cb3e52b9de1a49d0139464f714718b7d1468272681",
-      "size_bytes": 6370,
+      "sha256": "b8e94337cb266b47e0fb51dcd8f06bf202f40852ccb2a9ecfd38215b52e7e408",
+      "size_bytes": 7245,
       "touches": [
         "docs/developer-harness-v3/authority-contract.json",
         "scripts/developer-harness-v3/authority/contract.mjs",
         "scripts/developer-harness-v3/authority/policy-version.mjs"
       ],
       "protected_class": "V3 authority contract and loader (owner-only; root of trust / authority-state files)",
-      "purpose": "Remediation of the read-only reviews of the R-57 coverage and of R31r1 (2026-12-24, main 05633199; doc 85). (1) access_credential is candidate-bound, so the evaluator requires the security review of the exact candidate for every credential scope, as for every other candidate-bound safeguarded action; (2) validateContract refuses a safeguarded action that is neither candidate-bound nor names the security review; the one exception (PRE_CANDIDATE_ACTIONS: start_bypass_permissions_session) starts an isolated session before a candidate exists and must keep its isolation check and attestation; (3) validateContract refuses a delivery action (DELIVERY_TARGET_ACTIONS, the seven actions the evaluator defines target fields for) without the delivery_target check, so a signed contract cannot omit it; (4) diffPolicy classifies a new safeguarded action without a candidate binding as a weakening (owner ceremony). Tightening only: nothing is activated, no identity, evidence type or credential scope changes.",
+      "purpose": "Remediation of the read-only reviews of the R-57 coverage and of R31r1 (2026-12-24, main 05633199; doc 85). (1) access_credential is candidate-bound, so the evaluator requires the security review of the exact candidate for every credential scope, as for every other candidate-bound safeguarded action; (2) validateContract refuses a safeguarded action that is neither candidate-bound nor names the security review; the one exception (PRE_CANDIDATE_ACTIONS: start_bypass_permissions_session) starts an isolated session before a candidate exists and must keep its isolation check and attestation; (3) validateContract refuses a delivery action (DELIVERY_TARGET_ACTIONS, the seven actions the evaluator defines target fields for) without the delivery_target check, so a signed contract cannot omit it; (4) validateContract refuses a contract that declares one of the thirteen actions with a remote, credential, production, policy or session effect (REQUIRED_SAFEGUARDED) as allowed: they are safeguarded or prohibited, also in a first policy that has no parent to compare with; (5) diffPolicy classifies a new safeguarded action without a candidate binding as a weakening (owner ceremony). Tightening only: nothing is activated, no identity, evidence type or credential scope changes.",
       "status": "proposed",
       "mandatory_for_d34_completion": false,
       "applies_after": [
@@ -563,7 +563,7 @@
         "P15"
       ],
       "activation_prerequisite": "G-DELIVERY-AUTHORITY",
-      "verified": "Pre-signing batch (2026-12-24, disposable clone of feat/dh3-presign-batch): cut LF-exact; post-integration digests in orchestrator/sim/authority-state.mjs, which now also pins authority/policy-version.mjs (its pre-integration digest is the reviewed dh3 pin). Tests v3e4-authority-rules, evaluator, promotion, d36-proposals (exact contract delta) and d39r-post-integration-harness (chain replay and reversal); mutations M860-M866. Results and the independent review: doc 85. The owner applies it byte-for-byte (git apply -p1). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
+      "verified": "Pre-signing batch (2026-12-24, disposable clone of feat/dh3-presign-batch): cut LF-exact; post-integration digests in orchestrator/sim/authority-state.mjs, which now also pins authority/policy-version.mjs (its pre-integration digest is the reviewed dh3 pin). Tests v3e4-authority-rules, evaluator, promotion, d36-proposals (exact contract delta) and d39r-post-integration-harness (chain replay and reversal); mutations M860-M866 and M870. Re-cut once after the independent review, before any application: rule (4) was added. Results and the independent review: doc 85. The owner applies it byte-for-byte (git apply -p1). Lands only through a protected transition (PT entry + pre-merge dh3 re-pin)."
     }
   ],
   "not_patches": [

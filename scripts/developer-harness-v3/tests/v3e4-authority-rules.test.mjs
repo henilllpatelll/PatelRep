@@ -1,7 +1,7 @@
 // Pre-signing batch (doc 85) — the authority and lifecycle rules a delivery rests on, tested WITHOUT the delivery harness (which refuses a changed authority file before any test runs).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DELIVERY_TARGET_ACTIONS, PRE_CANDIDATE_ACTIONS, buildPolicyBundle, loadContractFile, loadPolicy, policyRevision, validateContract } from '../authority/contract.mjs'
+import { DELIVERY_TARGET_ACTIONS, PRE_CANDIDATE_ACTIONS, REQUIRED_SAFEGUARDED, buildPolicyBundle, loadContractFile, loadPolicy, policyRevision, validateContract } from '../authority/contract.mjs'
 import { evaluate } from '../authority/evaluator.mjs'
 import { EvidenceLedger } from '../authority/evidence.mjs'
 import { applyEvent, createTask, loadLifecycle } from '../lifecycle/lifecycle.mjs'
@@ -46,6 +46,15 @@ test('CONTRACT INVARIANT (P16): a safeguarded action is candidate-bound or names
   const start = 'start_bypass_permissions_session'
   assert.deepEqual(problems(drop(start, 'environment_isolation')), [unbound(start)]); assert.deepEqual(problems((c) => { c.actions[start].required_evidence = ['test_results'] }), [unbound(start)])
   assert.deepEqual(problems((c) => { c.actions.start_other_session = structuredClone(c.actions[start]) }), [unbound('start_other_session')], 'the exemption is by exact name')
+})
+
+test('CONTRACT INVARIANT (P16): an action with a remote, credential, production, policy or session effect is safeguarded or prohibited, never allowed, also in a first policy', () => {
+  const live = loadContractFile(); assert.deepEqual([...REQUIRED_SAFEGUARDED].sort(), Object.keys(live.actions).filter((a) => live.actions[a].class === 'safeguarded').sort(), 'every action that is safeguarded today')
+  const load = (name, action) => { const contract = structuredClone(live); contract.actions[name] = action; const b = buildPolicyBundle({ contract, trusted_keys: makeKeys().trusted_keys, parent_revision: null }); return loadPolicy(b, policyRevision(b)) }
+  for (const name of REQUIRED_SAFEGUARDED) {
+    for (const checks of [[], live.actions[name].checks]) assert.deepEqual(load(name, { class: 'allowed', identities: live.actions[name].identities, checks }).problems, ['POLICY.INVALID', `action ${name}: must be safeguarded or prohibited`], name)
+    assert.equal(load(name, { class: 'prohibited', identities: [] }).ok, true, `${name} may be prohibited`)
+  }
 })
 
 test('CONTRACT INVARIANT (P16): every delivery action checks its delivery target; a policy without the check does not load', () => {
