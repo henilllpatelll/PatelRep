@@ -618,6 +618,7 @@ export const GAMMA_MUTATIONS = [
   ["M871 pre-signing batch (doc 85): a first policy that differs from the reviewed contract is signed","ops/owner-signer/policy-cli.mjs","if (differs.length) return refuse(","if (false) return refuse(","v3y-policy-tool"],
   ["M872 pre-signing batch (doc 85): a first policy may change the actions of the reviewed contract","ops/owner-signer/policy-cli.mjs","!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k])","k !== 'actions' && (!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k]))","v3y-policy-tool"],
   ["M873 pre-signing batch (doc 85): a parent under another owner root hides a change of the reviewed contract","ops/owner-signer/policy-cli.mjs","if (parentBundle === null || rootChanged) {","if (parentBundle === null) {","v3y-policy-tool"],
+  ["M874 update A: the short record form replaces the full observation, so a probe loses the usage windows and the reset time","runtime/launcher.mjs","telemetry: t, ...summary, observation }","telemetry: t, observation, ...summary }","d33-launcher"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -979,4 +980,5 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M871: S("sign-policy: a first policy is the reviewed contract"),
   M872: S("sign-policy: a first policy is the reviewed contract"),
   M873: S("sign-policy: a parent under another owner root"),
+  M874: S("runSession returns the FULL observation"),
 })
