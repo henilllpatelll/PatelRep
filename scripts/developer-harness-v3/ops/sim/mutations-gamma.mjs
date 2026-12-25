@@ -613,7 +613,7 @@ export const GAMMA_MUTATIONS = [
   ["M866 pre-signing batch (doc 85), P16: a new unbound safeguarded action counts as a strengthening","authority/policy-version.mjs","b.class === 'allowed' || (b.class === 'safeguarded' && !(b.checks ?? []).includes('candidate_binding')) ?","b.class === 'allowed' ?","promotion"],
   ["M867 pre-signing batch (doc 85): two task ids can derive one branch","orchestrator/delivery/state.mjs","  return `dh3/${words}--${createHash('sha256').update(id, 'utf8').digest('hex').slice(0, 32)}`","  return `dh3/${words}`","v3e3-broker-approval"],
   ["M868 pre-signing batch (doc 85): a task id may be spelled like the derived branch of another task","orchestrator/delivery/state.mjs","/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)","/^[a-z0-9-]+$/.test(id)","v3e3-broker-approval"],
-  ["M869 pre-signing batch (doc 85): the push approval is judged against another policy revision than the signed one","orchestrator/delivery/approval.mjs","patch_digest: t.patch_digest, policy_revision: policy.revision,","patch_digest: t.patch_digest, policy_revision: '0'.repeat(64),","v3e3-broker-approval"],
+  ["M869 pre-signing batch (doc 85): a push approval made under another policy revision is accepted","orchestrator/delivery/approval.mjs","if (!r.ok || r.payload.patch_digest === undefined) return","if ((!r.ok && !r.problems.every((x) => x === 'EVIDENCE.WRONG_POLICY_REVISION')) || r.payload.patch_digest === undefined) return","v3e3-broker-approval"],
   ["M870 pre-signing batch (doc 85), P16: a delivery action declared allowed loads","authority/contract.mjs","if (a.class === 'allowed' && REQUIRED_SAFEGUARDED.includes(name)) p.push(","if (false) p.push(","v3e4-authority-rules"],
 ]
 const S =(...t) => Object.freeze(t)

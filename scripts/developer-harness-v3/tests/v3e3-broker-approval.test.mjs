@@ -234,26 +234,30 @@ test('TASK BRANCH: the name is one-to-one, so an approval signed for one task ne
   assert.deepEqual((await push(w, of('Task.1'), { branch: branchFor('Task.1') })).writes, ['POST /git/refs']); for (const other of ['Task.1', 'TASK-1', 'task_1']) await pushRefused(w, of(other), 'APPROVAL.BRANCH_NOT_THIS_TASK')
 })
 
-/** A simulated world whose test policy ALSO carries a synthetic owner root, so the same bundle can be loaded as a SIGNED policy: the controller's envelopes and the broker then stand under one revision. */
+/** A simulated world whose test policy ALSO carries a synthetic owner root, so the same bundle can be loaded as a SIGNED policy: the controller's envelopes and the broker then stand under one revision. `successor` = the next signed policy: same contract and keys, another revision. */
 async function signedWorld() {
   const seed = await rh(); const saved = JSON.parse(readFileSync(path.join(seed.dirs.root, 'delivery-policy.json'), 'utf8')); const root = tmp(); cpSync(seed.dirs.keys, path.join(root, path.basename(seed.dirs.keys)), { recursive: true }); seed.close()
   const owner = keyPair(); const contract = { ...saved.bundle.contract, owner_root_of_trust: { key_id: TEST_ROOT_KEY_ID, alg: 'ed25519', public_key: owner.spki } }
   const bundle = buildPolicyBundle({ contract, trusted_keys: saved.bundle.trusted_keys, parent_revision: null }); const revision = policyRevision(bundle); writeFileSync(path.join(root, 'delivery-policy.json'), JSON.stringify({ ...saved, bundle, revision }))
-  const h = await rh({ root }); const issued_at = h.clock.now(); const statement = { revision, parent_revision: null, sequence: 1, issued_at, expires_at: issued_at + MAX_POLICY_TTL_MS }
-  const r = loadSignedPolicy({ schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, owner) }, { trustRoot: testTrustRoot({ key_id: TEST_ROOT_KEY_ID, public_key: owner.spki }), now: issued_at })
-  assert.equal(r.ok, true, String(r.problems)); return { h, policy: r.policy }
+  const h = await rh({ root }); const issued_at = h.clock.now(); const trustRoot = testTrustRoot({ key_id: TEST_ROOT_KEY_ID, public_key: owner.spki })
+  const load = (b, sequence, previous = null) => {
+    const statement = { revision: policyRevision(b), parent_revision: b.parent_revision, sequence, issued_at, expires_at: issued_at + MAX_POLICY_TTL_MS }
+    const r = loadSignedPolicy({ schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle: b, statement, signature: signStatement(statement, owner) }, { trustRoot, previous, now: issued_at }); assert.equal(r.ok, true, String(r.problems)); return r.policy
+  }
+  return { h, policy: load(bundle, 1), successor: load(buildPolicyBundle({ contract, trusted_keys: saved.bundle.trusted_keys, parent_revision: revision }), 2, { revision, sequence: 1 }) }
 }
 
 test('PUBLISH APPROVAL END TO END: what the controller really sends passes the real verifier under the same signed policy, only for that commit, tree, branch, task and patch', async () => {
-  const { h, policy } = await signedWorld(); const a = api(h, 'a'); const b = api(h, 'b'); await toMergeEligible(h, a); await toMergeEligible(h, b); assert.equal(h.policy.revision, policy.revision)
+  const { h, policy, successor } = await signedWorld(); const a = api(h, 'a'); const b = api(h, 'b'); await toMergeEligible(h, a); await toMergeEligible(h, b); assert.equal(h.policy.revision, policy.revision)
   const sent = Object.fromEntries([a, b].map((id) => [id, ghOps(h, 'push_ref').find((o) => o.args.branch === branchFor(id)).args])); const at = (id) => Math.max(...sent[id].approval.evidence.map((e) => Date.parse(e.payload.issued_at))) + 1000
-  const ask = (id, { approval = sent[id].approval, now = at(id), ...facts } = {}) => createApprovalVerifier({ policy, clock: () => now }).verify('push_ref', approval, { repository: h.ledger.getTask(id).repository, branch: sent[id].branch, head_sha: sent[id].sha, tree_sha: h.ledger.currentCandidate(id).tree_digest, ...facts })
+  const ask = (id, { approval = sent[id].approval, now = at(id), under = policy, ...facts } = {}) => createApprovalVerifier({ policy: under, clock: () => now }).verify('push_ref', approval, { repository: h.ledger.getTask(id).repository, branch: sent[id].branch, head_sha: sent[id].sha, tree_sha: h.ledger.currentCandidate(id).tree_digest, ...facts })
   for (const id of [a, b]) { assert.equal(sent[id].sha, h.ledger.currentCandidate(id).candidate_sha); assert.deepEqual(ask(id), { ok: true }, 'the real envelopes pass') }
   const no = (o, code) => assert.deepEqual(ask(a, o), { ok: false, code }); const swap = (type, f) => ({ evidence: sent[a].approval.evidence.map((e, i) => (e.payload.evidence_type === type ? f(e, i) : e)) })
   no({ branch: sent[b].branch }, 'BRANCH_NOT_THIS_TASK'); for (const facts of [{ head_sha: SHA('9') }, { tree_sha: SHA('9') }, { repository: 'acme/other' }]) no(facts, 'INVALID_TEST_RESULTS'); no({ approval: sent[b].approval }, 'INVALID_TEST_RESULTS')
   for (const type of ['independent_review', 'security_review']) no({ approval: swap(type, (e, i) => sent[b].approval.evidence[i]) }, `INVALID_${type.toUpperCase()}`)
   for (const field of ['base_sha', 'patch_digest', 'fencing_token', 'task_id']) no({ approval: swap('security_review', (e) => ({ ...e, payload: { ...e.payload, [field]: field === 'fencing_token' ? e.payload.fencing_token + 1 : field === 'task_id' ? b : '9'.repeat(e.payload[field].length) } })) }, 'INVALID_SECURITY_REVIEW')
-  no({ now: at(a) + 8 * 86_400_000 }, 'INVALID_TEST_RESULTS'); no({ now: policy.signed.expires_at + 1 }, 'POLICY_EXPIRED'); h.close()
+  no({ now: at(a) + 8 * 86_400_000 }, 'INVALID_TEST_RESULTS'); no({ now: policy.signed.expires_at + 1 }, 'POLICY_EXPIRED')
+  assert.notEqual(successor.revision, policy.revision); assert.deepEqual(successor.trusted_keys, policy.trusted_keys); no({ under: successor }, 'INVALID_TEST_RESULTS'); h.close() // the same keys, but an approval made under the previous policy
 })
 
 test('MARK READY OBSERVATION: only the exact approved head proves the effect or its absence; a moved head is a conflict', () => {
