@@ -190,6 +190,19 @@ test('sign-policy: the chain must continue the parent exactly', async () => {
   // control
   const r = await cli(signArgs({ bundle: putJson('bundle.json', good), key, sequence: 2, parent: first.file, out: fresh('signed.json') }), [phraseFor(good, 2)]); assert.equal(r.code, 0, r.err)
 })
+test('sign-policy: a first policy is the reviewed contract plus only the owner fields; any other difference is refused before the key is read, also one the loader accepts', async () => {
+  const root = newRoot(); const attempt = async (edit) => {
+    const bundle = makeBundle({ root, edit }); assert.equal(loadPolicy(bundle, policyRevision(bundle)).ok, true, 'the loader alone accepts it'); const out = fresh('first.json')
+    const r = await cli(signArgs({ bundle: putJson('bundle.json', bundle), key: fresh('no-such-key.pem'), out }), [phraseFor(bundle, 1)]); assert.equal(existsSync(out), false); return r
+  }
+  const merge = (f) => (c) => f(c.actions.merge_pull_request)
+  for (const [field, edit] of [
+    ['actions', merge((a) => { a.checks = a.checks.filter((x) => x !== 'migrations') })], ['actions', merge((a) => { a.required_evidence = a.required_evidence.slice(1) })], ['actions', merge((a) => { a.identities = [...a.identities, 'implementer'] })],
+    ['actions', (c) => { delete c.actions.merge_pull_request }], ['limits', (c) => { c.limits.max_changed_paths += 1 }], ['limits', (c) => { c.limits.max_changed_paths -= 1 }], ['protected_paths', (c) => { c.protected_paths = c.protected_paths.slice(1) }], ['added_field', (c) => { c.added_field = true }],
+  ]) { const r = await attempt(edit); assert.equal(r.code, 3, r.err); assert.match(r.err, /REFUSED POLICY_CLI\.FIRST_POLICY_NOT_REVIEWED/); assert.ok(r.err.includes(`differs in: ${field}`), r.err); assert.ok(!r.err.includes('To sign, type exactly')) }
+  for (const edit of [null, (c) => { delete c.live_authority }]) assert.match((await attempt(edit)).err, /REFUSED POLICY_CLI\.KEY_UNREADABLE/, 'the reviewed contract with the owner fields goes on to the key')
+})
+
 test('sign-policy: a bundle the loader would refuse, or that the strict reader refuses, is never signed', async () => {
   const root = newRoot(); const bundle = makeBundle({ root }); const key = put('key.pem', root.pem)
   const attempt = async (file, expect) => { const out = fresh('signed.json'); const r = await cli(signArgs({ bundle: file, key, out }), [phraseFor(bundle, 1)]); assert.equal(r.code, 3, r.err); assert.match(r.err, /REFUSED POLICY_CLI\.BUNDLE_INVALID/); if (expect) assert.ok(r.err.includes(expect), r.err); assert.equal(existsSync(out), false); assert.ok(!r.err.includes('To sign, type exactly')) }

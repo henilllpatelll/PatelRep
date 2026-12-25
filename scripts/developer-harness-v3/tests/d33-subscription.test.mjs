@@ -189,8 +189,8 @@ test('BUILT-IN PLUGINS: only the two guards of the exact pinned CLI version, by 
   for (const n of ['agents-md', 'telemetry', 'plugin-authoring', 'easel']) assert.deepEqual(see([...both, guard(n)]), REFUSED, `${n} is off in the managed settings, so listing it is a mismatch`)
   for (const p of [{ name: 'x', source: 'x@market' }, { ...both[0], source: 'cc-plugin-sec-default@market' }, { ...both[0], source: 'cc-plugin-sec-default@builtin2' }, { ...both[0], source: 'evil@cc-plugin-sec-default@builtin' }, { name: 'evil', source: both[0].source }, { ...both[0], source: both[1].source }, { ...both[0], source: '?' }]) assert.deepEqual(see([p]), REFUSED, JSON.stringify(p))
   assert.deepEqual(see([both[0], both[0]]), REFUSED, 'a repeated entry hides a second plugin'); for (const missing of [null, undefined]) assert.deepEqual(see(missing), REFUSED, 'a missing field is a mismatch')
-  // the telemetry parser keeps 100 entries at most: a foreign plugin behind them is still refused
-  const long = telemetryOf(JSON.stringify({ type: 'system', subtype: 'init', apiKeySource: 'none', plugins: [...Array(100).fill(both[0]), { name: 'x', source: 'x@market' }] })).init; assert.equal(long.plugins.length, 100); assert.deepEqual(verifyInit(long, {}), REFUSED)
+  // the telemetry parser keeps 100 entries at most: nothing can hide behind them, because 100 entries must repeat an allowed name and a repeat is refused
+  const long = telemetryOf(JSON.stringify({ type: 'system', subtype: 'init', claude_code_version: '2.1.331', apiKeySource: 'none', plugins: [...Array(100).fill(both[0]), { name: 'x', source: 'x@market' }] })).init; assert.equal(long.plugins.length, 100); assert.deepEqual(verifyInit(long, { version: '2.1.331' }), REFUSED)
   // another version, no version or an inherited name has no row: nothing is allowed there
   for (const version of ['2.1.332', '2.1.33', undefined, 'constructor']) assert.deepEqual(verifyInit({ ...init, claude_code_version: version, plugins: both }, { version }), REFUSED, String(version))
   assert.ok(Object.isFrozen(CLI_BUILTIN_PLUGINS) && Object.values(CLI_BUILTIN_PLUGINS).every(Object.isFrozen))

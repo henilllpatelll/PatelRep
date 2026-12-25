@@ -615,6 +615,8 @@ export const GAMMA_MUTATIONS = [
   ["M868 pre-signing batch (doc 85): a task id may be spelled like the derived branch of another task","orchestrator/delivery/state.mjs","/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)","/^[a-z0-9-]+$/.test(id)","v3e3-broker-approval"],
   ["M869 pre-signing batch (doc 85): a push approval made under another policy revision is accepted","orchestrator/delivery/approval.mjs","if (!r.ok || r.payload.patch_digest === undefined) return","if ((!r.ok && !r.problems.every((x) => x === 'EVIDENCE.WRONG_POLICY_REVISION')) || r.payload.patch_digest === undefined) return","v3e3-broker-approval"],
   ["M870 pre-signing batch (doc 85), P16: a delivery action declared allowed loads","authority/contract.mjs","if (a.class === 'allowed' && REQUIRED_SAFEGUARDED.includes(name)) p.push(","if (false) p.push(","v3e4-authority-rules"],
+  ["M871 pre-signing batch (doc 85): a first policy that differs from the reviewed contract is signed","ops/owner-signer/policy-cli.mjs","if (differs.length) return refuse(","if (false) return refuse(","v3y-policy-tool"],
+  ["M872 pre-signing batch (doc 85): a first policy may change the actions of the reviewed contract","ops/owner-signer/policy-cli.mjs","!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k])","k !== 'actions' && (!Object.hasOwn(contract, k) || digestOf(reviewed[k]) !== digestOf(contract[k]))","v3y-policy-tool"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -973,4 +975,6 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M868: S("TASK BRANCH: the name is one-to-one"),
   M869: S("PUBLISH APPROVAL END TO END"),
   M870: S("CONTRACT INVARIANT (P16): an action with a remote"),
+  M871: S("sign-policy: a first policy is the reviewed contract"),
+  M872: S("sign-policy: a first policy is the reviewed contract"),
 })
