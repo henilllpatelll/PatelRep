@@ -5,7 +5,8 @@
 // What it does, in this order, refusing with a FIXED exit code and a fixed `REFUSED <CODE>` line on any failure (no exception text ever leaves this process):
 //   1. reads the challenge DOCUMENT (JSON, or the base64url form the dashboard / Telegram carry) from a file or from the first line of stdin (`-`);
 //   2. validates it strictly (`checkChallengeDoc`), checks that it has not expired and is not from the future, and (when given) that it commits to the id the controller displayed (`--expect-id`);
-//   3. confirms the signing key exists and is not deactivated BEFORE asking the owner anything;
+//   3. confirms the signing key exists, is not deactivated and OPENS before the owner is shown the request. An encrypted key reads its passphrase as the next stdin line (after the document line, when
+//      there is one), as a plain line with no terminal masking: pipe it in when the screen is observed. The passphrase is never printed and never counts as the confirmation;
 //   4. PRINTS the full human text REGENERATED FROM THE DOCUMENT (`renderChallenge`: task, action, repository, the actual blocker reason and codes, state, consequences, binding, expiry): a bare hash
 //      is never a confirmation;
 //   5. requires the owner to TYPE an exact phrase derived from the document, `SIGN <ACTION> <task_id>`. Anything else (a bare `y`, an empty line, a wrong phrase, end-of-input, a timeout) is a refusal.
@@ -13,15 +14,15 @@
 //   6. signs ONLY through `signOwnerDecision` (which re-derives the text again and signs only the text that was shown), and writes the signed envelope (base64url wire form) to stdout or `--out`.
 // Human text goes to STDERR so that stdout is exactly the envelope and can be redirected.
 //
-// Key custody: the private key is read only here, from `--key-dir`, in this process. It is never accepted on the command line, never printed, never written anywhere. Real enrolment and real key
-// custody (the owner's device) remain deferred to D3.9; the tests use disposable throw-away keys.
-// Imports are deliberately minimal: the document module, the signer and Node built-ins; NOTHING from the controller, the ledger, the dashboard or Telegram.
+// Key custody: the private key is read only here, from `--key-dir`, in this process. Neither it nor its passphrase is ever accepted on the command line, printed or written anywhere. The owner's real key
+// is made on the owner's device by `policy-cli.mjs decision-keygen` (always encrypted); the tests use disposable throw-away keys.
+// Imports are deliberately minimal: the document module, the signer, the owner key loader and Node built-ins; NOTHING from the controller, the ledger, the dashboard or Telegram.
 import { createInterface } from 'node:readline'
 import { closeSync, openSync, readFileSync, writeSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { checkChallengeDoc, challengeIdOf, decodeEnvelope, renderChallenge } from '../owner/document.mjs'
 import { signOwnerDecision, encodeEnvelope } from './signer.mjs'
-import { loadSigningKey } from '../../orchestrator/issuer/key-custody.mjs'
+import { loadOwnerKey } from './owner-key.mjs'
 
 /** Fixed exit codes. 0 is the ONLY success. */
 export const EXIT = Object.freeze({ SIGNED: 0, USAGE: 2, CHALLENGE: 3, EXPIRED: 4, NOT_CONFIRMED: 5, KEY: 6, IO: 7 })
@@ -69,18 +70,24 @@ export async function run({ argv, stdin, stdout, stderr, nowMs = Date.now() }) {
   if (now >= doc.expires_at) { rl.close(); return refuse('SIGNER.CHALLENGE_EXPIRED', EXIT.EXPIRED) }
   if (doc.issued_at > now + 60_000) { rl.close(); return refuse('SIGNER.CHALLENGE_FROM_THE_FUTURE', EXIT.EXPIRED) }
   if (o['--expect-id'] !== undefined && o['--expect-id'] !== challengeIdOf(doc)) { rl.close(); return refuse('SIGNER.ID_DOES_NOT_COMMIT_TO_DOCUMENT', EXIT.CHALLENGE) }
-  const k = loadSigningKey(o['--key-dir'], o['--key-id']); if (!k.ok) { rl.close(); return refuse(k.code, EXIT.KEY) } // before the owner is asked anything
+  const deadline = Date.now() + Math.max(1000, Math.min(o['--timeout-ms'] ? Number(o['--timeout-ms']) || 0 : 600_000, doc.expires_at - now, 600_000)) // one limit for the passphrase and the phrase together, bounded by the request's own expiry
+  let passphrase = null; let k = loadOwnerKey(o['--key-dir'], o['--key-id'])
+  if (k.code === 'KEY.PASSPHRASE_REQUIRED') {
+    say('The signing key is encrypted. Type its passphrase (what you type is visible here).')
+    passphrase = (await nextLine(Math.min(120_000, deadline - Date.now())))?.replace(/\r$/, '') ?? null
+    k = loadOwnerKey(o['--key-dir'], o['--key-id'], passphrase)
+  }
+  if (!k.ok) { rl.close(); return refuse(k.code, EXIT.KEY) } // before the owner is shown a request that cannot be signed
 
   const text = renderChallenge(doc); const phrase = confirmationPhrase(doc)
   say('================ OWNER DECISION — READ BEFORE SIGNING ================'); say(text); say('======================================================================')
   say(`To sign, type exactly:  ${phrase}`); say('Anything else (including "y", an empty line, or closing input) cancels. Nothing has been signed.')
-  const timeoutMs = Math.max(1000, Math.min(o['--timeout-ms'] ? Number(o['--timeout-ms']) || 0 : 600_000, doc.expires_at - now, 600_000))
-  const typed = await nextLine(timeoutMs); rl.close()
+  const typed = await nextLine(Math.max(1000, deadline - Date.now())); rl.close()
   if (typed === null) return refuse('SIGNER.OWNER_DID_NOT_CONFIRM', EXIT.NOT_CONFIRMED)
   if (typed.replace(/\r$/, '') !== phrase) return refuse('SIGNER.OWNER_DID_NOT_CONFIRM', EXIT.NOT_CONFIRMED)
 
   // the signer regenerates the text itself; the confirmation only counts if it is EXACTLY the text the owner was shown
-  const r = signOwnerDecision({ document: doc, claimedId: o['--expect-id'] ?? null, keyDir: o['--key-dir'], keyId: o['--key-id'], confirm: (t) => t === text, now, issuerIdentity: issuer })
+  const r = signOwnerDecision({ document: doc, claimedId: o['--expect-id'] ?? null, keyDir: o['--key-dir'], keyId: o['--key-id'], passphrase, confirm: (t) => t === text, now, issuerIdentity: issuer })
   if (!r.ok) return refuse(r.code, r.code.startsWith('KEY.') ? EXIT.KEY : EXIT.CHALLENGE)
   const wire = encodeEnvelope(r.envelope)
   if (o['--out'] !== undefined) {

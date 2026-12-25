@@ -624,6 +624,12 @@ export const GAMMA_MUTATIONS = [
   ["M877 update A: a retry hides a low-memory reading of the host sample","isolation/acceptance-rules.mjs","if (v <= 1024) flag(","if (a.outcome === 'accepted' && v <= 1024) flag(","d33-sampler-retry"],
   ["M878 update A: a retry hides a sampler that timed out or could not start","isolation/acceptance-rules.mjs","if (ADVERSE_TOOL_ERRORS.includes(a.error) || ","if (","d33-sampler-retry"],
   ["M879 update A: a retry hides a working set above the memory limit","isolation/acceptance-rules.mjs","if (!(a.working_set_mb <= o.memoryLimitMb)) flag(","if (a.outcome === 'accepted' && !(a.working_set_mb <= o.memoryLimitMb)) flag(","d33-sampler-retry"],
+  ["M880 update A: the owner decision key is stored unencrypted","ops/owner-signer/policy-cli.mjs","const encryptedPem = privateKey.export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase })","const encryptedPem = privateKey.export({ type: 'pkcs8', format: 'pem' })","v3y-policy-tool"],
+  ["M881 update A: a short passphrase is accepted for the owner decision key","ops/owner-signer/policy-cli.mjs","if (passphrase.length < MIN_PASSPHRASE) return","if (false) return","v3y-policy-tool"],
+  ["M882 update A: the owner decision key is registered under another identity","ops/owner-signer/policy-cli.mjs","const entry = { identity: 'owner', alg","const entry = { identity: 'orchestrator', alg","v3y-policy-tool"],
+  ["M883 update A: the right passphrase opens a deactivated owner key","ops/owner-signer/owner-key.mjs","if (k.ok || k.code !== 'KEY.UNREADABLE') return k","if (k.ok) return k","d38-rem-signer"],
+  ["M884 update A: the signing client shows the request before the key opens","ops/owner-signer/cli.mjs","  if (!k.ok) { rl.close(); return refuse(k.code, EXIT.KEY) } //","  if (false) { rl.close(); return refuse(k.code, EXIT.KEY) } //","d38-rem-signer"],
+  ["M885 update A: the passphrase does not reach the signer","ops/owner-signer/cli.mjs","keyId: o['--key-id'], passphrase, confirm","keyId: o['--key-id'], confirm","d38-rem-signer"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -991,4 +997,10 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M877: S("host sample after the allocation: a retry never removes"),
   M878: S("host sample after the allocation: a retry never removes"),
   M879: S("host sample after the allocation: a retry never removes"),
+  M880: S("decision-keygen: writes one encrypted key file"),
+  M881: S("decision-keygen: a short, missing or mismatched passphrase"),
+  M882: S("decision-keygen: writes one encrypted key file"),
+  M883: S("ENCRYPTED OWNER KEY (refusals)"),
+  M884: S("ENCRYPTED OWNER KEY (refusals)"),
+  M885: S("ENCRYPTED OWNER KEY: the client reads the passphrase"),
 })

@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { CONTRACT_PATH, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, buildPolicyBundle, checkSignedPolicyDocument, isSignedPolicy, loadContractFile, loadPolicy, loadSignedPolicy, policyRevision, policySigningMessage } from '../authority/contract.mjs'
+import { CONTRACT_PATH, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, buildPolicyBundle, checkSignedPolicyDocument, isSignedPolicy, loadContractFile, loadPolicy, loadSignedPolicy, policyRevision, policySigningMessage, validateTrustedKeys } from '../authority/contract.mjs'
 import { parseTrustRootText, testTrustRoot, trustRootFingerprint } from '../authority/trust-root.mjs'
 import { MAX_DEPTH, parseStrictJson } from '../lib/strict-json.mjs'
 import { run as policyRun } from '../ops/owner-signer/policy-cli.mjs'
@@ -307,6 +307,33 @@ test('root-keygen: refuses an out dir inside a git repository, a test- or malfor
   const dup = await cli(['root-keygen', '--key-id', 'owner-root-1', '--key-id', 'owner-root-2', '--out-dir', ok]); assert.equal(dup.code, 2)
   const noDir = await cli(['root-keygen', '--key-id', 'owner-root-1']); assert.equal(noDir.code, 2)
   assert.deepEqual(readdirSafe(ok), [], 'nothing was written by any refusal')
+})
+// ------------------------------------------------------------------------------------------------ decision-keygen
+const DPASS = 'five random words go here'
+const decisionArgs = (dir, o = {}) => { const a = { id: 'owner-decision-1', nb: '2026-12-20T00:00:00Z', na: '2027-12-20T00:00:00Z', ...o }; return ['decision-keygen', '--key-id', a.id, '--out-dir', dir, '--not-before', a.nb, '--not-after', a.na] }
+test('decision-keygen: writes one encrypted key file and prints a trusted_keys entry for the owner that a signed policy accepts', async () => {
+  const dir = fresh('decision'); mkdirSync(dir)
+  const r = await cli(decisionArgs(dir), [DPASS, DPASS]); assert.equal(r.code, 0, r.err); assert.deepEqual(readdirSync(dir), ['owner-decision-1.pem'], 'only the key file, under the name the signing client loads')
+  const pem = readFileSync(path.join(dir, 'owner-decision-1.pem'), 'utf8'); assert.match(pem, /^-----BEGIN ENCRYPTED PRIVATE KEY-----/); assert.throws(() => createPrivateKey(pem))
+  const entry = JSON.parse(r.out); const e = entry['owner-decision-1']; assert.deepEqual(Object.keys(entry), ['owner-decision-1'])
+  assert.deepEqual(e, { identity: 'owner', alg: 'ed25519', public_key: createPublicKey(createPrivateKey({ key: pem, passphrase: DPASS })).export({ type: 'spki', format: 'der' }).toString('base64'), not_before: '2026-12-20T00:00:00Z', not_after: '2027-12-20T00:00:00Z' })
+  assert.deepEqual(validateTrustedKeys({ ...KEYS.trusted_keys, ...entry }, loadContractFile()), []); assert.ok(r.err.includes(`KEY FINGERPRINT ${createHash('sha256').update(Buffer.from(e.public_key, 'base64')).digest('hex')}`))
+  for (const secret of [DPASS, 'PRIVATE KEY', pem.split('\n')[1]]) assert.ok(!r.out.includes(secret) && !r.err.includes(secret), 'no private material and no passphrase is printed')
+  // the owner's root signs a policy that carries the entry; the same key as root AND decision key is refused by the loader
+  const root = newRoot(); const bundle = makeBundle({ root }); bundle.trusted_keys = { ...bundle.trusted_keys, ...entry }; const signed = await signOk({ root, bundle }); assert.match(signed.err, /owner-decision-1 \| owner \| 2026-12-20T00:00:00Z/)
+  const both = makeBundle({ root: { ...root, spki: e.public_key } }); both.trusted_keys = { ...both.trusted_keys, ...entry }; assert.equal(loadPolicy(both, policyRevision(both)).ok, false, 'one key never holds both roles')
+  const again = await cli(decisionArgs(dir), [DPASS, DPASS]); assert.equal(again.code, 7); assert.equal(readFileSync(path.join(dir, 'owner-decision-1.pem'), 'utf8'), pem, 'never overwritten')
+})
+test('decision-keygen: a short, missing or mismatched passphrase, a bad window, id or directory and any other option are refused and nothing is written', async () => {
+  const dir = fresh('decision'); mkdirSync(dir)
+  for (const [name, lines, code] of [['15 characters', ['a'.repeat(15), 'a'.repeat(15)], 'PASSPHRASE_TOO_SHORT'], ['mismatch', [DPASS, `${DPASS}x`], 'PASSPHRASE_INVALID'], ['one line', [DPASS], 'PASSPHRASE_INVALID'], ['empty', ['', ''], 'PASSPHRASE_INVALID'], ['none', [], 'PASSPHRASE_INVALID']]) {
+    const x = await cli(decisionArgs(dir), lines); assert.equal(x.code, 6, name); assert.match(x.err, new RegExp(`REFUSED POLICY_CLI\\.${code}`), name); assert.equal(x.out, '', name)
+  }
+  for (const [name, o] of [['reversed', { nb: '2027-12-20T00:00:00Z', na: '2026-12-20T00:00:00Z' }], ['empty window', { na: '2026-12-20T00:00:00Z' }], ['not a date', { na: 'next year' }], ['no such day', { na: '2027-02-31T00:00:00Z' }]]) { const x = await cli(decisionArgs(dir, o), [DPASS, DPASS]); assert.equal(x.code, 2, name); assert.match(x.err, /VALIDITY_INVALID/, name) }
+  for (const id of ['test-owner-1', 'nul', '../x']) assert.match((await cli(decisionArgs(dir, { id }), [DPASS, DPASS])).err, /KEY_ID_INVALID/, id)
+  assert.match((await cli(decisionArgs(path.join(fakeRepo('dir'), 'sub')), [DPASS, DPASS])).err, /OUT_DIR_IN_REPOSITORY/); assert.match((await cli(decisionArgs('relative'), [DPASS, DPASS])).err, /OUT_DIR_INVALID/)
+  for (const extra of [['--unencrypted'], ['--passphrase'], ['--passphrase', DPASS], ['--identity', 'merger']]) assert.match((await cli([...decisionArgs(dir), ...extra], [DPASS, DPASS])).err, /REFUSED POLICY_CLI\.USAGE/, extra[0])
+  assert.match((await cli(decisionArgs(dir).slice(0, -2), [DPASS, DPASS])).err, /REFUSED POLICY_CLI\.USAGE/); assert.deepEqual(readdirSync(dir), [], 'nothing was written by any refusal')
 })
 function readdirSafe(d) { return existsSync(d) ? readdirSync(d) : [] }
 

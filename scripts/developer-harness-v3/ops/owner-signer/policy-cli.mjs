@@ -1,7 +1,8 @@
-// Developer Harness V3 (Track 1 PR-2, P14; review item L5) — the OWNER POLICY TOOLS: sign a policy statement, and create the owner root key. One command line, run as its OWN PROCESS.
+// Developer Harness V3 (Track 1 PR-2, P14; review item L5) — the OWNER POLICY TOOLS: sign a policy statement, and create the owner's two keys (the root key and the decision key). One command line, run as its OWN PROCESS.
 //
 //   node policy-cli.mjs sign-policy --bundle <file> --key <PKCS#8 PEM file> --key-id <id> --sequence <n> [--parent <signed envelope file>] --expires-in-days <1..30> --out <file> [--now <ms>] [--timeout-ms <ms>]
 //   node policy-cli.mjs root-keygen --key-id <id> --out-dir <dir> [--passphrase]
+//   node policy-cli.mjs decision-keygen --key-id <id> --out-dir <dir> --not-before <iso> --not-after <iso>
 //
 // WHERE IT RUNS: on the owner's SEPARATE SIGNING DEVICE (never on the host that runs the controller, never inside a worker or candidate environment). It is an ordinary file, NOT a dh3 subcommand: no
 // dh3 process, controller, ledger, dashboard or Telegram code is imported. The only authority modules it reads are the loader's own pure checks (authority/contract.mjs), the trust-root text rules
@@ -30,18 +31,23 @@
 // <id>.root-private.pem (exclusive, 0600) and <id>.owner-root.json (the canonical owner-root descriptor), prints the owner_root_of_trust JSON on STDOUT, and prints the fingerprint and the install step
 // on stderr. The install step is the owner's alone: create %ProgramFiles%\PatelRep\dh3-trust as administrator, copy <id>.owner-root.json there as owner-root.json, run `icacls <that file> /setowner *S-1-5-32-544 /L`, then on the host run `node ops/custody/issuer-keygen.mjs installed-root` and confirm its fingerprint equals the one root-keygen printed.
 //
+// decision-keygen: creates the owner DECISION key (identity `owner`: it signs owner_decision evidence through cli.mjs, never a policy; the loader refuses one key in both roles). The --key-id and --out-dir rules are
+// root-keygen's. It is ALWAYS stored encrypted: the passphrase is read twice from stdin and must have at least 16 characters; there is no option for an unencrypted key. It writes only <id>.pem (exclusive,
+// 0600; the name cli.mjs loads) and prints on STDOUT the trusted_keys entry `{<id>: {identity, alg, public_key, not_before, not_after}}`, in the same form as `issuer-keygen.mjs generate` and accepted by the
+// loader's own check BEFORE anything is written. The entry takes effect only in a policy the owner signs. issuer-keygen keeps refusing any device but the Windows host, whose key-directory ACL it checks.
+//
 // What it NEVER does: print, log or transmit private material or the passphrase; accept a private key or passphrase on the command line; sign without the typed phrase; sign a bundle the loader would
 // refuse; sign under a key that is not the bundle's own owner root; overwrite a file; use the network; read or write anything but the files named on its command line. Human text goes to STDERR; stdout
-// stays empty for sign-policy and carries only the public root descriptor for root-keygen. The passphrase is read from stdin as a plain line (no terminal masking): pipe it in if the screen is observed.
+// stays empty for sign-policy and carries only the public half for root-keygen and decision-keygen. The passphrase is read from stdin as a plain line (no terminal masking): pipe it in if the screen is observed.
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign } from 'node:crypto'
 import { closeSync, existsSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
-import { CONTRACT_PATH, MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, checkSignedPolicyDocument, ed25519KeyIdentity, loadPolicy, policyRevision, policySigningMessage } from '../../authority/contract.mjs'
+import { CONTRACT_PATH, MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, checkSignedPolicyDocument, ed25519KeyIdentity, loadContractFile, loadPolicy, policyRevision, policySigningMessage, validateTrustedKeys } from '../../authority/contract.mjs'
 import { diffPolicy } from '../../authority/policy-version.mjs'
 import { canonicalTrustRootText, trustRootFingerprint } from '../../authority/trust-root.mjs'
-import { digestOf, isPlainObject } from '../../lib/canonical.mjs'
+import { digestOf, isPlainObject, v as valid } from '../../lib/canonical.mjs'
 import { parseStrictJson } from '../../lib/strict-json.mjs'
 
 /** Fixed exit codes. 0 is the ONLY success. */
@@ -55,6 +61,8 @@ const RESERVED_DEVICE = /^(?:con|prn|aux|nul|com\d|lpt\d)$/
 const SIGN_OPTS = new Set(['--bundle', '--key', '--key-id', '--sequence', '--parent', '--expires-in-days', '--out', '--now', '--timeout-ms'])
 const KEYGEN_OPTS = new Set(['--key-id', '--out-dir'])
 const KEYGEN_FLAGS = new Set(['--passphrase'])
+const DECISION_KEYGEN_OPTS = new Set(['--key-id', '--out-dir', '--not-before', '--not-after'])
+const MIN_PASSPHRASE = 16
 /** The only contract fields the owner ceremony adds to the reviewed contract. */
 export const CEREMONY_FIELDS = Object.freeze(['owner_root_of_trust', 'owner_actions', 'live_authority'])
 /** The top-level fields in which a contract differs from the reviewed one, apart from the added ceremony fields. */
@@ -114,7 +122,8 @@ export async function run({ argv, stdin, stdout, stderr, nowMs = Date.now() }) {
   const [sub, ...rest] = argv
   if (sub === 'sign-policy') return signPolicy(rest, { stdin, stdout, say, refuse, nowMs })
   if (sub === 'root-keygen') return rootKeygen(rest, { stdin, stdout, say, refuse })
-  return refuse('USAGE', EXIT.USAGE, 'subcommand must be sign-policy or root-keygen')
+  if (sub === 'decision-keygen') return decisionKeygen(rest, { stdin, stdout, say, refuse })
+  return refuse('USAGE', EXIT.USAGE, 'subcommand must be sign-policy, root-keygen or decision-keygen')
 }
 
 async function signPolicy(args, { stdin, say, refuse, nowMs }) {
@@ -246,23 +255,33 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   return EXIT.SIGNED
 }
 
-async function rootKeygen(args, { stdin, stdout, say, refuse }) {
-  const o = parseArgs(args, KEYGEN_OPTS, KEYGEN_FLAGS); if (!o || !Object.hasOwn(o, '--key-id') || !Object.hasOwn(o, '--out-dir')) return refuse('USAGE', EXIT.USAGE)
-  const keyId = o['--key-id']
+/** The key id and output directory rules of both key generators. @returns {number|null} the exit code of a refusal */
+function keyPlaceRefused(keyId, dir, refuse) {
   if (!ROOT_KEY_ID.test(keyId) || keyId.startsWith('test-') || RESERVED_DEVICE.test(keyId.split('.')[0])) return refuse('KEY_ID_INVALID', EXIT.USAGE, 'key id: /^[a-z][a-z0-9._-]{2,63}$/, never test-, never a Windows device name (con, nul, com1, ...)')
-  const dir = o['--out-dir']
   if (!path.isAbsolute(dir) || dir.includes('\0')) return refuse('OUT_DIR_INVALID', EXIT.USAGE, '--out-dir must be an absolute path')
   try { if (!statSync(dir).isDirectory()) throw new Error('not a directory') } catch { return refuse('OUT_DIR_INVALID', EXIT.USAGE, '--out-dir must be an existing directory') }
   if (insideGitRepository(dir)) return refuse('OUT_DIR_IN_REPOSITORY', EXIT.INPUT, 'a private key must never be created inside a git repository')
+  return null
+}
+/** A new passphrase: two identical, non-empty stdin lines. @returns {Promise<string|null>} */
+async function newPassphrase(stdin) {
+  const input = lineSource(stdin)
+  const a = await input.nextLine(120_000); const b = await input.nextLine(120_000); input.close()
+  const p1 = a?.replace(/\r$/, ''); const p2 = b?.replace(/\r$/, '')
+  return p1 && p1 === p2 ? p1 : null
+}
+const PASSPHRASE_RULE = 'the passphrase must be given twice on stdin, identical and non-empty'
+
+async function rootKeygen(args, { stdin, stdout, say, refuse }) {
+  const o = parseArgs(args, KEYGEN_OPTS, KEYGEN_FLAGS); if (!o || !Object.hasOwn(o, '--key-id') || !Object.hasOwn(o, '--out-dir')) return refuse('USAGE', EXIT.USAGE)
+  const keyId = o['--key-id']; const dir = o['--out-dir']
+  const refused = keyPlaceRefused(keyId, dir, refuse); if (refused !== null) return refused
   const privFile = path.join(dir, `${keyId}.root-private.pem`); const pubFile = path.join(dir, `${keyId}.owner-root.json`)
   if (existsSync(privFile) || existsSync(pubFile)) return refuse('OUTPUT_NOT_WRITTEN', EXIT.IO, 'an output file already exists; this tool never overwrites')
   let passphrase
   if (o['--passphrase'] === true) {
-    const input = lineSource(stdin)
-    const a = await input.nextLine(120_000); const b = await input.nextLine(120_000); input.close()
-    const p1 = a?.replace(/\r$/, ''); const p2 = b?.replace(/\r$/, '')
-    if (!p1 || p1 !== p2) return refuse('PASSPHRASE_INVALID', EXIT.KEY, 'the passphrase must be given twice on stdin, identical and non-empty')
-    passphrase = p1
+    passphrase = await newPassphrase(stdin)
+    if (passphrase === null) return refuse('PASSPHRASE_INVALID', EXIT.KEY, PASSPHRASE_RULE)
   }
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const publicB64 = publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
@@ -284,6 +303,29 @@ async function rootKeygen(args, { stdin, stdout, say, refuse }) {
   say('  3. run: icacls "%ProgramFiles%\\PatelRep\\dh3-trust\\owner-root.json" /setowner *S-1-5-32-544 /L')
   say('  4. then, on the host, run: node ops/custody/issuer-keygen.mjs installed-root')
   say(`     and confirm the fingerprint it prints equals ${fp}.`)
+  return EXIT.SIGNED
+}
+
+async function decisionKeygen(args, { stdin, stdout, say, refuse }) {
+  const o = parseArgs(args, DECISION_KEYGEN_OPTS); if (!o || ![...DECISION_KEYGEN_OPTS].every((k) => Object.hasOwn(o, k))) return refuse('USAGE', EXIT.USAGE)
+  const keyId = o['--key-id']; const dir = o['--out-dir']; const notBefore = o['--not-before']; const notAfter = o['--not-after']
+  const refused = keyPlaceRefused(keyId, dir, refuse); if (refused !== null) return refused
+  if (!valid.iso(notBefore) || !valid.iso(notAfter) || Date.parse(notAfter) <= Date.parse(notBefore)) return refuse('VALIDITY_INVALID', EXIT.USAGE, '--not-before and --not-after are ISO times such as 2027-01-31T00:00:00Z, the second one later')
+  const file = path.join(dir, `${keyId}.pem`)
+  if (existsSync(file)) return refuse('OUTPUT_NOT_WRITTEN', EXIT.IO, 'the key file already exists; this tool never overwrites')
+  const passphrase = await newPassphrase(stdin)
+  if (passphrase === null) return refuse('PASSPHRASE_INVALID', EXIT.KEY, PASSPHRASE_RULE)
+  if (passphrase.length < MIN_PASSPHRASE) return refuse('PASSPHRASE_TOO_SHORT', EXIT.KEY, `the passphrase needs at least ${MIN_PASSPHRASE} characters`)
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+  const entry = { identity: 'owner', alg: 'ed25519', public_key: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), not_before: notBefore, not_after: notAfter }
+  let problems; try { problems = validateTrustedKeys({ [keyId]: entry }, loadContractFile()) } catch { return refuse('REVIEWED_CONTRACT_UNREADABLE', EXIT.INPUT) }
+  if (problems.length) return refuse('ENTRY_NOT_ACCEPTED', EXIT.SELF_CHECK, problems.slice(0, 3).map(safe).join(' | '))
+  const encryptedPem = privateKey.export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase })
+  try { const fd = openSync(file, 'wx', 0o600); try { writeSync(fd, encryptedPem) } finally { closeSync(fd) } } catch { return refuse('OUTPUT_NOT_WRITTEN', EXIT.IO) }
+  stdout.write(`${JSON.stringify({ [keyId]: entry }, null, 2)}\n`)
+  say(`KEY FINGERPRINT ${trustRootFingerprint(entry.public_key)} (sha256 of the DER public key)`)
+  say(`Private key, encrypted (keep it ONLY on this signing device): ${file}`)
+  say('Put the trusted_keys entry above into the next policy. It takes effect only in a policy you sign (sign-policy); this tool registers nothing.')
   return EXIT.SIGNED
 }
 
