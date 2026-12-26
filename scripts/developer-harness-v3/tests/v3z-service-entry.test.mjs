@@ -329,8 +329,8 @@ test('production wiring (L4) and codes (L3): only supervisor-main.mjs imports th
   assert.deepEqual(importers, ['transports/supervisor/supervisor-main.mjs'])
   const main = readFileSync(path.join(V3, 'transports', 'supervisor', 'supervisor-main.mjs'), 'utf8').replace(/\/\/[^\n]*/g, '')
   assert.ok(main.includes('runMain(process.argv.slice(2), { readTrustRoot: readInstalledTrustRoot })') && !/deps|testTrustRoot|collect|clock|launcher|endpoint/i.test(main), 'no test seam reaches the production wrapper')
-  const entry = readFileSync(path.join(V3, 'transports', 'service-entry.mjs'), 'utf8').replace(/\/\/[^\n]*/g, '')
-  assert.ok(/setInterval\(/.test(entry) && !/setTimeout\(/.test(entry), 'a short interval, never one long timer (setTimeout overflows above 24.8 days)'); assert.ok(!/testTrustRoot/.test(entry) && !/MAX_SAFE_INTEGER/.test(entry), 'F7: the real clock only: no MAX timestamp is made by the entry')
+  const code = (f) => readFileSync(path.join(V3, 'transports', f), 'utf8').replace(/\/\/[^\n]*/g, ''); const common = code('service-common.mjs'); const both = code('service-entry.mjs') + common
+  assert.ok(/setInterval\(/.test(common) && !/setTimeout\(/.test(both), 'a short interval, never one long timer (setTimeout overflows above 24.8 days)'); assert.ok(!/testTrustRoot/.test(both) && !/MAX_SAFE_INTEGER/.test(both), 'F7: the real clock only: no MAX timestamp is made by the entry')
   const tokenName = ['ghp', 'A'.repeat(30)].join('_'); assert.equal(serviceConfigProblem({ [tokenName]: 1 }, { platform: 'win32' }), 'SERVICE.CONFIG_UNKNOWN_KEY:?', 'a credential-shaped key is never echoed')
 })
 

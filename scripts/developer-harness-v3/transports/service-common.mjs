@@ -7,13 +7,15 @@
 //   loadPolicyForRoles    owner root, signed policy, accepted-revision store (read only), the owner's pin, the live authority for the given roles
 //   writeServiceStatus    the bounded status file (best effort, never creates a directory)
 //   runtimeReport         the facts an owner needs to write the signed policy's runtime pin
+//   holdService           the end of every start: the accepted revision is stored ONLY after serving, the status, the policy's expiry while serving, the orderly stop
+//   runServiceMain        the process behaviour of a main program: usage, configuration, root gate, modes, trust root, serve (one fixed order)
 import { lstatSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DRIVE_PATH, aclProblems, isTrustRoot, noReparsePoint } from '../authority/trust-root.mjs'
 import { hostCollectors, runningRootProblem } from '../infra/accounts.mjs'
 import { atomicWriteJson } from '../lib/atomic.mjs'
-import { verifyAcceptedSignedPolicy } from '../lib/policy-revision-store.mjs'
+import { commitAcceptedPolicy, verifyAcceptedSignedPolicy } from '../lib/policy-revision-store.mjs'
 import { parseStrictJson } from '../lib/strict-json.mjs'
 import { secretMaterialProblems } from '../orchestrator/live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
@@ -149,4 +151,43 @@ export function runtimeReport({ closurePaths, env = process.env, execPath = proc
   return { schema: MEASURE_SCHEMA, version: 1, node_version: version, exec_path: execPath, exec_sha256: executableDigest(execPath), exec_argv: [...execArgv].map(String),
     env_names: [...new Set(names)].sort(), env_allow_candidate: [...new Set(names.filter((n) => !BASE_ENV_ALLOW.includes(n)))].sort(), env_values: values, secret_shaped_names_omitted: secretShaped.length,
     closure: { paths: closurePaths, digest: closureDigest(V3_ROOT, closurePaths), hazards: closureHazards(V3_ROOT, closurePaths) } }
+}
+
+/**
+ * The end of every start, once `served` answers. ONLY NOW the stored revision advances (commitAcceptedPolicy): every check passed and the service is up. A failed commit closes what was served and refuses.
+ * M1: the policy's expiry is enforced while serving by a short interval (never one long timer: setTimeout overflows above ~24.8 days, and a sleeping host resumes late) that closes the service and records the refusal.
+ * `status(state, code, revision)` writes the status file, `refuse(code)` records and returns a refusal. @returns {Promise<{ok:true, revision:string, expired:Promise<{code:string}>, release_warning?:string, close:()=>Promise<void>}|{ok:false, code:string}>}
+ */
+export async function holdService({ served, loaded, status, refuse, clock = Date.now, checkIntervalMs = 30_000 }) {
+  const c = commitAcceptedPolicy(loaded)
+  if (!c.ok) { try { await served.close() } catch { /* the refusal below stands */ } return refuse(`SERVICE.POLICY_COMMIT_REFUSED:${c.problems[0]}`) }
+  const revision = loaded.policy.revision; const expiresAt = loaded.policy.signed.expires_at; status('serving', null, revision)
+  let timer = null; let done = false
+  const stop = async (code) => { if (done) return; done = true; clearInterval(timer); try { await served.close() } finally { status(code === null ? 'stopped' : 'refused', code, revision) } }
+  let resolveExpired; const expired = new Promise((r) => { resolveExpired = r })
+  timer = setInterval(() => { if (clock() > expiresAt) stop('SERVICE.POLICY_EXPIRED').then(() => resolveExpired({ code: 'SERVICE.POLICY_EXPIRED' }), () => resolveExpired({ code: 'SERVICE.POLICY_EXPIRED' })) }, checkIntervalMs); timer.unref?.()
+  return Object.freeze({ ok: true, revision, expired, ...(c.release_warning ? { release_warning: c.release_warning } : {}), close: () => stop(null) })
+}
+
+/**
+ * The whole process behaviour of a service's main program, with the trust-root reader injected (the program passes readInstalledTrustRoot and nothing else). `entry` = the service's own constants and functions:
+ * {modes, configProblem(config), verifyRoot(config, {collect}), paths(root), status(P, state, code, revision), offline: {mode: ({config, deps})}, signed: {mode: ({config, trustRoot, deps})}, start({config, trustRoot, deps})}.
+ * `offline` modes never read the owner root. @param {string[]} argv  [config path] or [config path, mode]
+ * @returns {Promise<{exit:number, code?:string, out?:object, service?:object}>}  exit 2 + code on a refusal; exit 0 with `service` while serving (the caller keeps the process alive)
+ */
+export async function runServiceMain(argv, { readTrustRoot, deps = {} }, entry) {
+  if (!Array.isArray(argv) || argv.length < 1 || argv.length > 2) return { exit: 2, code: 'SERVICE.USAGE' }
+  const mode = argv.length === 2 ? argv[1] : 'serve'
+  if (!entry.modes.includes(mode)) return { exit: 2, code: 'SERVICE.USAGE' }
+  const cg = verifyConfigFile(argv[0], { collect: deps.collect }); if (cg) return { exit: 2, code: cg } // C-M2: before the file is parsed, in every mode
+  const j = readStrictJsonFile(argv[0], { maxBytes: LIMITS.configBytes, unreadable: 'SERVICE.CONFIG_UNREADABLE' }); if (!j.ok) return { exit: 2, code: j.code }
+  const config = j.value; const bad = entry.configProblem(config); if (bad) return { exit: 2, code: bad }
+  const gate = entry.verifyRoot(config, { collect: deps.collect }); if (gate) return { exit: 2, code: fixedCode(gate) } // M2, in every mode: before a status file or anything else under the root
+  const refused = (code) => { entry.status(entry.paths(config.root), 'refused', code, null); return { exit: 2, code: fixedCode(code) } }
+  const done = (r) => (r.ok ? { exit: 0, out: r.report ?? r } : { exit: 2, code: r.code })
+  if (Object.hasOwn(entry.offline, mode)) return done(await entry.offline[mode]({ config, deps }))
+  const t = typeof readTrustRoot === 'function' ? readTrustRoot() : { ok: false, code: 'NO_READER' } // the root is read AFTER the configuration was accepted and BEFORE anything else is read
+  if (!t?.ok) return refused(`SERVICE.TRUST_ROOT_REFUSED:${fixedCode(t?.code)}`)
+  if (Object.hasOwn(entry.signed, mode)) return done(await entry.signed[mode]({ config, trustRoot: t.root, deps }))
+  const s = await entry.start({ config, trustRoot: t.root, deps }); return s.ok ? { exit: 0, service: s } : { exit: 2, code: s.code }
 }

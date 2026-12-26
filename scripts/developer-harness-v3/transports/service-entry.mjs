@@ -5,7 +5,7 @@
 //   3. SIGNED POLICY     verifyAcceptedSignedPolicy (never an older revision; writes nothing) + the owner's revision pin, then liveAuthorityFromPolicy for the two supervisor roles;
 //   4. RUNTIME           validateRuntime against the policy's runtime pin (Node, executable digest, options, environment names and executable-resolution values, closure);
 //   5. FENCES, CUSTODY   both durable generation fences exist, are valid and are bound to the policy's generation authority and ledger identity (read-only check); the worker custody journal loads (serveSupervisors);
-//   6. SERVE             serveSupervisors (the policy-pinned native pipe helper admits only the controller account), and ONLY THEN the accepted policy revision is committed (commitAcceptedPolicy). A failed commit closes
+//   6. SERVE             serveSupervisors (the policy-pinned native pipe helper admits only the controller account), and ONLY THEN the accepted policy revision is committed (service-common.mjs holdService). A failed commit closes
 //                        what was served and refuses: a refused start never advances the stored revision, and a served start always has.
 // Everything the process reads or writes lives under ONE account root named in the config (`<profile>\AppData\Local\PatelRep\dh3`, doc 78) in `service\`: the signed policy, its accepted-revision state, the two fence
 // stores, the custody journal, the status file and the host scratch directories. Nothing in the config chooses one of those paths. This entry never creates a directory except in `init-custody` and never overwrites
@@ -23,10 +23,9 @@ import path from 'node:path'
 import { hostCollectors } from '../infra/accounts.mjs'
 import { layout } from '../infra/layout.mjs'
 import { atomicWriteJson } from '../lib/atomic.mjs'
-import { commitAcceptedPolicy } from '../lib/policy-revision-store.mjs'
 import { DurableBrokerFence, readDurableFence } from '../orchestrator/exclusion/broker-fence-store.mjs'
 import { validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
-import { LIMITS, V3_ROOT, exactKeys, fixedCode, loadPolicyForRoles, plain, readStrictJsonFile, realDir, rootProblem, runtimeReport, strictConfigProblem, verifyAccountRoot, verifyConfigFile, writeServiceStatus } from './service-common.mjs'
+import { LIMITS, V3_ROOT, exactKeys, fixedCode, holdService, loadPolicyForRoles, plain, readStrictJsonFile, realDir, rootProblem, runServiceMain, runtimeReport, strictConfigProblem, verifyAccountRoot, verifyConfigFile, writeServiceStatus } from './service-common.mjs'
 import { SUPERVISOR_ROLES, serveSupervisors } from './supervisor/supervisor-service.mjs'
 import { WorkerCustody } from './supervisor/worker-custody.mjs'
 import { createVmBackend } from './supervisor/vm-backend.mjs'
@@ -117,20 +116,13 @@ async function serve({ config, trustRoot, deps, P, refuse }) {
     try { backend = composeBackend({ authority: A, config, P }) } catch { return refuse('SERVICE.BACKEND_REFUSED') }
     try { const g = await backend.vm.golden(); const h = g?.path && g.sealed_sha256 ? await backend.vm.hashFile(g.path) : null; if (!g || g.sealed_sha256 !== A.workerPin.image_sha256 || h !== A.workerPin.image_sha256) return refuse('SERVICE.GOLDEN_NOT_POLICY_IMAGE') } catch { return refuse('SERVICE.GOLDEN_NOT_POLICY_IMAGE') }
   }
-  // M1: the policy's expiry is enforced while serving. Every service and handler reads time from this clock, which jumps past any request deadline once the policy has expired (every operation is then
-  // refused before a handler runs); a short interval (never one long timer: setTimeout overflows above ~24.8 days, and a sleeping host resumes late) also closes the services and records the refusal.
-  const expiresAt = L.loaded.policy.signed.expires_at; const clock = deps.clock ?? Date.now; const base = clock // the REAL clock: expiryGuard refuses explicitly, so no MAX timestamp can reach a journal
+  // M1: the policy's expiry is enforced while serving: `notAfter` makes expiryGuard refuse every operation after it, before a handler runs, and holdService closes the services.
+  const expiresAt = L.loaded.policy.signed.expires_at; const clock = deps.clock ?? Date.now // the REAL clock: expiryGuard refuses explicitly, so no MAX timestamp can reach a journal
   const s = await serveSupervisors({ authority: A, backend, testPlan: config.unit_plan, fenceFiles: P.fences, custodyFile: P.custody, acceptance: null, launcher: deps.launcher ?? null, clock, notAfter: expiresAt,
     ...(deps.endpointFor ? { endpointFor: deps.endpointFor } : {}) })
   if (!s.ok) return refuse(String(s.code ?? '').startsWith('CUSTODY.') ? `SERVICE.CUSTODY_REFUSED:${s.code}` : `SERVICE.SERVE_REFUSED:${s.code}`)
-  const c = commitAcceptedPolicy(L.loaded) // ONLY NOW: the stored revision advances after every check passed and the services are up
-  if (!c.ok) { try { await s.close() } catch { /* the refusal below stands */ } return refuse(`SERVICE.POLICY_COMMIT_REFUSED:${c.problems[0]}`) }
-  const revision = A.revision; writeStatus(P, 'serving', null, revision)
-  let timer = null; let done = false
-  const stop = async (code) => { if (done) return; done = true; clearInterval(timer); try { await s.close() } finally { writeStatus(P, code === null ? 'stopped' : 'refused', code, revision) } }
-  let resolveExpired; const expired = new Promise((r) => { resolveExpired = r })
-  timer = setInterval(() => { if (base() > expiresAt) stop('SERVICE.POLICY_EXPIRED').then(() => resolveExpired({ code: 'SERVICE.POLICY_EXPIRED' }), () => resolveExpired({ code: 'SERVICE.POLICY_EXPIRED' })) }, deps.checkIntervalMs ?? 30_000); timer.unref?.()
-  return Object.freeze({ ok: true, revision, handlers: s.handlers, expired, ...(c.release_warning ? { release_warning: c.release_warning } : {}), close: () => stop(null) })
+  const held = await holdService({ served: s, loaded: L.loaded, status: (...a) => writeStatus(P, ...a), refuse, clock, checkIntervalMs: deps.checkIntervalMs }) // ONLY NOW the stored revision advances
+  return held.ok ? Object.freeze({ ...held, handlers: s.handlers }) : held
 }
 
 /** `init-custody`: the worker custody journal (once) and the host scratch directories, inside an EXISTING account root. Never overwrites. */
@@ -182,24 +174,11 @@ export function measureRuntime({ config, env = process.env, execPath = process.e
   return { ok: true, report }
 }
 
+const ENTRY = Object.freeze({ modes: SERVICE_MODES, configProblem: serviceConfigProblem, verifyRoot: verifyServiceRoot, paths: servicePaths, status: writeStatus, start: startService,
+  offline: Object.freeze({ measure: measureRuntime, 'init-custody': initCustody }), signed: Object.freeze({ 'init-fences': initFences }) })
 /**
- * The whole process behaviour of supervisor-main.mjs, with the trust-root reader injected (supervisor-main passes readInstalledTrustRoot and nothing else).
+ * The whole process behaviour of supervisor-main.mjs (service-common.mjs runServiceMain), with the trust-root reader injected (supervisor-main passes readInstalledTrustRoot and nothing else).
  * @param {string[]} argv  [config path] or [config path, mode]
  * @returns {Promise<{exit:number, code?:string, out?:object, service?:object}>}  exit 2 + code on a refusal; exit 0 with `service` while serving (the caller keeps the process alive)
  */
-export async function runMain(argv, { readTrustRoot, deps = {} } = {}) {
-  if (!Array.isArray(argv) || argv.length < 1 || argv.length > 2) return { exit: 2, code: 'SERVICE.USAGE' }
-  const mode = argv.length === 2 ? argv[1] : 'serve'
-  if (!SERVICE_MODES.includes(mode)) return { exit: 2, code: 'SERVICE.USAGE' }
-  const cg = verifyConfigFile(argv[0], { collect: deps.collect }); if (cg) return { exit: 2, code: cg } // C-M2: before the file is parsed, in every mode
-  const j = readStrictJsonFile(argv[0], { maxBytes: LIMITS.configBytes, unreadable: 'SERVICE.CONFIG_UNREADABLE' }); if (!j.ok) return { exit: 2, code: j.code }
-  const config = j.value; const bad = serviceConfigProblem(config); if (bad) return { exit: 2, code: bad }
-  const gate = verifyServiceRoot(config, { collect: deps.collect }); if (gate) return { exit: 2, code: fixedCode(gate) } // M2, in every mode: before a status file or anything else under the root
-  const P = servicePaths(config.root)
-  const refused = (code) => { writeStatus(P, 'refused', code, null); return { exit: 2, code: fixedCode(code) } }
-  if (mode === 'measure' || mode === 'init-custody') { const r = mode === 'measure' ? measureRuntime({ config, deps }) : initCustody({ config, deps }); return r.ok ? { exit: 0, out: r.report ?? r } : { exit: 2, code: r.code } }
-  const t = typeof readTrustRoot === 'function' ? readTrustRoot() : { ok: false, code: 'NO_READER' } // the root is read AFTER the configuration was accepted and BEFORE anything else is read
-  if (!t?.ok) return refused(`SERVICE.TRUST_ROOT_REFUSED:${fixedCode(t?.code)}`)
-  if (mode === 'init-fences') { const r = initFences({ config, trustRoot: t.root, deps }); return r.ok ? { exit: 0, out: r } : { exit: 2, code: r.code } }
-  const s = await startService({ config, trustRoot: t.root, deps }); return s.ok ? { exit: 0, service: s } : { exit: 2, code: s.code }
-}
+export const runMain = (argv, { readTrustRoot, deps = {} } = {}) => runServiceMain(argv, { readTrustRoot, deps }, ENTRY)
