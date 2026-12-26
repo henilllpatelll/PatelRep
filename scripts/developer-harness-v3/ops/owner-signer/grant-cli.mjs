@@ -11,13 +11,13 @@
 //   3. the request (strict JSON, at most 64 KiB) names this policy revision, one gate, and only calls that gate allows. It carries the ARGUMENTS, because a grant holds only their digests;
 //   4. the grant is BUILT here: accounts and pins from the signed policy, the window from this device's clock and --valid-minutes, a new grant id. A request cannot name any of these. The window ends before the policy;
 //   5. the private key is read (the passphrase of an encrypted key is the FIRST stdin line) and must be the policy's owner root key;
-//   6. the owner is SHOWN (stderr) the gate, who may ask which service, the window, every call with its complete arguments, and the exact bytes, and must TYPE
+//   6. the owner is SHOWN (stderr) the gate, who may ask which service, the window, a warning when the key file is not encrypted, every call with its complete arguments, and the exact bytes, and must TYPE
 //      `SIGN GRANT <first 16 hex of the sha256 of those bytes> <gate>`. No flag, environment variable or file answers for the owner;
 //   7. the SAME bytes are signed; the result is read back and must pass the services' own check; only then is --out written (exclusive: it never overwrites).
 //
 // It never prints private material, uses the network, or touches any file but the ones named on its command line. Human text goes to stderr; stdout stays empty.
 import { createHash, randomBytes, sign as edSign } from 'node:crypto'
-import { closeSync, existsSync, openSync, readFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, openSync, writeSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { checkSignedPolicyDocument } from '../../authority/contract.mjs'
 import { trustRootFingerprint } from '../../authority/trust-root.mjs'
@@ -25,7 +25,7 @@ import { canonicalize } from '../../lib/canonical.mjs'
 import { parseStrictJson } from '../../lib/strict-json.mjs'
 import { provisioningProblems } from '../../orchestrator/live/custody.mjs'
 import { ACCEPTANCE_GATES, ACCEPTANCE_ROLE, MAX_GRANT_MS, acceptanceRequestProblem, acceptanceScope, deploymentIdentity, grantMessage, grantTemplate, verifyAcceptanceGrant } from '../../transports/acceptance-scope.mjs'
-import { EXIT, MAX_BUNDLE_BYTES, lineSource, openRootKey, parseArgs, printable, safe } from './policy-cli.mjs'
+import { EXIT, KEY_NOT_ENCRYPTED, MAX_BUNDLE_BYTES, lineSource, openRootKey, parseArgs, printable, readDocument, safe } from './policy-cli.mjs'
 
 /** Bounds the request, and with it the text the owner has to read: the arguments are always shown complete. */
 export const MAX_REQUEST_BYTES = 64 * 1024
@@ -33,7 +33,6 @@ const MAX_MINUTES = MAX_GRANT_MS / 60_000
 const OPTS = new Set(['--policy', '--request', '--key', '--valid-minutes', '--out'])
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
 export const confirmationPhrase = (message, gate) => `SIGN GRANT ${sha256(message).slice(0, 16)} ${gate}`
-const readDocument = (file, maxBytes) => { try { return parseStrictJson(readFileSync(file, 'utf8'), { maxBytes }) } catch { return { ok: false, code: 'the file is unreadable' } } }
 /** Both forms of a time: UTC, and the local time of this device, which the owner can compare with a clock. */
 const when = (ms) => `${new Date(ms).toISOString()}  = ${new Date(ms).toString()}`
 
@@ -75,7 +74,7 @@ export async function run({ argv, stdin, stderr, nowMs = Date.now(), timeoutMs =
 
   // 5. the private key
   const input = lineSource(stdin)
-  const opened = await openRootKey({ file: o['--key'], root, input, timeoutMs }); if (!opened.privateKey) { input.close(); return refuse(opened.code, EXIT.KEY, opened.detail) }
+  const opened = await openRootKey({ file: o['--key'], root, input, timeoutMs, say }); if (!opened.privateKey) { input.close(); return refuse(opened.code, EXIT.KEY, opened.detail) }
 
   // 6. the display and the typed confirmation
   const phrase = confirmationPhrase(msg, grant.gate)
@@ -83,6 +82,7 @@ export async function run({ argv, stdin, stderr, nowMs = Date.now(), timeoutMs =
   say(`GATE             ${grant.gate}`)
   say(`WHO MAY ASK      ${principal.account}  (${principal.sid})`)
   say(`WHICH SERVICE    ${service.account}, role ${role}  (${service.sid})`)
+  say("TIME             from this device's clock: compare it with the host's before you sign")
   say(`VALID FROM       ${when(grant.not_before)}`)
   say(`VALID UNTIL      ${when(grant.not_after)}  (${minutes} minute${minutes === 1 ? '' : 's'})`)
   say(`BASELINE         commit ${grant.baseline}`)
@@ -94,6 +94,7 @@ export async function run({ argv, stdin, stderr, nowMs = Date.now(), timeoutMs =
   for (const l of msg.toString('utf8').split('\n')) say(`  ${l}`)
   say(`SIGNED BYTES SHA256: ${sha256(msg)}`)
   say('==============================================================================')
+  if (!opened.encrypted) say(KEY_NOT_ENCRYPTED)
   say(`To sign, type exactly:  ${phrase}`)
   say('Anything else (including "y", an empty line, or closing input) cancels. Nothing has been signed.')
   const typed = await input.nextLine(timeoutMs); input.close()

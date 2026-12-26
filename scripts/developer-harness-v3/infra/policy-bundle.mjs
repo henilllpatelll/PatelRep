@@ -33,8 +33,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CONTRACT_PATH, LIVE_AUTHORITY_ISSUER_ROLES, buildPolicyBundle, loadPolicy, policyRevision } from '../authority/contract.mjs'
 import { parseTrustRootText, trustRootFingerprint } from '../authority/trust-root.mjs'
 import { isPlainObject } from '../lib/canonical.mjs'
+import { full, liveAuthorityLines } from '../lib/policy-summary.mjs'
 import { parseStrictJson } from '../lib/strict-json.mjs'
-import { ATTESTED_LATER_FIELDS, noWorkerNotice, notAttestedPins } from '../lib/worker-not-attested.mjs'
+import { ATTESTED_LATER_FIELDS, notAttestedPins } from '../lib/worker-not-attested.mjs'
 import { containmentPathProblem } from '../orchestrator/containment/containment.mjs'
 import { nativeInstallRoot } from '../orchestrator/exclusion/native-helper-driver.mjs'
 import { ROLE_ACCOUNTS, provisioningProblems, secretMaterialProblems } from '../orchestrator/live/custody.mjs'
@@ -72,8 +73,6 @@ const matches = (x, re) => typeof x === 'string' && re.test(x)
 const strings = (a) => Array.isArray(a) && a.every((x) => typeof x === 'string')
 /** Text from an input file, made safe to print (no control or bidirectional character can move or hide text). */
 const safe = (s) => JSON.stringify(String(s)).slice(1, -1).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).slice(0, 300)
-/** The same for the owner's review: complete (nothing the owner signs is cut) and with single backslashes; any other character is shown as <U+....>. */
-const full = (s) => String(s).replace(/[^\x20-\x7e]/g, (c) => `<U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`)
 /** What differs between a list and the list it must be, for a refusal line. */
 const difference = (got, want) => `missing: ${want.filter((x) => !got.includes(x)).map(safe).join(', ') || 'none'}; not expected: ${got.filter((x) => !want.includes(x)).slice(0, 10).map(safe).join(', ') || 'none'}`
 const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i])
@@ -141,7 +140,7 @@ function checkMeasure(m, at, paths, { nodeFile, nodeSha256 }) {
   return env_allow
 }
 
-/** One runtime pin for every service account, accepted only when the services' own check (validateRuntime) passes over the facts of each measured account and this code tree. @returns {{pin:object, measured:string[]}} */
+/** One runtime pin for every service account, accepted only when the services' own check (validateRuntime) passes over the facts of each measured account and this code tree. `extra` = each environment name beyond the base list with the accounts that measured it. @returns {{pin:object, measured:string[], extra:[string,string[]][]}} */
 function runtimePin(dir, { root, nodeFile, nodeSha256 }) {
   const paths = closurePaths(root); const reports = []
   for (const f of entries(dir)) {
@@ -162,7 +161,7 @@ function runtimePin(dir, { root, nodeFile, nodeSha256 }) {
     const r = validateRuntime({ pin, root, env, execArgv: m.exec_argv, version: m.node_version, execPath: m.exec_path })
     if (!r.ok) refuse('RUNTIME_REFUSED', `${at}: ${r.problems.slice(0, 5).map(safe).join(' | ')}`)
   }
-  return { pin, measured: reports.map((r) => r.account) }
+  return { pin, measured: reports.map((r) => r.account), extra: pin.env_allow.map((n) => [n, reports.filter((r) => r.env_allow.includes(n)).map((r) => r.account)]) }
 }
 
 /** The worker facts of the provisioning record, and the managed settings digest of the text the same code writes into the guest. */
@@ -179,7 +178,7 @@ function accountRecord(a) {
 /**
  * Build the first live policy bundle from the input folder. Reads only; every refusal is a BundleError with a fixed code.
  * @param {{inputs:string, workerNotAttested:boolean, now?:number, root?:string, installed?:object}} o  `workerNotAttested` must be true (header, NO WORKER YET); `root` and `installed` are test seams; the command line has no option for them
- * @returns {{bundle:object, revision:string, contractSha256:string, measured:string[]}}
+ * @returns {{bundle:object, revision:string, contractSha256:string, measured:string[], extra:[string,string[]][]}}
  */
 export function buildFirstPolicy({ inputs, workerNotAttested, now = Date.now(), root = V3_ROOT, installed = installedAt() }) {
   if (workerNotAttested !== true) refuse('WORKER_NOT_ATTESTED', `${ATTESTED_LATER_FIELDS.join(' and ')} have no definition yet: only a policy that admits no worker can be built, with ${NOT_ATTESTED_FLAG}`)
@@ -218,12 +217,12 @@ export function buildFirstPolicy({ inputs, workerNotAttested, now = Date.now(), 
   for (const id of keyIds) if (id.startsWith('test-')) refuse('TEST_KEY', safe(id))
   for (const [id, k] of Object.entries(trusted_keys)) if (Date.parse(k.not_after) <= now) refuse('KEY_EXPIRED', safe(id))
   for (const [name, h] of Object.entries(la.native_helpers)) if (executableDigest(h.path) !== h.sha256) refuse('HELPER_NOT_INSTALLED', `${name}: no file with the pinned digest at ${safe(h.path)}`)
-  return { bundle, revision, contractSha256: sha256Of(contractBytes), measured: runtime.measured }
+  return { bundle, revision, contractSha256: sha256Of(contractBytes), measured: runtime.measured, extra: runtime.extra }
 }
 
-/** What the owner reviews before signing: every value that came from an input, next to the name it has in the policy. */
-export function summaryLines({ bundle, revision, contractSha256, measured }) {
-  const c = bundle.contract; const la = c.live_authority; const key = (id, spki) => `${safe(id)} | sha256 ${trustRootFingerprint(spki)}`
+/** What this host built, for the owner's first look: the same lines the signing device shows (lib/policy-summary.mjs), and which accounts were measured, which only this host knows. */
+export function summaryLines({ bundle, revision, contractSha256, measured, extra }) {
+  const c = bundle.contract; const key = (id, spki) => `${safe(id)} | sha256 ${trustRootFingerprint(spki)}`
   return [
     '================ UNSIGNED POLICY CANDIDATE ================',
     `REVISION        ${revision}`,
@@ -232,28 +231,12 @@ export function summaryLines({ bundle, revision, contractSha256, measured }) {
     `REVIEWED CONTRACT SHA256 ${contractSha256}`,
     'TRUSTED KEYS (key id | sha256 of the DER key | identity | valid from | valid to)',
     ...Object.entries(bundle.trusted_keys).map(([id, k]) => `  ${key(id, k.public_key)} | ${k.identity} | ${safe(k.not_before)} | ${safe(k.not_after)}`),
-    'AUTHORITY KEYS',
-    ...la.revocation_authority.keys.map((k) => `  revocation | ${key(k.key_id, k.spki)}`),
-    `  generation | ${key(la.generation_authority.key_id, la.generation_authority.spki)}`,
-    `  restore admission | ${key(la.restore_admission_authority.key_id, la.restore_admission_authority.spki)}`,
-    'ACCOUNTS',
-    ...[...new Set(Object.values(la.accounts.roles).map((r) => `  ${r.account} | ${r.sid}`))].sort(),
-    `RUNTIME         Node ${la.runtime.node_version} at ${full(la.runtime.exec_path)}`,
-    `  sha256 ${la.runtime.exec_sha256}`,
-    `  code closure ${la.runtime.closure.digest} over ${la.runtime.closure.paths.join(', ')}`,
-    `  measured by ${measured.join(', ')} (a service whose environment differs refuses to start)`,
-    `  extra environment names allowed: ${la.runtime.env_allow.map(full).join(', ') || 'none'}`,
-    ...Object.entries(la.runtime.env_values).flatMap(([k, x]) => (k === 'PATH' ? [`  PATH, one entry per line:`, ...x.split(path.delimiter).map((p) => `    ${full(p)}`)] : [`  ${full(k)} = ${full(x)}`])),
-    'NATIVE HELPERS',
-    ...Object.entries(la.native_helpers).map(([k, h]) => `  ${k} | ${h.sha256} | ${full(h.path)}`),
-    'WORKER',
-    ...Object.entries(la.worker).map(([k, x]) => `  ${k} = ${full(x) || '(empty)'}`),
-    ...noWorkerNotice(la.worker),
-    `CONTAINMENT     ${full(la.containment.location)} | ledger ${la.containment.ledger_identity} | switch authority ${la.containment.switch_authority}`,
-    `TRANSPORTS      ${Object.keys(la.transports.ports).length} ports and ${Object.keys(la.transports.shared).length} shared modules, digests taken from this code copy`,
-    'FORWARD FIXES   off',
+    ...liveAuthorityLines(c.live_authority),
+    `RUNTIME measured by ${measured.join(', ')} (a service whose environment differs refuses to start)`,
+    ...extra.map(([name, accounts]) => `  extra environment name ${full(name)} | measured by ${accounts.join(', ')}`),
     '===========================================================',
     'Not signed. It activates nothing. Compare the revision with the one the signing tool shows before you type the phrase there.',
+    'This screen proves nothing about the values: read them on the signing device.',
   ]
 }
 
@@ -263,9 +246,9 @@ export function main(argv, { stdout = process.stdout, stderr = process.stderr, .
   const no = (code, exit, detail = null) => { say(`REFUSED POLICY_BUNDLE.${code}`); if (detail) say(`  ${detail}`); return exit }
   const [sub, ...all] = argv; const rest = all.filter((a) => a !== NOT_ATTESTED_FLAG); const flags = all.length - rest.length; const o = Object.fromEntries([[rest[0], rest[1]], [rest[2], rest[3]]])
   if (sub !== 'build' || flags > 1 || rest.length !== 4 || !exactKeys(o, ['--inputs', '--out']) || !path.isAbsolute(o['--inputs']) || !o['--out']) return no('USAGE', EXIT.USAGE, `build --inputs <absolute folder> --out <file> ${NOT_ATTESTED_FLAG}`)
-  let r; try { r = buildFirstPolicy({ inputs: o['--inputs'], workerNotAttested: flags === 1, ...seams }) } catch (e) { return e instanceof BundleError ? no(e.code, EXIT.REFUSED, e.detail) : no('INTERNAL', EXIT.IO) }
+  let r; let lines; try { r = buildFirstPolicy({ inputs: o['--inputs'], workerNotAttested: flags === 1, ...seams }); lines = summaryLines(r) } catch (e) { return e instanceof BundleError ? no(e.code, EXIT.REFUSED, e.detail) : no('INTERNAL', EXIT.IO) }
   try { const fd = openSync(o['--out'], 'wx'); try { writeSync(fd, `${JSON.stringify(r.bundle, null, 2)}\n`) } finally { closeSync(fd) } } catch { return no('OUTPUT_NOT_WRITTEN', EXIT.IO, 'the output file exists or cannot be written; this tool never overwrites') }
-  for (const l of summaryLines(r)) say(l)
+  for (const l of lines) say(l)
   stdout.write(`${r.revision}\n`)
   return EXIT.BUILT
 }

@@ -40,7 +40,8 @@ async function tool({ policy = S.envelope, req = request(), key = pem(S.root), m
 const judge = (envelope, now = NOW + 5 * MIN) => verifyAcceptanceGrant(envelope, { policy: S.policy, authority: A, role: ACCEPTANCE_GATES[envelope.grant.gate].role, baseline: BASE, now })
 /** refused before anything was shown, asked or written */
 async function refusedUnasked(o, exit, code, detail = '') {
-  const r = await tool(o); assert.equal(r.err.split('\n')[0], `REFUSED GRANT_CLI.${code}`, r.err.slice(0, 300)); assert.equal(r.code, exit, r.err)
+  const r = await tool(o); const lines = r.err.split('\n'); const at = lines.findIndex((l) => l.startsWith('REFUSED')); assert.equal(lines[at], `REFUSED GRANT_CLI.${code}`, r.err.slice(0, 300)); assert.equal(r.code, exit, r.err)
+  assert.ok(lines.slice(0, at).every((l) => l.startsWith('Type the passphrase of the root key')), 'nothing but the question for the passphrase comes before the refusal')
   assert.ok(r.err.includes(detail), r.err); assert.doesNotMatch(r.err, /To sign/); assert.equal(r.envelope, null); return r
 }
 
@@ -74,7 +75,7 @@ test('grant tool display: accounts, window, root key and every call with its COM
   const long = 'x'.repeat(5000); const r = await tool({ req: request({ calls: [call('remote_reader', 'read_view', { note: `${long}END`, trick: '\u202egnp.exe\u001b[2J\nVALID UNTIL never' })] }) }); assert.equal(r.code, 0, r.err)
   assert.ok(r.err.includes(`${long}END`), 'a long argument is shown to its end'); assert.ok(r.err.includes('\\u202egnp.exe\\u001b[2J\\nVALID UNTIL never')); assert.doesNotMatch(r.err, /[\u202e\u001b]/); assert.equal(r.err.split('\n').filter((l) => l.startsWith('VALID UNTIL')).length, 1)
   assert.ok(r.err.includes(`WHO MAY ASK      dh3-acceptance  (${ACC})`)); assert.ok(r.err.includes(`dh3-reader, role delivery_verifier  (${sid(3)})`)); assert.ok(r.err.includes(`BASELINE         commit ${BASE}`))
-  assert.ok(r.err.includes('VALID FROM       2026-12-02T00:00:00.000Z')); assert.ok(r.err.includes('VALID UNTIL      2026-12-02T01:00:00.000Z')); assert.ok(r.err.includes('(60 minutes)')); assert.ok(r.err.includes(trustRootFingerprint(S.root.spki)))
+  assert.match(r.err, /\nTIME +from this device's clock: compare it with the host's before you sign\nVALID FROM/); assert.ok(r.err.includes('VALID FROM       2026-12-02T00:00:00.000Z')); assert.ok(r.err.includes('VALID UNTIL      2026-12-02T01:00:00.000Z')); assert.ok(r.err.includes('(60 minutes)')); assert.ok(r.err.includes(trustRootFingerprint(S.root.spki)))
   const w = await tool({ req: request({ gate: 'G-LIVE-ADAPTER', calls: CALLS['G-LIVE-ADAPTER'] }) })
   assert.match(w.err, /1\. CHANGES {2}worker_lifecycle\.ensure_worker/); assert.match(w.err, /2\. reads {4}worker_lifecycle\.worker_liveness/); assert.match(w.err, /3\. CHANGES {2}session_execution\.run_unit/)
 })
@@ -91,7 +92,8 @@ test('grant tool key: only the key of the policy owner root signs, and a wrong k
   await refusedUnasked({ key: pem(keyPair()) }, 6, 'ROOT_KEY_MISMATCH'); await refusedUnasked({ key: 'not a key' }, 6, 'KEY_UNREADABLE')
   const key = pem(S.root, { cipher: 'aes-256-cbc', passphrase: 'five random words here' })
   await refusedUnasked({ key, first: ['another passphrase'] }, 6, 'KEY_UNREADABLE')
-  const r = await tool({ key, first: ['five random words here'] }); assert.equal(r.code, 0, r.err); assert.equal(judge(r.envelope).ok, true); assert.doesNotMatch(r.err, /five random|PRIVATE KEY/)
+  const r = await tool({ key, first: ['five random words here'] }); assert.equal(r.code, 0, r.err); assert.equal(judge(r.envelope).ok, true); assert.doesNotMatch(r.err, /five random|PRIVATE KEY|NOT encrypted/); assert.match(r.err, /^Type the passphrase of the root key, then Enter/)
+  assert.match((await tool()).err, /\nWARNING +the root key file is NOT encrypted[^\n]*\nTo sign, type exactly/, 'a key without a passphrase is a warning just above the phrase')
   // a policy that is consistent in itself, under a root of somebody else: only the key check can tell
   const foreign = makeSignedPolicy(); await refusedUnasked({ policy: foreign.envelope, req: request({ policy_revision: foreign.revision }) }, 6, 'ROOT_KEY_MISMATCH')
 })
@@ -157,7 +159,7 @@ test('grant tool imports: the policy signer does not load the acceptance code; t
       for (const m of text.matchAll(/^(?:import|export)\s[^\n]*?from\s*['"](\.[^'"]+)['"]|^import\s*['"](\.[^'"]+)['"]/gm)) stack.push(path.posix.join(path.posix.dirname(f), m[1] ?? m[2])) }
     return [...seen].sort() }
   const signer = closure('ops/owner-signer/policy-cli.mjs')
-  assert.deepEqual(signer, ['authority/contract.mjs', 'authority/policy-version.mjs', 'authority/trust-root.mjs', 'lib/canonical.mjs', 'lib/paths.mjs', 'lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs'])
+  assert.deepEqual(signer, ['authority/contract.mjs', 'authority/policy-version.mjs', 'authority/trust-root.mjs', 'lib/canonical.mjs', 'lib/paths.mjs', 'lib/policy-summary.mjs', 'lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs'])
   assert.deepEqual(closure('ops/owner-signer/grant-cli.mjs').filter((f) => !signer.includes(f)), ['ops/owner-signer/grant-cli.mjs', 'orchestrator/activation-gates.mjs', 'orchestrator/effects/brands.mjs', 'orchestrator/live/adapter-ports.mjs', 'orchestrator/live/custody.mjs', 'orchestrator/live/escalation.mjs', 'orchestrator/live/trusted-runtime.mjs', 'transports/acceptance-scope.mjs'],
     'a new file here must also go into the signing kit')
 })

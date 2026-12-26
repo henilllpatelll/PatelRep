@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { SYSTEM_SID } from '../infra/accounts.mjs'
 import { acquireLock, releaseLock } from '../lib/atomic.mjs'
@@ -136,6 +137,11 @@ SCENARIOS.init = async () => {
   const g = fixture({ init: false }); assert.deepEqual(initIt(g, { trustRoot: {} }), { ok: false, code: 'SERVICE.TRUST_ROOT_REFUSED' }); assert.deepEqual(initIt(g, { deps: { collect: fakeCollect(g.tmp, { who: { sid: RUN, name: 'TESTPC\\dh3-worker', machine: 'TESTPC' } }) } }), { ok: false, code: 'SERVICE.NOT_THE_ACCOUNT_OF_THIS_ROLE' }); assert.equal(existsSync(g.P.stateDir), false)
   const real = RevocationWitness.initialize; RevocationWitness.initialize = () => { throw new Error('disk') }; try { assert.deepEqual(initIt(g), { ok: false, code: 'SERVICE.INIT_FAILED' }) } finally { RevocationWitness.initialize = real }
   assert.equal(existsSync(g.P.stateDir), false, 'the half-made folder of THIS call is gone'); assert.deepEqual(readdirSync(g.P.dir).sort(), ['github-app-key', 'policy.json'], 'and nothing else'); assert.equal(initIt(g).ok, true)
+  // the acceptance store fails after its file is open: the handle is closed, so nothing is left, and the marker (made last) did not exist at that moment
+  const k = fixture({ init: false }); const { exec, close } = DatabaseSync.prototype; let closed = 0; let marked = null
+  DatabaseSync.prototype.exec = function (sql) { if (!sql.includes('acceptance_calls')) return exec.call(this, sql); marked = existsSync(k.P.state.initialized); throw new Error('disk') }; DatabaseSync.prototype.close = function () { closed += 1; return close.call(this) }
+  try { assert.deepEqual(initIt(k), { ok: false, code: 'SERVICE.INIT_FAILED' }) } finally { Object.assign(DatabaseSync.prototype, { exec, close }) }
+  assert.deepEqual([marked, closed, existsSync(k.P.stateDir)], [false, 1, false]); assert.equal(initIt(k).ok, true); assert.equal(readFileSync(k.P.state.initialized, 'utf8'), '')
   const h = fixture({ init: false }); const elsewhere = path.join(h.tmp, 'elsewhere'); mkdirSync(elsewhere); symlinkSync(elsewhere, h.P.stateDir, 'junction'); assert.deepEqual(initIt(h), { ok: false, code: 'SERVICE.READER_ALREADY_INITIALIZED' }, 'a link in its place'); assert.deepEqual(readdirSync(elsewhere), [])
 }
 

@@ -50,4 +50,7 @@ export const D39R2_AMENDMENTS = Object.freeze([
   // ---- recorded at D3.9-R2 checkpoint 6 (R5): the classifier line rewritten by N-10
   A('M230', H(['M230 A8 SEC-10: a red suite that failed only UNRELATED tests counts as detected', 'ops/sim/mutation-check.mjs', "  return failing.some((n) => expected.some((e) => n.startsWith(e) || e.startsWith(n))) ? 'DETECTED' : 'UNRELATED_FAILURE'", "  return 'DETECTED'", 'd39r-mutation-classification']),
     '  if (!intended.length) return failing.some(', '  if (false) return failing.some(', 'D3.9-R2 (N-10) split the decision (unique signature, assertion cause); same defect: a red suite whose failures are all unrelated reaches the DETECTED return'),
+  // ---- recorded at update B (code review M-2): the list of forbidden names became part of the pattern (whole prefixes)
+  A('M153', H(['M153 trusted runtime: code-injecting environment variables (NODE_OPTIONS ...) and fixture / historical mode names are accepted', 'orchestrator/live/trusted-runtime.mjs', 'if (FORBIDDEN_ENV.includes(k.toUpperCase()) || FORBIDDEN_ENV_PATTERN.test(k)) problems.push(', 'if (false) problems.push(', 'd39-trusted-controls']),
+    'if (FORBIDDEN_ENV_PATTERN.test(k)) problems.push(', 'if (false) problems.push(', 'update B (M-2) replaced the list FORBIDDEN_ENV by prefixes in FORBIDDEN_ENV_PATTERN; same defect: a forbidden name that a pin allows is accepted'),
 ])

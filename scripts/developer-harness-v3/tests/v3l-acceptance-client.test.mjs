@@ -113,6 +113,7 @@ test('E-13 reader gates G-REMOTE-READER, G-PRODUCTION-READER, G-MERGE-STRATEGY-V
   assert.ok(pr && typeof simPr.title === 'string' && /^[0-9a-f]{64}$/.test(simPr.body_digest)); assert.equal(pr.title, simPr.title); assert.equal(pr.body_digest, simPr.body_digest)
   const r2 = await accept({ S, A, gate: 'G-PRODUCTION-READER', surf, calls: [{ port: 'production_reader', op: 'read_runs', args: {} }, { port: 'production_reader', op: 'read_runtime', args: {} }, { port: 'remote_reader', op: 'read_view', args: {} }] })
   assert.equal(r2.record.complete, true); assert.equal(r2.bodies[2].view.production_unreachable, false, 'the COMPLETE production model was read')
+  const seen = r2.bodies[1].identities.api; assert.deepEqual([seen.url, seen.reachable, seen.identity.environment], ['https://api.sim.invalid/identity', true, 'production'], 'a reachable address is named too')
   const r3 = await accept({ S, A, gate: 'G-MERGE-STRATEGY-VERIFIED', surf, calls: [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }] })
   assert.equal(r3.record.complete, true); assert.deepEqual(r3.bodies[0].verdict, { ok: true, problems: [], ruleset_id: 17358515 })
   live.world.faults.bypassActorsHidden = true; const r3b = await accept({ S, A, gate: 'G-MERGE-STRATEGY-VERIFIED', surf, calls: [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }] })

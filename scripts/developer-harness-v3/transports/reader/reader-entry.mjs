@@ -3,7 +3,8 @@
 //   1. strict CONFIG     exact keys (readerConfigProblem); nothing in it names a path, a key, a repository, a trust root or a test option;
 //   2. ACCOUNT, ROOT     this process is this machine's own dh3-reader (whoProblem) and the configured root is exactly its own, behind a protected DACL, before anything under it is read or written;
 //   3. TRUST ROOT, POLICY, RUNTIME   the owner-installed root, the signed policy with the owner's pin (never an older revision), this process against the policy's runtime pin;
-//   4. STATE             `init` made the four state files; a missing one refuses (the two SQLite stores would otherwise be created empty: a lost acceptance store would make a used grant usable again), and the checkpoint
+//   4. STATE             `init` made the four state files and, as its last act, the marker `initialized`; a missing one refuses (the two SQLite stores would otherwise be created empty: a lost acceptance store would make a
+//                        used grant usable again; without the marker an init that was cut off is never served), and the checkpoint
 //                        store and the revocation witness are for the ledger the policy names;
 //   5. SIGNING KEY       the key directory (fixed place, administrator-only parents, readable by this account only) and the key in it, which must be the one the policy names for the reader;
 //   6. SERVE             serveReader (reader-service.mjs) with the reader's own issuer, and ONLY THEN the accepted policy revision is committed (holdService).
@@ -57,7 +58,7 @@ export function readerPaths(root, platform = process.platform) {
   const J = platform === 'win32' ? path.win32.join : path.posix.join
   const dir = J(root, 'service'); const stateDir = J(dir, 'reader')
   return Object.freeze({ root, dir, policy: J(dir, 'policy.json'), policyState: J(dir, 'policy-state.json'), status: J(dir, 'status.json'), measure: J(dir, 'measure.json'), evidence: J(dir, 'acceptance-rows.json'), appKey: J(dir, 'github-app-key'), stateDir,
-    state: Object.freeze({ checkpoints: J(stateDir, CHECKPOINT_STATE_FILE), witness: J(stateDir, 'revocation-witness.json'), issuer: J(stateDir, 'issuer.sqlite'), acceptance: J(stateDir, 'acceptance.sqlite') }) })
+    state: Object.freeze({ checkpoints: J(stateDir, CHECKPOINT_STATE_FILE), witness: J(stateDir, 'revocation-witness.json'), issuer: J(stateDir, 'issuer.sqlite'), acceptance: J(stateDir, 'acceptance.sqlite'), initialized: J(stateDir, 'initialized') }) })
 }
 const readerThings = (config) => { const P = readerPaths(config.root); return [['service', P.dir], ['state', P.stateDir], ['app_key', P.appKey]] }
 /** The root gate of every mode: the shared rule for the root, and this process is this machine's own dh3-reader. @returns {string|null} a refusal code */
@@ -124,7 +125,7 @@ async function serve({ config, trustRoot, deps, P, refuse }) {
 
 /**
  * `init`: the reader's state, once. The ledger identity and the revocation keys come from the VERIFIED SIGNED policy only (review M-3). The state folder is made with an exclusive create, so an existing one (complete or not)
- * always refuses, and after a failure only the folder THIS call made is removed.
+ * always refuses, and after a failure only the folder THIS call made is removed. The empty marker `initialized` is made last: a folder without it is the rest of an init that did not finish, and `serve` refuses it.
  */
 export function initReader({ config, trustRoot, deps = {} }) {
   const bad = readerConfigProblem(config); if (bad) return { ok: false, code: bad }
@@ -138,6 +139,7 @@ export function initReader({ config, trustRoot, deps = {} }) {
     CheckpointStore.initialize(P.stateDir, { ledgerIdentity }); RevocationWitness.initialize(P.state.witness, { ledgerIdentity, revocationKeys })
     closeSync(openSync(P.state.issuer, 'wx', 0o600)) // an empty file is an empty database: the issuer makes its tables at its first start
     new AcceptanceCallStore(P.state.acceptance).close()
+    closeSync(openSync(P.state.initialized, 'wx', 0o600)) // LAST
   } catch { try { rmSync(P.stateDir, { recursive: true, force: true }) } catch { /* left for the owner: the next init refuses an existing folder */ } return { ok: false, code: 'SERVICE.INIT_FAILED' } }
   return { ok: true, created: [P.stateDir, ...Object.values(P.state)], ledger_identity: ledgerIdentity }
 }
@@ -147,7 +149,7 @@ export const measureReader = (o) => measureService({ configProblem: readerConfig
 
 /**
  * `evidence`: this service's own record of every grant call it consumed, also while it serves, written to one file for the owner to copy: the reviewer compares it with the client's unsigned record
- * (ops/acceptance/acceptance-evidence.mjs `serviceRows` = the rows of that grant). It changes nothing in the store. A new export replaces the file.
+ * (ops/acceptance/acceptance-evidence.mjs `serviceRows` = the rows of that grant). It changes no row of the store (opened read-only; SQLite may leave its own -wal and -shm files beside it). A new export replaces the file.
  */
 export function exportEvidence({ config, deps = {} }) {
   const bad = readerConfigProblem(config); if (bad) return { ok: false, code: bad }

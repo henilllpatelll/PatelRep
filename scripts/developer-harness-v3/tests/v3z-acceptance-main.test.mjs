@@ -122,6 +122,7 @@ SCENARIOS.run = async () => {
     assert.equal(record.service.measured_sid, RUN); const own = rows.filter((y) => y.grant_id === x.grant_id); const c = (o) => checkAcceptanceEvidence({ envelope: grant, record, bodies, serviceRows: own, trustRoot: f.signed.plainRoot, ...o })
     assert.deepEqual([c().ok, c().status, c().closes_gate], [true, 'SERVICE_EVIDENCE_CONSISTENT', false], `${x.gate}: ${c().code}`); assert.equal(c({ serviceRows: rows.filter((y) => y.grant_id !== x.grant_id) }).ok, false, 'the rows of the other grants are not its rows'); all[x.gate] = bodies
   }
+  assert.deepEqual(all['G-PRODUCTION-READER'][1].identities, Object.fromEntries(['api', 'ready', 'web'].map((n) => [n, { url: f.config.production_urls[n], reachable: false, status: 404 }])), 'each answer names the address it came from')
   assert.equal(rows.length, Object.values(EXPECTED).flat().length, 'one row for each call, and none else'); assert.equal(all['G-REMOTE-READER'][0].main, MAIN); assert.equal(all['G-INTENT-EVALUATOR'][0].observation.payload.details.sha, MAIN); assert.equal(all['G-MERGE-STRATEGY-VERIFIED'][0].settings.default_branch, 'main')
   for (const id of [7, 8]) assert.ok(f.seen.includes(`GET /repos/${REPO}/actions/runs/${id}/artifacts`), `run ${id}`); assert.ok(f.seen.includes(`GET /repos/${REPO}/commits/${BASE}/check-runs`)); assert.ok(f.seen.includes('GET /health'), 'the public identity address was read by the reader')
   // a second call runs nothing again, and an old grant does not hide a new one

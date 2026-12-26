@@ -15,12 +15,13 @@
 //   3. --parent (the currently accepted signed envelope) passes the loader's checks (checkSignedPolicyDocument) under ITS OWN bundle's owner root, evaluated at its own issued_at (it may have expired by
 //      now: that is normal at renewal); the new bundle names it as its parent and --sequence is its sequence + 1 (else CHAIN_BREAK). Without --parent the bundle must have parent_revision null and
 //      --sequence 1 (else PARENT_REQUIRED). A first policy, and a policy whose parent stands under ANOTHER owner root, must be the reviewed authority-contract.json shipped with this tool plus only the owner's own
-//      fields (CEREMONY_FIELDS): no parent signed by this owner shows what changed, so any other difference is refused (CONTRACT_NOT_REVIEWED). A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
+//      fields (CEREMONY_FIELDS): no parent signed by this owner shows what changed, so any other difference is refused (CONTRACT_NOT_REVIEWED). For the same reason its worker
+//      pin must carry both "not attested" marks of lib/worker-not-attested.mjs: a digest that has no definition yet cannot be reviewed by anyone (WORKER_DIGESTS_UNDEFINED). A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
 //   4. the private key is read (an ENCRYPTED PKCS#8 key reads its passphrase as the FIRST stdin line, before anything else); the key it derives must be the bundle's contract.owner_root_of_trust (by
 //      key identity) and --key-id must be that root's key id (else ROOT_KEY_MISMATCH). This happens BEFORE the owner is asked to confirm anything;
 //   5. the statement {revision, parent_revision, sequence, issued_at: now, expires_at: now + days} is built and the owner is SHOWN (stderr) the revision, parent, sequence, both times, the root key id and
-//      fingerprint, the trusted-key table (key id, identity, validity window, sha256 of the DER key), the classification of the change against the parent bundle, a notice when the policy admits no worker, and the EXACT BYTES that will be signed
-//      (as text, as hex and their sha256);
+//      fingerprint, the trusted-key table (key id, identity, validity window, sha256 of the DER key), the classification of the change against the parent bundle, EVERY value of live_authority (lib/policy-summary.mjs: the host that built the bundle
+//      is not trusted to show it; it includes the notice of a policy that admits no worker), and the EXACT BYTES that will be signed (as text, as hex and their sha256). A key file that is not encrypted gives a warning, not a refusal;
 //   6. the owner must TYPE exactly `SIGN POLICY <first 16 hex of the revision> SEQUENCE <n>`. A bare `y`, an empty line, a wrong phrase, end-of-input or a timeout is a refusal (NOT_CONFIRMED).
 //      Unattended signing does not exist: there is no flag, environment variable or file that answers for the owner;
 //   7. the SAME byte buffer that was displayed is signed (Ed25519); the envelope is serialised, read back with the strict reader and re-verified with the loader's checks (same revision and sequence,
@@ -48,8 +49,9 @@ import { CONTRACT_PATH, MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_V
 import { diffPolicy } from '../../authority/policy-version.mjs'
 import { canonicalTrustRootText, trustRootFingerprint } from '../../authority/trust-root.mjs'
 import { digestOf, isPlainObject, v as valid } from '../../lib/canonical.mjs'
+import { liveAuthorityLines } from '../../lib/policy-summary.mjs'
 import { parseStrictJson } from '../../lib/strict-json.mjs'
-import { noWorkerNotice } from '../../lib/worker-not-attested.mjs'
+import { ATTESTED_LATER_FIELDS, bothNotAttested } from '../../lib/worker-not-attested.mjs'
 
 /** Fixed exit codes. 0 is the ONLY success. */
 export const EXIT = Object.freeze({ SIGNED: 0, USAGE: 2, INPUT: 3, CHAIN: 4, NOT_CONFIRMED: 5, KEY: 6, IO: 7, SELF_CHECK: 8 })
@@ -90,8 +92,16 @@ export function parseArgs(argv, valued, flags = new Set()) {
 export const printable = (json) => json.replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
 /** A string taken from a document, made safe to print on a terminal, at most 200 characters. */
 export const safe = (s) => printable(JSON.stringify(String(s)).slice(1, -1)).slice(0, 200)
+/** A JSON document named on the command line: a plain file of at most `maxBytes`, checked BEFORE it is read (a device, a pipe or a huge file never fills the memory), under the strict reader. */
+export function readDocument(file, maxBytes) {
+  let text
+  try { const st = statSync(file); if (!st.isFile()) throw new Error('kind'); if (st.size > maxBytes) return { ok: false, code: 'JSON.TOO_LARGE' }; text = readFileSync(file, 'utf8') } catch { return { ok: false, unreadable: true, code: 'the file is unreadable or not a plain file' } }
+  return parseStrictJson(text, { maxBytes })
+}
+/** Shown just above the phrase when the root key file has no passphrase. */
+export const KEY_NOT_ENCRYPTED = 'WARNING          the root key file is NOT encrypted: whoever can read that file can sign as the owner. root-keygen --passphrase makes an encrypted key.'
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
-const exactKeys = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
+const exactKeys =(o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
 
 /** True when `dir` (an existing directory, or the nearest existing ancestor of a path) sits inside a git repository: any ancestor of its real path holds a .git entry. */
 export function insideGitRepository(dir) {
@@ -116,16 +126,19 @@ export function lineSource(stdin) {
 
 /**
  * The owner's private root key from its PEM file (an encrypted key takes its passphrase from the next stdin line). It must be the private half of `root`, the policy's owner_root_of_trust.
- * @returns {Promise<{privateKey:object}|{code:string, detail:string|null}>}
+ * `say` prints the question for the passphrase, so that a waiting tool does not look like a stopped one.
+ * @returns {Promise<{privateKey:object, encrypted:boolean}|{code:string, detail:string|null}>}
  */
-export async function openRootKey({ file, root, input, timeoutMs }) {
+export async function openRootKey({ file, root, input, timeoutMs, say }) {
   const no = (code, detail = null) => ({ code, detail })
   let pem; try { const st = statSync(file); if (!st.isFile() || st.size > MAX_KEY_BYTES) throw new Error('size'); pem = readFileSync(file, 'utf8') } catch { return no('KEY_UNREADABLE') }
   if (!/^-----BEGIN (ENCRYPTED )?PRIVATE KEY-----/.test(pem.trimStart())) return no('KEY_UNREADABLE', 'a PKCS#8 PEM private key is required')
+  const encrypted = /^-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(pem.trimStart())
   let privateKey
   try {
     let passphrase
-    if (/^-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(pem.trimStart())) {
+    if (encrypted) {
+      say('Type the passphrase of the root key, then Enter (the screen shows what you type):')
       const line = await input.nextLine(Math.min(timeoutMs, 60_000))
       if (line === null || line.replace(/\r$/, '') === '') return no('KEY_UNREADABLE', 'the key is encrypted: its passphrase is the first stdin line')
       passphrase = line.replace(/\r$/, '')
@@ -135,7 +148,7 @@ export async function openRootKey({ file, root, input, timeoutMs }) {
   if (privateKey.asymmetricKeyType !== 'ed25519') return no('KEY_UNREADABLE', 'an Ed25519 key is required')
   const derivedPublic = createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).toString('base64')
   if (ed25519KeyIdentity(derivedPublic) === null || ed25519KeyIdentity(derivedPublic) !== ed25519KeyIdentity(root.public_key)) return no('ROOT_KEY_MISMATCH', 'the private key is not the key of the policy owner_root_of_trust')
-  return { privateKey }
+  return { privateKey, encrypted }
 }
 
 /**
@@ -169,8 +182,7 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   if (existsSync(o['--out'])) return refuse('OUTPUT_NOT_WRITTEN', EXIT.IO, 'the output file already exists; this tool never overwrites')
 
   // 2. the bundle
-  let bundleText; try { bundleText = readFileSync(o['--bundle'], 'utf8') } catch { return refuse('BUNDLE_UNREADABLE', EXIT.INPUT) }
-  const pb = parseStrictJson(bundleText, { maxBytes: MAX_BUNDLE_BYTES }); if (!pb.ok) return refuse('BUNDLE_INVALID', EXIT.INPUT, pb.code)
+  const pb = readDocument(o['--bundle'], MAX_BUNDLE_BYTES); if (!pb.ok) return refuse(pb.unreadable ? 'BUNDLE_UNREADABLE' : 'BUNDLE_INVALID', EXIT.INPUT, pb.code)
   const bundle = pb.value
   if (!exactKeys(bundle, ['contract', 'trusted_keys', 'parent_revision'])) return refuse('BUNDLE_INVALID', EXIT.INPUT, 'a bundle is exactly {contract, trusted_keys, parent_revision}')
   let revision
@@ -185,8 +197,7 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   if (o['--parent'] === undefined) {
     if (bundle.parent_revision !== null || sequence !== 1) return refuse('PARENT_REQUIRED', EXIT.CHAIN, 'only a first policy has no parent: it needs parent_revision null and --sequence 1')
   } else {
-    let parentText; try { parentText = readFileSync(o['--parent'], 'utf8') } catch { return refuse('PARENT_INVALID', EXIT.INPUT, 'the parent file is unreadable') }
-    const pp = parseStrictJson(parentText, { maxBytes: MAX_BUNDLE_BYTES + 4096 }); if (!pp.ok) return refuse('PARENT_INVALID', EXIT.INPUT, pp.code)
+    const pp = readDocument(o['--parent'], MAX_BUNDLE_BYTES + 4096); if (!pp.ok) return refuse('PARENT_INVALID', EXIT.INPUT, pp.code)
     const penv = pp.value
     const proot = isPlainObject(penv) && isPlainObject(penv.bundle) && isPlainObject(penv.bundle.contract) ? penv.bundle.contract.owner_root_of_trust : null
     const issued = isPlainObject(penv) && isPlainObject(penv.statement) ? penv.statement.issued_at : null
@@ -201,13 +212,15 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   if (parentBundle === null || rootChanged) {
     let differs; try { const bytes = readFileSync(CONTRACT_PATH); reviewedSha = sha256(bytes); differs = notReviewed(parseStrictJson(bytes.toString('utf8'), { maxBytes: MAX_BUNDLE_BYTES }).value, bundle.contract) } catch { return refuse('REVIEWED_CONTRACT_UNREADABLE', EXIT.INPUT) }
     if (differs.length) return refuse('CONTRACT_NOT_REVIEWED', EXIT.INPUT, `a first policy, or one under a new owner root, must be the reviewed contract plus only ${CEREMONY_FIELDS.join(', ')}; it differs in: ${differs.slice(0, 10).map(safe).join(', ')}`)
+    const la = bundle.contract.live_authority
+    if (la !== undefined && !bothNotAttested(la.worker)) return refuse('WORKER_DIGESTS_UNDEFINED', EXIT.INPUT, `${ATTESTED_LATER_FIELDS.join(' and ')} have no definition yet: a first policy, or one under a new owner root, must carry the "not attested" mark in both`)
   }
 
   // 4. the private key (a passphrase, when needed, is the FIRST stdin line)
   if (o['--key-id'] !== root.key_id) return refuse('ROOT_KEY_MISMATCH', EXIT.KEY, '--key-id is not the bundle owner_root_of_trust key id')
   const input = lineSource(stdin)
   const done = (code) => { input.close(); return code }
-  const opened = await openRootKey({ file: o['--key'], root, input, timeoutMs }); if (!opened.privateKey) return done(refuse(opened.code, EXIT.KEY, opened.detail))
+  const opened = await openRootKey({ file: o['--key'], root, input, timeoutMs, say }); if (!opened.privateKey) return done(refuse(opened.code, EXIT.KEY, opened.detail))
   const { privateKey } = opened
 
   // 5. the statement and the display
@@ -220,7 +233,7 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   say(`REVISION        ${revision}`)
   say(`PARENT          ${statement.parent_revision ?? '(none: first policy)'}`)
   say(`SEQUENCE        ${sequence}`)
-  say(`ISSUED AT       ${new Date(statement.issued_at).toISOString()}  (${statement.issued_at} ms)`)
+  say(`ISSUED AT       ${new Date(statement.issued_at).toISOString()}  (${statement.issued_at} ms; this device's clock: compare it with the host's before you sign)`)
   say(`EXPIRES AT      ${new Date(statement.expires_at).toISOString()}  (${statement.expires_at} ms, ${days} day${days === 1 ? '' : 's'})`)
   say(`ROOT KEY ID     ${safe(root.key_id)}`)
   say(`ROOT FINGERPRINT ${fp}`)
@@ -244,12 +257,13 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
       if (d.changes.length > 60) say(`  ... ${d.changes.length - 60} more`)
     } catch { say('CHANGE          the classification could not be computed (treat as a full review)') }
   }
-  for (const l of noWorkerNotice(bundle.contract.live_authority?.worker)) say(l)
+  for (const l of liveAuthorityLines(bundle.contract.live_authority)) say(l)
   say('EXACT BYTES THAT WILL BE SIGNED (the domain line, then the canonical statement)')
   for (const l of msg.toString('utf8').split('\n')) say(`  ${l}`)
   say(`SIGNED BYTES HEX: ${msg.toString('hex')}`)
   say(`SIGNED BYTES SHA256: ${sha256(msg)}`)
   say('============================================================================')
+  if (!opened.encrypted) say(KEY_NOT_ENCRYPTED)
   say(`To sign, type exactly:  ${phrase}`)
   say('Anything else (including "y", an empty line, or closing input) cancels. Nothing has been signed.')
 

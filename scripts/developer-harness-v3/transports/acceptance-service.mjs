@@ -33,7 +33,9 @@ const evidenceRow = (r) => ({ ...r, outcome: r.outcome ?? 'unknown' })
 export class AcceptanceCallStore {
   constructor(file) {
     this.db = new DatabaseSync(file)
-    this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS acceptance_calls (grant_id TEXT NOT NULL, call_index INTEGER NOT NULL, call_digest TEXT NOT NULL, grant_digest TEXT NOT NULL, consumed_at INTEGER NOT NULL, outcome TEXT, code TEXT, status INTEGER, body_digest TEXT, receipt_digest TEXT, finished_at INTEGER, PRIMARY KEY (grant_id, call_index)) STRICT')
+    try {
+      this.db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS acceptance_calls (grant_id TEXT NOT NULL, call_index INTEGER NOT NULL, call_digest TEXT NOT NULL, grant_digest TEXT NOT NULL, consumed_at INTEGER NOT NULL, outcome TEXT, code TEXT, status INTEGER, body_digest TEXT, receipt_digest TEXT, finished_at INTEGER, PRIMARY KEY (grant_id, call_index)) STRICT')
+    } catch (e) { this.db.close(); throw e } // an open handle would keep the file, and with it the folder of a failed init, on Windows
   }
   /** @returns {null|string} null = consumed now; otherwise the refusal */
   consume({ grantId, grantDigest, index, digest, at }) {
