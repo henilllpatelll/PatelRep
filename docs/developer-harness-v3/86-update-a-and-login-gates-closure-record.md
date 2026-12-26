@@ -114,6 +114,14 @@ The owner step of `G-ISSUER-KEYS` now names the bundle builder of §4.4 (text on
 
 28 gates stay open or prepared.
 
+**Addition of 2026-12-26 (doc 87).** The text above is the state of this record. Since then:
+- the three authority keys have a production tool, and the two undefined worker digests carry a fixed mark under which no worker is admitted. A first policy can therefore be built, but only for the reader (doc 87 §4.2, §4.4);
+- the time of a signed owner decision was measured with the real devices and a practice request: 4 minutes 47 seconds of the 10 minutes, with the signing device switched off at the start. The limit stays;
+- a decision key of the owner exists. It is in no signed policy yet, so `G-OWNER-SIGNER-IDENTITY` stays open;
+- `verify-login-residue` has passed on the real host, and `G-CRED-ISOLATION` is closed (doc 87 §5.1).
+
+Still open from the list above: the renewal of a policy, one pin for all accounts (it is proven or refused by `measure` under the real accounts), and the last point.
+
 ## 9. Publication procedure
 Implementation PR (draft) → independent review → the owner re-pins from the reviewed commit inside that PR → the complete V3 suite on the branch → a register-only PR adds PT-0025 with the exact
 digests → the owner merges PT-0025 → an ordinary merge of `origin/main` into the implementation PR → fresh CI Gate and Staging Gate on its exact head → the owner merges it → installation of the

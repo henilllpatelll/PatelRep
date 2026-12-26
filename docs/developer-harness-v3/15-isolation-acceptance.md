@@ -201,7 +201,7 @@ Re-run after any re-provision or any change to the trusted closure (a re-run on 
 
 ## Residue check with the real login (`verify-login-residue`, gate G-CRED-ISOLATION)
 
-**State: code and offline tests only. It has not run on the real host yet, and the gate stays open.**
+**State: PASS on the real host on 2026-12-26 (code `169fd8ab`, record in doc 87 §5.1). The gate is closed by that record.** The result is for one code closure and one golden image: repeat the check after every new pin or `provision`.
 
 `verify-isolation` refuses to run over a real login, because scenario 13 wrecks the worker home. `verify-login-residue` (`isolation/login-residue.mjs`) checks the credential part of the gate with the login in place:
 
