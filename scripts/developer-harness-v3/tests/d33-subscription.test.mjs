@@ -306,7 +306,10 @@ async function residueRun(on = {}, { prepare = () => {}, id = 'w1', records = 1,
     qemuImg: (_, args) => { ev.push(['qemu-img', args]); writeFileSync(args.at(-1), 'layer') },
     startTaskWorker: async (_, o) => {
       ev.push(['start', o]); st.boots += 1; const cfg = { marker: `dh3:dh3-${id}:${st.boots}` }; st.rec = { state: 'running', marker: cfg.marker }
-      writeFileSync(path.join(W.dir, 'qemu-cmdline.txt'), buildQemuArgs({ name: `dh3-${id}`, ramMb: o.ramMb, cpus: 2, accel: o.accel, taskDisk: W.task, authDisk: on.homeDrive?.(st) ?? o.loginCopy, sshPort: 40000 }).map(quoteWindowsArg).join(' ')); return { cfg } },
+      // the builder accepts drive-letter paths only, so the temporary paths (on the Linux CI runner: /tmp/...) are put in after it
+      const real = { 'C:\\t\\task.qcow2': W.task, 'C:\\t\\home.qcow2': on.homeDrive?.(st) ?? o.loginCopy }
+      const args = buildQemuArgs({ name: `dh3-${id}`, ramMb: o.ramMb, cpus: 2, accel: o.accel, taskDisk: 'C:\\t\\task.qcow2', authDisk: 'C:\\t\\home.qcow2', sshPort: 40000 }).map((a) => a.replace(/(?<=^file=)[^,]+/, (f) => real[f]))
+      writeFileSync(path.join(W.dir, 'qemu-cmdline.txt'), args.map(quoteWindowsArg).join(' ')); return { cfg } },
     sshExec: (_, cfg, cmd, o = {}) => {
       assert.equal(cfg?.marker, st.rec?.marker, 'no command goes to a stopped or foreign VM'); const reply = (step, out) => { ev.push([step, cmd]); return on.reply?.(step, st) ?? { code: 0, out, err: '' } }
       if (/auth status --json$/.test(cmd)) { st.auths += 1; return reply(`auth${st.auths}`, LR_AUTH) }
