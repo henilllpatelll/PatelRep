@@ -552,6 +552,27 @@
           "to": "ef6f7eb4cb05f0a96cc7ef113d1088f6c9d57d31660fdac48f64beffc06c0d74"
         }
       ]
+    },
+    {
+      "id": "PT-0026",
+      "pull_request": 350,
+      "head_sha": "2080bcd4d296f03bffdb1fe21106fd089e957dd8",
+      "approved_by": "owner",
+      "approved_on": "2026-12-26",
+      "expires_on": "2027-01-02",
+      "reason": "Pre-merge dh3-d33 re-pin inside PR 350 (update B, doc 87: tools for the first signed policy, reader service, grant tool and acceptance program, G-CRED-ISOLATION closed): owner-run re-pin to source f2748b0f, closure 274 files (21 changed, 10 added), plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "84ae9c44fe5287d8c59857c65d70a3ee2bc82e265c506fe07b21c07fdb41f2a7",
+          "to": "31d1cc9239c3c0ad167916812fc3e5a947970d7606b7b40939e318b4600ea6bb"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "ef6f7eb4cb05f0a96cc7ef113d1088f6c9d57d31660fdac48f64beffc06c0d74",
+          "to": "8d70ded73ecfd80662b2e427db4b4ad23520b30176f7c3230924013b4d84724e"
+        }
+      ]
     }
   ]
 }
