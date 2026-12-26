@@ -573,6 +573,27 @@
           "to": "8d70ded73ecfd80662b2e427db4b4ad23520b30176f7c3230924013b4d84724e"
         }
       ]
+    },
+    {
+      "id": "PT-0027",
+      "pull_request": 352,
+      "head_sha": "2393cd1687c6959b2fe0c8f03553a678c0f6b7c4",
+      "approved_by": "owner",
+      "approved_on": "2026-12-26",
+      "expires_on": "2027-01-02",
+      "reason": "Pre-merge dh3-d33 re-pin inside PR 352 (update B2, doc 88: scheduled tasks for the reader service): owner-run re-pin to source 207691c1, closure 274 files (4 changed, none added or removed), plus the matching enforcement-set digest of bypass-scopes.json. Digests computed from git objects; trusted staging must report exactly these two changes. V3 remains inactive.",
+      "changes": [
+        {
+          "path": "docs/developer-harness-v2/bypass-scopes.json",
+          "from": "31d1cc9239c3c0ad167916812fc3e5a947970d7606b7b40939e318b4600ea6bb",
+          "to": "b880c5a9e48ca372cbb27fb56571b2d5d47922aa99e762384bbf190830649c2f"
+        },
+        {
+          "path": "scripts/developer-harness-v2/context/enforcement-set.mjs",
+          "from": "8d70ded73ecfd80662b2e427db4b4ad23520b30176f7c3230924013b4d84724e",
+          "to": "7a14358c4eb2e1a1c81dc46e103baea0bca071992b7795c550ae16119522dc02"
+        }
+      ]
     }
   ]
 }
