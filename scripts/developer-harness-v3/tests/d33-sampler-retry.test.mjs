@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import * as R from '../isolation/acceptance-rules.mjs'
 import { BURN_SECONDS, BURN_WINDOW_S } from '../isolation/acceptance.mjs'
-import { FULL_ATTEMPT_TIMEOUT_MS, HOST_CPU_SAMPLING_VERSION, MAX_PROCESS_FAILURES, MIN_BURN_SAMPLER_MS, parseTypeperf, parseTypeperfDetailed, sampleHostCpuWindow, sampleWindowsHost } from '../runtime/host-sampler.mjs'
+import { FULL_ATTEMPT_TIMEOUT_MS, HOST_CPU_SAMPLING_VERSION, HOST_SAMPLE_MAX_ATTEMPTS, HOST_SAMPLE_RESPONSIVE_MS, HOST_SAMPLE_TIMEOUT_MS, HOST_SAMPLE_VERSION, MAX_PROCESS_FAILURES, MIN_BURN_SAMPLER_MS, parseTypeperf, parseTypeperfDetailed, sampleHostCpuWindow, sampleHostWithRetry, sampleWindowsHost } from '../runtime/host-sampler.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const clone = (x) => JSON.parse(JSON.stringify(x))
@@ -331,6 +331,74 @@ test('S-5: a typeperf run that returned too fast is not an interval measurement'
   assert.deepEqual(w.samples.map((x) => x.cpu_pct), [12, 11, 10])
 })
 
+// ---- update A item 2: the ONE host sample after the guest allocation (it had no retry and lost its error) ----
+const HS_OK = (o = {}) => ({ attempt: 1, start_offset_ms: 0, end_offset_ms: 2300, sampler_ms: 2100, timeout_ms: 30000, error: null, exit_code: 0, process_error: null, available_mb: 2600, unverified_available_mb: null, working_set_mb: 1853, host_responsive: true, outcome: 'accepted', ...o })
+const HS_BAD = (o = {}) => HS_OK({ error: 'SAMPLER.EXIT_NONZERO', exit_code: 1, available_mb: null, host_responsive: false, outcome: 'rejected_unmeasured', ...o })
+/** The attempts numbered and placed one after the other, with the figures acceptance.mjs derives from them. */
+const hostSampleOf = (attempts) => {
+  const a = attempts.map((x, i) => ({ ...x, attempt: i + 1, start_offset_ms: i * 4000, end_offset_ms: i * 4000 + 2300 }))
+  const nums = (...k) => a.flatMap((x) => k.map((n) => x[n])).filter(Number.isFinite)
+  return { hostSample: { version: 1, max_attempts: 3, attempts: a }, hostAvailableMbMin: Math.min(3000, ...nums('available_mb', 'unverified_available_mb')), qemuWorkingSetMb: nums('working_set_mb').length ? Math.max(...nums('working_set_mb')) : null }
+}
+const judge = (...attempts) => S9({ top: hostSampleOf(attempts) }).problems
+const TASKLIST = '"qemu-system-x86_64.exe","4242","Services","0","1,897,472 K"\r\n'
+/** The real sampleWindowsHost under scripted typeperf / tasklist results, with a virtual clock. */
+async function hostSampleRig(steps) {
+  let t = 5000; let i = -1; const timeouts = []
+  const runner = async (name, _args, o) => { if (name === 'typeperf') { i += 1; timeouts.push(o.timeoutMs) } const r = steps[Math.min(i, steps.length - 1)][name]; t += r.ms; return r } // an unexpected extra attempt repeats the last step, so `used` shows it
+  const out = await sampleHostWithRetry({ diskPath: process.cwd(), pid: 4242, now: () => t, sleep: async (ms) => { t += ms }, sample: (a) => sampleWindowsHost({ ...a, runner }) })
+  return { out, used: i + 1, timeouts }
+}
+const tp = (o = {}) => ({ ok: true, out: csvWith('8.5', '2600'), ms: 2100, code: null, exit_code: 0, ...o })
+const tl = (o = {}) => ({ ok: true, out: TASKLIST, ms: 200, code: null, exit_code: 0, ...o })
+const FAILED = { ok: false, out: '', ms: 300, code: 'SAMPLER.EXIT_NONZERO', exit_code: 1 }
+
+test('host sample after the allocation: only an unmeasured attempt is retried, and its error is kept', async () => {
+  const first = await hostSampleRig([{ typeperf: tp(), tasklist: tl() }])
+  assert.equal(first.used, 1); assert.deepEqual([first.out.attempts[0].outcome, first.out.attempts[0].available_mb, first.out.attempts[0].working_set_mb], ['accepted', 2600, 1853])
+  const again = await hostSampleRig([{ typeperf: FAILED, tasklist: tl() }, { typeperf: tp(), tasklist: tl() }])
+  assert.deepEqual(again.out.attempts.map((a) => [a.outcome, a.error, a.exit_code]), [['rejected_unmeasured', 'SAMPLER.EXIT_NONZERO', 1], ['accepted', null, 0]])
+  assert.deepEqual(again.timeouts, [HOST_SAMPLE_TIMEOUT_MS, HOST_SAMPLE_TIMEOUT_MS]); assert.deepEqual(S9({ top: hostSampleOf(again.out.attempts) }).problems, [], 'the case of 2026-12-25 now passes')
+  // adverse but MEASURED: never retried
+  for (const step of [{ typeperf: tp({ out: csvWith('8.5', '700') }), tasklist: tl() }, { typeperf: tp({ ms: 16000 }), tasklist: tl() }, { typeperf: tp(), tasklist: tl({ out: TASKLIST.replace('1,897,472', '9,897,472') }) }]) {
+    const r = await hostSampleRig([step]); assert.equal(r.used, 1); assert.equal(r.out.attempts[0].outcome, 'accepted'); assert.notDeepEqual(judge(...r.out.attempts), [])
+  }
+  // the other unmeasured classes, and the bound
+  const three = await hostSampleRig([{ typeperf: tp({ out: csvWith('8.5', ' ') }), tasklist: tl() }, { typeperf: tp(), tasklist: { ...FAILED } }, { typeperf: tp(), tasklist: tl({ out: '' }) }])
+  assert.equal(three.used, HOST_SAMPLE_MAX_ATTEMPTS); assert.deepEqual(three.out.attempts.map((a) => [a.error, a.process_error]), [['COUNTER.VALUE_BLANK', null], [null, 'SAMPLER.EXIT_NONZERO'], [null, 'PROCESS.NOT_LISTED']])
+  assert.ok(three.out.attempts.every((a) => a.outcome === 'rejected_unmeasured')); assert.ok(judge(...three.out.attempts).includes('S9.HOST_SAMPLE_UNMEASURED'))
+})
+
+test('host sample after the allocation: "not measured" has its own code and still fails', () => {
+  assert.deepEqual(judge(HS_OK()), []); assert.deepEqual(judge(HS_BAD(), HS_BAD(), HS_OK()), [])
+  assert.deepEqual(judge(HS_BAD(), HS_BAD(), HS_BAD()), ['S9.HOST_SAMPLE_UNMEASURED'], 'not reported as low memory or an unresponsive host')
+  assert.equal(S9({ top: hostSampleOf([HS_BAD(), HS_BAD(), HS_BAD()]) }).verdict, 'FAIL')
+  assert.ok(judge(HS_BAD()).includes('S9.HOST_SAMPLE_INCONSISTENT'), 'it may not give up early')
+  for (const hostSample of [undefined, null, {}, { version: 2, max_attempts: 3, attempts: [HS_OK()] }, { version: 1, max_attempts: 9, attempts: [HS_OK()] }, { version: 1, max_attempts: 3, attempts: [] }, { version: 1, max_attempts: 3, attempts: [null] }, { version: 1, max_attempts: 3, attempts: Array(4).fill(HS_BAD()) }]) assert.deepEqual(S9({ top: { hostSample } }).problems, ['S9.HOST_SAMPLE_EVIDENCE_INVALID'])
+})
+
+test('host sample after the allocation: a retry never removes an adverse reading', () => {
+  const has = (code, ...attempts) => assert.ok(judge(...attempts).includes(code), `${code}: ${judge(...attempts)}`)
+  has('S9.HOST_MEMORY_LOW', HS_BAD({ unverified_available_mb: 900 }), HS_OK())
+  has('S9.HOST_MEMORY_LOW', HS_BAD({ error: null, available_mb: 1024, process_error: 'PROCESS.NOT_LISTED', working_set_mb: null }), HS_OK())
+  has('S9.QEMU_OVER_MEMORY_CAP', HS_BAD({ working_set_mb: 2305 }), HS_OK())
+  for (const e of ['SAMPLER.TIMEOUT', 'SAMPLER.SPAWN_FAILED', 'SAMPLER.OUTPUT_TOO_LARGE']) { has('S9.HOST_NOT_RESPONSIVE', HS_BAD({ error: e }), HS_OK()); has('S9.HOST_NOT_RESPONSIVE', HS_OK({ outcome: 'rejected_unmeasured', process_error: e, working_set_mb: null }), HS_OK()) }
+  has('S9.HOST_NOT_RESPONSIVE', HS_BAD({ sampler_ms: 15001 }), HS_OK()); has('S9.HOST_NOT_RESPONSIVE', HS_OK({ host_responsive: false }))
+  // the rule judges the attempts THEMSELVES: healthy reported figures do not hide an adverse attempt
+  const healthy = (...attempts) => S9({ top: { ...hostSampleOf(attempts), hostAvailableMbMin: 2600, qemuWorkingSetMb: 1853 } }).problems
+  assert.ok(healthy(HS_BAD({ unverified_available_mb: 900 }), HS_OK()).includes('S9.HOST_MEMORY_LOW')); assert.ok(healthy(HS_BAD({ working_set_mb: 2305 }), HS_OK()).includes('S9.QEMU_OVER_MEMORY_CAP'))
+  // the record must be coherent, and the reported figures must cover every attempt
+  has('S9.HOST_SAMPLE_INCONSISTENT', HS_OK(), HS_OK()); has('S9.HOST_SAMPLE_INCONSISTENT', HS_BAD({ error: null }), HS_OK()); has('S9.HOST_SAMPLE_INCONSISTENT', HS_BAD({ outcome: 'accepted' })); has('S9.HOST_SAMPLE_INCONSISTENT', HS_OK({ timeout_ms: 90000 }))
+  assert.ok(S9({ top: { ...hostSampleOf([HS_OK()]), hostAvailableMbMin: 2700 } }).problems.includes('S9.HOST_SAMPLE_INCONSISTENT')); assert.ok(S9({ top: { ...hostSampleOf([HS_OK()]), qemuWorkingSetMb: 1000 } }).problems.includes('S9.HOST_SAMPLE_INCONSISTENT'))
+})
+
+test('host sample after the allocation: the rule pins the sampler constants, and acceptance uses the retrying sampler', () => {
+  assert.deepEqual([R.S9_HOST_SAMPLE_VERSION, R.S9_HOST_SAMPLE_MAX_ATTEMPTS, R.S9_HOST_SAMPLE_TIMEOUT_MS, R.S9_HOST_SAMPLE_RESPONSIVE_MS], [HOST_SAMPLE_VERSION, HOST_SAMPLE_MAX_ATTEMPTS, HOST_SAMPLE_TIMEOUT_MS, HOST_SAMPLE_RESPONSIVE_MS])
+  assert.deepEqual([HOST_SAMPLE_TIMEOUT_MS, HOST_SAMPLE_RESPONSIVE_MS], [30000, 15000], 'the limits of the single sample before the retry existed')
+  const acc = readFileSync(path.join(HERE, '..', 'isolation', 'acceptance.mjs'), 'utf8')
+  assert.ok(acc.includes('const mid = await sampleHostWithRetry(') && acc.includes('hostSample: mid,'))
+})
+
 // ---- scenario 9 harness: a full, valid evidence set with the burn under test replaced ----
 const cleanEvidence = (cpu) => ({ version: 1, slots: 3, max_attempts_per_slot: 3, window_ms: [8000, 30000], burn_ms: 40000, burn_ended_offset_ms: 41000, stop_reason: null,
   attempts: cpu.map((v, slot) => ({ slot, attempt: 1, start_offset_ms: 8500 + slot * 3500, end_offset_ms: 10600 + slot * 3500, sampler_ms: 2100, timeout_ms: 8000, error: null, exit_code: 0, counter_problems: {}, cpu_pct: v, available_mb: 3000, unverified_cpu_pct: null, unverified_available_mb: null, host_responsive: true, outcome: 'accepted' })) })
@@ -349,6 +417,7 @@ function S9(over) {
     return b
   }
   return R.evalS9({ alloc: { exitCode: 137, outcome: 'oom_killed' }, qemuAliveAfterAlloc: true, qemuWorkingSetMb: 1853, memoryLimitMb: 2304, hostAvailableMbMin: 2600, hostResponsive: [true, true, true],
+    hostSample: { version: 1, max_attempts: 3, attempts: [HS_OK()] }, ...over.top,
     cpu: { logicalCpus: 20, vcpus: 2, normal: side('normal', 40, { flags: 5, rate: 4000 }, 100000, [16, 18, 15]), capped: side('capped', 5, { flags: 5, rate: 500 }, 51000, [12, 11, 13]) } })
 }
 

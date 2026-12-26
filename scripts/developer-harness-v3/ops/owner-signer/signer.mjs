@@ -8,8 +8,8 @@
 import { randomBytes, sign as edSign } from 'node:crypto'
 import { signingMessage } from '../../authority/evidence.mjs'
 import { digestOf } from '../../lib/canonical.mjs'
-import { loadSigningKey } from '../../orchestrator/issuer/key-custody.mjs'
 import { checkChallengeDoc, challengeIdOf, renderChallenge } from '../owner/document.mjs'
+import { loadOwnerKey } from './owner-key.mjs'
 export { encodeEnvelope } from '../owner/document.mjs'
 
 export const OWNER_EVIDENCE_TTL_MS = 10 * 60_000
@@ -19,10 +19,11 @@ const refuse = (code, ...more) => ({ ok: false, code, more })
 /**
  * `issuerIdentity` is the identity the evidence is issued under. The default is `owner` (authority-contract.json owner_decision issuers are ["owner"]; Track 1). The pre-P11 controller pinned the owner key under
  * `task_ingress` (R-D38-1): such a controller needs the explicit parameter (CLI: --issuer task_ingress). It is a plain, validated label, never taken from the document (the requester cannot choose it).
- * @param {{document:object, claimedId?:string, keyDir:string, keyId:string, confirm:(text:string)=>boolean, now?:number, issuerIdentity?:string}} i
+ * `passphrase` opens an encrypted key and nothing else: it is never a confirmation.
+ * @param {{document:object, claimedId?:string, keyDir:string, keyId:string, passphrase?:string|null, confirm:(text:string)=>boolean, now?:number, issuerIdentity?:string}} i
  * @returns {{ok:true, envelope:object, owner_action_id:string}|{ok:false, code:string}}
  */
-export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, confirm, now = Date.now(), issuerIdentity = 'owner' }) {
+export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, passphrase = null, confirm, now = Date.now(), issuerIdentity = 'owner' }) {
   if (typeof confirm !== 'function') return refuse('SIGNER.NO_HUMAN_CONFIRMATION_CHANNEL') // unattended signing does not exist
   if (typeof issuerIdentity !== 'string' || !/^[a-z][a-z_]{2,39}$/.test(issuerIdentity)) return refuse('SIGNER.BAD_ISSUER_IDENTITY')
   const bad = checkChallengeDoc(document); if (bad.length) return refuse('SIGNER.CHALLENGE_INVALID', ...bad)
@@ -33,7 +34,7 @@ export function signOwnerDecision({ document, claimedId = null, keyDir, keyId, c
   const text = renderChallenge(document, null) // regenerated here: what the owner reads is derived from the document, not supplied by the requester
   let ok = false; try { ok = confirm(text) === true } catch { ok = false }
   if (!ok) return refuse('SIGNER.OWNER_DID_NOT_CONFIRM')
-  const k = loadSigningKey(keyDir, keyId); if (!k.ok) return refuse(k.code)
+  const k = loadOwnerKey(keyDir, keyId, passphrase); if (!k.ok) return refuse(k.code)
   const stamp = digestOf({ id, now })
   const payload = {
     evidence_id: `ev-owner_decision-${stamp.slice(0, 24)}`, evidence_type: 'owner_decision', issuer_identity: issuerIdentity, task_id: document.task_id, repository: document.repository, policy_revision: document.policy_revision,

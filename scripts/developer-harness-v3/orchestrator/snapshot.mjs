@@ -13,8 +13,8 @@ import { matchesAny, normalizeRepoPath } from '../lib/paths.mjs'
 export const SNAPSHOT_SCHEMA = 'patelrep.developer-harness-v3.worktree-snapshot'
 export const LIMITS = Object.freeze({ max_files: 2000, max_file_bytes: 5 * 1024 * 1024, max_total_bytes: 64 * 1024 * 1024, max_manifest_bytes: 2 * 1024 * 1024 })
 const MODES = new Set(['100644', '100755', 'deleted'])
-const CREDENTIAL_NAME = /(^|\/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.(pem|p12|pfx|key|keystore)|\.npmrc|\.netrc|\.?credentials(\.json)?|id_ecdsa|\.pgpass|service-account[^/]*\.json|\.git-credentials)$/i
-const CREDENTIAL_CONTENT = [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bsk-ant-[A-Za-z0-9_-]{20,}/, /\bgh[pousr]_[A-Za-z0-9]{30,}/, /\bgithub_pat_[A-Za-z0-9_]{30,}/, /\bAKIA[0-9A-Z]{16}\b/, /\bsk_live_[A-Za-z0-9]{16,}/,
+export const CREDENTIAL_NAME = /(^|\/)(\.env(\..*)?|id_rsa|id_ed25519|.*\.(pem|p12|pfx|key|keystore)|\.npmrc|\.netrc|\.?credentials(\.json)?|id_ecdsa|\.pgpass|service-account[^/]*\.json|\.git-credentials)$/i
+export const CREDENTIAL_CONTENT = [/-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bsk-ant-[A-Za-z0-9_-]{20,}/, /\bgh[pousr]_[A-Za-z0-9]{30,}/, /\bgithub_pat_[A-Za-z0-9_]{30,}/, /\bAKIA[0-9A-Z]{16}\b/, /\bsk_live_[A-Za-z0-9]{16,}/,
   /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}/, /\b(SERVICE_ROLE_KEY|CLIENT_SECRET|PASSWORD|API_KEY|AUTH_TOKEN|ACCESS_TOKEN)\s*[=:]\s*["']?[A-Za-z0-9/+_.=-]{24,}/i]
 
 export const sha256Buf = (b) => createHash('sha256').update(b).digest('hex')

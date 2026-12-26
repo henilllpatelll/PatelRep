@@ -256,6 +256,7 @@ const samplingFor = (vals, { window = [8000, 30000], burnMs = 40000, burnEnded =
 /** Set a burn's three host-CPU values and the matching, consistent sampling evidence (so a test exercises exactly the rule it names). */
 const setCpu = (b, vals) => { b.hostCpuPct = vals; b.hostSampling = samplingFor(vals) }
 const S9OK = { alloc: { exitCode: 137, outcome: 'oom_killed' }, qemuAliveAfterAlloc: true, qemuWorkingSetMb: 1853, memoryLimitMb: 2304, hostAvailableMbMin: 2600, hostResponsive: [true, true, true],
+  hostSample: { version: 1, max_attempts: 3, attempts: [{ attempt: 1, start_offset_ms: 0, end_offset_ms: 2300, sampler_ms: 2100, timeout_ms: 30000, error: null, exit_code: 0, process_error: null, available_mb: 2600, unverified_available_mb: null, working_set_mb: 1853, host_responsive: true, outcome: 'accepted' }] },
   cpu: { logicalCpus: 20, vcpus: 2, normal: { capPct: 40, job: { flags: 5, rate: 4000 }, burn: burn(100000), hostCpuPct: [16.2, 18, 15], hostSampling: samplingFor([16.2, 18, 15]), qemuHostCpuPct: 10.4 },
     capped: { capPct: 5, job: { flags: 5, rate: 500 }, burn: burn(51000), hostCpuPct: [12, 11, 13], hostSampling: samplingFor([12, 11, 13]), qemuHostCpuPct: 5.0 } } }
 const s9 = (patch) => { const o = clone(S9OK); patch(o); return R.evalS9(o) }

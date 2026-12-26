@@ -3,7 +3,7 @@
 //
 //   node scripts/developer-harness-v3/bin/dh3.mjs <command> [options]
 //   doctor | setup [--dry-run] | provision [--ram MB] | start | stop | status | reset | monitor [--samples N] | login | auth-check
-//   attest-extra-usage-off | probe-subscription | verify-isolation | remove [--dry-run]
+//   attest-extra-usage-off | probe-subscription | verify-isolation | verify-login-residue | remove [--dry-run]
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import path from 'node:path'
@@ -144,12 +144,14 @@ async function cmdStart() {
 
 async function cmdStop() { const cfg = readVmConfig(W); out(cfg ? await stopVm(W, cfg, { log: out }) : { stopped: true, method: 'not_running' }) }
 
-function cmdStatus() { const rec = readVmRecord(W); out({ provisioned: readProvisioned(W), vm: rec ? { ...rec, liveness: liveness(rec) } : null, config: readVmConfig(W) }) }
+function cmdStatus() { const rec = readVmRecord(W); out({ provisioned: readProvisioned(W), vm: rec ? { ...rec, liveness: liveness(rec) } : null, config: readVmConfig(W),
+  login_copy: existsSync(W.authCopy) ? 'PRESENT: verify-login-residue is running or was interrupted; when it is not running, `reset` deletes this copy of the login' : null }) }
 
 async function cmdReset() {
   const cfg = readVmConfig(W)
   const st = cfg ? await stopVm(W, cfg, { log: out }) : { stopped: true, method: 'not_running' }
   if (!st.stopped) { out({ reset: false, reason: 'VM termination not verified; overlay kept', stop: st }); process.exitCode = 1; return }
+  rmSync(W.authCopy, { force: true }) // a copy of the login that an interrupted verify-login-residue left behind
   rmSync(W.task, { force: true }); out({ reset: true, stop: st.method, note: 'task overlay discarded; golden image and persistent login untouched' })
 }
 
@@ -201,10 +203,13 @@ async function cmdAttest() {
 
 async function cmdVerifyIsolation() { const { runAcceptance } = await import('../isolation/acceptance.mjs'); out(await runAcceptance(L, { id: ID, log: (m) => console.error(m) })) }
 
+/** Safe with the real login: works on a throw-away copy layer; the login disk itself is only read (isolation/login-residue.mjs). */
+async function cmdVerifyLoginResidue() { const { runLoginResidue } = await import('../isolation/login-residue.mjs'); out(await runLoginResidue(L, { id: ID, log: (m) => console.error(m) })) }
+
 async function cmdProbe() { const { probeSubscription } = await import('../isolation/subscription-probe.mjs'); out(await probeSubscription(L, { id: ID, log: (m) => console.error(m) })) }
 
 const commands = { doctor, setup: () => setup({ root: L.root, dryRun: opt('dry-run') === true }).then(out), provision: cmdProvision, start: cmdStart, stop: cmdStop, status: cmdStatus, reset: cmdReset, monitor,
-  login: cmdLogin, 'auth-check': cmdAuthCheck, 'attest-extra-usage-off': cmdAttest, 'probe-subscription': cmdProbe, 'verify-isolation': cmdVerifyIsolation,
+  login: cmdLogin, 'auth-check': cmdAuthCheck, 'attest-extra-usage-off': cmdAttest, 'probe-subscription': cmdProbe, 'verify-isolation': cmdVerifyIsolation, 'verify-login-residue': cmdVerifyLoginResidue,
   remove: async () => { const cfg = readVmConfig(W); if (cfg && opt('dry-run') !== true) await stopVm(W, cfg); out(rollback({ root: L.root, dryRun: opt('dry-run') === true })) } }
 
 if (!commands[cmd]) { out(readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1, 7).join('\n')); process.exitCode = cmd ? 2 : 0 } else {

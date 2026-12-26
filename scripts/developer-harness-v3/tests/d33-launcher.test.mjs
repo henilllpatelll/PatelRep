@@ -9,7 +9,7 @@ import path from 'node:path'
 import { buildInvocation, buildTrustedLaunch, buildWorkerEnvironment, CLAUDE_INSTALL_PATH, evaluateLaunch, guestSessionCommand, MANAGED_SETTINGS, parseBinaryFacts, runSession, shellQuote, verifyBinary, verifyEffectiveSettings } from '../runtime/launcher.mjs'
 import { checkCredentialEnvironment, checkLauncherControlled } from '../authority/spend.mjs'
 import { buildPolicy, evidence, ISOLATED_ENV, NOW, trustedFor } from './helpers.mjs'
-import { normalizeAuthStatus } from '../runtime/subscription-governor.mjs'
+import { admitAiWork, nextGovernorState, normalizeAuthStatus } from '../runtime/subscription-governor.mjs'
 import { CLI_BUILTIN_PLUGINS } from '../runtime/session-telemetry.mjs'
 
 const AUTH = normalizeAuthStatus({ loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max', planTier: 'max_5x', loginExpiresAt: '2026-12-22T08:46:11.014Z' }, { now: NOW })
@@ -146,6 +146,23 @@ test('runSession: success path, sanitized record (no prompt, no output, no crede
     for (const s of ['PROMPT-SYNTHETIC-SECRET', 'SYNTHETIC-NOT-A-REAL-CREDENTIAL', '/bin']) assert.ok(!text.includes(s), s)
     assert.equal(JSON.parse(text).fencing_token, 3)
     const again = await runSession({ ...base(dir), spawnSession: () => fakeChild(FIX) }); assert.equal(again.ok, true, 'lock was released')
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('runSession returns the FULL observation: the governor learns the usage windows and the provider reset time (probe path)', async () => {
+  const dir = tmp()
+  try {
+    const now = Date.now(); const resetsAt = Math.floor(now / 1000) + 7200
+    const withLimits = (status, result) => [FIX[0], JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status, resetsAt, rateLimitType: 'five_hour', overageStatus: 'rejected', overageDisabledReason: 'org_level_disabled', isUsingOverage: false,
+      unifiedWindows: { five_hour: { utilization: 0.95, resetsAt, status }, seven_day: { utilization: 0.5, resetsAt: resetsAt + 86400, status: 'allowed' } } } }), JSON.stringify({ type: 'result', ...result })]
+    const learn = async (lines) => { const r = await runSession({ ...base(dir), spawnSession: () => fakeChild(lines) }); return { r, gov: nextGovernorState(null, r.observation, { now, rng: () => 0 }) } }
+    const near = await learn(withLimits('allowed', { subtype: 'success', is_error: false }))
+    assert.equal(near.gov.state, 'approaching'); assert.equal(near.gov.utilization, 0.95); assert.equal(near.gov.windows.five_hour.utilization, 0.95); assert.equal(near.gov.windows.seven_day.utilization, 0.5)
+    assert.deepEqual(admitAiWork(near.gov, { now, priority: 'owner' }).codes, ['SUBSCRIPTION.SHARED_HEADROOM_RESERVED'], 'the headroom shared with the GitHub workflows is kept right after a probe')
+    const out = await learn(withLimits('rejected', { subtype: 'success', is_error: true, api_error_status: 429 }))
+    assert.equal(out.gov.state, 'exhausted'); assert.equal(out.gov.reset_basis, 'provider_reported_resetsAt'); assert.ok(out.gov.next_eligible_at >= resetsAt * 1000, 'the wait lasts until the provider reset, not a short backoff')
+    // the persisted record keeps its short form
+    const rec = JSON.parse(readFileSync(path.join(dir, 'ex', `${near.r.execution_id}.json`), 'utf8')); assert.deepEqual(Object.keys(rec.observation).sort(), ['extra_usage', 'reason_codes', 'state'])
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 

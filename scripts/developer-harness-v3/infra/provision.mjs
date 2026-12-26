@@ -123,9 +123,12 @@ export function summarize(decisions) {
   return [...m.entries()].map(([k, n]) => ({ decision: k, count: n }))
 }
 
-/** Fresh task overlay on the read-only golden image, then boot (no seed). */
-export async function startTaskWorker(L, { id = 'w1', ramMb, cpus = 2, accel = 'tcg', log = console.log, cpuRatePercent = 40 }) {
-  const W = L.worker(id)
+/**
+ * Fresh task overlay on the read-only golden image, then boot (no seed). `loginCopy` (isolation/login-residue.mjs only): the disk attached as the
+ * worker home INSTEAD of the login disk; the VM is marked, and runtime/vm-controller.mjs refuses it an egress channel.
+ */
+export async function startTaskWorker(L, { id = 'w1', ramMb, cpus = 2, accel = 'tcg', log = console.log, cpuRatePercent = 40, loginCopy = null }) {
+  const W = loginCopy === null ? L.worker(id) : { ...L.worker(id), auth: loginCopy, loginCopy: true }
   const p = readProvisioned(W)
   if (!p) throw new Error('WORKER.NOT_PROVISIONED')
   if (!existsSync(W.golden) || (statSync(W.golden).mode & 0o222) !== 0) throw new Error('WORKER.GOLDEN_NOT_SEALED') // only a cleanly sealed (read-only) image boots

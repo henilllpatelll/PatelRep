@@ -198,3 +198,20 @@ Re-run after any re-provision or any change to the trusted closure (a re-run on 
 1. `node scripts/developer-harness-v3/bin/dh3.mjs provision --wait-minutes 60`. Before sealing, provisioning confirms the guest hardening is in effect.
 2. `node scripts/developer-harness-v3/bin/dh3.mjs verify-isolation`. It takes about 3 minutes under WHPX. Results land in `%LOCALAPPDATA%\PatelRep\dh3\evidence\runs\`.
 3. Copy the run file into `evidence/` unchanged, record its sha256, and re-render this document from it.
+
+## Residue check with the real login (`verify-login-residue`, gate G-CRED-ISOLATION)
+
+**State: code and offline tests only. It has not run on the real host yet, and the gate stays open.**
+
+`verify-isolation` refuses to run over a real login, because scenario 13 wrecks the worker home. `verify-login-residue` (`isolation/login-residue.mjs`) checks the credential part of the gate with the login in place:
+
+1. The worker boots on a throw-away qcow2 layer over the login disk, without a network path. The login disk is only read, and it is hashed before and after.
+2. The check records the login (salted digests, never a value), then plants synthetic residue as the worker user: files, links, a FIFO, a changed `.bashrc`, an attribute on the home folder itself, and three synthetic credentials. A survey must find all of them, otherwise the run does not count.
+3. The worker stops cleanly and boots again on the same layer. The home must then be exactly what the boot sanitizer writes, the login must be unchanged and still accepted by the CLI, and the login must be the only credential the worker can read.
+4. The layer is deleted. The record is `evidence\login-residue.json`, and every run is kept in `evidence\runs\`.
+
+Verdicts: `PASS`, `FAIL`, `INCOMPLETE` (it stopped on the way) and `NOT_RUN` (for example no login, a running worker, too little memory, or another run). A changed login disk or a layer that cannot be deleted is always a `FAIL`.
+
+What a `PASS` does not show is listed in the `caveats` of the record: the provider's view of the login (that is `probe-subscription`), compressed or encoded credentials, installed packages under `/usr` and `/opt`, and values the sanitizer keeps by design.
+
+The review of this check also led to a correction of the boot sanitizer of the worker home. The correction is part of the golden image, so it takes effect only after the next `provision`; before that, this check must fail.

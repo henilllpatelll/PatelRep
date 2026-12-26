@@ -208,7 +208,7 @@ export async function runSession({ spawnSession, terminateRemote = async () => {
       rate_limits: t.rate_limits.slice(-3), context: contextUtilization(t), compactions: t.compactions, malformed_lines: t.malformed, models: [...t.models],
       observation: { state: observation.state, reason_codes: observation.reason_codes, extra_usage: observation.extra_usage } }
     if (executionsDir) writeExecutionRecord(executionsDir, { ...base, state: !releaseOk ? 'termination_unverified' : killedReason ? 'killed' : 'exited', finished_at: new Date(now()).toISOString(), ...summary })
-    return { ok: !killedReason && exit.code === 0 && t.result?.is_error === false, execution_id, telemetry: t, observation, ...summary }
+    return { ok: !killedReason && exit.code === 0 && t.result?.is_error === false, execution_id, telemetry: t, ...summary, observation } // the FULL observation last: summary carries only its short form for the record
   } catch (e) {
     killedReason = killedReason ?? 'LAUNCH.SPAWN_FAILED'
     await terminateRemote().catch(() => {}); releaseOk = await verifyStopped().catch(() => false)

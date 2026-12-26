@@ -27,7 +27,8 @@ export function layout(root) {
       if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(id)) throw new Error('LAYOUT.INVALID_WORKER_ID')
       const w = (...x) => p('workers', id, ...x)
       return Object.freeze({ dir: w(), golden: w('golden.qcow2'), auth: w('auth.qcow2'), task: w('task.qcow2'), seed: w('seed.iso'), seedDir: w('seed'),
-        sshKey: w('ssh', 'controller_ed25519'), knownHosts: w('ssh', 'known_hosts'), hostKeyDir: w('ssh', 'hostkeys'), record: w('vm-record.json'), lease: w('lease.json'), log: w('supervisor.log') })
+        sshKey: w('ssh', 'controller_ed25519'), knownHosts: w('ssh', 'known_hosts'), hostKeyDir: w('ssh', 'hostkeys'), record: w('vm-record.json'), lease: w('lease.json'), log: w('supervisor.log'),
+        authCopy: w('login-residue-copy.qcow2'), residueLock: w('login-residue.lock') }) // the throw-away layer over the login disk (isolation/login-residue.mjs) and the lock of the check that uses it
     },
     state: p('state'),
     sessionLock: p('state', 'reasoning-session.lock'),

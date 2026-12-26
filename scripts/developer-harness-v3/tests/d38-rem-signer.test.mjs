@@ -4,6 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createPrivateKey } from 'node:crypto'
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,7 +14,7 @@ import { decodeEnvelope, encodeEnvelope, renderChallenge, challengeIdOf } from '
 import { GAMMA_MUTATIONS } from '../ops/sim/mutations-gamma.mjs'
 import { signOwnerDecision } from '../ops/owner-signer/signer.mjs'
 import { confirmationPhrase, EXIT } from '../ops/owner-signer/cli.mjs'
-import { deactivationMarker } from '../orchestrator/issuer/key-custody.mjs'
+import { deactivationMarker, loadSigningKey, privatePath } from '../orchestrator/issuer/key-custody.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'); const src = (rel) => readFileSync(path.join(V3, rel), 'utf8')
 const CLI = path.join(V3, 'ops/owner-signer/cli.mjs')
@@ -131,9 +132,40 @@ test('issuerIdentity is a parameter of the signer (the default is owner, the onl
   refusedWith(await runCli(s.args(['--issuer', 'Not Valid']), { stdin: `${confirmationPhrase(s.ch.document)}\n` }), 'SIGNER.BAD_ISSUER_IDENTITY', EXIT.CHALLENGE); s.h.close(); h.close()
 })
 
-test('the signing client stays independent: it imports only the document module, the signer and key custody; nothing in the controller, dashboard, Telegram or ledger imports it; it is a program, not a library', async () => {
+const PASS = 'five random words go here'
+/** The harness's disposable owner key, stored the way decision-keygen stores a real one: encrypted, under the same id, in a directory of its own. */
+function encryptedKeyDir(h) {
+  const dir = scratch(); const key = createPrivateKey(readFileSync(privatePath(h.dirs.keys, h.ownerKeyId)))
+  writeFileSync(privatePath(dir, h.ownerKeyId), key.export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase: PASS })); return dir
+}
+test('ENCRYPTED OWNER KEY: the client reads the passphrase before it shows the request, never prints it, and the controller applies the signed decision', async () => {
+  const s = await setup(); const { h, a, ch } = s; const dir = encryptedKeyDir(h); const phrase = confirmationPhrase(ch.document); const args = s.args().map((x) => (x === h.dirs.keys ? dir : x))
+  const r = await runCli(args, { stdin: `${PASS}\r\n${phrase}\n` }); assert.equal(r.code, EXIT.SIGNED, r.stderr)
+  assert.ok(r.stderr.indexOf('Type its passphrase') > -1 && r.stderr.indexOf('Type its passphrase') < r.stderr.indexOf('READ BEFORE SIGNING'), 'the passphrase is asked for first'); assert.ok(!r.stderr.includes(PASS) && !r.stdout.includes(PASS), 'the passphrase is never printed')
+  const stdinDoc = await runCli(args.map((x) => (x === s.file ? '-' : x)), { stdin: `${encodeEnvelope(ch.document)}\n${PASS}\n${phrase}\n` }); assert.equal(stdinDoc.code, EXIT.SIGNED, 'document line, passphrase line, phrase line')
+  const res = h.od.submit(decodeEnvelope(r.stdout.trim()).envelope, { channel: 'test', actor: 'owner:cli-test' }); assert.deepEqual([res.ok, res.applied, res.action], [true, true, 'unblock']); assert.equal(st(h, a), 'submitted'); h.close()
+})
+test('ENCRYPTED OWNER KEY (refusals): no passphrase, a wrong one or a deactivated key is refused before the request is shown; the passphrase never confirms; the issuers have no passphrase path', async () => {
+  const s = await setup(); const { h, ch } = s; const dir = encryptedKeyDir(h); const phrase = confirmationPhrase(ch.document); const args = s.args().map((x) => (x === h.dirs.keys ? dir : x))
+  const beforeShown = (r, code) => { refusedWith(r, code, EXIT.KEY); assert.doesNotMatch(r.stderr, /READ BEFORE SIGNING/, `${code}: the request was not shown`) }
+  beforeShown(await runCli(args, { stdin: '' }), 'KEY.PASSPHRASE_REQUIRED'); beforeShown(await runCli(args, { stdin: `\n${phrase}\n` }), 'KEY.PASSPHRASE_REQUIRED')
+  beforeShown(await runCli([...args, '--timeout-ms', '1200'], { stdin: null, end: false }), 'KEY.PASSPHRASE_REQUIRED') // nobody answers
+  for (const wrong of [phrase, `${PASS} `, PASS.toUpperCase()]) beforeShown(await runCli(args, { stdin: `${wrong}\n${phrase}\n` }), 'KEY.PASSPHRASE_REFUSED')
+  for (const typed of ['', `${PASS}\n`, 'y\n']) refusedWith(await runCli(args, { stdin: `${PASS}\n${typed}` }), 'SIGNER.OWNER_DID_NOT_CONFIRM', EXIT.NOT_CONFIRMED)
+  refusedWith(await runCli([...args, '--passphrase', PASS], { stdin: `${phrase}\n` }), 'SIGNER_CLI.USAGE', EXIT.USAGE) // never on the command line
+  refusedWith(await runCli(s.args(), { stdin: `${PASS}\n${phrase}\n` }), 'SIGNER.OWNER_DID_NOT_CONFIRM', EXIT.NOT_CONFIRMED) // an unencrypted key reads no passphrase line
+  const direct = { document: ch.document, keyDir: dir, keyId: h.ownerKeyId, confirm: () => true, now: h.clock.now() }
+  assert.equal(signOwnerDecision(direct).code, 'KEY.PASSPHRASE_REQUIRED'); assert.equal(signOwnerDecision({ ...direct, passphrase: 'wrong' }).code, 'KEY.PASSPHRASE_REFUSED'); assert.equal(signOwnerDecision({ ...direct, passphrase: PASS }).ok, true)
+  assert.equal(signOwnerDecision({ ...direct, passphrase: PASS, confirm: () => false }).code, 'SIGNER.OWNER_DID_NOT_CONFIRM', 'opening the key is not a confirmation')
+  assert.deepEqual(loadSigningKey(dir, h.ownerKeyId, PASS), { ok: false, code: 'KEY.UNREADABLE' }, 'the loader the issuers use never opens an encrypted key')
+  writeFileSync(deactivationMarker(dir, h.ownerKeyId), 'x'); beforeShown(await runCli(args, { stdin: `${PASS}\n${phrase}\n` }), 'KEY.DEACTIVATED')
+  assert.equal(signOwnerDecision({ ...direct, passphrase: PASS }).code, 'KEY.DEACTIVATED', 'the right passphrase never opens a deactivated key'); h.close()
+})
+
+test('the signing client stays independent: it imports only the document module, the signer and the owner key loader; nothing in the controller, dashboard, Telegram or ledger imports it; it is a program, not a library', async () => {
   const code = src('ops/owner-signer/cli.mjs'); const imports = [...code.matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]).sort()
-  assert.deepEqual(imports, ['../../orchestrator/issuer/key-custody.mjs', '../owner/document.mjs', './signer.mjs', 'node:fs', 'node:readline', 'node:url'])
+  assert.deepEqual(imports, ['../owner/document.mjs', './owner-key.mjs', './signer.mjs', 'node:fs', 'node:readline', 'node:url'])
+  assert.deepEqual([...src('ops/owner-signer/owner-key.mjs').matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]).sort(), ['../../orchestrator/issuer/key-custody.mjs', 'node:crypto', 'node:fs'], 'the key loader reaches key custody and nothing else')
   for (const m of imports) assert.ok(!/ledger|engine|projection|notify|telegram|dashboard|decision\.mjs|challenge\.mjs|controller/.test(m), m)
   const walk = (d, out = []) => { for (const e of readdirSync(path.join(V3, d), { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p, out); else if (e.name.endsWith('.mjs')) out.push(p) } return out }
   // Track 1: the ONE exempt file is the Gamma mutation registry, by EXACT path (precedent: d38-final-owner lists registry files by path): it must name the signer files it mutates, as DATA. Any other ops/ or orchestrator/ file naming

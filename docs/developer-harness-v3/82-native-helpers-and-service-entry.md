@@ -46,7 +46,20 @@ from `58d88221`.
 
 Second host run of 2026-12-24 (code `c1f1cb68`, closure `799942bf…`, 261 files; owner-run after PR #344): the code was installed again and `accounts.mjs check` answered `ok: true`.
 `verify-isolation` as `dh3-worker` gave PASS in all 13 scenarios (20:12:14Z to 20:14:37Z, WHPX, VM 3072 MB, exactly the full-size floor; evidence sha256 `0e510bd5…`). Again no WSL distribution or
-Docker Desktop was running.
+Docker Desktop was running. After it, on the same day and code, the owner logged in to Claude inside the worker (`dh3 login`); `auth-check` answered `verified: true`. The first subscription probe was refused, because
+the pinned CLI lists built-in plugins the check did not know (doc 85 §4.2).
+
+Host runs of 2026-12-25 (code `44ea4cc8`, closure `a12f60ec…`, 261 files; owner-run after PR #346, times in UTC). The code was installed, `accounts.mjs check` answered `ok: true`, and the worker was provisioned. `verify-isolation` ran three times; all three records are kept:
+1. 06:14: INCOMPLETE. No scenario ran, because the worker held the real login. The refusal is correct: scenario 13 would destroy the login.
+2. 06:25 to 06:27: FAIL, only in scenario 9; the other 12 passed. The login disk had been set aside and the worker provisioned again. One host sample after the guest allocation had no value, and that counted
+   as low memory and as an unresponsive host. The other samples had at least 3045 MB free. A failed measurement is the likely cause; its error was not stored, so this is not proven. Doc 86 §4.2 changes the sample.
+3. 06:32:22 to 06:34:45: PASS in all 13 scenarios, same code and same golden image `0d188528…` (WHPX, VM 5120 MB, at least 2716 MB free on the host).
+
+Then the owner put the login disk back; `auth-check` answered `verified: true` and the isolation result stayed current. The subscription probe passed at 06:44:18 (doc 86 §5.2).
+
+**Order for the login disk, for every later run:** stop the worker, set the login disk aside, `provision`, `verify-isolation`, put the login disk back, then the checks that need the login. The disk must be set aside before
+`provision`: only `provision` makes the empty login disk that `verify-isolation` boots with. Keep the disk, which holds the login, in the worker folder of `dh3-worker` as `auth-login-kept.qcow2`. No command uses that name; `reset` and `provision` delete or replace the other disks there. Never keep it in another account's folder, a synced folder or a USB drive. A provision after the PASS makes a new golden image, and the
+PASS is then stale. Doc 16 §1 has the full order with `verify-login-residue`.
 
 ## 5. Reviews
 Independent, read-only AI reviews of the uncommitted batch, not an external audit. Round 1: NO-GO (build tampering) for the helpers, GO WITH CONDITIONS for accounts and
