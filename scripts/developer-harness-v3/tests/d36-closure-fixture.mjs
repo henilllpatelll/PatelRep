@@ -200,12 +200,12 @@ export const P9_CLOSED = Object.freeze(['G-LIFECYCLE-P9'])
 
 /**
  * LOGIN AND EXTRA-USAGE GATE CLOSURE (doc 86): G-OWNER-AUTH and G-EXTRA-USAGE closed from `open` on the owner-run login, auth-check and probe of 2026-12-24 and 2026-12-25, read at trusted main 10138938
- * (dh3-cli pin 44ea4cc8, PR #346, PT-0024). The evidence class is owner-reported output; the runtime check of the 6 h fact is unchanged and independent of this register.
+ * (dh3-cli pin 44ea4cc8, PR #346, PT-0024). Three result files were read from copies the owner made; the rest is owner-reported output (doc 86 §3). The runtime check of the 6 h fact is unchanged and independent of this register.
  */
 export const LOGIN_CLOSURE_RECORD = 'docs/developer-harness-v3/86-update-a-and-login-gates-closure-record.md'
 export const LOGIN_TRUSTED_MAIN = '10138938e208be17f2beac4a00f4aa127880d0f8'
 export const LOGIN_CLOSED = Object.freeze(['G-OWNER-AUTH', 'G-EXTRA-USAGE'])
-const LOGIN_RUN = Object.freeze(['owner-reported output', 'dh3-worker', 'a12f60ec8b560cd8d5bf49b67850d00ee544013dda06a85fe6cc8e7ea97e7871', '44ea4cc83c0373b5f39a5d4786df78e5f957e790', 'PR #346', 'PT-0024'])
+const LOGIN_RUN = Object.freeze(['owner decision in chat 2026-12-25', 'df9ff3bcff69129b57a4ce6cf72a6e20115ead6cbca2066645c449983dc1016f', 'dh3-worker', 'a12f60ec8b560cd8d5bf49b67850d00ee544013dda06a85fe6cc8e7ea97e7871', '44ea4cc83c0373b5f39a5d4786df78e5f957e790', 'PR #346', 'PT-0024'])
 
 /** Every owner-approved closure set in landing order: its record, the trusted main its evidence was read at, the status its gates were closed FROM, the section each closure cites,
  *  the residuals each keeps OPEN and the live evidence identifiers each must name. */
@@ -218,8 +218,8 @@ export const CLOSURE_SETS = Object.freeze([
   Object.freeze({ name: 'no-release completion gate closure', record: P9_CLOSURE_RECORD, trusted_main: P9_TRUSTED_MAIN, closed: P9_CLOSED, from: 'prepared', sections: Object.freeze({ 'G-LIFECYCLE-P9': '§5.1' }),
     residuals: Object.freeze({ 'G-LIFECYCLE-P9': Object.freeze(['G-REMOTE-READER', 'P9-TRIGGER-ROW-ONLY']) }), evidence_ids: Object.freeze({ 'G-LIFECYCLE-P9': Object.freeze(['owner decision in chat 2026-12-24', 'PR #291', 'PT-0004', 'NO_RELEASE_REQUIRED', 'no_false_completion', '51657745197']) }) }),
   Object.freeze({ name: 'login and extra-usage gate closure', record: LOGIN_CLOSURE_RECORD, trusted_main: LOGIN_TRUSTED_MAIN, closed: LOGIN_CLOSED, from: 'open', sections: Object.freeze({ 'G-OWNER-AUTH': '§5.1', 'G-EXTRA-USAGE': '§5.2' }),
-    residuals: Object.freeze({ 'G-OWNER-AUTH': Object.freeze(['G-CRED-ISOLATION', 'OWNER-LOGIN-EXPIRY', 'R-GUEST-RELAYED-FACTS', 'R-OWNER-REPORTED-OUTPUT']), 'G-EXTRA-USAGE': Object.freeze(['EXTRA-USAGE-FACT-6H', 'G-UNATTENDED-LONG-WAIT', 'R-GUEST-RELAYED-FACTS', 'R-OWNER-REPORTED-OUTPUT']) }),
-    evidence_ids: Object.freeze({ 'G-OWNER-AUTH': Object.freeze(['dh3 login', 'dh3 auth-check', 'verified: true', 'claude_max_5x', ...LOGIN_RUN]), 'G-EXTRA-USAGE': Object.freeze(['dh3 attest-extra-usage-off', 'dh3 probe-subscription', '2d64da00', 'enabled: false', 'expired after 6 h', 'AUTH.EXTRA_USAGE_UNVERIFIED', ...LOGIN_RUN]) }) }),
+    residuals: Object.freeze({ 'G-OWNER-AUTH': Object.freeze(['G-CRED-ISOLATION', 'OWNER-LOGIN-EXPIRY', 'R-GUEST-RELAYED-FACTS', 'R-OWNER-REPORTED-OUTPUT']), 'G-EXTRA-USAGE': Object.freeze(['EXTRA-USAGE-FACT-6H', 'G-UNATTENDED-LONG-WAIT', 'R-GUEST-RELAYED-FACTS']) }),
+    evidence_ids: Object.freeze({ 'G-OWNER-AUTH': Object.freeze(['dh3 login', 'dh3 auth-check', 'verified: true', 'claude_max_5x', '99c936273c85e4e322c68d99f80baeb3aada77cfbac5ace71328b4d929515785', 'aborted null', ...LOGIN_RUN]), 'G-EXTRA-USAGE': Object.freeze(['dh3 attest-extra-usage-off', 'dh3 probe-subscription', '2d64da00-8cc2-4d4b-915f-d5bc81e518a9', 'c7c116835ccca672e38b4f0726f9ae715a46be4454d18d096fa291a82000db88', 'enabled: false', 'expired after 6 h', 'AUTH.EXTRA_USAGE_UNVERIFIED', ...LOGIN_RUN]) }) }),
 ])
 /** The complete approved closed set, in register order. */
 export const APPROVED_CLOSED = Object.freeze(HISTORICAL_REGISTER.rows.map((r) => r[0]).filter((id) => CLOSURE_SETS.some((s) => s.closed.includes(id))))

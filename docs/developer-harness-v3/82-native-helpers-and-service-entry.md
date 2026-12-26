@@ -58,7 +58,7 @@ Host runs of 2026-12-25 (code `44ea4cc8`, closure `a12f60ec…`, 261 files; owne
 Then the owner put the login disk back; `auth-check` answered `verified: true` and the isolation result stayed current. The subscription probe passed at 06:44:18 (doc 86 §5.2).
 
 **Order for the login disk, for every later run:** stop the worker, set the login disk aside, `provision`, `verify-isolation`, put the login disk back, then the checks that need the login. The disk must be set aside before
-`provision`: only `provision` makes the empty login disk that `verify-isolation` boots with. Keep the disk, which holds the login, in the worker folder of `dh3-worker`, under another name: never in another account's folder, a synced folder or a USB drive. A provision after the PASS makes a new golden image, and the
+`provision`: only `provision` makes the empty login disk that `verify-isolation` boots with. Keep the disk, which holds the login, in the worker folder of `dh3-worker` as `auth-login-kept.qcow2`. No command uses that name; `reset` and `provision` delete or replace the other disks there. Never keep it in another account's folder, a synced folder or a USB drive. A provision after the PASS makes a new golden image, and the
 PASS is then stale. Doc 16 §1 has the full order with `verify-login-residue`.
 
 ## 5. Reviews
