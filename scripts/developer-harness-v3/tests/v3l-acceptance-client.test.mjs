@@ -286,8 +286,9 @@ test('E-13 evidence: the client\'s UNSIGNED record establishes nothing alone —
 })
 
 test('E-13 transport: the acceptance surface served by the pinned pipe helper at `<handle>-acceptance` admits ONLY the acceptance principal (the controller is refused by the helper itself); the controller-facing service and the issuer surfaces never admit the acceptance principal; a wrong endpoint is never sent to', async () => {
-  const DIR = tmp('v3l-pipe-'); const H = `reader-${randomBytes(3).toString('hex')}`; const endpointFor = (h) => accountEndpoint(h, { baseDir: DIR })
-  const mk = (clientSid, edit = () => {}) => { const pin = kernelPipeStub(DIR, { sids: { [H]: sid(3), 'iss-tests': sid(9) }, controllerSid: CTRL, clientSid }); const S = makeSignedPolicy({ edit: (la) => { la.native_helpers.pipe = { ...pin }; la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: H }; edit(la) } }); assert.ok(S.policy, S.problems?.join()); return { S, A: liveAuthorityFromPolicy(S.policy).authority } }
+  const DIR = tmp('v3l-pipe-'); const H = `reader-${randomBytes(3).toString('hex')}`; const I = `iss-tests-${randomBytes(3).toString('hex')}` // a Windows pipe name is machine-wide: a fixed one fails beside another copy of this suite
+  const endpointFor = (h) => accountEndpoint(h, { baseDir: DIR })
+  const mk = (clientSid, edit = () => {}) => { const pin = kernelPipeStub(DIR, { sids: { [H]: sid(3), [I]: sid(9) }, controllerSid: CTRL, clientSid }); const S = makeSignedPolicy({ edit: (la) => { la.native_helpers.pipe = { ...pin }; la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: H }; la.accounts.roles.issuer_tests = { ...la.accounts.roles.issuer_tests, handle_id: I }; edit(la) } }); assert.ok(S.policy, S.problems?.join()); return { S, A: liveAuthorityFromPolicy(S.policy).authority } }
   const reads = { remote_reader: { read_view: async () => ({ status: 200, body: { view: { n: 1 } } }) } }; const rv = [{ port: 'remote_reader', op: 'read_view', args: {} }]
   const run = (S, A, expectedSid = sid(3)) => { const conn = createPipeConnector({ authority: A, launcher: process.execPath, timeoutMs: 2_000 }); return runAcceptance({ envelope: grantFor({ S, A, gate: 'G-REMOTE-READER', calls: rv }), calls: rv, connect: (e, o) => { const x = conn.connect(e, o); x.on('error', () => {}); return x }, identityOf: serverIdentityOf, endpoint: endpointFor(`${H}-acceptance`), expectedSid, clock: () => NOW, timeoutMs: 5_000 }) }
   for (const [clientSid, expectOk] of [[ACC, true], [CTRL, false]]) {
@@ -313,8 +314,8 @@ test('E-13 transport: the acceptance surface served by the pinned pipe helper at
   }
   const prod = await servePipeAccountService({ authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => { served += 1; return { status: 200, body: {} } } } }, launcher: process.execPath, endpointFor })
   assert.ok((await refusedAt(prod, endpointFor(H), sid(3))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'the acceptance principal is refused by the controller-facing service\'s helper')
-  const iss = await servePipe({ authority: A, role: 'issuer_tests', endpoint: endpointFor('iss-tests-issuer'), onConnection: () => { served += 1 }, launcher: process.execPath, readyTimeoutMs: 3_000 })
-  assert.ok((await refusedAt(iss, endpointFor('iss-tests-issuer'), sid(9))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'an issuer surface never admits the acceptance principal (no production signing authority)')
+  const iss = await servePipe({ authority: A, role: 'issuer_tests', endpoint: endpointFor(`${I}-issuer`), onConnection: () => { served += 1 }, launcher: process.execPath, readyTimeoutMs: 3_000 })
+  assert.ok((await refusedAt(iss, endpointFor(`${I}-issuer`), sid(9))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'an issuer surface never admits the acceptance principal (no production signing authority)')
   assert.equal(served, 0); assert.deepEqual(await pipeClientVerifier(A).verify({ socket: {} }), { ok: false })
   const gone = mk(ACC, (la) => { delete la.accounts.roles.acceptance_client })
   assert.equal((await servePipe({ authority: gone.A, role: 'delivery_verifier', endpoint: endpointFor(`${H}-acceptance`), onConnection: () => {}, launcher: process.execPath, allow: 'acceptance_client' })).code, 'PIPE.CLIENT_NOT_PROVISIONED', 'no principal in the signed policy: no acceptance surface')
