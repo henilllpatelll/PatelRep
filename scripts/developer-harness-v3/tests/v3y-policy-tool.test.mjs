@@ -578,7 +578,7 @@ test('policy-bundle build: without the not-attested flag nothing is built, and n
 
 // ------------------------------------------------------------------------------------------------ static
 test('the owner tools do not reference the test trust root, the network, or a child process', () => {
-  const files = ['lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs', 'ops/custody/issuer-keygen.mjs', 'ops/custody/authority-keygen.mjs', 'infra/policy-bundle.mjs']
+  const files = ['lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs', 'ops/owner-signer/grant-cli.mjs', 'ops/custody/issuer-keygen.mjs', 'ops/custody/authority-keygen.mjs', 'infra/policy-bundle.mjs']
   for (const f of files) {
     const text = readFileSync(path.join(V3, f), 'utf8')
     assert.doesNotMatch(text, /testTrustRoot/, f); assert.doesNotMatch(text, /node:(net|http|https|http2|dgram|tls|dns|child_process|worker_threads)|\bfetch\(|XMLHttpRequest|WebSocket/, f)

@@ -22,6 +22,7 @@ export const ACCEPTANCE_TASK = /^dh3-acceptance-[0-9a-f]{8,32}$/
 /** an acceptance execution: `<acceptance task>-<suffix>` (bound to its task wherever the operation names both) */
 export const ACCEPTANCE_EXECUTION = /^dh3-acceptance-[0-9a-f]{8,32}-[a-z0-9]{1,16}$/
 export const MAX_GRANT_MS = 2 * 3600_000
+const MAX_CALLS = 32
 /** the one-frame request bound of an acceptance surface (here, so the client never loads the service module) */
 export const ACCEPTANCE_FRAME_BYTES = 192 * 1024
 /** the single notice the notifier gate may send: a STATIC notice of the controller's own grammar (escalation.mjs staticNotice; the notifier refuses anything else), never free text */
@@ -98,6 +99,34 @@ export function grantTemplate({ grantId, gate, baseline, identity, principalSid,
     calls: calls.map((c) => ({ port: c.port, op: c.op, call_digest: callDigest(c.port, c.op, c.args) })) }
 }
 
+/** every call inside its gate, and no operation more often than the gate allows @returns {string|null} the refusal */
+function callBoundsProblem(gate, calls) {
+  const counts = new Map()
+  for (const c of calls) {
+    const sc = acceptanceScope(gate, c.port, c.op); if (!sc) return 'ACCEPTANCE.OP_NOT_IN_GATE'
+    const k = `${c.port}.${c.op}`; counts.set(k, (counts.get(k) ?? 0) + 1); if (counts.get(k) > sc.max) return 'ACCEPTANCE.CALL_BOUND_EXCEEDED'
+  }
+  return null
+}
+
+export const ACCEPTANCE_REQUEST_SCHEMA = 'patelrep.developer-harness-v3.acceptance-request'
+const REQUEST_KEYS = ['schema', 'version', 'gate', 'baseline', 'policy_revision', 'calls']
+/**
+ * The REQUEST the client writes for the owner's signing device: the gate, the baseline and the calls with their ARGUMENTS (a grant holds only their digests, so nobody could read them there). It names no account, pin
+ * or window: the signing device takes those from the signed policy and from the owner. Whatever the service would refuse about the calls is refused here, before the owner is asked.
+ * @returns {string|null} the refusal
+ */
+export function acceptanceRequestProblem(r) {
+  try {
+    if (!exact(r, REQUEST_KEYS) || r.schema !== ACCEPTANCE_REQUEST_SCHEMA || r.version !== 1 || [r.gate, r.baseline, r.policy_revision].some((x) => typeof x !== 'string') || !SHA40.test(r.baseline) || !HEX64.test(r.policy_revision)) return 'ACCEPTANCE.REQUEST_MALFORMED'
+    if (!Array.isArray(r.calls) || r.calls.length < 1 || r.calls.length > MAX_CALLS || !r.calls.every((c) => exact(c, ['port', 'op', 'args']) && typeof c.port === 'string' && typeof c.op === 'string' && plain(c.args) && HEX64.test(callDigest(c.port, c.op, c.args)))) return 'ACCEPTANCE.REQUEST_MALFORMED'
+    if (!Object.hasOwn(ACCEPTANCE_GATES, r.gate)) return 'ACCEPTANCE.GATE_UNKNOWN'
+    const bounds = callBoundsProblem(r.gate, r.calls); if (bounds) return bounds
+    if (!r.calls.every((c) => acceptanceScope(r.gate, c.port, c.op).ok(structuredClone(c.args)) === true)) return 'ACCEPTANCE.RESOURCE_OUT_OF_SCOPE'
+    return null
+  } catch { return 'ACCEPTANCE.REQUEST_MALFORMED' }
+}
+
 /**
  * The service-side check of a signed grant against what the SERVICE itself pins. @param {{grant:object, signature:object}} envelope  @param {{policy:object, authority:object, role:string, baseline:string, now:number}} o
  * @returns {{ok:true, grant:object, digest:string, principal:string}|{ok:false, code:string}}
@@ -107,7 +136,7 @@ export function verifyAcceptanceGrant(envelope, { policy, authority, role, basel
   try {
     if (!exact(envelope, ['grant', 'signature'])) return no('ACCEPTANCE.GRANT_MALFORMED')
     const g = structuredClone(envelope.grant); const s = envelope.signature
-    if (!exact(g, GRANT_KEYS) || g.schema !== ACCEPTANCE_GRANT_SCHEMA || g.version !== 1 || !ID.test(g.grant_id ?? '') || !Array.isArray(g.calls) || g.calls.length < 1 || g.calls.length > 32) return no('ACCEPTANCE.GRANT_MALFORMED')
+    if (!exact(g, GRANT_KEYS) || g.schema !== ACCEPTANCE_GRANT_SCHEMA || g.version !== 1 || !ID.test(g.grant_id ?? '') || !Array.isArray(g.calls) || g.calls.length < 1 || g.calls.length > MAX_CALLS) return no('ACCEPTANCE.GRANT_MALFORMED')
     if (!g.calls.every((c) => exact(c, ['port', 'op', 'call_digest']) && HEX64.test(c.call_digest))) return no('ACCEPTANCE.GRANT_MALFORMED')
     if (!exact(s, ['alg', 'key_id', 'value']) || s.alg !== 'ed25519' || typeof s.value !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(s.value)) return no('ACCEPTANCE.GRANT_MALFORMED')
     // correction 2: the ONLY grant authority is the owner root of trust the service's signed policy pins (never a key the client names or supplies)
@@ -125,11 +154,7 @@ export function verifyAcceptanceGrant(envelope, { policy, authority, role, basel
     if (!Number.isSafeInteger(now) || now < g.not_before || now >= g.not_after) return no('ACCEPTANCE.GRANT_NOT_CURRENT')
     // correction 4: this service's role, the gate's role, and every listed call allowed by the gate (a production effect is never listable)
     if (!Object.hasOwn(ACCEPTANCE_GATES, g.gate) || ACCEPTANCE_GATES[g.gate].role !== role || g.role !== role) return no('ACCEPTANCE.GATE_NOT_THIS_SERVICE')
-    const counts = new Map()
-    for (const c of g.calls) {
-      const sc = acceptanceScope(g.gate, c.port, c.op); if (!sc) return no('ACCEPTANCE.OP_NOT_IN_GATE')
-      const k = `${c.port}.${c.op}`; counts.set(k, (counts.get(k) ?? 0) + 1); if (counts.get(k) > sc.max) return no('ACCEPTANCE.CALL_BOUND_EXCEEDED')
-    }
+    const bounds = callBoundsProblem(g.gate, g.calls); if (bounds) return no(bounds)
     // correction 2: the principal is the provisioned acceptance account — never the controller, never a service account
     const rec = authority.provisioning; const pp = provisioningProblems(rec, [ACCEPTANCE_ROLE, role]); if (pp.length) return no('ACCEPTANCE.PRINCIPAL_NOT_PROVISIONED')
     const principal = rec.roles[ACCEPTANCE_ROLE].sid

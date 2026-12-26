@@ -74,7 +74,7 @@ const notReviewed = (reviewed, contract) => [...new Set([...Object.keys(reviewed
 export const confirmationPhrase = (revision, sequence) => `SIGN POLICY ${revision.slice(0, 16)} SEQUENCE ${sequence}`
 
 /** Strict option parsing: every option exactly once at most, a value for each, no positional. @returns {object|null} */
-function parseArgs(argv, valued, flags = new Set()) {
+export function parseArgs(argv, valued, flags = new Set()) {
   const o = {}
   for (let i = 0; i < argv.length; i += 1) {
     const k = argv[i]
@@ -86,8 +86,10 @@ function parseArgs(argv, valued, flags = new Set()) {
   }
   return o
 }
-/** A string taken from a document, made safe to print on a terminal (no control or bidirectional characters can move or hide text). */
-const safe = (s) => JSON.stringify(String(s)).slice(1, -1).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).slice(0, 200)
+/** JSON text with every other character than printable ASCII escaped: no control or bidirectional character can move or hide text on a terminal. */
+export const printable = (json) => json.replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+/** A string taken from a document, made safe to print on a terminal, at most 200 characters. */
+export const safe = (s) => printable(JSON.stringify(String(s)).slice(1, -1)).slice(0, 200)
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
 const exactKeys = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
 
@@ -102,7 +104,7 @@ export function insideGitRepository(dir) {
 }
 
 /** One stdin line source: lines are queued as they arrive; nextLine resolves null on end-of-input or timeout. */
-function lineSource(stdin) {
+export function lineSource(stdin) {
   const rl = createInterface({ input: stdin, crlfDelay: Infinity }); const lines = []; let ended = false; let wake = null
   rl.on('line', (l) => { if (lines.length < 8) lines.push(l); wake?.() }); rl.on('close', () => { ended = true; wake?.() })
   const nextLine = (ms) => new Promise((resolve) => {
@@ -110,6 +112,30 @@ function lineSource(stdin) {
     const t = setTimeout(() => { wake = null; resolve(null) }, ms); if (lines.length || ended) return done(); wake = done
   })
   return { nextLine, close: () => rl.close() }
+}
+
+/**
+ * The owner's private root key from its PEM file (an encrypted key takes its passphrase from the next stdin line). It must be the private half of `root`, the policy's owner_root_of_trust.
+ * @returns {Promise<{privateKey:object}|{code:string, detail:string|null}>}
+ */
+export async function openRootKey({ file, root, input, timeoutMs }) {
+  const no = (code, detail = null) => ({ code, detail })
+  let pem; try { const st = statSync(file); if (!st.isFile() || st.size > MAX_KEY_BYTES) throw new Error('size'); pem = readFileSync(file, 'utf8') } catch { return no('KEY_UNREADABLE') }
+  if (!/^-----BEGIN (ENCRYPTED )?PRIVATE KEY-----/.test(pem.trimStart())) return no('KEY_UNREADABLE', 'a PKCS#8 PEM private key is required')
+  let privateKey
+  try {
+    let passphrase
+    if (/^-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(pem.trimStart())) {
+      const line = await input.nextLine(Math.min(timeoutMs, 60_000))
+      if (line === null || line.replace(/\r$/, '') === '') return no('KEY_UNREADABLE', 'the key is encrypted: its passphrase is the first stdin line')
+      passphrase = line.replace(/\r$/, '')
+    }
+    privateKey = createPrivateKey({ key: pem, format: 'pem', ...(passphrase === undefined ? {} : { passphrase }) })
+  } catch { return no('KEY_UNREADABLE') }
+  if (privateKey.asymmetricKeyType !== 'ed25519') return no('KEY_UNREADABLE', 'an Ed25519 key is required')
+  const derivedPublic = createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).toString('base64')
+  if (ed25519KeyIdentity(derivedPublic) === null || ed25519KeyIdentity(derivedPublic) !== ed25519KeyIdentity(root.public_key)) return no('ROOT_KEY_MISMATCH', 'the private key is not the key of the policy owner_root_of_trust')
+  return { privateKey }
 }
 
 /**
@@ -179,23 +205,10 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
 
   // 4. the private key (a passphrase, when needed, is the FIRST stdin line)
   if (o['--key-id'] !== root.key_id) return refuse('ROOT_KEY_MISMATCH', EXIT.KEY, '--key-id is not the bundle owner_root_of_trust key id')
-  let pem; try { const st = statSync(o['--key']); if (!st.isFile() || st.size > MAX_KEY_BYTES) throw new Error('size'); pem = readFileSync(o['--key'], 'utf8') } catch { return refuse('KEY_UNREADABLE', EXIT.KEY) }
-  if (!/^-----BEGIN (ENCRYPTED )?PRIVATE KEY-----/.test(pem.trimStart())) return refuse('KEY_UNREADABLE', EXIT.KEY, 'a PKCS#8 PEM private key is required')
   const input = lineSource(stdin)
   const done = (code) => { input.close(); return code }
-  let privateKey
-  try {
-    let passphrase
-    if (/^-----BEGIN ENCRYPTED PRIVATE KEY-----/.test(pem.trimStart())) {
-      const line = await input.nextLine(Math.min(timeoutMs, 60_000))
-      if (line === null || line.replace(/\r$/, '') === '') return done(refuse('KEY_UNREADABLE', EXIT.KEY, 'the key is encrypted: its passphrase is the first stdin line'))
-      passphrase = line.replace(/\r$/, '')
-    }
-    privateKey = createPrivateKey({ key: pem, format: 'pem', ...(passphrase === undefined ? {} : { passphrase }) })
-  } catch { return done(refuse('KEY_UNREADABLE', EXIT.KEY)) }
-  if (privateKey.asymmetricKeyType !== 'ed25519') return done(refuse('KEY_UNREADABLE', EXIT.KEY, 'an Ed25519 key is required'))
-  const derivedPublic = createPublicKey(privateKey).export({ type: 'spki', format: 'der' }).toString('base64')
-  if (ed25519KeyIdentity(derivedPublic) === null || ed25519KeyIdentity(derivedPublic) !== ed25519KeyIdentity(root.public_key)) return done(refuse('ROOT_KEY_MISMATCH', EXIT.KEY, 'the private key is not the bundle owner_root_of_trust key'))
+  const opened = await openRootKey({ file: o['--key'], root, input, timeoutMs }); if (!opened.privateKey) return done(refuse(opened.code, EXIT.KEY, opened.detail))
+  const { privateKey } = opened
 
   // 5. the statement and the display
   const statement = { revision, parent_revision: bundle.parent_revision, sequence, issued_at: now, expires_at: now + days * DAY_MS }
