@@ -23,6 +23,8 @@ import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.m
 import { BASE_ENV_ALLOW, VALUE_PINNED_ENV, closureDigest, closureHazards, executableDigest } from '../orchestrator/live/trusted-runtime.mjs'
 
 export const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+/** the file name of a service configuration in `<ProgramFiles>\PatelRep\dh3-service` (also the rule of infra/service-task.mjs, which plans the tasks that name it) */
+export const CONFIG_NAME = /^[a-z0-9][a-z0-9._-]{0,63}\.json$/
 export const LIMITS = Object.freeze({ configBytes: 256 * 1024, policyBytes: 2 * 1024 * 1024, closurePaths: 64 })
 /** one schema for the measure report of every service account: infra/policy-bundle.mjs reads it */
 export const MEASURE_SCHEMA = 'patelrep.developer-harness-v3.supervisor-measure'
@@ -120,7 +122,7 @@ export function verifyConfigFile(file, { collect = hostCollectors, platform = pr
     if (collect === hostCollectors && platform !== 'win32') return 'SERVICE.CONFIG_UNSUPPORTED_PLATFORM'
     const pf = collect.programFiles(); if (typeof pf !== 'string' || !(platform === 'win32' ? DRIVE_PATH.test(pf) : path.posix.isAbsolute(pf)) || (collect === hostCollectors && String(env.ProgramFiles ?? '').toLowerCase() !== pf.toLowerCase())) return 'SERVICE.CONFIG_PROGRAM_FILES_UNRELIABLE'
     const P = platform === 'win32' ? path.win32 : path.posix; const dir = P.join(pf, 'PatelRep', 'dh3-service'); const norm = (x) => (platform === 'win32' ? P.normalize(x).toLowerCase() : P.normalize(x))
-    if (typeof file !== 'string' || norm(P.dirname(file)) !== norm(dir) || !/^[a-z0-9][a-z0-9._-]{0,63}\.json$/.test(P.basename(file))) return 'SERVICE.CONFIG_NOT_IN_SERVICE_DIR'
+    if (typeof file !== 'string' || norm(P.dirname(file)) !== norm(dir) || !CONFIG_NAME.test(P.basename(file))) return 'SERVICE.CONFIG_NOT_IN_SERVICE_DIR'
     const st = lstatSync(file); if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) return 'SERVICE.CONFIG_NOT_A_SINGLE_REGULAR_FILE'
     const chain = [file, dir, P.dirname(dir)]; const acl = collect.acl(chain); if (!acl || !Array.isArray(acl.items) || acl.items.length !== chain.length) return 'SERVICE.CONFIG_ACL_UNREADABLE'
     if (collect === hostCollectors && !noReparsePoint(file)) return 'SERVICE.CONFIG_REPARSE_POINT'

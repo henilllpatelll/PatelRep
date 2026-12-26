@@ -11,7 +11,7 @@ exists because of it. Owner decisions 2026-12-21: the scheduled task uses an S4U
 | Pipe acceptance | `native/acceptance-pipe-windows.mjs`, `native/acceptance-pipe-peer-windows.mjs` | local Windows acceptance of the pipe helper; phase B needs a second account |
 | Accounts | `infra/accounts.mjs` (`plan`, `worker-root-plan`, `check`) | owner commands for `dh3-controller`, the worker root change of doc 78, and a strict read-only check |
 | Service entry | `transports/service-entry.mjs`, `transports/supervisor/supervisor-main.mjs` | the production start of the worker supervisor |
-| Scheduled task | `infra/service-task.mjs` (`plan`, `check`) | the S4U task for `dh3-worker` and a strict check of its exported definition |
+| Scheduled task | `infra/service-task.mjs` (`plan`, `check`) | the S4U task for `dh3-worker` and a strict check of its exported definition (2026-12-26: also for `dh3-reader`, doc 88) |
 
 ## 2. Helper build and trust
 The Roslyn compiler with `/deterministic` gives byte-identical output; the legacy Framework compiler does not and is not used. A build in the owner's account proves
