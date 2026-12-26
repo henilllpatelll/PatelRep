@@ -4,6 +4,7 @@
 //   strictConfigProblem   exact keys; any test option, retired or unknown key, missing or ill-typed value refuses (`SERVICE.CONFIG_*`)
 //   verifyConfigFile      the configuration file's place, link count and administrator-only ACL chain, BEFORE it is parsed
 //   verifyAccountRoot     the configured root is exactly the RUNNING account's own root behind a protected DACL, BEFORE anything is read or written under it
+//   verifyRoleRoot        the same, and the running account is this machine's own account of that name (a program that may run as one account only)
 //   loadPolicyForRoles    owner root, signed policy, accepted-revision store (read only), the owner's pin, the live authority for the given roles
 //   writeServiceStatus    the bounded status file (best effort, never creates a directory)
 //   runtimeReport         the facts an owner needs to write the signed policy's runtime pin
@@ -13,7 +14,7 @@ import { lstatSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DRIVE_PATH, aclProblems, isTrustRoot, noReparsePoint } from '../authority/trust-root.mjs'
-import { hostCollectors, runningRootProblem } from '../infra/accounts.mjs'
+import { hostCollectors, runningRootProblem, whoProblem } from '../infra/accounts.mjs'
 import { atomicWriteJson } from '../lib/atomic.mjs'
 import { commitAcceptedPolicy, verifyAcceptedSignedPolicy } from '../lib/policy-revision-store.mjs'
 import { parseStrictJson } from '../lib/strict-json.mjs'
@@ -102,6 +103,11 @@ export function verifyAccountRoot(config, { things: thingsOf, collect = hostColl
   }
   let code; try { code = run() } catch { code = 'SERVICE.ROOT_UNREADABLE' }
   GATE.set(config, { at: Date.now(), collect, thingsOf, code }); return code
+}
+/** verifyAccountRoot, and this process is this machine's own `account` (infra/accounts.mjs whoProblem). @returns {string|null} a refusal code */
+export function verifyRoleRoot(config, { things, account, collect = hostCollectors, platform = process.platform }) {
+  const unsafe = verifyAccountRoot(config, { things, collect, platform }); if (unsafe !== null) return unsafe
+  try { const stranger = whoProblem(collect.who(), { sid: collect.running().sid, account }); return stranger === null ? null : `SERVICE.${stranger}` } catch { return 'SERVICE.ACCOUNT_UNKNOWN' }
 }
 
 /**

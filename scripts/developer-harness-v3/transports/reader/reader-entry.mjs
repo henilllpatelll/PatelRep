@@ -13,7 +13,8 @@
 import { closeSync, lstatSync, mkdirSync, openSync, rmSync } from 'node:fs'
 import { createPublicKey, randomUUID, verify as edVerify } from 'node:crypto'
 import path from 'node:path'
-import { hostCollectors, whoProblem } from '../../infra/accounts.mjs'
+import { hostCollectors } from '../../infra/accounts.mjs'
+import { atomicWriteJson } from '../../lib/atomic.mjs'
 import { ROLE_ACCOUNTS } from '../../orchestrator/live/custody.mjs'
 import { validateRuntime } from '../../orchestrator/live/trusted-runtime.mjs'
 import { CHECKPOINT_STATE_FILE, CheckpointStore, accountKeyHandle } from '../../orchestrator/issuer/checkpoint-signer.mjs'
@@ -21,13 +22,14 @@ import { keyDirAclProblems } from '../../orchestrator/issuer/key-custody.mjs'
 import { createReaderGitFacts } from '../../orchestrator/reader/reader-facts.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from '../../orchestrator/release/release-contract.mjs'
 import { RevocationWitness } from '../../orchestrator/restore/witness.mjs'
-import { AcceptanceCallStore } from '../acceptance-service.mjs'
-import { V3_ROOT, exactKeys, fixedCode, holdService, loadPolicyForRoles, measureService, plain, realDir, runServiceMain, strictConfigProblem, verifyAccountRoot, writeServiceStatus } from '../service-common.mjs'
+import { AcceptanceCallStore, readAcceptanceRows } from '../acceptance-service.mjs'
+import { V3_ROOT, exactKeys, fixedCode, holdService, loadPolicyForRoles, measureService, plain, realDir, runServiceMain, strictConfigProblem, verifyRoleRoot, writeServiceStatus } from '../service-common.mjs'
 import { serveReader } from './reader-service.mjs'
 
 export const READER_SERVICE_SCHEMA = 'patelrep.developer-harness-v3.reader-service'
 export const READER_STATUS_SCHEMA = 'patelrep.developer-harness-v3.reader-status'
-export const READER_MODES = Object.freeze(['serve', 'measure', 'init'])
+export const READER_EVIDENCE_SCHEMA = 'patelrep.developer-harness-v3.reader-acceptance-rows'
+export const READER_MODES = Object.freeze(['serve', 'measure', 'init', 'evidence'])
 const ROLE = 'delivery_verifier'; const ACCOUNT = ROLE_ACCOUNTS[ROLE]
 const REQUIRED = Object.freeze(['app_id', 'installation_id', 'policy_pin', 'production_urls', 'root', 'schema', 'version'])
 const OPTIONAL = Object.freeze(['acceptance_baseline', 'measure_closure_paths', 'policy_bootstrap'])
@@ -54,15 +56,12 @@ function ownConfigProblem(c) {
 export function readerPaths(root, platform = process.platform) {
   const J = platform === 'win32' ? path.win32.join : path.posix.join
   const dir = J(root, 'service'); const stateDir = J(dir, 'reader')
-  return Object.freeze({ root, dir, policy: J(dir, 'policy.json'), policyState: J(dir, 'policy-state.json'), status: J(dir, 'status.json'), measure: J(dir, 'measure.json'), appKey: J(dir, 'github-app-key'), stateDir,
+  return Object.freeze({ root, dir, policy: J(dir, 'policy.json'), policyState: J(dir, 'policy-state.json'), status: J(dir, 'status.json'), measure: J(dir, 'measure.json'), evidence: J(dir, 'acceptance-rows.json'), appKey: J(dir, 'github-app-key'), stateDir,
     state: Object.freeze({ checkpoints: J(stateDir, CHECKPOINT_STATE_FILE), witness: J(stateDir, 'revocation-witness.json'), issuer: J(stateDir, 'issuer.sqlite'), acceptance: J(stateDir, 'acceptance.sqlite') }) })
 }
 const readerThings = (config) => { const P = readerPaths(config.root); return [['service', P.dir], ['state', P.stateDir], ['app_key', P.appKey]] }
 /** The root gate of every mode: the shared rule for the root, and this process is this machine's own dh3-reader. @returns {string|null} a refusal code */
-export function verifyReaderRoot(config, { collect = hostCollectors, platform = process.platform } = {}) {
-  const unsafe = verifyAccountRoot(config, { things: readerThings, collect, platform }); if (unsafe !== null) return unsafe
-  try { const stranger = whoProblem(collect.who(), { sid: collect.running().sid, account: ACCOUNT }); return stranger === null ? null : `SERVICE.${stranger}` } catch { return 'SERVICE.ACCOUNT_UNKNOWN' }
-}
+export const verifyReaderRoot = (config, { collect, platform } = {}) => verifyRoleRoot(config, { things: readerThings, account: ACCOUNT, collect, platform })
 export const writeReaderStatus = (P, state, code, revision) => writeServiceStatus(READER_STATUS_SCHEMA, P, state, code, revision)
 
 /** The account's signing key directory: one fixed place (the ceremony of issuer/key-custody.mjs aclPlan prepares and seals it). */
@@ -146,7 +145,21 @@ export function initReader({ config, trustRoot, deps = {} }) {
 /** `measure`: the runtime facts of THIS process for the first policy (service-common.mjs measureService). */
 export const measureReader = (o) => measureService({ configProblem: readerConfigProblem, verifyRoot: verifyReaderRoot, paths: readerPaths }, o)
 
+/**
+ * `evidence`: this service's own record of every grant call it consumed, also while it serves, written to one file for the owner to copy: the reviewer compares it with the client's unsigned record
+ * (ops/acceptance/acceptance-evidence.mjs `serviceRows` = the rows of that grant). It changes nothing in the store. A new export replaces the file.
+ */
+export function exportEvidence({ config, deps = {} }) {
+  const bad = readerConfigProblem(config); if (bad) return { ok: false, code: bad }
+  const gate = verifyReaderRoot(config, { collect: deps.collect }); if (gate) return { ok: false, code: fixedCode(gate) }
+  const P = readerPaths(config.root); if (!singleFile(P.state.acceptance)) return { ok: false, code: 'SERVICE.READER_NOT_INITIALIZED:acceptance' }
+  let rows; try { rows = readAcceptanceRows(P.state.acceptance) } catch { return { ok: false, code: 'SERVICE.EVIDENCE_UNREADABLE' } }
+  const report = { schema: READER_EVIDENCE_SCHEMA, version: 1, account: ACCOUNT, exported_at: new Date().toISOString(), rows }
+  try { atomicWriteJson(P.evidence, report) } catch { return { ok: false, code: 'SERVICE.EVIDENCE_NOT_WRITTEN' } }
+  return { ok: true, report }
+}
+
 const ENTRY = Object.freeze({ modes: READER_MODES, configProblem: readerConfigProblem, verifyRoot: verifyReaderRoot, paths: readerPaths, status: writeReaderStatus, start: startReader,
-  offline: Object.freeze({ measure: measureReader }), signed: Object.freeze({ init: initReader }) })
+  offline: Object.freeze({ measure: measureReader, evidence: exportEvidence }), signed: Object.freeze({ init: initReader }) })
 /** The whole process behaviour of reader-main.mjs (service-common.mjs runServiceMain), with the trust-root reader injected (reader-main passes readInstalledTrustRoot and nothing else). */
 export const runReader = (argv, { readTrustRoot, deps = {} } = {}) => runServiceMain(argv, { readTrustRoot, deps }, ENTRY)

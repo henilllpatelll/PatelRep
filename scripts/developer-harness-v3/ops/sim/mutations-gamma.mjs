@@ -707,7 +707,7 @@ export const GAMMA_MUTATIONS = [
   ["M957 update B: a not-attested mark in the wrong field counts as a real digest","lib/worker-not-attested.mjs","MARKS.includes(worker[f])","worker[f] === notAttested(f)","v3y-policy-tool"],
   ["M958 update B: the names every 64-bit Windows has make every policy impossible","orchestrator/live/trusted-runtime.mjs",", 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES(X86)'","","v3y-policy-tool"],
   ["M959 update B: OPENSSL_CONF is accepted once a pin names it","orchestrator/live/trusted-runtime.mjs","'OPENSSL_CONF', ","","v3y-policy-tool"],
-  ["M960 update B: another account of this machine runs the reader","transports/reader/reader-entry.mjs","return stranger === null ? null : `SERVICE.${stranger}`","return null","v3z-reader-entry"],
+  ["M960 update B: another account of this machine runs the reader","transports/service-common.mjs","return stranger === null ? null : `SERVICE.${stranger}`","return null","v3z-reader-entry"],
   ["M961 update B: a missing state file is not refused before the stores are opened","transports/reader/reader-entry.mjs","if (!singleFile(f)) return refuse(","if (false) return refuse(","v3z-reader-entry"],
   ["M962 update B: the checkpoint store of another ledger is accepted","transports/reader/reader-entry.mjs","if (known !== ledgerIdentity) return refuse(","if (false) return refuse(","v3z-reader-entry"],
   ["M963 update B: the revocation witness of another ledger is accepted at the start","transports/reader/reader-entry.mjs","if (!w.ok) return refuse(","if (false) return refuse(","v3z-reader-entry"],
@@ -739,6 +739,14 @@ export const GAMMA_MUTATIONS = [
   ["M989 update B: the arguments of a request are not held to the gate","transports/acceptance-scope.mjs",".ok(structuredClone(c.args)) === true)) return 'ACCEPTANCE.RESOURCE_OUT_OF_SCOPE'",".ok(structuredClone(c.args)) !== null)) return 'ACCEPTANCE.RESOURCE_OUT_OF_SCOPE'","v3z-grant-tool"],
   ["M990 update B: an operation may be granted more often than the gate allows","transports/acceptance-scope.mjs","if (counts.get(k) > sc.max) return 'ACCEPTANCE.CALL_BOUND_EXCEEDED'","if (false) return 'ACCEPTANCE.CALL_BOUND_EXCEEDED'","v3z-grant-tool"],
   ["M991 update B: a request field that is not text passes","transports/acceptance-scope.mjs","[r.gate, r.baseline, r.policy_revision].some((x) => typeof x !== 'string') || ","","v3z-grant-tool"],
+  ["M992 update B: another account than the principal of the policy prepares or runs a grant","ops/acceptance/acceptance-main.mjs","if (collect.running()?.sid !== L.authority.provisioning.roles[ACCEPTANCE_ROLE].sid) return no(","if (false) return no(","v3z-acceptance-main"],
+  ["M993 update B: a grant for other calls than the configuration makes is accepted","ops/acceptance/acceptance-main.mjs","if (g.grant.gate !== gate || !callsAreTheGrants(g.grant, request.calls)) return refused(","if (g.grant.gate !== gate) return refused(","v3z-acceptance-main"],
+  ["M994 update B: a grant that was run before is not recognized","ops/acceptance/acceptance-main.mjs","if (existsSync(folder)) return { outcome: 'already_run', folder }","","v3z-acceptance-main"],
+  ["M995 update B: a grant outside its window is started","ops/acceptance/acceptance-main.mjs","baseline: config.acceptance_baseline, now: clock() })","baseline: config.acceptance_baseline, now: envelope.grant?.not_before })","v3z-acceptance-main"],
+  ["M996 update B: a run that is not complete ends with exit 0","ops/acceptance/acceptance-main.mjs","return r.exit === 0 && r.out.complete === false ? { ...r, exit: 3 } : r","return r","v3z-acceptance-main"],
+  ["M997 update B: the requests are written through a link in the place of the folder","ops/acceptance/acceptance-main.mjs","if (!realDir(O.P.folder)) return","if (false) return","v3z-acceptance-main"],
+  ["M998 update B: the export of the evidence makes a missing store","transports/acceptance-service.mjs","(file, { readOnly: true })","(file)","v3z-reader-entry"],
+  ["M999 update B: another account exports the evidence of the reader","transports/reader/reader-entry.mjs","const gate = verifyReaderRoot(config, { collect: deps.collect }); if (gate) return { ok: false, code: fixedCode(gate) }\n  const P = readerPaths(config.root); if (!singleFile(P.state.acceptance))","const P = readerPaths(config.root); if (!singleFile(P.state.acceptance))","v3z-reader-entry"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1218,4 +1226,12 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M989: S("acceptance request"),
   M990: S("acceptance request"),
   M991: S("acceptance request"),
+  M992: S("acceptance prepare:"),
+  M993: S("acceptance refusals:"),
+  M994: S("acceptance run:"),
+  M995: S("acceptance refusals:"),
+  M996: S("acceptance without an answer:"),
+  M997: S("acceptance prepare:"),
+  M998: S("reader evidence:"),
+  M999: S("reader evidence:"),
 })

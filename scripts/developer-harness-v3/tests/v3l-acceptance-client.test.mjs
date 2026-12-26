@@ -13,7 +13,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ACCEPTANCE_FRAME_BYTES, ACCEPTANCE_GATES, ACCEPTANCE_NOTICE, NEVER_ACCEPTED_ROLES, acceptanceScope, deploymentIdentity, grantMessage, grantTemplate, isAcceptanceTask } from '../transports/acceptance-scope.mjs'
 import { AcceptanceCallStore, createAcceptanceService, serveAcceptance } from '../transports/acceptance-service.mjs'
-import { prepareAcceptanceGrant, runAcceptance } from '../ops/acceptance/acceptance-client.mjs'
+import { runAcceptance } from '../ops/acceptance/acceptance-client.mjs'
 import { checkAcceptanceEvidence } from '../ops/acceptance/acceptance-evidence.mjs'
 import { createReaderAcceptanceHandlers } from '../transports/reader/reader-acceptance.mjs'
 import { createNotifierHandlers } from '../transports/notifier/telegram-notifier.mjs'
@@ -32,6 +32,7 @@ import { accountEndpoint } from '../transports/ipc-client.mjs'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { createReaderHandlers, pullBodyDigest } from '../transports/github/reader-handlers.mjs'
 import { bodyForDigest } from '../transports/github/broker-handlers.mjs'
+import { prepareAcceptanceGrant } from './support/acceptance-grant.mjs'
 import { makeSignedPolicy, sid } from './support/signed-policy.mjs'
 import { kernelPipeStub } from './support/pipe-stub.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
@@ -367,6 +368,13 @@ test('E-13 boundary: no production module imports the acceptance tooling; the cl
     const code = readFileSync(path.join(V3, entry), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '') // its CODE, not its comments
     assert.ok(!/\b(PortRuntime|createLivePort|composeLive)\b/.test(code), `${entry} names no live port, runtime or launcher`)
   }
+  // the program around the client (update B) loads the connector and the start-up checks of the services, so its rule is its own: no service, handler, issuer, ledger, engine or key module, and of transports/ exactly these
+  { const main = 'ops/acceptance/acceptance-main.mjs'; const c = [...closure(main)]
+    assert.deepEqual(c.filter((r) => r.startsWith('transports/')).sort(), ['acceptance-scope', 'account-service', 'frame', 'ipc-client', 'pipe-helper', 'service-common'].map((x) => `transports/${x}.mjs`))
+    const never = [/^orchestrator\/engine\.mjs$/, /^orchestrator\/live\/live-(launcher|assembly)\.mjs$/, /^orchestrator\/ledger\/ledger\.mjs$/, /^orchestrator\/(issuer|reader|sim)\//, /-controller\.mjs$/, /^orchestrator\/delivery\/controller\.mjs$/, /^orchestrator\/exclusion\/(generation|broker-fence-store)\.mjs$/, /key-custody\.mjs$/, /^ops\/(?!acceptance\/)/, /^(runtime|tests)\//]
+    assert.deepEqual(c.filter((r) => never.some((b) => b.test(r))), [], `${main} loads no authority-bearing module`); assert.ok(c.includes('ops/acceptance/acceptance-client.mjs') && !c.includes('ops/acceptance/acceptance-evidence.mjs'), 'it runs a grant and does not judge the result')
+    const code = readFileSync(path.join(V3, main), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''); assert.ok(!/\b(PortRuntime|createLivePort|composeLive|createPrivateKey|sign)\b/.test(code)); const program = code.slice(code.indexOf('if (process.argv[1]'))
+    assert.ok(program.includes('runProgram(process.argv.slice(2), { readTrustRoot: readInstalledTrustRoot })') && !/deps|testTrustRoot|collect|clock|launcher|endpoint/i.test(program), 'no test seam reaches the program') }
   for (const entry of ['orchestrator/engine.mjs', 'orchestrator/live/live-assembly.mjs', 'orchestrator/live/live-launcher.mjs', 'transports/account-service.mjs']) {
     const c = [...closure(entry)]; assert.deepEqual(c.filter((r) => /acceptance/.test(r)), [], `${entry}: no acceptance code in the controller-facing closure`)
   }

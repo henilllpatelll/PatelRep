@@ -4,31 +4,30 @@
 // The scenarios that serve run in a CHILD process of this very file (argv[2] === 'v3z-child') with a minimal environment: the signed runtime pin names exactly that process, so the real runtime validation runs unchanged.
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
+import { generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { FULL_CONTROL, GROUP_SIDS, SYSTEM_SID } from '../infra/accounts.mjs'
+import { SYSTEM_SID } from '../infra/accounts.mjs'
 import { acquireLock, releaseLock } from '../lib/atomic.mjs'
-import { prepareAcceptanceGrant, runAcceptance } from '../ops/acceptance/acceptance-client.mjs'
+import { runAcceptance } from '../ops/acceptance/acceptance-client.mjs'
 import { verifyRemoteObservation } from '../orchestrator/delivery/observation.mjs'
 import { CheckpointStore, accountKeyHandle } from '../orchestrator/issuer/checkpoint-signer.mjs'
 import { deactivationMarker, privatePath } from '../orchestrator/issuer/key-custody.mjs'
-import { BASE_ENV_ALLOW, VALUE_PINNED_ENV, closureDigest } from '../orchestrator/live/trusted-runtime.mjs'
 import { createReaderGitFacts } from '../orchestrator/reader/reader-facts.mjs'
 import { RevocationWitness } from '../orchestrator/restore/witness.mjs'
 import { grantMessage } from '../transports/acceptance-scope.mjs'
+import { readAcceptanceRows } from '../transports/acceptance-service.mjs'
 import { FRAME_VERSION, FrameDecoder, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, encodeFrame } from '../transports/frame.mjs'
-import { ROLE_TOKEN_PERMISSIONS } from '../transports/github/app-token.mjs'
-import { accountEndpoint } from '../transports/ipc-client.mjs'
 import { createPipeConnector, serverIdentityOf } from '../transports/pipe-helper.mjs'
 import { assembleReader } from '../transports/reader/reader-assembly.mjs'
-import { initReader, measureReader, readerConfigProblem, readerKeyDir, readerPaths, runReader, startReader, unreadableLedger, verifyReaderRoot } from '../transports/reader/reader-entry.mjs'
+import { exportEvidence, initReader, measureReader, readerConfigProblem, readerKeyDir, readerPaths, runReader, startReader, unreadableLedger, verifyReaderRoot } from '../transports/reader/reader-entry.mjs'
 import { loadPolicyForRoles } from '../transports/service-common.mjs'
-import { kernelPipeStub } from './support/pipe-stub.mjs'
-import { makeSignedPolicy, sid } from './support/signed-policy.mjs'
+import { prepareAcceptanceGrant } from './support/acceptance-grant.mjs'
+import { ADM, BASE, CONFIG, KEY_ID, MAIN, REPO, RUN, URLS, ace, fakeCollect, github, pfDir, readerFixture } from './support/reader-fixture.mjs'
+import { sid } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CHILD = process.argv[2] === 'v3z-child'
@@ -36,50 +35,7 @@ const dirs = []; const cleanup = () => { for (const d of dirs) try { rmSync(d, {
 if (CHILD) process.on('exit', cleanup); else after(cleanup)
 const tmpdir = () => { const d = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'v3z-rd-'))); dirs.push(d); return d }
 const read = (f) => JSON.parse(readFileSync(f, 'utf8'))
-const REPO = 'henilllpatelll/PatelRep'; const BASE = 'c'.repeat(40); const MAIN = 'a'.repeat(40); const KEY_ID = 'k-delivery_verifier'
-const RUN = sid(3); const ADM = GROUP_SIDS.administrators; const ace = (s) => ({ sid: s, allow: true, rights: FULL_CONTROL, inherit_only: false })
-const pfDir = (profile) => path.join(profile, 'Program Files')
-
-const RUNTIME = () => {
-  const names = Object.keys(process.env)
-  return { node_version: process.version, exec_path: process.execPath, exec_sha256: createHash('sha256').update(readFileSync(process.execPath)).digest('hex'), exec_argv: [...process.execArgv],
-    env_allow: names.filter((n) => !BASE_ENV_ALLOW.includes(n.toUpperCase())).map((n) => n.toUpperCase()), env_values: Object.fromEntries(names.filter((n) => VALUE_PINNED_ENV.includes(n.toUpperCase())).map((n) => [n.toUpperCase(), process.env[n]])),
-    closure: { paths: ['orchestrator/live'], digest: closureDigest(V3, ['orchestrator/live']) } }
-}
-/** the running account dh3-reader, its profile, a protected root and an administrator-only Program Files chain with the sealed key directory (a real host is read by infra/accounts.mjs hostCollectors) */
-const fakeCollect = (profile, o = {}) => { const keyDir = readerKeyDir(pfDir(profile)); return {
-  programFiles: () => pfDir(profile), running: () => ('running' in o ? o.running : { sid: RUN, profile_path: profile }), who: () => ('who' in o ? o.who : { sid: RUN, name: 'TESTPC\\dh3-reader', machine: 'TESTPC' }), exists: (p) => existsSync(p),
-  chainOk: (ps) => !(o.badChain && ps.some((p) => o.badChain(p))), rootFacts: () => ({ protected: true, reparse_below: [], real_path_ok: true }),
-  acl: (paths) => (paths[0] === keyDir && 'keyAcl' in o ? o.keyAcl : { user_sid: RUN, items: paths.map((p) => ({ path: p, reparse: false, owner: ADM, aces: o.pathAces?.(p) ?? (p === keyDir || !p.startsWith(pfDir(profile)) ? [ace(RUN), ace(ADM), ace(SYSTEM_SID)] : [ace(ADM), ace(SYSTEM_SID)]) })) }) } }
-const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
-/** the minimal GitHub double: token mint, repository, rulesets, main, no task branches, no PRs, no runs; every request is recorded */
-const github = (seen) => async (url, o = {}) => { const u = new URL(url); seen.push(`${o.method ?? 'GET'} ${u.pathname}`); const q = u.pathname.replace(`/repos/${REPO}/`, '')
-  if (u.pathname === '/app/installations/77/access_tokens') return reply(201, { token: `ghs_${'R'.repeat(36)}`, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { ...ROLE_TOKEN_PERMISSIONS.delivery_verifier }, repositories: [{ full_name: REPO }] })
-  if (u.pathname === `/repos/${REPO}`) return reply(200, { full_name: REPO, default_branch: 'main', allow_merge_commit: true, allow_squash_merge: false, allow_rebase_merge: false })
-  if (q === 'rulesets') return reply(200, [{ id: 11 }])
-  if (q === 'rulesets/11') return reply(200, { id: 11, enforcement: 'active', target: 'branch', conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } }, bypass_actors: [], rules: [{ type: 'pull_request', parameters: { allowed_merge_methods: ['merge'] } }] })
-  if (q === 'git/ref/heads/main') return reply(200, { object: { sha: MAIN } })
-  if (q === 'git/matching-refs/heads/dh3' || q === 'git/matching-refs/tags/p10-claim' || q === 'pulls') return reply(200, [])
-  if (q === 'commits') return reply(200, [{ sha: MAIN, parents: [], commit: { tree: { sha: 'd'.repeat(40) } } }])
-  if (q.endsWith('/runs')) return reply(200, { total_count: 0, workflow_runs: [] })
-  if (q.startsWith('contents/.github/workflows/')) return reply(200, { type: 'file', sha: 'f'.repeat(40) })
-  return reply(404, { message: 'Not Found' }) }
-
-const URLS = { api: 'https://api.example.test/health', ready: 'https://api.example.test/ready', web: 'https://web.example.test/' }
-const CONFIG = { schema: 'patelrep.developer-harness-v3.reader-service', version: 1, app_id: 123, installation_id: 77, production_urls: URLS }
-/** everything a start needs, in a temp account root. client: the SID every pipe client "is" (the acceptance principal, or null = the controller); baseline: the acceptance surface is configured */
-function fixture({ init = true, client = sid(15), baseline = true, policy = {} } = {}) {
-  const tmp = tmpdir(); const root = path.join(tmp, 'AppData', 'Local', 'PatelRep', 'dh3'); mkdirSync(path.join(root, 'service'), { recursive: true }); const RD = `rd-${randomBytes(3).toString('hex')}`
-  const pin = kernelPipeStub(tmp, { sids: { [RD]: RUN }, controllerSid: sid(1), clientSid: client })
-  const signed = makeSignedPolicy({ issuedAt: Date.now() - 60_000, ...policy, edit: (la) => { la.runtime = RUNTIME(); la.native_helpers.pipe = { ...pin }; la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: RD } } })
-  assert.ok(signed.policy, `fixture policy: ${signed.problems}`)
-  const config = { ...CONFIG, root, policy_pin: signed.revision, policy_bootstrap: { revision: signed.revision, sequence: 1 }, ...(baseline ? { acceptance_baseline: BASE } : {}) }
-  const P = readerPaths(root); writeFileSync(P.policy, JSON.stringify(signed.envelope)); writeFileSync(P.appKey, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }))
-  const keyDir = readerKeyDir(pfDir(tmp)); mkdirSync(keyDir, { recursive: true }); writeFileSync(privatePath(keyDir, KEY_ID), signed.keys.privateKeys[KEY_ID].export({ type: 'pkcs8', format: 'pem' }))
-  const seen = []; const deps = { collect: fakeCollect(tmp), launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: tmp }), fetchImpl: github(seen) }
-  const f = { tmp, root, config, P, signed, deps, keyDir, seen, RD, trustRoot: signed.trustRoot }
-  if (init) assert.equal(initReader({ config, trustRoot: f.trustRoot, deps }).ok, true); return f
-}
+const fixture = (o) => readerFixture(tmpdir(), o)
 const start = (f, o = {}) => startReader({ config: o.config ?? { ...f.config }, trustRoot: o.trustRoot ?? f.trustRoot, deps: { ...f.deps, ...o.deps } })
 const initIt = (f, o = {}) => initReader({ config: { ...f.config }, trustRoot: o.trustRoot ?? f.trustRoot, deps: { ...f.deps, ...o.deps } })
 const authority = (f) => loadPolicyForRoles({ config: f.config, trustRoot: f.trustRoot, P: f.P, roles: ['delivery_verifier'] }).authority
@@ -197,6 +153,23 @@ SCENARIOS.answers = async () => {
   const n = fixture({ baseline: false }); const t = await start(n); assert.equal(t.ok, true, JSON.stringify(t)); assert.equal(t.acceptance, null); assert.equal((await accept(n, grantFor(n, 'G-INTENT-EVALUATOR', calls), calls)).complete, false); await t.close()
 }
 
+SCENARIOS.evidence = async () => {
+  // evidence: the service's own rows in one file, also while it serves; it needs no policy and no owner root, changes nothing, and never makes a store
+  const f = fixture({ init: false }); const { P } = f; const d = path.join(pfDir(f.tmp), 'PatelRep', 'dh3-service'); mkdirSync(d); const cfg = path.join(d, 'reader.json'); writeFileSync(cfg, JSON.stringify(f.config))
+  const out = () => runReader([cfg, 'evidence'], { readTrustRoot: () => { throw new Error('not read') }, deps: f.deps }); const missing = { exit: 2, code: 'SERVICE.READER_NOT_INITIALIZED:acceptance' }
+  assert.deepEqual(await out(), missing); assert.deepEqual([existsSync(P.stateDir), existsSync(P.evidence)], [false, false], 'nothing was made')
+  assert.equal(initIt(f).ok, true); const none = await out(); assert.deepEqual([none.exit, none.out.rows], [0, []])
+  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); const calls = [call('observe_main')]; const mc = [call('read_merge_strategy')]; const g = grantFor(f, 'G-INTENT-EVALUATOR', calls); const m = grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc)
+  assert.equal((await accept(f, g, calls)).complete, true); assert.equal((await accept(f, m, mc)).complete, true); const e = await out(); assert.equal(e.exit, 0, JSON.stringify(e)); assert.deepEqual(read(P.evidence), e.out)
+  assert.deepEqual([e.out.schema, e.out.version, e.out.account], ['patelrep.developer-harness-v3.reader-acceptance-rows', 1, 'dh3-reader']); assert.deepEqual(e.out.rows.map((r) => [r.grant_id, r.call_index, r.outcome]), [g, m].map((x) => [x.grant.grant_id, 0, 'answered']).sort((a, b) => (a[0] < b[0] ? -1 : 1)), 'the rows of every grant')
+  assert.ok(!readFileSync(P.evidence, 'utf8').includes(MAIN), 'digests and codes only, never an answer')
+  assert.equal(read(P.status).state, 'serving', 'the export leaves the status of the serving process alone'); assert.deepEqual((await accept(f, g, calls)).calls, [['observe_main', 'refused', 'ACCEPTANCE.CALL_REPLAYED']], 'the service goes on, and a used call stays used')
+  await s.close(); const later = await out(); assert.equal(later.exit, 0, JSON.stringify(later)); assert.deepEqual(later.out.rows, e.out.rows, 'the same rows from a stopped service')
+  assert.deepEqual(exportEvidence({ config: { ...f.config }, deps: { collect: fakeCollect(f.tmp, { who: { sid: RUN, name: 'TESTPC\\dh3-acceptance', machine: 'TESTPC' } }) } }), { ok: false, code: 'SERVICE.NOT_THE_ACCOUNT_OF_THIS_ROLE' })
+  for (const x of ['', '-wal', '-shm']) rmSync(`${P.state.acceptance}${x}`, { force: true }); const before = readFileSync(P.evidence, 'utf8'); assert.deepEqual(await out(), missing); assert.throws(() => readAcceptanceRows(P.state.acceptance)); assert.equal(existsSync(P.state.acceptance), false, 'a lost store is not made again'); assert.equal(readFileSync(P.evidence, 'utf8'), before)
+  writeFileSync(P.state.acceptance, 'this is no database at all, and longer than one header '.repeat(4)); assert.deepEqual(await out(), { exit: 2, code: 'SERVICE.EVIDENCE_UNREADABLE' }); writeFileSync(P.state.acceptance, ''); assert.deepEqual(await out(), { exit: 2, code: 'SERVICE.EVIDENCE_UNREADABLE' }, 'an empty file has no rows to show: not an empty list')
+}
+
 SCENARIOS.noledger = async () => {
   // the reader's issuer over the object that is no ledger: an operation that needs the ledger refuses (never an answer, never an exception), and a git fact is not composed either
   const f = fixture(); const git = createReaderGitFacts({ candidate: () => ({ ok: false, code: 'FACTS.NOT_COMPOSED' }) })
@@ -254,6 +227,7 @@ const runChild = (name) => {
 test('reader start: the refusal ORDER, one fixed code per stage, no state made by serve, the revision stored only after serving', () => runChild('order'))
 test('reader init: the state is made once, all or none, from the signed policy; nothing existing is completed or replaced', () => runChild('init'))
 test('reader answers: observe_main answered and signed by the reader\'s own key; a used grant stays used after a restart and after a lost store', () => runChild('answers'))
+test('reader evidence: the service\'s own rows of every grant, while serving and after; no store is made and none is changed', () => runChild('evidence'))
 test('reader without a ledger: every issuer operation that needs one refuses, observe_main does not', () => runChild('noledger'))
 test('reader expiry: both surfaces refuse from the policy\'s expiry on, and the service closes', () => runChild('expiry'))
 test('reader program: modes, measure, init, serve; the real program refuses at the configuration gate', () => runChild('program'))

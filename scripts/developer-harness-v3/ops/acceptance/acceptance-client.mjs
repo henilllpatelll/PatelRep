@@ -1,5 +1,5 @@
 // Developer Harness V3 (Gamma E-13) — the OWNER-RUN ACCEPTANCE CLIENT (C-19 tooling; run by the owner, as the provisioned `dh3-acceptance` account, against the deployed services). It is deliberately weak:
-//   * it holds NO key, credential or trust root and signs nothing: the grant it sends is signed on the owner's device (`prepareAcceptanceGrant` only builds the template), the evidence record it produces is an
+//   * it holds NO key, credential or trust root and signs nothing: the grant it sends is built and signed on the owner's device (ops/owner-signer/grant-cli.mjs, from the request of acceptance-main.mjs), the evidence record it produces is an
 //     UNSIGNED record the owner attests and an independent reviewer judges (correction 3);
 //   * it reaches the services ONLY through the reviewed transport (`connect` = transports/pipe-helper.mjs createPipeConnector: the server's token SID is measured by the pinned helper before any byte is sent,
 //     and the record keeps that measurement), at their acceptance surfaces; it never uses PortRuntime, the engine, the launcher, a broker or the controller's ledger (a boundary test enforces the imports);
@@ -7,18 +7,15 @@
 // Correction 6: actual live acceptance (C-19) is an owner ceremony with the real helper and accounts; this module and its tests use disposable fixtures only.
 import { randomBytes } from 'node:crypto'
 import { digestOf } from '../../lib/canonical.mjs'
-import { ACCEPTANCE_FRAME_BYTES, ACCEPTANCE_GATES, ACCEPTANCE_ROLE, callDigest, deploymentIdentity, grantTemplate } from '../../transports/acceptance-scope.mjs'
+import { ACCEPTANCE_FRAME_BYTES, callDigest } from '../../transports/acceptance-scope.mjs'
 import { FRAME_VERSION, FrameDecoder, encodeFrame } from '../../transports/frame.mjs'
 
 export const ACCEPTANCE_EVIDENCE_SCHEMA = 'patelrep.developer-harness-v3.acceptance-evidence'
 const fail = (code) => Object.assign(new Error(code), { code })
 
-/** The grant TEMPLATE for the owner to sign (nothing is signed here). @param {{gate:string, calls:{port:string, op:string, args:object}[], baseline:string, authority:object, notBefore:number, notAfter:number, grantId?:string}} o */
-export function prepareAcceptanceGrant({ gate, calls, baseline, authority, notBefore, notAfter, grantId = `acc-${randomBytes(8).toString('hex')}` }) {
-  if (!Object.hasOwn(ACCEPTANCE_GATES, gate)) throw fail('ACCEPTANCE.GATE_UNKNOWN')
-  const principal = authority?.provisioning?.roles?.[ACCEPTANCE_ROLE]?.sid; if (typeof principal !== 'string') throw fail('ACCEPTANCE.PRINCIPAL_NOT_PROVISIONED')
-  return grantTemplate({ grantId, gate, baseline, identity: deploymentIdentity(authority), principalSid: principal, notBefore, notAfter, calls })
-}
+/** Are these exactly the calls the grant lists: as many, in its order, with its arguments? */
+export const callsAreTheGrants = (grant, calls) => Array.isArray(grant?.calls) && Array.isArray(calls) && calls.length === grant.calls.length
+  && calls.every((c, i) => c.port === grant.calls[i].port && c.op === grant.calls[i].op && callDigest(c.port, c.op, c.args) === grant.calls[i].call_digest)
 
 /** one request over one authenticated connection; resolves the decoded answer frame or rejects with a fixed code */
 function exchange(sock, frame, { timeoutMs }) {
@@ -38,8 +35,7 @@ function exchange(sock, frame, { timeoutMs }) {
  * @returns {Promise<{record:object, digest:string}>}  the UNSIGNED evidence record (complete only when every granted call was answered and receipted by the measured service)
  */
 export async function runAcceptance({ envelope, calls, connect, identityOf, endpoint, expectedSid, clock = Date.now, timeoutMs = 40 * 60_000 }) {
-  const g = envelope?.grant; if (!g || !Array.isArray(g.calls) || !Array.isArray(calls) || calls.length !== g.calls.length) throw fail('ACCEPTANCE.CALLS_NOT_THE_GRANT')
-  calls.forEach((c, i) => { if (c.port !== g.calls[i].port || c.op !== g.calls[i].op || callDigest(c.port, c.op, c.args) !== g.calls[i].call_digest) throw fail('ACCEPTANCE.CALLS_NOT_THE_GRANT') })
+  const g = envelope?.grant; if (!callsAreTheGrants(g, calls)) throw fail('ACCEPTANCE.CALLS_NOT_THE_GRANT')
   const record = { schema: ACCEPTANCE_EVIDENCE_SCHEMA, version: 1, gate: g.gate, baseline: g.baseline, policy_revision: g.policy_revision, runtime_closure: g.runtime_closure, transport_pins_digest: g.transport_pins_digest,
     helper_pins_digest: g.helper_pins_digest, grant_id: g.grant_id, grant_digest: digestOf(envelope), principal_sid: g.principal_sid, service: { role: g.role, expected_sid: expectedSid, measured_sid: null }, calls: [], complete: false, started_at: clock(), finished_at: null }
   for (let i = 0; i < calls.length; i += 1) {

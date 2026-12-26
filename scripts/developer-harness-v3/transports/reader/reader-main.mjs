@@ -3,6 +3,7 @@
 //   node reader-main.mjs <config.json>            serve
 //   node reader-main.mjs <config.json> measure    the runtime pin candidate of THIS process (writes service\measure.json)
 //   node reader-main.mjs <config.json> init       the reader's state, from the signed policy (once; never overwrites)
+//   node reader-main.mjs <config.json> evidence   the rows of every acceptance call this service consumed (writes service\acceptance-rows.json; also while it serves)
 // The owner root is ALWAYS the installed file (authority/trust-root.mjs readInstalledTrustRoot): this wrapper has no option, environment name or configuration key that changes that, and passes no test seam.
 // Refusals print one fixed code on stderr and exit 2; the same code is recorded in service\status.json (reader-entry.mjs documents the order).
 import { readInstalledTrustRoot } from '../../authority/trust-root.mjs'

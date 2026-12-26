@@ -27,6 +27,8 @@ const ID = /^[A-Za-z0-9._:-]{1,64}$/
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const fail = (code) => Object.assign(new Error(code), { code })
 
+const ROWS = 'SELECT grant_id, call_index, call_digest, grant_digest, consumed_at, outcome, code, status, body_digest, receipt_digest, finished_at FROM acceptance_calls'
+const evidenceRow = (r) => ({ ...r, outcome: r.outcome ?? 'unknown' })
 /** The durable record of consumed grant calls and their outcomes (this service's own store; one row per (grant, call), written BEFORE the call runs, its outcome after). */
 export class AcceptanceCallStore {
   constructor(file) {
@@ -51,10 +53,14 @@ export class AcceptanceCallStore {
   }
   /** the service-side evidence of one grant (what the owner exports from this account for the reviewer); a consumed call without a recorded outcome reads `unknown` */
   rows(grantId) {
-    return this.db.prepare('SELECT grant_id, call_index, call_digest, grant_digest, consumed_at, outcome, code, status, body_digest, receipt_digest, finished_at FROM acceptance_calls WHERE grant_id=? ORDER BY call_index').all(grantId)
-      .map((r) => ({ ...r, outcome: r.outcome ?? 'unknown' }))
+    return this.db.prepare(`${ROWS} WHERE grant_id=? ORDER BY call_index`).all(grantId).map(evidenceRow)
   }
   close() { this.db.close() }
+}
+/** The rows of EVERY grant in an existing store, read-only (also while the service has it open): digests, codes and times, never a body. The constructor above would create a missing store; this throws. */
+export function readAcceptanceRows(file) {
+  const db = new DatabaseSync(file, { readOnly: true })
+  try { return db.prepare(`${ROWS} ORDER BY grant_id, call_index`).all().map(evidenceRow) } finally { db.close() }
 }
 
 /**

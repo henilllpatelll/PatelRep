@@ -93,7 +93,7 @@ export const callDigest = (port, opName, args) => digestOf({ port, op: opName, a
 export const grantMessage = (grant) => Buffer.from(`${ACCEPTANCE_GRANT_DOMAIN}${canonicalize(grant)}`, 'utf8')
 const GRANT_KEYS = ['schema', 'version', 'grant_id', 'gate', 'role', 'baseline', 'policy_revision', 'runtime_closure', 'transport_pins_digest', 'helper_pins_digest', 'principal_sid', 'not_before', 'not_after', 'calls']
 
-/** The grant the owner signs (a template the client prepares; nothing here signs). @returns {object} */
+/** The grant the owner signs (ops/owner-signer/grant-cli.mjs builds it; nothing here signs). @returns {object} */
 export function grantTemplate({ grantId, gate, baseline, identity, principalSid, notBefore, notAfter, calls }) {
   return { schema: ACCEPTANCE_GRANT_SCHEMA, version: 1, grant_id: grantId, gate, role: ACCEPTANCE_GATES[gate]?.role ?? null, baseline, ...identity, principal_sid: principalSid, not_before: notBefore, not_after: notAfter,
     calls: calls.map((c) => ({ port: c.port, op: c.op, call_digest: callDigest(c.port, c.op, c.args) })) }
