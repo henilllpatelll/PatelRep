@@ -8,6 +8,8 @@ import { MANAGED_SETTINGS } from '../runtime/launcher.mjs'
 
 const indent = (s, n) => s.split('\n').map((l) => (l ? ' '.repeat(n) + l : l)).join('\n')
 const yamlStr = (s) => JSON.stringify(s)
+/** The managed settings file of the guest, byte for byte: provisioning writes it, and its sha256 is the managed_settings_sha256 of the signed policy (infra/policy-bundle.mjs). */
+export const MANAGED_SETTINGS_TEXT = `${JSON.stringify(MANAGED_SETTINGS, null, 2)}\n`
 
 export const SSHD_CONFIG = [
   'PasswordAuthentication no', 'KbdInteractiveAuthentication no', 'PermitRootLogin no', 'AllowUsers ctl', 'AuthenticationMethods publickey',
@@ -125,7 +127,6 @@ export const GUEST_HARDENING = Object.freeze({ version: 1, vsock_disabled: true,
 export function buildUserData(o) {
   for (const k of ['controllerPublicKey', 'hostKeyPublic']) if (!/^ssh-ed25519 [A-Za-z0-9+/=]+( \S+)?$/.test(String(o[k]).trim())) throw new Error(`CLOUDINIT.BAD_KEY:${k}`)
   if (!/^-----BEGIN OPENSSH PRIVATE KEY-----\n[\s\S]+\n-----END OPENSSH PRIVATE KEY-----\n?$/.test(String(o.hostKeyPrivate).replace(/\r\n/g, '\n'))) throw new Error('CLOUDINIT.BAD_HOST_KEY')
-  const managed = `${JSON.stringify(MANAGED_SETTINGS, null, 2)}\n`
   const file = (path, content, perms = '0644', owner = 'root:root') => `  - path: ${path}\n    owner: ${owner}\n    permissions: '${perms}'\n    content: |\n${indent(content.replace(/\r\n/g, '\n'), 6)}`
   return `#cloud-config
 hostname: ${o.name}
@@ -164,7 +165,7 @@ users:
     no_create_home: true
 write_files:
 ${file('/etc/ssh/sshd_config.d/10-dh3.conf', SSHD_CONFIG)}
-${file('/etc/claude-code/managed-settings.json', managed)}
+${file('/etc/claude-code/managed-settings.json', MANAGED_SETTINGS_TEXT)}
 ${file('/etc/sysctl.d/90-dh3.conf', SYSCTL)}
 ${file(GUEST_HARDENING.modprobe_file, MODPROBE_HARDENING)}
 ${file('/usr/local/sbin/patelrep-sanitize-home', SANITIZER_PY, '0755')}

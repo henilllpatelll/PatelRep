@@ -693,6 +693,20 @@ export const GAMMA_MUTATIONS = [
   ["M944 update B: the ledger is created where it may start without the trust controls","infra/init-ledger.mjs","if (Ledger.isTempLedgerPath(file)) return no(","if (false) return no(","v3z-init-ledger"],
   ["M945 update B: a file that appears after the checks is taken over","infra/init-ledger.mjs","'wx', 0o600","'a', 0o600","v3z-init-ledger"],
   ["M946 update B: a ledger that was not finished looks like a refusal that wrote nothing","infra/init-ledger.mjs","{ incomplete: file }","{}","v3z-init-ledger"],
+  // ---- update B, part 4: the inputs of the first policy and the not-attested mark
+  ["M947 update B: two accounts with different environment values get one pin","infra/policy-bundle.mjs","same(`environment value ${safe(n)}`, seen.account, seen.value, account, value); ","","v3y-policy-tool"],
+  ["M948 update B: a second account measured another code closure","infra/policy-bundle.mjs","    same('code closure digest', first.account, first.m.closure.digest, account, m.closure.digest)","   ","v3y-policy-tool"],
+  ["M949 update B: only the first measured account is checked against the pin","infra/policy-bundle.mjs","for (const { at, m } of reports) {","for (const { at, m } of reports.slice(0, 1)) {","v3y-policy-tool"],
+  ["M950 update B: an authority key is taken from the file of another authority","infra/policy-bundle.mjs","if (!exactKeys(doc, [member])) refuse(","if (false) refuse(","v3y-policy-tool"],
+  ["M951 update B: a policy without attested worker digests is built without being asked for","infra/policy-bundle.mjs","if (workerNotAttested !== true) refuse(","if (false) refuse(","v3y-policy-tool"],
+  ["M952 update B: a worker is admitted under a policy marked as not attested","orchestrator/live/worker-admission.mjs","if (open.length) return","if (false) return","v3y-policy-tool"],
+  ["M953 update B: the signing device does not say that the policy admits no worker","ops/owner-signer/policy-cli.mjs","  for (const l of noWorkerNotice(bundle.contract.live_authority?.worker)) say(l)\n","","v3y-policy-tool"],
+  ["M954 update B: the builder does not say that the policy admits no worker","infra/policy-bundle.mjs","    ...noWorkerNotice(la.worker),\n","","v3y-policy-tool"],
+  ["M955 update B: another document is read as the provisioning record","infra/policy-bundle.mjs","r.schema !== WORKER_RECORD_SCHEMA || ","","v3y-policy-tool"],
+  ["M956 update B: the pinned managed settings are not the bytes in the guest","infra/policy-bundle.mjs","Buffer.from(MANAGED_SETTINGS_TEXT, 'utf8')","Buffer.from(MANAGED_SETTINGS_TEXT.trim(), 'utf8')","v3y-policy-tool"],
+  ["M957 update B: a not-attested mark in the wrong field counts as a real digest","lib/worker-not-attested.mjs","MARKS.includes(worker[f])","worker[f] === notAttested(f)","v3y-policy-tool"],
+  ["M958 update B: the names every 64-bit Windows has make every policy impossible","orchestrator/live/trusted-runtime.mjs",", 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES(X86)'","","v3y-policy-tool"],
+  ["M959 update B: OPENSSL_CONF is accepted once a pin names it","orchestrator/live/trusted-runtime.mjs","'OPENSSL_CONF', ","","v3y-policy-tool"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1127,4 +1141,17 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M944: S("init-ledger: an existing ledger"),
   M945: S("init-ledger: an existing ledger"),
   M946: S("init-ledger: a failure in the middle"),
+  M947: S("policy-bundle build: several measured accounts"),
+  M948: S("policy-bundle build: several measured accounts"),
+  M949: S("policy-bundle build: several measured accounts"),
+  M950: S("policy-bundle build: each authority key comes from its own file"),
+  M951: S("policy-bundle build: without the not-attested flag"),
+  M952: S("policy-bundle build: without the not-attested flag"),
+  M953: S("policy-bundle build: the bundle is the reviewed contract"),
+  M954: S("policy-bundle build: the bundle is the reviewed contract"),
+  M955: S("policy-bundle build: a runtime, account, helper"),
+  M956: S("policy-bundle build: the worker facts come from"),
+  M957: S("policy-bundle build: without the not-attested flag"),
+  M958: S("policy-bundle build: the names every 64-bit Windows account has"),
+  M959: S("policy-bundle build: the names every 64-bit Windows account has"),
 })

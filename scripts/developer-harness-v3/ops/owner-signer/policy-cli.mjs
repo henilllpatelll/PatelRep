@@ -19,7 +19,7 @@
 //   4. the private key is read (an ENCRYPTED PKCS#8 key reads its passphrase as the FIRST stdin line, before anything else); the key it derives must be the bundle's contract.owner_root_of_trust (by
 //      key identity) and --key-id must be that root's key id (else ROOT_KEY_MISMATCH). This happens BEFORE the owner is asked to confirm anything;
 //   5. the statement {revision, parent_revision, sequence, issued_at: now, expires_at: now + days} is built and the owner is SHOWN (stderr) the revision, parent, sequence, both times, the root key id and
-//      fingerprint, the trusted-key table (key id, identity, validity window, sha256 of the DER key), the classification of the change against the parent bundle, and the EXACT BYTES that will be signed
+//      fingerprint, the trusted-key table (key id, identity, validity window, sha256 of the DER key), the classification of the change against the parent bundle, a notice when the policy admits no worker, and the EXACT BYTES that will be signed
 //      (as text, as hex and their sha256);
 //   6. the owner must TYPE exactly `SIGN POLICY <first 16 hex of the revision> SEQUENCE <n>`. A bare `y`, an empty line, a wrong phrase, end-of-input or a timeout is a refusal (NOT_CONFIRMED).
 //      Unattended signing does not exist: there is no flag, environment variable or file that answers for the owner;
@@ -49,6 +49,7 @@ import { diffPolicy } from '../../authority/policy-version.mjs'
 import { canonicalTrustRootText, trustRootFingerprint } from '../../authority/trust-root.mjs'
 import { digestOf, isPlainObject, v as valid } from '../../lib/canonical.mjs'
 import { parseStrictJson } from '../../lib/strict-json.mjs'
+import { noWorkerNotice } from '../../lib/worker-not-attested.mjs'
 
 /** Fixed exit codes. 0 is the ONLY success. */
 export const EXIT = Object.freeze({ SIGNED: 0, USAGE: 2, INPUT: 3, CHAIN: 4, NOT_CONFIRMED: 5, KEY: 6, IO: 7, SELF_CHECK: 8 })
@@ -230,6 +231,7 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
       if (d.changes.length > 60) say(`  ... ${d.changes.length - 60} more`)
     } catch { say('CHANGE          the classification could not be computed (treat as a full review)') }
   }
+  for (const l of noWorkerNotice(bundle.contract.live_authority?.worker)) say(l)
   say('EXACT BYTES THAT WILL BE SIGNED (the domain line, then the canonical statement)')
   for (const l of msg.toString('utf8').split('\n')) say(`  ${l}`)
   say(`SIGNED BYTES HEX: ${msg.toString('hex')}`)
