@@ -676,6 +676,15 @@ export const GAMMA_MUTATIONS = [
   ["M929 update A: attributes on kept files are not a problem","isolation/login-residue.mjs"," || e.xattrs !== 0).map(",").map(","d33-subscription"],
   ["M930 update A: the sanitizer keeps what a task attached to the home folder itself","infra/cloud-init.mjs","if a.startswith((\"user.\", \"system.posix_acl_\")): os.removexattr(h, a)","pass","d33-subscription"],
   ["M931 update A: reset leaves a copy of the login behind","bin/dh3.mjs","rmSync(W.authCopy, { force: true })","","d33-subscription"],
+  // ---- update B, part 2: the key generator of the three live authorities
+  ["M932 update B: any account may generate an authority key","ops/custody/authority-keygen.mjs","if (who.name.toLowerCase() !== ","if (false && who.name.toLowerCase() !== ","v3z-authority-keygen"],
+  ["M933 update B: the account name may belong to another SID than the ACL facts","ops/custody/authority-keygen.mjs","who.sid !== facts.user_sid || ","","v3z-authority-keygen"],
+  ["M934 update B: an authority key goes into a directory whose ACL is not the prepared one","ops/custody/authority-keygen.mjs","if (acl.length) return no(","if (false) return no(","v3z-authority-keygen"],
+  ["M935 update B: an authority key goes into a directory that already holds something","ops/custody/authority-keygen.mjs","if (notPrepared.length) return no(","if (false) return no(","v3z-authority-keygen"],
+  ["M936 update B: a test- id names a real authority key","ops/custody/authority-keygen.mjs"," || keyId.startsWith('test-')","","v3z-authority-keygen"],
+  ["M937 update B: the revocation account may hold the restore admission key","ops/custody/authority-keygen.mjs","account: ROLE_ACCOUNTS.issuer_restore_admission","account: ROLE_ACCOUNTS.issuer_revocation","v3z-authority-keygen"],
+  ["M938 update B: an authority key may be written inside a repository","ops/custody/authority-keygen.mjs","if (gitRepositoryRoot(keyDir) !== null) return","if (false) return","v3z-authority-keygen"],
+  ["M939 update B: a key file that appears after the checks is replaced","ops/custody/authority-keygen.mjs","'wx', 0o600","'w', 0o600","v3z-authority-keygen"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1095,4 +1104,12 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M929: S("login residue rule: the positive control"),
   M930: S("login residue scripts: on Linux"),
   M931: S("a VM on a copy of the login disk is marked"),
+  M932: S("authority-keygen: only the role's own local account"),
+  M933: S("authority-keygen: only the role's own local account"),
+  M934: S("authority-keygen: every other refusal comes before the key"),
+  M935: S("authority-keygen: every other refusal comes before the key"),
+  M936: S("authority-keygen: every other refusal comes before the key"),
+  M937: S("authority-keygen: each role gets one key"),
+  M938: S("authority-keygen command line"),
+  M939: S("authority-keygen: every other refusal comes before the key"),
 })
