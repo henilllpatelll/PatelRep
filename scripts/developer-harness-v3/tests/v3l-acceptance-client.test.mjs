@@ -13,7 +13,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ACCEPTANCE_FRAME_BYTES, ACCEPTANCE_GATES, ACCEPTANCE_NOTICE, NEVER_ACCEPTED_ROLES, acceptanceScope, deploymentIdentity, grantMessage, grantTemplate, isAcceptanceTask } from '../transports/acceptance-scope.mjs'
 import { AcceptanceCallStore, createAcceptanceService, serveAcceptance } from '../transports/acceptance-service.mjs'
-import { prepareAcceptanceGrant, runAcceptance } from '../ops/acceptance/acceptance-client.mjs'
+import { runAcceptance } from '../ops/acceptance/acceptance-client.mjs'
 import { checkAcceptanceEvidence } from '../ops/acceptance/acceptance-evidence.mjs'
 import { createReaderAcceptanceHandlers } from '../transports/reader/reader-acceptance.mjs'
 import { createNotifierHandlers } from '../transports/notifier/telegram-notifier.mjs'
@@ -32,6 +32,7 @@ import { accountEndpoint } from '../transports/ipc-client.mjs'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { createReaderHandlers, pullBodyDigest } from '../transports/github/reader-handlers.mjs'
 import { bodyForDigest } from '../transports/github/broker-handlers.mjs'
+import { prepareAcceptanceGrant } from './support/acceptance-grant.mjs'
 import { makeSignedPolicy, sid } from './support/signed-policy.mjs'
 import { kernelPipeStub } from './support/pipe-stub.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
@@ -112,6 +113,7 @@ test('E-13 reader gates G-REMOTE-READER, G-PRODUCTION-READER, G-MERGE-STRATEGY-V
   assert.ok(pr && typeof simPr.title === 'string' && /^[0-9a-f]{64}$/.test(simPr.body_digest)); assert.equal(pr.title, simPr.title); assert.equal(pr.body_digest, simPr.body_digest)
   const r2 = await accept({ S, A, gate: 'G-PRODUCTION-READER', surf, calls: [{ port: 'production_reader', op: 'read_runs', args: {} }, { port: 'production_reader', op: 'read_runtime', args: {} }, { port: 'remote_reader', op: 'read_view', args: {} }] })
   assert.equal(r2.record.complete, true); assert.equal(r2.bodies[2].view.production_unreachable, false, 'the COMPLETE production model was read')
+  const seen = r2.bodies[1].identities.api; assert.deepEqual([seen.url, seen.reachable, seen.identity.environment], ['https://api.sim.invalid/identity', true, 'production'], 'a reachable address is named too')
   const r3 = await accept({ S, A, gate: 'G-MERGE-STRATEGY-VERIFIED', surf, calls: [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }] })
   assert.equal(r3.record.complete, true); assert.deepEqual(r3.bodies[0].verdict, { ok: true, problems: [], ruleset_id: 17358515 })
   live.world.faults.bypassActorsHidden = true; const r3b = await accept({ S, A, gate: 'G-MERGE-STRATEGY-VERIFIED', surf, calls: [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }] })
@@ -285,8 +287,9 @@ test('E-13 evidence: the client\'s UNSIGNED record establishes nothing alone —
 })
 
 test('E-13 transport: the acceptance surface served by the pinned pipe helper at `<handle>-acceptance` admits ONLY the acceptance principal (the controller is refused by the helper itself); the controller-facing service and the issuer surfaces never admit the acceptance principal; a wrong endpoint is never sent to', async () => {
-  const DIR = tmp('v3l-pipe-'); const H = `reader-${randomBytes(3).toString('hex')}`; const endpointFor = (h) => accountEndpoint(h, { baseDir: DIR })
-  const mk = (clientSid, edit = () => {}) => { const pin = kernelPipeStub(DIR, { sids: { [H]: sid(3), 'iss-tests': sid(9) }, controllerSid: CTRL, clientSid }); const S = makeSignedPolicy({ edit: (la) => { la.native_helpers.pipe = { ...pin }; la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: H }; edit(la) } }); assert.ok(S.policy, S.problems?.join()); return { S, A: liveAuthorityFromPolicy(S.policy).authority } }
+  const DIR = tmp('v3l-pipe-'); const H = `reader-${randomBytes(3).toString('hex')}`; const I = `iss-tests-${randomBytes(3).toString('hex')}` // a Windows pipe name is machine-wide: a fixed one fails beside another copy of this suite
+  const endpointFor = (h) => accountEndpoint(h, { baseDir: DIR })
+  const mk = (clientSid, edit = () => {}) => { const pin = kernelPipeStub(DIR, { sids: { [H]: sid(3), [I]: sid(9) }, controllerSid: CTRL, clientSid }); const S = makeSignedPolicy({ edit: (la) => { la.native_helpers.pipe = { ...pin }; la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: H }; la.accounts.roles.issuer_tests = { ...la.accounts.roles.issuer_tests, handle_id: I }; edit(la) } }); assert.ok(S.policy, S.problems?.join()); return { S, A: liveAuthorityFromPolicy(S.policy).authority } }
   const reads = { remote_reader: { read_view: async () => ({ status: 200, body: { view: { n: 1 } } }) } }; const rv = [{ port: 'remote_reader', op: 'read_view', args: {} }]
   const run = (S, A, expectedSid = sid(3)) => { const conn = createPipeConnector({ authority: A, launcher: process.execPath, timeoutMs: 2_000 }); return runAcceptance({ envelope: grantFor({ S, A, gate: 'G-REMOTE-READER', calls: rv }), calls: rv, connect: (e, o) => { const x = conn.connect(e, o); x.on('error', () => {}); return x }, identityOf: serverIdentityOf, endpoint: endpointFor(`${H}-acceptance`), expectedSid, clock: () => NOW, timeoutMs: 5_000 }) }
   for (const [clientSid, expectOk] of [[ACC, true], [CTRL, false]]) {
@@ -312,8 +315,8 @@ test('E-13 transport: the acceptance surface served by the pinned pipe helper at
   }
   const prod = await servePipeAccountService({ authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => { served += 1; return { status: 200, body: {} } } } }, launcher: process.execPath, endpointFor })
   assert.ok((await refusedAt(prod, endpointFor(H), sid(3))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'the acceptance principal is refused by the controller-facing service\'s helper')
-  const iss = await servePipe({ authority: A, role: 'issuer_tests', endpoint: endpointFor('iss-tests-issuer'), onConnection: () => { served += 1 }, launcher: process.execPath, readyTimeoutMs: 3_000 })
-  assert.ok((await refusedAt(iss, endpointFor('iss-tests-issuer'), sid(9))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'an issuer surface never admits the acceptance principal (no production signing authority)')
+  const iss = await servePipe({ authority: A, role: 'issuer_tests', endpoint: endpointFor(`${I}-issuer`), onConnection: () => { served += 1 }, launcher: process.execPath, readyTimeoutMs: 3_000 })
+  assert.ok((await refusedAt(iss, endpointFor(`${I}-issuer`), sid(9))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'an issuer surface never admits the acceptance principal (no production signing authority)')
   assert.equal(served, 0); assert.deepEqual(await pipeClientVerifier(A).verify({ socket: {} }), { ok: false })
   const gone = mk(ACC, (la) => { delete la.accounts.roles.acceptance_client })
   assert.equal((await servePipe({ authority: gone.A, role: 'delivery_verifier', endpoint: endpointFor(`${H}-acceptance`), onConnection: () => {}, launcher: process.execPath, allow: 'acceptance_client' })).code, 'PIPE.CLIENT_NOT_PROVISIONED', 'no principal in the signed policy: no acceptance surface')
@@ -367,6 +370,13 @@ test('E-13 boundary: no production module imports the acceptance tooling; the cl
     const code = readFileSync(path.join(V3, entry), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '') // its CODE, not its comments
     assert.ok(!/\b(PortRuntime|createLivePort|composeLive)\b/.test(code), `${entry} names no live port, runtime or launcher`)
   }
+  // the program around the client (update B) loads the connector and the start-up checks of the services, so its rule is its own: no service, handler, issuer, ledger, engine or key module, and of transports/ exactly these
+  { const main = 'ops/acceptance/acceptance-main.mjs'; const c = [...closure(main)]
+    assert.deepEqual(c.filter((r) => r.startsWith('transports/')).sort(), ['acceptance-scope', 'account-service', 'frame', 'ipc-client', 'pipe-helper', 'service-common'].map((x) => `transports/${x}.mjs`))
+    const never = [/^orchestrator\/engine\.mjs$/, /^orchestrator\/live\/live-(launcher|assembly)\.mjs$/, /^orchestrator\/ledger\/ledger\.mjs$/, /^orchestrator\/(issuer|reader|sim)\//, /-controller\.mjs$/, /^orchestrator\/delivery\/controller\.mjs$/, /^orchestrator\/exclusion\/(generation|broker-fence-store)\.mjs$/, /key-custody\.mjs$/, /^ops\/(?!acceptance\/)/, /^(runtime|tests)\//]
+    assert.deepEqual(c.filter((r) => never.some((b) => b.test(r))), [], `${main} loads no authority-bearing module`); assert.ok(c.includes('ops/acceptance/acceptance-client.mjs') && !c.includes('ops/acceptance/acceptance-evidence.mjs'), 'it runs a grant and does not judge the result')
+    const code = readFileSync(path.join(V3, main), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, ''); assert.ok(!/\b(PortRuntime|createLivePort|composeLive|createPrivateKey|sign)\b/.test(code)); const program = code.slice(code.indexOf('if (process.argv[1]'))
+    assert.ok(program.includes('runProgram(process.argv.slice(2), { readTrustRoot: readInstalledTrustRoot })') && !/deps|testTrustRoot|collect|clock|launcher|endpoint/i.test(program), 'no test seam reaches the program') }
   for (const entry of ['orchestrator/engine.mjs', 'orchestrator/live/live-assembly.mjs', 'orchestrator/live/live-launcher.mjs', 'transports/account-service.mjs']) {
     const c = [...closure(entry)]; assert.deepEqual(c.filter((r) => /acceptance/.test(r)), [], `${entry}: no acceptance code in the controller-facing closure`)
   }

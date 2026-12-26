@@ -13,11 +13,12 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
-const FORBIDDEN_ENV = Object.freeze(['NODE_OPTIONS', 'NODE_PATH', 'NODE_EXTRA_CA_CERTS', 'NODE_REDIRECT_WARNINGS', 'NODE_PENDING_DEPRECATION', 'NODE_TLS_REJECT_UNAUTHORIZED', 'NODE_V8_COVERAGE', 'UV_THREADPOOL_SIZE', 'OPENSSL_CONF', 'NODE_ICU_DATA', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_USE_ENV_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'NODE_REPL_EXTERNAL_MODULE', 'NODE_DEBUG', 'NODE_DEBUG_NATIVE'])
-// D3.9-R2 (N-8): dynamic-loader and interpreter injection names (LD_PRELOAD / LD_AUDIT / LD_LIBRARY_PATH / every LD_* and DYLD_*, BASH_ENV, ...) are refused UNCONDITIONALLY, pinned or not
-const FORBIDDEN_ENV_PATTERN = /(^|_)(FIXTURE|HISTORICAL|SIMULATED|TEST_ACTIVATION)(_|$)|^(LD_|DYLD_)|^(BASH_ENV|ENV|PERL5OPT|PERL5LIB|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|RUBYOPT|RUBYLIB|_JAVA_OPTIONS|JAVA_TOOL_OPTIONS|GIT_EXEC_PATH|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)$/i
-/** Names a controller process may inherit without a pin entry (case-insensitive on win32). Everything else must be pinned in `env_allow`. */
-export const BASE_ENV_ALLOW = Object.freeze(['PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'HOME', 'LANG', 'TZ'])
+// D3.9-R2 (N-8): dynamic-loader and interpreter injection names (LD_PRELOAD / LD_AUDIT / LD_LIBRARY_PATH / every LD_* and DYLD_*, BASH_ENV, ...) are refused UNCONDITIONALLY, pinned or not. Update B (code review M-2):
+// so is every name that Node, its event loop, its TLS library or its text library reads (NODE_*, UV_*, OPENSSL*, SSL*, ICU_*) and every proxy name, by PREFIX: a list of the known ones misses the next one (NODE_COMPILE_CACHE, SSLKEYLOGFILE, OPENSSL_MODULES)
+const FORBIDDEN_ENV_PATTERN = /(^|_)(FIXTURE|HISTORICAL|SIMULATED|TEST_ACTIVATION)(_|$)|^(NODE_|OPENSSL|SSL|UV_|ICU_)|_PROXY$|^(LD_|DYLD_)|^(BASH_ENV|ENV|PERL5OPT|PERL5LIB|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|RUBYOPT|RUBYLIB|_JAVA_OPTIONS|JAVA_TOOL_OPTIONS|GIT_EXEC_PATH|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)$/i
+/** Names a controller process may inherit without a pin entry (case-insensitive on win32). Everything else must be pinned in `env_allow`.
+ *  The two (X86) names are here because every 64-bit Windows gives them to every process and a pin cannot name them: the pin's name pattern (here and in authority/contract.mjs) has no parentheses. No code of this tree reads them. */
+export const BASE_ENV_ALLOW = Object.freeze(['PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'HOME', 'LANG', 'TZ', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES(X86)'])
 /** D3.9-R2 (N-8): names that decide EXECUTABLE RESOLUTION — their VALUES must equal the pin (`env_values`), and PATH must consist of absolute entries only (no empty, relative or `..` entry). */
 export const VALUE_PINNED_ENV = Object.freeze(['PATH', 'PATHEXT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR'])
 const PIN_KEYS = Object.freeze(['closure', 'env_allow', 'env_values', 'exec_argv', 'exec_path', 'exec_sha256', 'node_version']) // env_values: optional; absent = no value-pinned name may be present
@@ -88,7 +89,7 @@ export function validateRuntime({ pin, root, env = process.env, execArgv = proce
   if (!sameArgv) { const extra = argv.filter((a) => !pin.exec_argv.includes(a)); for (const a of extra) problems.push(`RUNTIME.OPTION_REFUSED:${a.slice(0, 30)}`); if (!extra.length) problems.push('RUNTIME.OPTION_REFUSED:<not-the-pinned-list>') }
   const allow = new Set([...BASE_ENV_ALLOW, ...pin.env_allow.map((n) => n.toUpperCase())])
   for (const k of Object.keys(env ?? {})) {
-    if (FORBIDDEN_ENV.includes(k.toUpperCase()) || FORBIDDEN_ENV_PATTERN.test(k)) problems.push(`RUNTIME.ENV_REFUSED:${k.slice(0, 40)}`)
+    if (FORBIDDEN_ENV_PATTERN.test(k)) problems.push(`RUNTIME.ENV_REFUSED:${k.slice(0, 40)}`)
     else if (!allow.has(k.toUpperCase())) problems.push(`RUNTIME.ENV_REFUSED:${k.slice(0, 40)}`) // positive allowlist: anything not named is refused
     else if (VALUE_PINNED_ENV.includes(k.toUpperCase())) { // D3.9-R2 (N-8): names alone are not enough — the value that resolves executables is pinned
       const pv = Object.entries(pin.env_values ?? {}).find(([n]) => n.toUpperCase() === k.toUpperCase())?.[1]

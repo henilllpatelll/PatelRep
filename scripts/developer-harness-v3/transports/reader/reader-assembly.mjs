@@ -16,6 +16,7 @@ import { CheckpointStore, isAccountKeyHandle } from '../../orchestrator/issuer/c
 import { createIndependentDeliveryIssuer } from '../../orchestrator/issuer/independent-issuer.mjs'
 import { policyBoundWitnessRead } from '../../orchestrator/restore/witness.mjs'
 import { createAccountService } from '../account-service.mjs'
+import { expiryGuard } from '../expiry-guard.mjs'
 import { REPO, createGitHubClient } from '../github/github-client.mjs'
 import { createInstallationTokenProvider } from '../github/app-token.mjs'
 import { createReaderHandlers } from '../github/reader-handlers.mjs'
@@ -47,10 +48,10 @@ export function readerAssemblyProblems({ config, keyHandle, stateDir, clientVeri
 }
 
 /**
- * @param {{config:object, keyHandle:object, fetchImpl?:Function, stateDir:string, clientVerifier:{verify:Function}, clock?:()=>number}} o
+ * @param {{config:object, keyHandle:object, fetchImpl?:Function, stateDir:string, clientVerifier:{verify:Function}, clock?:()=>number, notAfter?:number|null}} o  notAfter: the served operations refuse from then on (`handlers` is the unguarded set the reader itself uses)
  * @returns {{ok:false, problems:string[]}|{ok:true, service:object, refresh:Function, readerSource:object, checkpointStore:CheckpointStore, createIssuer:(deps:object)=>object, handlers:object}}
  */
-export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch, stateDir, clientVerifier, clock = Date.now }) {
+export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch, stateDir, clientVerifier, clock = Date.now, notAfter = null }) {
   const problems = readerAssemblyProblems({ config, keyHandle, stateDir, clientVerifier, fetchImpl })
   if (problems.length) return { ok: false, problems: [...new Set(problems)] }
   const repository = config.repository
@@ -63,7 +64,7 @@ export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch
   let productionModel = null
   if (['api', 'ready', 'web'].every((n) => named.has(n))) { try { productionModel = createProductionModel({ client, fetchImpl, endpoints: config.runtimeEndpoints, healthStore: fileHealthStore(path.join(stateDir, 'production-health.jsonl')), clock }) } catch (e) { return { ok: false, problems: [String(e?.code ?? 'PRODUCTION.MODEL_INVALID')] } } }
   const reader = createReaderHandlers({ client, clock, fetchImpl, ...(config.windowMs ? { windowMs: config.windowMs } : {}), runtimeEndpoints: config.runtimeEndpoints ?? [], claimRequestIds: () => retained.requestIds(), productionModel })
-  const service = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', handlers: reader.handlers, clientVerifier, clock })
+  const service = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', handlers: expiryGuard({ fence: null, handlers: reader.handlers, notAfter, clock }).handlers, clientVerifier, clock })
   // the issuer's remote state: the reader's own handlers, read in-process (no controller, no IPC), through remote-state's validation
   const localPort = Object.freeze({ call: async (op, args) => { const h = reader.handlers.remote_reader?.[op]; if (typeof h !== 'function') throw fail('READER.OPERATION_NOT_ALLOWED'); return h(args, {}) } })
   const own = Object.freeze({ credentialFor: (role) => { if (role !== 'delivery_verifier') throw fail('READER.ROLE_REFUSED'); return Object.freeze({ scope: 'delivery_verifier' }) } })

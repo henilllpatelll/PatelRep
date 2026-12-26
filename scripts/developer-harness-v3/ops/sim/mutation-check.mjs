@@ -180,7 +180,7 @@ export function parseSelection(sel, all = MUTATIONS) {
   for (const raw of ids) {
     const id = String(raw).trim()
     if (id === '') problems.push('MUTATION.SELECTION_BLANK_ENTRY')
-    else if (!/^M\d{2,3}$/.test(id)) problems.push(`MUTATION.SELECTION_INVALID_ID:${id.slice(0, 20)}`)
+    else if (!/^M\d{2,4}$/.test(id)) problems.push(`MUTATION.SELECTION_INVALID_ID:${id.slice(0, 20)}`)
     else if (!known.has(id)) problems.push(`MUTATION.SELECTION_UNKNOWN_ID:${id}`)
     else if (seen.has(id)) problems.push(`MUTATION.SELECTION_DUPLICATE_ID:${id}`)
     seen.add(id)

@@ -157,7 +157,7 @@ test('E-3 transports: the registry mints from the POLICY\'s pins and accounts an
   const ctor = await mintReviewedTransports({ ...common, transportPins, provisioning: A.provisioning }); assert.equal(ctor.ok, true); assert.equal(reviewedTransportIdentity(ctor.transports.merger).policy_revision, null, 'caller pins bind no policy')
   const cdir = mkdtempSync(path.join(os.tmpdir(), 'dh3g-ct-')); const sw = new EmergencyContainment({ file: path.join(cdir, 'STOP'), expected: A.containment })
   const live = (transports, containment = sw, extra = {}) => assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: s.policy, transports, containment, ...extra }).problems
-  const pb = live(r.transports); assert.ok(!pb.some((p) => p.startsWith('LIVE.TRANSPORT_NOT')), pb.join()); assert.ok(!pb.includes('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND')); assert.ok(pb.includes('ACTIVATION.GATES_OPEN:28'), 'and it STILL refuses on every real condition')
+  const pb = live(r.transports); assert.ok(!pb.some((p) => p.startsWith('LIVE.TRANSPORT_NOT')), pb.join()); assert.ok(!pb.includes('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND')); assert.ok(pb.includes('ACTIVATION.GATES_OPEN:27'), 'and it STILL refuses on every real condition')
   const cb = live(ctor.transports); for (const id of Object.keys(LIVE_PORTS)) assert.ok(cb.includes(`LIVE.TRANSPORT_NOT_POLICY_BOUND:${id}`), id)
   const other = makeSignedPolicy({ fixture: { transportPins } }); const ob = assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: other.policy, transports: r.transports, containment: sw }).problems
   assert.ok(ob.includes('LIVE.TRANSPORT_NOT_POLICY_BOUND:merger'), 'transports of ANOTHER signed policy (same pins) are not bound to this one')
@@ -202,7 +202,7 @@ test('E-3 controller exclusion: the native helper runs ONLY under the policy pin
   assert.equal(acquireOsExclusion().exclusion, st.exclusion, 'the process os_lock is exactly the one armed under the policy')
   const ledgerFile = path.resolve('C:/dh3/ledger.sqlite')
   const pb = assembleLive({ mode: 'live', ledgerFile, policy: s.policy, exclusion: st.exclusion }).problems
-  assert.ok(!pb.some((p) => p.startsWith('EXCLUSION.') || p.startsWith('ASSEMBLY.EXCLUSION')), pb.join()); assert.ok(pb.includes('ACTIVATION.GATES_OPEN:28'), 'and it STILL refuses on every other real condition')
+  assert.ok(!pb.some((p) => p.startsWith('EXCLUSION.') || p.startsWith('ASSEMBLY.EXCLUSION')), pb.join()); assert.ok(pb.includes('ACTIVATION.GATES_OPEN:27'), 'and it STILL refuses on every other real condition')
   assert.ok(assembleLive({ mode: 'live', ledgerFile, policy: pinned(exclusionStub({ holderSid: sid(1) })).s.policy, exclusion: st.exclusion }).problems.includes('ASSEMBLY.EXCLUSION_NOT_POLICY_BOUND'), 'an os_lock of ANOTHER signed policy')
   st.ledger.setMeta('probe', '1'); assert.equal(st.ledger.meta('probe'), '1', 'the armed handle writes while the exclusion holds')
   // CONTINUOUS refusal: the helper ends -> the exclusion is LOST for good (sticky), every check and the ledger write boundary refuse

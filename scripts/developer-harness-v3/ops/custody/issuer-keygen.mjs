@@ -48,7 +48,7 @@ const SUBCOMMANDS = Object.freeze({
 const SELF = fileURLToPath(import.meta.url)
 
 /** Every required option exactly once, no other option, no positional, no empty value. @returns {object|null} */
-function parseArgs(argv, required) {
+export function parseArgs(argv, required) {
   const o = {}
   for (let i = 0; i < argv.length; i += 2) {
     const k = argv[i]; const val = argv[i + 1]

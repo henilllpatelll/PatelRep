@@ -302,10 +302,11 @@ export function createReaderHandlers({ client, clock = Date.now, windowMs = READ
       op('production_reader', 'read_runtime', [], async (a, { signal }) => {
         const identities = {}
         for (const e of endpoints) {
-          let res; try { res = await fetchImpl(e.url, { method: 'GET', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), headers: { accept: 'application/json' } }) } catch { identities[e.name] = { reachable: false }; continue }
-          if (res.status !== 200) { identities[e.name] = { reachable: false, status: res.status }; continue }
+          const at = (x) => { identities[e.name] = { url: e.url, ...x } } // every answer names the address it came from
+          let res; try { res = await fetchImpl(e.url, { method: 'GET', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), headers: { accept: 'application/json' } }) } catch { at({ reachable: false }); continue }
+          if (res.status !== 200) { at({ reachable: false, status: res.status }); continue }
           let j = null; try { j = JSON.parse(await readBounded(res, READER_DEFAULTS.maxRuntimeBytes)) } catch { j = null }
-          identities[e.name] = plain(j) ? { reachable: true, identity: j } : { reachable: false }
+          at(plain(j) ? { reachable: true, identity: j } : { reachable: false })
         }
         return { identities }
       }),

@@ -1,6 +1,6 @@
 // Developer Harness V3 (Gamma E-13) — the REVIEWER'S CROSS-CHECK of one acceptance run (C-19 tooling; outside the controller closure, imported by no production module). The client's record is UNSIGNED and
 // written by the client: alone it proves nothing. It becomes reviewable evidence only beside (1) the owner-signed grant, verified here under the owner root the REVIEWER pins (not one the record names), and
-// (2) the service-side outcome rows the owner exports from the SERVICE account's own store (transports/acceptance-service.mjs AcceptanceCallStore.rows), which the client cannot write. This function only says
+// (2) the service-side outcome rows the owner exports from the SERVICE account's own store (transports/acceptance-service.mjs readAcceptanceRows; for the reader: reader-main.mjs `evidence`), which the client cannot write. This function only says
 // whether the three agree. It never accepts a gate: acceptance stays an owner attestation plus an independent review, and a gate closes only through a register-closure PR and a human merge (C-19).
 import { createPublicKey, verify as edVerify } from 'node:crypto'
 import { digestOf } from '../../lib/canonical.mjs'

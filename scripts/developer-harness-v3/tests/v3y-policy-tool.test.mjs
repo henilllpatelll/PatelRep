@@ -15,11 +15,17 @@ import { run as policyRun } from '../ops/owner-signer/policy-cli.mjs'
 import { run as issuerRun } from '../ops/custody/issuer-keygen.mjs'
 import { makeKeys } from './helpers.mjs'
 import { liveAuthorityFixture, signStatement, TEST_ROOT_KEY_ID } from './support/signed-policy.mjs'
-import { INPUTS, LOCAL_PORT_MODULES, ACCOUNT_PORT_MODULE, closurePaths, installedAt, main as bundleMain } from '../infra/policy-bundle.mjs'
+import { AUTHORITY_KEY_FILES, INPUTS, LOCAL_PORT_MODULES, ACCOUNT_PORT_MODULE, WORKER_RECORD_SCHEMA, closurePaths, installedAt, main as bundleMain } from '../infra/policy-bundle.mjs'
+import { MANAGED_SETTINGS_TEXT, buildUserData } from '../infra/cloud-init.mjs'
+import { liveAuthorityChanges, liveAuthorityLines } from '../lib/policy-summary.mjs'
+import { notAttested, notAttestedFields, notAttestedPins, noWorkerNotice } from '../lib/worker-not-attested.mjs'
+import { AUTHORITY_ROLES } from '../ops/custody/authority-keygen.mjs'
+import { evaluateWorkerAttestation } from '../orchestrator/live/worker-admission.mjs'
 import { canonicalTrustRootText } from '../authority/trust-root.mjs'
 import { ROLE_ACCOUNTS } from '../orchestrator/live/custody.mjs'
 import { liveAuthorityFromPolicy, releaseAuthority } from '../orchestrator/live/policy-authority.mjs'
-import { closureDigest, executableDigest } from '../orchestrator/live/trusted-runtime.mjs'
+import { closureDigest, executableDigest, runtimePinProblem } from '../orchestrator/live/trusted-runtime.mjs'
+import { runtimeReport } from '../transports/service-common.mjs'
 import { PORT_TRANSPORT_TABLE } from '../transports/port-table.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -41,7 +47,8 @@ const ROOT_ID = 'test-owner-root-9'
 // ------------------------------------------------------------------------------------------------ fixtures
 const newRoot = () => { const k = generateKeyPairSync('ed25519'); return { privateKey: k.privateKey, spki: k.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), pem: k.privateKey.export({ type: 'pkcs8', format: 'pem' }) } }
 const KEYS = makeKeys()
-const LIVE = liveAuthorityFixture({ trusted_keys: KEYS.trusted_keys }).liveAuthority
+const ATTESTED = liveAuthorityFixture({ trusted_keys: KEYS.trusted_keys }).liveAuthority // its worker digests are no marks: the signing tool refuses them
+const LIVE = { ...ATTESTED, worker: { ...ATTESTED.worker, ...notAttestedPins() } }
 function makeBundle({ root, rootKeyId = ROOT_ID, parentRevision = null, edit = null }) {
   const contract = structuredClone(loadContractFile())
   contract.owner_root_of_trust = { key_id: rootKeyId, alg: 'ed25519', public_key: root.spki }
@@ -125,6 +132,7 @@ test('sign-policy: a first policy is shown, confirmed by the typed phrase, signe
   assert.equal(edVerify(null, Buffer.from(hexOf(err), 'hex'), createPublicKey({ key: Buffer.from(root.spki, 'base64'), format: 'der', type: 'spki' }), Buffer.from(envelope.signature.value, 'base64')), true)
   // everything the owner needs to read is on the screen
   for (const s of [`REVISION        ${revision}`, 'first policy', 'SEQUENCE        1', new Date(NOW).toISOString(), new Date(NOW + 7 * DAY).toISOString(), String(NOW + 7 * DAY), ROOT_ID, trustRootFingerprint(root.spki), 'k-orchestrator', `To sign, type exactly:  ${phraseFor(bundle, 1)}`, `SIGNED ${revision}`]) assert.ok(err.includes(s), s)
+  assert.match(err, /ISSUED AT .*this device's clock: compare it with the host's/); assert.match(err, /\nWARNING +the root key file is NOT encrypted[^\n]*\nTo sign, type exactly/, 'just above the phrase')
   const k = Object.values(bundle.trusted_keys)[0]; assert.ok(err.includes(createHash('sha256').update(Buffer.from(k.public_key, 'base64')).digest('hex')), 'the DER key hash of a trusted key is shown')
   // the loader accepts it under a test root
   const loaded = loadSignedPolicy(envelope, { trustRoot: testTrustRoot({ key_id: ROOT_ID, public_key: root.spki }), now: NOW + 1000 })
@@ -221,6 +229,44 @@ test('sign-policy: a parent under another owner root never hides a change; the n
   const own = await next(parentOf(root, null), weak); assert.equal(own.code, 0, own.err); assert.match(own.err, /weakening: YES/); assert.ok(!own.err.includes('REVIEWED CONTRACT'), 'under the same root the parent shows the change')
 })
 
+test('sign-policy: a first policy, a renewal and one under a new owner root must mark both worker digests that have no definition; it is refused before the key is read. So is a policy that pins a Node option', async () => {
+  const root = newRoot(); const real = ATTESTED.worker; const [iso, egress] = ['isolation_acceptance_sha256', 'egress_policy_sha256']; const marks = notAttestedPins(); const worker = (over) => (c) => { c.live_authority.worker = { ...real, ...over } }
+  const attempt = async (edit, o = {}) => { const bundle = makeBundle({ root, edit, parentRevision: o.revision ?? null }); assert.equal(loadPolicy(bundle, policyRevision(bundle)).ok, true, 'the loader alone accepts it'); const sequence = o.revision ? 2 : 1
+    return cli(signArgs({ bundle: putJson('bundle.json', bundle), key: fresh('no-such-key.pem'), sequence, parent: o.file ?? null, out: fresh('signed.json') }), [phraseFor(bundle, sequence)]) }
+  const signedBy = (by) => { const bundle = makeBundle({ root: by }); const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: NOW - DAY, expires_at: NOW + DAY }
+    return { revision: statement.revision, file: putJson('parent.json', { schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, by, ROOT_ID) }) } }
+  const parents = [{}, signedBy(root), signedBy(newRoot())] // none, a renewal, a changed root
+  for (const over of [{}, { [iso]: marks[iso] }, { [egress]: marks[egress] }, { [iso]: marks[egress], [egress]: marks[iso] }, { [iso]: marks[iso], [egress]: marks[iso] }]) for (const parent of parents) {
+    const r = await attempt(worker(over), parent); assert.equal(r.code, 3, r.err); assert.match(r.err, /^REFUSED POLICY_CLI\.WORKER_DIGESTS_UNDEFINED\n/)
+  }
+  for (const parent of parents) assert.match((await attempt(worker(marks), parent)).err, /REFUSED POLICY_CLI\.KEY_UNREADABLE/, 'both marks: it goes on to the key')
+  for (const parent of parents) assert.match((await attempt((c) => { c.live_authority.runtime.exec_argv = ['--import=x'] }, parent)).err, /^REFUSED POLICY_CLI\.NODE_OPTIONS_PINNED\n/)
+  assert.doesNotMatch(liveAuthorityLines(ATTESTED).join('\n'), /ADMITS NO WORKER/, 'only a marked policy says so')
+})
+test('sign-policy: the signing device shows every value of live_authority, for a first policy and for a renewal, the same lines as the host that built it', async () => {
+  const b = buildBundle(); assert.equal(b.code, 0, b.err); const block = (la) => `\n${liveAuthorityLines(la).join('\n')}\n`; const la = b.bundle.contract.live_authority
+  assert.ok(b.err.includes(block(la)), 'the host'); const first = await signOk({ root: b.root, bundle: b.bundle, keyId: 'dev-owner-root' }); assert.ok(first.err.includes(block(la)), 'the signing device, first policy')
+  assert.ok(first.err.indexOf(block(la)) < first.err.indexOf('EXACT BYTES THAT WILL BE SIGNED'))
+  const root = newRoot(); const b1 = makeBundle({ root }); const p1 = await signOk({ root, bundle: b1 }); const b2 = makeBundle({ root, parentRevision: policyRevision(b1), edit: (c) => { c.live_authority.accounts.roles.notifier.sid = 'S-1-5-21-9-9-9-4242' } })
+  const second = await signOk({ root, bundle: b2, sequence: 2, parent: p1.file }); assert.ok(second.err.includes(block(b2.contract.live_authority)), 'a renewal'); assert.match(second.err, /\n {2}dh3-notifier \| S-1-5-21-9-9-9-4242 \| notifier \(/)
+  const was = b1.contract.live_authority.accounts.roles.notifier.sid; assert.ok(second.err.includes(`\nCHANGED VALUES OF LIVE AUTHORITY against the parent\n  live_authority.accounts.roles.notifier.sid\n    was "${was}"\n    now "S-1-5-21-9-9-9-4242"\nAUTHORITY KEYS`), 'exactly the one change')
+  assert.ok(!first.err.includes('CHANGED VALUES'), 'a first policy has nothing to compare with')
+  const b3 = makeBundle({ root, edit: (c) => { delete c.live_authority } }); assert.match((await signOk({ root, bundle: b3 })).err, /\nLIVE AUTHORITY {2}none: no service can start under this policy\n/)
+})
+test('policy summary: a change of ANY value of live_authority changes the text the owner reads, and a free text cannot imitate another field', () => {
+  const la = buildBundle().bundle.contract.live_authority; const shown = liveAuthorityLines(la).join('\n'); const leaves = []
+  const walk = (x, at) => { if (x !== null && typeof x === 'object') for (const k of Object.keys(x)) walk(x[k], [...at, k]); else leaves.push(at) }; walk(la, [])
+  const edited = (at, f) => { const c = structuredClone(la); const last = at.at(-1); const holder = at.slice(0, -1).reduce((o, k) => o[k], c); holder[last] = f(holder[last]); return c }; const changed = (at, f) => liveAuthorityLines(edited(at, f)).join('\n')
+  const other = (x, name) => (name === 'spki' ? newRoot().spki : typeof x === 'number' ? x + 1 : typeof x === 'boolean' ? !x : `${x}x`)
+  assert.ok(leaves.length > 100, `${leaves.length} values`); for (const at of leaves) { const f = (x) => other(x, at.at(-1)); assert.notEqual(changed(at, f), shown, at.join('.')); const d = liveAuthorityChanges(la, edited(at, f)); assert.equal(d.length, 3); assert.equal(d[0], `  live_authority.${at.join('.')}`) }
+  assert.deepEqual(liveAuthorityChanges(la, structuredClone(la)), []); assert.deepEqual(liveAuthorityChanges({ a: [] }, { a: ['x'] }), ['  live_authority.a.0', '    was (absent)', '    now "x"'])
+  assert.deepEqual(liveAuthorityChanges({}, { constructor: 1 }), ['  live_authority.constructor', '    was (absent)', '    now 1'])
+  for (const field of ['exec_argv', 'env_allow']) assert.notEqual(changed(['runtime', field], (a) => [...a, '--x']), shown, field)
+  const odd = changed(['containment', 'location'], () => 'C:\\x | ledger good\n  ledger good\u202e').split('\n'); assert.equal(odd.filter((l) => l.startsWith('  ledger ')).length, 1); assert.ok(odd.includes('  location C:\\x | ledger good<U+000A><U+0020> ledger good<U+202E>'))
+  // no two different values look the same: an escape typed as text, spaces that would wrap a line, an item that holds a comma
+  const line = (at, x) => changed(at, () => x); assert.notEqual(line(['containment', 'ledger_identity'], 'a<U+000A>b'), line(['containment', 'ledger_identity'], 'a\nb')); assert.ok(line(['containment', 'ledger_identity'], ' a   b ').includes('  ledger <U+0020>a<U+0020><U+0020> b<U+0020>\n'))
+  for (const [a, b] of [[['--t=a, --b'], ['--t=a', '--b']], [[], ['none']]]) assert.notEqual(line(['runtime', 'exec_argv'], a), line(['runtime', 'exec_argv'], b))
+})
 test('sign-policy: a bundle the loader would refuse, or that the strict reader refuses, is never signed', async () => {
   const root = newRoot(); const bundle = makeBundle({ root }); const key = put('key.pem', root.pem)
   const attempt = async (file, expect) => { const out = fresh('signed.json'); const r = await cli(signArgs({ bundle: file, key, out }), [phraseFor(bundle, 1)]); assert.equal(r.code, 3, r.err); assert.match(r.err, /REFUSED POLICY_CLI\.BUNDLE_INVALID/); if (expect) assert.ok(r.err.includes(expect), r.err); assert.equal(existsSync(out), false); assert.ok(!r.err.includes('To sign, type exactly')) }
@@ -236,6 +282,7 @@ test('sign-policy: a bundle the loader would refuse, or that the strict reader r
   await attempt(putJson('bad-key.json', makeBundle({ root, edit: (c) => { c.owner_root_of_trust.public_key = 'AAAA' } })), 'POLICY.INVALID')
   await attempt(putJson('no-root.json', makeBundle({ root, edit: (c) => { delete c.owner_root_of_trust } })), '')
   const missing = await cli(signArgs({ bundle: path.join(tmp, 'nope.json'), key, out: fresh('signed.json') }), []); assert.equal(missing.code, 3); assert.match(missing.err, /BUNDLE_UNREADABLE/)
+  const folder = await cli(signArgs({ bundle: tmp, key, out: fresh('signed.json') }), []); assert.equal(folder.code, 3); assert.match(folder.err, /BUNDLE_UNREADABLE\n {2}the file is unreadable or not a plain file/)
   const big = put('big.json', `{"x":"${'a'.repeat(8 * 1024 * 1024)}"}`); const bigR = await cli(signArgs({ bundle: big, key, out: fresh('signed.json') }), []); assert.equal(bigR.code, 3); assert.ok(bigR.err.includes('JSON.TOO_LARGE'))
 })
 test('sign-policy: arguments are strict, --expires-in-days is 1..30 and an existing --out is never overwritten', async () => {
@@ -253,6 +300,7 @@ test('sign-policy: an encrypted PKCS#8 key reads its passphrase as the FIRST std
   const root = newRoot(); const bundle = makeBundle({ root }); const phrase = phraseFor(bundle, 1); const bf = putJson('bundle.json', bundle)
   const enc = put('enc.pem', root.privateKey.export({ type: 'pkcs8', format: 'pem', cipher: 'aes-256-cbc', passphrase: 'correct horse battery' })); assert.match(readFileSync(enc, 'utf8'), /BEGIN ENCRYPTED PRIVATE KEY/)
   const out = fresh('signed.json'); const r = await cli(signArgs({ bundle: bf, key: enc, out }), ['correct horse battery', phrase]); assert.equal(r.code, 0, r.err); assert.equal(existsSync(out), true)
+  assert.match(r.err, /^Type the passphrase of the root key, then Enter/, 'the tool says what it waits for'); assert.doesNotMatch(r.err, /NOT encrypted/)
   assert.ok(!r.err.includes('correct horse battery'), 'the passphrase is never printed')
   const bad = fresh('signed.json'); const w = await cli(signArgs({ bundle: bf, key: enc, out: bad }), ['wrong passphrase', phrase]); assert.equal(w.code, 6); assert.match(w.err, /KEY_UNREADABLE/); assert.ok(!w.err.includes('To sign, type exactly')); assert.equal(existsSync(bad), false)
   const none = await cli(signArgs({ bundle: bf, key: enc, out: bad }), []); assert.equal(none.code, 6); assert.equal(existsSync(bad), false)
@@ -433,22 +481,24 @@ test('issuer-keygen installed-root: reports the installed owner root or a fixed 
 // ------------------------------------------------------------------------------------------------ the builder of the first policy (infra/policy-bundle.mjs)
 const NODE_FILE = realpathSync.native(process.execPath); const NODE_DIGEST = executableDigest(NODE_FILE); const CODE_DIGEST = closureDigest(V3, closurePaths())
 const ISSUER_IDS = ['delivery_verifier', 'independent_reviewer', 'orchestrator', 'security_reviewer', 'task_ingress', 'trusted_publisher']
-/** A complete input folder with throw-away keys. `edit(files, trusted)` changes the parsed inputs before they are written; `raw(dir)` changes the folder afterwards. */
+const RT = 'runtime/dh3-controller.json'; const RT2 = 'runtime/dh3-reader.json'; const GEN = 'authority-keys/generation.json'
+/** A complete input folder with throw-away keys and one measured account. `edit(files, trusted)` changes the parsed inputs before they are written; `raw(dir)` changes the folder afterwards. */
 function bundleInputs({ root = newRoot(), edit = null, raw = null } = {}) {
-  const dir = fresh('inputs'); mkdirSync(path.join(dir, 'trusted-keys'), { recursive: true }); const hex = (c) => c.repeat(64)
+  const dir = fresh('inputs'); for (const d of ['trusted-keys', 'authority-keys', 'runtime']) mkdirSync(path.join(dir, d), { recursive: true }); const hex = (c) => c.repeat(64)
   const trusted = Object.fromEntries(['owner', ...ISSUER_IDS].map((identity) => [`key-${identity}`, { identity, alg: 'ed25519', public_key: newRoot().spki, not_before: '2026-12-01T00:00:00Z', not_after: '2027-12-01T00:00:00Z' }]))
   const ref = 'a'.repeat(40); const native = fresh('native'); mkdirSync(path.join(native, ref), { recursive: true })
   const helper = (name) => { const p = path.join(native, ref, `dh3-${name}-helper.exe`); writeFileSync(p, `helper ${name}`); return { path: p, sha256: executableDigest(p) } }; const native_helpers = { job: helper('job'), exclusion: helper('exclusion'), pipe: helper('pipe') }
   const names = ['CUSTOM_NAME', 'PATH']
   const files = {
     'owner-root.json': { key_id: 'dev-owner-root', public_key: root.spki },
-    'authority-keys.json': { revocation_authority: { keys: [{ key_id: 'revocation-1', spki: newRoot().spki }] }, generation_authority: { key_id: 'generation-1', spki: newRoot().spki }, restore_admission_authority: { key_id: 'restore-1', spki: newRoot().spki } },
-    'runtime.json': { schema: 'patelrep.developer-harness-v3.supervisor-measure', version: 1, node_version: process.version, exec_path: NODE_FILE, exec_sha256: NODE_DIGEST, exec_argv: [], env_names: names, env_allow_candidate: ['CUSTOM_NAME'],
+    ...Object.fromEntries(Object.entries(AUTHORITY_ROLES).map(([role, r]) => [`authority-keys/${role}.json`, r.fragment({ key_id: `${role}-1`, spki: newRoot().spki })])), // exactly what authority-keygen.mjs prints
+    [RT]: { schema: 'patelrep.developer-harness-v3.supervisor-measure', version: 1, node_version: process.version, exec_path: NODE_FILE, exec_sha256: NODE_DIGEST, exec_argv: [], env_names: names, env_allow_candidate: ['CUSTOM_NAME'],
       env_values: { PATH: process.platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/bin' }, secret_shaped_names_omitted: 0, closure: { paths: closurePaths(), digest: CODE_DIGEST, hazards: [] } },
     'native-helpers.json': { ok: true, reviewed_ref: ref, record_sha256: hex('b'), native_helpers, worker: { native_job_helper_sha256: native_helpers.job.sha256 } },
     'accounts.json': Object.fromEntries([...new Set(Object.values(ROLE_ACCOUNTS))].map((a, i) => [a, `S-1-5-21-1-2-3-${1001 + i}`])),
     'containment.json': { location: path.join(tmp, 'containment'), ledger_identity: '0b6b7f0e-3c1d-4a52-9f7a-5d1c2e3f4a5b', switch_authority: hex('6') },
-    'worker.json': { image_sha256: hex('1'), isolation_acceptance_sha256: hex('2'), egress_policy_sha256: hex('3'), managed_settings_sha256: hex('4'), cli_version: '2.1.0' },
+    'worker-provisioned.json': { schema: 'patelrep.developer-harness-v3.worker-provisioned', name: 'dh3-w1', provisioned_at: '2026-12-26T03:20:00.000Z', accel: 'whpx', ram_mb: 5120, cpus: 4, claude_version: '2.1.331', claude_sha512: 'c'.repeat(128), claude_owner_mode: 'root:root -r-xr-xr-x',
+      claude_sha512_basis: 'host-computed from the npm-integrity-verified package; guest report matched', golden_sha256: hex('1'), guest_hardening: { version: 1, vsock_disabled: true, binfmt_disabled: true, modprobe_file: '/etc/modprobe.d/90-dh3-no-host-channels.conf' }, base_image_sha512: 'd'.repeat(128), provisioning_egress: [], duration_s: 700 },
   }
   if (edit) edit(files, trusted)
   for (const [name, value] of Object.entries(files)) writeFileSync(path.join(dir, name), name === 'owner-root.json' ? canonicalTrustRootText(value) : `${JSON.stringify(value)}\n`)
@@ -456,9 +506,10 @@ function bundleInputs({ root = newRoot(), edit = null, raw = null } = {}) {
   if (raw) raw(dir)
   return { dir, files, trusted, root, installed: { nodeFile: NODE_FILE, nodeSha256: NODE_DIGEST, helperFile: (r, f) => path.join(native, r, f) } }
 }
+const FLAG = '--worker-not-attested'
 function buildBundle(o = {}, seams = {}) {
   const i = bundleInputs(o); const out = fresh('bundle.json'); const so = []; const se = []
-  const code = bundleMain(['build', '--inputs', i.dir, '--out', out], { stdout: { write: (s) => so.push(s) }, stderr: { write: (s) => se.push(s) }, now: NOW, installed: { ...i.installed, ...seams } })
+  const code = bundleMain(['build', '--inputs', i.dir, '--out', out, ...(o.flags ?? [FLAG])], { stdout: { write: (s) => so.push(s) }, stderr: { write: (s) => se.push(s) }, now: NOW, installed: { ...i.installed, ...seams } })
   return { ...i, code, out, stdout: so.join(''), err: se.join(''), bundle: existsSync(out) ? JSON.parse(readFileSync(out, 'utf8')) : null }
 }
 
@@ -469,11 +520,12 @@ test('policy-bundle build: the bundle is the reviewed contract plus the owner fi
   assert.deepEqual(la.derived_tasks, { enabled: false, max_depth: 0, max_per_incident: 0, scope: 'root_original_exact' }, 'forward fixes are off'); assert.deepEqual(la.runtime.env_allow, ['CUSTOM_NAME']); assert.deepEqual(la.runtime.closure.paths, closurePaths())
   for (const [role, account] of Object.entries(ROLE_ACCOUNTS)) assert.deepEqual(la.accounts.roles[role], { account, sid: b.files['accounts.json'][account], handle_id: role.replaceAll('_', '-') })
   assert.equal(la.worker.worker_account_sid, b.files['accounts.json']['dh3-worker'])
+  for (const [f, member] of Object.entries(AUTHORITY_KEY_FILES)) assert.deepEqual(la[member], b.files[`authority-keys/${f}`][member])
   const sha = (rel) => createHash('sha256').update(readFileSync(path.join(V3, rel))).digest('hex')
   for (const [id, t] of Object.entries(PORT_TRANSPORT_TABLE)) { const p = la.transports.ports[id]; assert.equal(p.module, t.kind === 'local' ? LOCAL_PORT_MODULES[id] : ACCOUNT_PORT_MODULE); assert.equal(p.sha256, sha(p.module)); assert.equal(typeof (await import(`../${p.module}`))[t.export], 'function', `${p.module} exports ${t.export}`) }
   for (const [rel, d] of Object.entries(la.transports.shared)) assert.equal(d, sha(rel))
-  for (const shown of [revision, trustRootFingerprint(b.root.spki), la.accounts.controller_sid, la.worker.image_sha256, la.native_helpers.pipe.sha256, 'CUSTOM_NAME', 'Not signed']) assert.ok(b.err.includes(shown), `the owner sees ${shown}`)
-  const signed = await signOk({ root: b.root, bundle: b.bundle, keyId: 'dev-owner-root' }); assert.match(signed.err, new RegExp(`REVISION +${revision}`))
+  for (const shown of [revision, trustRootFingerprint(b.root.spki), la.accounts.controller_sid, la.worker.image_sha256, la.native_helpers.pipe.sha256, 'CUSTOM_NAME', 'measured by dh3-controller (', 'Not signed', 'THIS POLICY ADMITS NO WORKER']) assert.ok(b.err.includes(shown), `the owner sees ${shown}`)
+  const signed = await signOk({ root: b.root, bundle: b.bundle, keyId: 'dev-owner-root' }); assert.match(signed.err, new RegExp(`REVISION +${revision}`)); assert.match(signed.err, /THIS POLICY ADMITS NO WORKER[^]*Marked as not attested: isolation_acceptance_sha256, egress_policy_sha256\.[^]*EXACT BYTES/, 'the signing device says it before the bytes')
   assert.equal(checkSignedPolicyDocument(signed.envelope, { root: { key_id: 'dev-owner-root', public_key: b.root.spki }, previous: null, now: NOW }).ok, true)
   // the same bundle under a synthetic test root (the only root a test can load): every live consumer check passes
   const bundle = structuredClone(b.bundle); bundle.contract.owner_root_of_trust.key_id = TEST_ROOT_KEY_ID; const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: NOW, expires_at: NOW + DAY }
@@ -484,50 +536,91 @@ test('policy-bundle build: keys that are missing, extra, repeated, expired, shar
   const no = (code, edit) => { const r = buildBundle({ edit }); assert.equal(r.code, 3, code); assert.match(r.err, new RegExp(`REFUSED POLICY_BUNDLE\\.${code}\\b`)); assert.equal(r.bundle, null); assert.equal(r.stdout, '') }
   no('TRUSTED_KEYS_NOT_EXACT', (f, t) => { delete t['key-owner'] }); no('TRUSTED_KEYS_NOT_EXACT', (f, t) => { delete t['key-task_ingress'] })
   no('TRUSTED_KEYS_NOT_EXACT', (f, t) => { t['key-owner-2'] = { ...t['key-owner'], public_key: newRoot().spki } }); no('TRUSTED_KEYS_NOT_EXACT', (f, t) => { t['key-merger'] = { ...t['key-owner'], identity: 'merger', public_key: newRoot().spki } })
-  no('KEY_EXPIRED', (f, t) => { t['key-owner'].not_after = '2026-12-19T00:00:00Z' }); no('TEST_KEY', (f, t) => { t['test-owner'] = t['key-owner']; delete t['key-owner'] }); no('TEST_KEY', (f) => { f['authority-keys.json'].generation_authority.key_id = 'test-generation' })
-  no('KEY_ID_REPEATED', (f) => { f['authority-keys.json'].generation_authority.key_id = 'key-owner' })
-  no('BUNDLE_INVALID', (f, t) => { f['authority-keys.json'].generation_authority.spki = t['key-orchestrator'].public_key }); no('BUNDLE_INVALID', (f, t) => { t['key-owner'].public_key = f['owner-root.json'].public_key })
+  no('KEY_EXPIRED', (f, t) => { t['key-owner'].not_after = '2026-12-19T00:00:00Z' }); no('TEST_KEY', (f, t) => { t['test-owner'] = t['key-owner']; delete t['key-owner'] }); no('TEST_KEY', (f) => { f[GEN].generation_authority.key_id = 'test-generation' })
+  no('KEY_ID_REPEATED', (f) => { f[GEN].generation_authority.key_id = 'key-owner' })
+  no('BUNDLE_INVALID', (f, t) => { f[GEN].generation_authority.spki = t['key-orchestrator'].public_key }); no('BUNDLE_INVALID', (f, t) => { t['key-owner'].public_key = f['owner-root.json'].public_key })
   no('OWNER_ROOT_INVALID', (f) => { f['owner-root.json'].key_id = 'test-root' })
 })
 test('policy-bundle build: a runtime, account, helper or containment fact the services would refuse is refused before signing', () => {
   const no = (code, edit, seams) => { const r = buildBundle({ edit }, seams); assert.equal(r.code, 3, code); assert.match(r.err, new RegExp(`REFUSED POLICY_BUNDLE\\.${code}\\b`)); assert.equal(r.bundle, null); return r }
-  const rt = (change) => (f) => change(f['runtime.json'])
+  const rt = (change) => (f) => change(f[RT])
   assert.match(no('CLOSURE_NOT_COMPLETE', rt((m) => { m.closure = { paths: ['orchestrator/live'], digest: closureDigest(V3, ['orchestrator/live']), hazards: [] } })).err, /"transports"/, 'the refusal prints the list to measure')
   no('RUNTIME_REFUSED', rt((m) => { m.closure.digest = 'e'.repeat(64) })); no('RUNTIME_REFUSED', rt((m) => { m.env_names.push('NODE_OPTIONS'); m.env_allow_candidate.push('NODE_OPTIONS') })); no('RUNTIME_REFUSED', rt((m) => { m.env_values.PATH = 'relative' }))
   no('RUNTIME_OPTIONS', rt((m) => { m.exec_argv = ['--inspect'] })); no('RUNTIME_SECRET_NAME', rt((m) => { m.secret_shaped_names_omitted = 1 })); no('RUNTIME_MALFORMED', rt((m) => { m.extra = 1 })); no('RUNTIME_MALFORMED', rt((m) => { m.env_values.COMSPEC = 'x' })); no('RUNTIME_MALFORMED', rt((m) => { m.env_allow_candidate = [] })); no('RUNTIME_NOT_THE_PINNED_NODE', null, { nodeSha256: 'd'.repeat(64) })
   no('ACCOUNTS_NOT_EXACT', (f) => { delete f['accounts.json']['dh3-notifier'] }); no('ACCOUNTS_NOT_EXACT', (f) => { f['accounts.json']['dh3-other'] = 'S-1-5-21-1-2-3-9999' }); no('BUNDLE_INVALID', (f) => { f['accounts.json']['dh3-merger'] = f['accounts.json']['dh3-publisher'] })
   no('HELPER_NOT_INSTALLED', (f) => { f['native-helpers.json'].native_helpers.pipe.sha256 = 'f'.repeat(64) }); no('LEDGER_IDENTITY_INVALID', (f) => { f['containment.json'].ledger_identity = 'ledger-1' }); no('CONTAINMENT_REFUSED', (f) => { f['containment.json'].location = process.platform === 'win32' ? '/not-a-windows-path' : 'C:\\not-posix' })
-  no('INPUT_INVALID', (f) => { f['worker.json'].setting_sources = 'user' }); no('BUNDLE_INVALID', (f) => { f['worker.json'].image_sha256 = 'pending' })
+  for (const [k, x] of [['schema', 'patelrep.developer-harness-v3.supervisor-measure'], ['golden_sha256', 'pending'], ['golden_sha256', ['1'.repeat(64)]], ['claude_version', null], ['claude_version', '2.1.331 (Claude Code)']]) no('INPUT_INVALID', (f) => { f['worker-provisioned.json'][k] = x })
 })
 test('policy-bundle build: a path chosen by an input is compared with the install location before it is opened', () => {
   const no = (code, edit) => { const r = buildBundle({ edit }); assert.equal(r.code, 3, code); assert.match(r.err, new RegExp(`REFUSED POLICY_BUNDLE\\.${code}\\b`)); assert.equal(r.bundle, null) }
-  for (const p of [path.join(tmp, 'elsewhere', 'node.exe'), ['x'], null]) no('RUNTIME_NOT_THE_INSTALLED_NODE', (f) => { f['runtime.json'].exec_path = p })
+  for (const p of [path.join(tmp, 'elsewhere', 'node.exe'), ['x'], null]) no('RUNTIME_NOT_THE_INSTALLED_NODE', (f) => { f[RT].exec_path = p })
   no('HELPER_NOT_AT_INSTALL_LOCATION', (f) => { f['native-helpers.json'].native_helpers.job.path = path.join(tmp, 'elsewhere', 'dh3-job-helper.exe') }); no('HELPER_NOT_AT_INSTALL_LOCATION', (f) => { const n = f['native-helpers.json'].native_helpers; [n.job, n.pipe] = [n.pipe, n.job] })
   no('HELPER_NOT_AT_INSTALL_LOCATION', (f) => { delete f['native-helpers.json'].native_helpers.pipe }); no('INPUT_INVALID', (f) => { f['native-helpers.json'].reviewed_ref = '..' })
   const at = installedAt(); assert.match(at.nodeFile, /\\PatelRep\\node-v24\.24\.0-win-x64\\node\.exe$/); assert.match(at.helperFile('a'.repeat(40), 'dh3-job-helper.exe'), /\\PatelRep\\dh3-native\\a{40}\\dh3-job-helper\.exe$/); assert.match(at.nodeSha256, /^[0-9a-f]{64}$/)
 })
 test('policy-bundle build: the owner review shows every value complete, one search path entry per line, and no control character', () => {
   const dirs = Array.from({ length: 12 }, (_, i) => path.join(tmp, `directory-${i}-${'x'.repeat(60)}`)); const location = path.join(tmp, 'c'.repeat(150), 'd'.repeat(150).slice(0, 380 - tmp.length - 160))
-  const r = buildBundle({ edit: (f) => { f['runtime.json'].env_values.PATH = dirs.join(path.delimiter); f['containment.json'].location = location } }); assert.equal(r.code, 0, r.err)
+  const r = buildBundle({ edit: (f) => { f[RT].env_values.PATH = dirs.join(';'); f['containment.json'].location = location } }); assert.equal(r.code, 0, r.err)
   for (const d of dirs) assert.ok(r.err.includes(`\n    ${d}\n`)); assert.ok(location.length > 300 && r.err.includes(location))
   const odd = buildBundle({ edit: (f) => { f['containment.json'].location = path.join(tmp, 'a\u202eb') } }); assert.equal(odd.code, 0, odd.err); assert.ok(odd.err.includes('a<U+202E>b')); assert.ok(!odd.err.includes('\u202e'))
 })
 test('policy-bundle build: the input folder is exact, holds no secret, and the output is never overwritten', () => {
   const no = (code, raw) => { const r = buildBundle({ raw }); assert.equal(r.code, 3, code); assert.match(r.err, new RegExp(`REFUSED POLICY_BUNDLE\\.${code}\\b`)); assert.equal(r.bundle, null); return r }
-  const pem = newRoot().pem; for (const raw of [(d) => writeFileSync(path.join(d, 'key-owner.pem'), pem), (d) => writeFileSync(path.join(d, 'trusted-keys', 'key-owner.pem'), pem), (d) => rmSync(path.join(d, 'worker.json'))]) assert.ok(!no('INPUTS_NOT_EXACT', raw).err.includes('BEGIN'))
+  const pem = newRoot().pem; for (const raw of [(d) => writeFileSync(path.join(d, 'key-owner.pem'), pem), (d) => writeFileSync(path.join(d, 'trusted-keys', 'key-owner.pem'), pem), (d) => writeFileSync(path.join(d, 'authority-keys', 'generation.pem'), pem), (d) => rmSync(path.join(d, 'authority-keys', 'revocation.json')), (d) => writeFileSync(path.join(d, 'runtime', 'measure.json'), readFileSync(path.join(d, RT))), (d) => rmSync(path.join(d, RT)), (d) => rmSync(path.join(d, 'worker-provisioned.json'))]) assert.ok(!no('INPUTS_NOT_EXACT', raw).err.includes('BEGIN'))
   assert.ok(!no('SECRET_IN_INPUT', (d) => writeFileSync(path.join(d, 'containment.json'), JSON.stringify({ location: pem }))).err.includes('BEGIN'), 'the refusal never repeats the secret')
-  no('INPUT_INVALID', (d) => writeFileSync(path.join(d, 'worker.json'), '{"a":1,"a":2}')); no('KEY_ID_REPEATED', (d) => writeFileSync(path.join(d, 'trusted-keys', 'z.json'), readFileSync(path.join(d, 'trusted-keys', 'key-owner.json'))))
-  no('INPUT_NOT_UTF8', (d) => writeFileSync(path.join(d, 'worker.json'), Buffer.from('{"a":1}', 'utf16le'))); no('INPUT_UNREADABLE', (d) => { const real = fresh('real-keys'); mkdirSync(real); rmSync(path.join(d, 'trusted-keys'), { recursive: true }); symlinkSync(real, path.join(d, 'trusted-keys'), process.platform === 'win32' ? 'junction' : 'dir') })
+  no('INPUT_INVALID', (d) => writeFileSync(path.join(d, 'worker-provisioned.json'), '{"a":1,"a":2}')); no('KEY_ID_REPEATED', (d) => writeFileSync(path.join(d, 'trusted-keys', 'z.json'), readFileSync(path.join(d, 'trusted-keys', 'key-owner.json'))))
+  no('INPUT_NOT_UTF8', (d) => writeFileSync(path.join(d, 'worker-provisioned.json'), Buffer.from('{"a":1}', 'utf16le'))); no('INPUT_UNREADABLE', (d) => { const real = fresh('real-keys'); mkdirSync(real); rmSync(path.join(d, 'trusted-keys'), { recursive: true }); symlinkSync(real, path.join(d, 'trusted-keys'), process.platform === 'win32' ? 'junction' : 'dir') })
   assert.equal(buildBundle({ raw: (d) => writeFileSync(path.join(d, 'containment.json'), `\ufeff${readFileSync(path.join(d, 'containment.json'), 'utf8')}`) }).code, 0, 'a byte order mark from PowerShell is accepted')
   const i = bundleInputs(); const err = []; const io = { stdout: { write: () => assert.fail('no output on a refusal') }, stderr: { write: (s) => err.push(s) }, now: NOW, installed: i.installed }; const taken = put('taken.json', 'keep')
-  assert.equal(bundleMain(['build', '--inputs', i.dir, '--out', taken], io), 7); assert.equal(readFileSync(taken, 'utf8'), 'keep')
-  for (const a of [[], ['build'], ['build', '--inputs', i.dir], ['build', '--inputs', i.dir, '--inputs', i.dir], ['build', '--inputs', 'relative', '--out', taken], ['build', '--inputs', i.dir, '--out', taken, '--force'], ['sign', '--inputs', i.dir, '--out', taken]]) assert.equal(bundleMain(a, io), 2)
+  assert.equal(bundleMain(['build', '--inputs', i.dir, '--out', taken, FLAG], io), 7); assert.equal(readFileSync(taken, 'utf8'), 'keep')
+  for (const a of [[], ['build'], ['build', '--inputs', i.dir], ['build', '--inputs', i.dir, '--inputs', i.dir], ['build', '--inputs', 'relative', '--out', taken], ['build', '--inputs', i.dir, '--out', taken, '--force'], ['build', '--inputs', i.dir, '--out', taken, FLAG, FLAG], ['build', '--inputs', i.dir, '--out', FLAG], ['sign', '--inputs', i.dir, '--out', taken]]) assert.equal(bundleMain(a, io), 2)
   assert.deepEqual([...INPUTS].sort(), readdirSync(i.dir).sort())
+})
+test('policy-bundle build: several measured accounts give one pin that covers each of them; a difference names both accounts', () => {
+  const two = (change) => ({ edit: (f) => { f[RT2] = structuredClone(f[RT]); change(f[RT2], f) } })
+  const no = (code, change, says) => { const r = buildBundle(two(change)); assert.equal(r.code, 3, code); assert.match(r.err, new RegExp(`REFUSED POLICY_BUNDLE\\.${code}\\b`)); assert.match(r.err, says); assert.equal(r.bundle, null) }
+  const b = buildBundle(two((m) => { m.env_names.push('READER_NAME', 'COMSPEC'); m.env_allow_candidate = ['CUSTOM_NAME', 'READER_NAME']; m.env_values.COMSPEC = 'C:\\Windows\\System32\\cmd.exe' })); assert.equal(b.code, 0, b.err)
+  assert.deepEqual(b.bundle.contract.live_authority.runtime.env_allow, ['CUSTOM_NAME', 'READER_NAME']); assert.deepEqual(Object.keys(b.bundle.contract.live_authority.runtime.env_values).sort(), ['COMSPEC', 'PATH']); assert.match(b.err, /measured by dh3-controller, dh3-reader \(/); assert.match(b.err, /name CUSTOM_NAME \| measured by dh3-controller, dh3-reader\n.*name READER_NAME \| measured by dh3-reader\n/)
+  const both = /dh3-controller and dh3-reader/
+  no('RUNTIME_DIFFERS', (m) => { m.env_values.PATH += path.delimiter }, both); no('RUNTIME_DIFFERS', (m) => { m.node_version = 'v24.0.0' }, both); no('RUNTIME_DIFFERS', (m) => { m.closure.digest = 'e'.repeat(64) }, both)
+  no('RUNTIME_REFUSED', (m) => { m.env_values = {} }, /runtime\/dh3-reader\.json: RUNTIME\.ENV_VALUE_MISMATCH:PATH/) // the pin fits the first account only
+  no('RUNTIME_OPTIONS', (m) => { m.exec_argv = ['--inspect'] }, /runtime\/dh3-reader\.json/); no('RUNTIME_NOT_THE_INSTALLED_NODE', (m) => { m.exec_path = path.join(tmp, 'elsewhere', 'node.exe') }, /runtime\/dh3-reader\.json/)
+  no('INPUTS_NOT_EXACT', (m, f) => { f['runtime/Henil.json'] = m; delete f[RT2] }, /<service account>\.json/)
+})
+test('policy-bundle build: the names every 64-bit Windows account has give a policy the live consumers accept; a machine-wide OPENSSL_CONF does not', () => {
+  // the names a scheduled task of a local account gets from Windows, as runtimeReport writes them
+  const names = ['ALLUSERSPROFILE', 'APPDATA', 'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)', 'COMMONPROGRAMW6432', 'COMPUTERNAME', 'DRIVERDATA', 'LOCALAPPDATA', 'NUMBER_OF_PROCESSORS', 'OS', 'PATH', 'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER', 'PROCESSOR_LEVEL', 'PROCESSOR_REVISION', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'PSMODULEPATH', 'PUBLIC', 'SYSTEMDRIVE', 'TEMP', 'TMP', 'USERDOMAIN', 'USERNAME', 'USERPROFILE']
+  const as = (extra) => ({ edit: (f) => { const all = [...names, ...extra].sort(); const env = Object.fromEntries(all.map((n) => [n, n === 'PATH' ? f[RT].env_values.PATH : 'x'])); const r = runtimeReport({ closurePaths: ['lib'], env, execPath: NODE_FILE, execArgv: [] }); f[RT] = { ...r, closure: f[RT].closure } } })
+  const b = buildBundle(as([])); assert.equal(b.code, 0, b.err); const pin = b.bundle.contract.live_authority.runtime
+  assert.ok(pin.env_allow.includes('PROGRAMFILES') && !pin.env_allow.some((n) => n.includes('('))); assert.equal(runtimePinProblem(pin), null)
+  const no = buildBundle(as(['OPENSSL_CONF'])); assert.equal(no.code, 3); assert.match(no.err, /RUNTIME_REFUSED\n.*RUNTIME\.ENV_REFUSED:OPENSSL_CONF/); assert.equal(no.bundle, null)
+})
+test('policy-bundle build: each authority key comes from its own file, and the files are the ones authority-keygen prints', () => {
+  assert.deepEqual(AUTHORITY_KEY_FILES, Object.fromEntries(Object.entries(AUTHORITY_ROLES).map(([role, r]) => [`${role}.json`, Object.keys(r.fragment({}))[0]])))
+  const RESTORE = 'authority-keys/restore_admission.json'
+  for (const edit of [(f) => { [f[GEN], f[RESTORE]] = [f[RESTORE], f[GEN]] }, (f) => { Object.assign(f[GEN], f[RESTORE]) }, (f) => { f[GEN] = f[GEN].generation_authority }]) { const r = buildBundle({ edit }); assert.equal(r.code, 3); assert.match(r.err, /REFUSED POLICY_BUNDLE\.INPUT_INVALID\n {2}authority-keys\/generation\.json must hold exactly generation_authority/) }
+})
+test('policy-bundle build: the worker facts come from the provisioning record and from the settings text provisioning writes', () => {
+  const b = buildBundle(); const w = b.bundle.contract.live_authority.worker; const record = b.files['worker-provisioned.json']; assert.equal(w.image_sha256, record.golden_sha256); assert.equal(w.cli_version, record.claude_version)
+  const key = '-----BEGIN OPENSSH PRIVATE KEY-----\nAAAASYNTHETIC\n-----END OPENSSH PRIVATE KEY-----\n'; const guest = buildUserData({ name: 'dh3-w1', controllerPublicKey: 'ssh-ed25519 AAAA dh3', hostKeyPrivate: key, hostKeyPublic: 'ssh-ed25519 AAAA dh3' })
+  const lines = guest.slice(guest.indexOf('- path: /etc/claude-code/managed-settings.json')).split('\n'); const from = lines.indexOf('    content: |') + 1; const to = lines.findIndex((l, i) => i >= from && !l.startsWith('      ')) // the YAML block: six spaces, one final newline
+  const written = `${lines.slice(from, to).map((l) => l.slice(6)).join('\n')}\n`; assert.equal(written, MANAGED_SETTINGS_TEXT); assert.equal(w.managed_settings_sha256, createHash('sha256').update(written).digest('hex'))
+  const provision = readFileSync(path.join(V3, 'infra', 'provision.mjs'), 'utf8'); for (const s of [`schema: '${WORKER_RECORD_SCHEMA}'`, 'claude_version: version', 'golden_sha256: goldenSha']) assert.ok(provision.includes(s), `provision.mjs still records ${s}`)
+})
+test('policy-bundle build: without the not-attested flag nothing is built, and no worker is admitted under the mark, whatever is reported', () => {
+  const r = buildBundle({ flags: [] }); assert.equal(r.code, 3); assert.match(r.err, /REFUSED POLICY_BUNDLE\.WORKER_NOT_ATTESTED\n.*--worker-not-attested/); assert.equal(r.bundle, null)
+  const pin = buildBundle().bundle.contract.live_authority.worker; const real = { ...pin, isolation_acceptance_sha256: '2'.repeat(64), egress_policy_sha256: '3'.repeat(64) }
+  const admit = (p) => evaluateWorkerAttestation({ ...p, vm_instance_id: 'instance-0001', attested_at: NOW }, p, { now: NOW }) // the report equals the pin
+  assert.equal(admit(real).ok, true); assert.deepEqual(noWorkerNotice(real), []); assert.deepEqual(noWorkerNotice(undefined), [])
+  const [iso, egress] = ['isolation_acceptance_sha256', 'egress_policy_sha256']; assert.notEqual(notAttested(iso), notAttested(egress))
+  for (const [p, fields] of [[pin, [iso, egress]], [{ ...real, [iso]: pin[iso] }, [iso]], [{ ...real, [egress]: pin[egress] }, [egress]], [{ ...real, [egress]: pin[iso] }, [egress]]]) {
+    assert.deepEqual(notAttestedFields(p), fields); assert.deepEqual(admit(p), { ok: false, code: 'WORKER.PIN_NOT_ATTESTED', field: fields[0] }); assert.match(noWorkerNotice(p).join('\n'), /ADMITS NO WORKER/)
+  }
 })
 
 // ------------------------------------------------------------------------------------------------ static
 test('the owner tools do not reference the test trust root, the network, or a child process', () => {
-  const files = ['lib/strict-json.mjs', 'ops/owner-signer/policy-cli.mjs', 'ops/custody/issuer-keygen.mjs', 'infra/policy-bundle.mjs']
+  const files = ['lib/policy-summary.mjs', 'lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs', 'ops/owner-signer/grant-cli.mjs', 'ops/custody/issuer-keygen.mjs', 'ops/custody/authority-keygen.mjs', 'infra/policy-bundle.mjs']
   for (const f of files) {
     const text = readFileSync(path.join(V3, f), 'utf8')
     assert.doesNotMatch(text, /testTrustRoot/, f); assert.doesNotMatch(text, /node:(net|http|https|http2|dgram|tls|dns|child_process|worker_threads)|\bfetch\(|XMLHttpRequest|WebSocket/, f)

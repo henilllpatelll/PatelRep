@@ -82,10 +82,6 @@ export const POST_CLOSURE_TEXT_AMENDMENTS = Object.freeze({
   'G-TELEGRAM-LIVE': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1, §8 (AC-7)', field: 'owner_step',
     historical: 'owner creates the bot, supplies the token to the controller account only, records the numeric owner id, approves the single outbound host, then a live acceptance run',
     amended: 'owner creates the bot, puts the token ONLY in the key file of the `dh3-notifier` account (never the controller, which holds only the `notifier` scope token (orchestrator/live/custody.mjs)), records the numeric owner id in that account\'s configuration, approves the single outbound host api.telegram.org:443 for `dh3-notifier` only, then a live acceptance run' }),
-  // Update A (doc 86): the residue check that is safe with the real login exists; the gate stays open until its owner run
-  'G-CRED-ISOLATION': Object.freeze({ record: 'docs/developer-harness-v3/86-update-a-and-login-gates-closure-record.md §5.3', field: 'owner_step',
-    historical: 'owner login inside the worker (O-2) then re-run the residue scenarios',
-    amended: 'the owner login is in place (O-2, G-OWNER-AUTH); the residue scenarios of verify-isolation never run over a real login, so the check for it is `dh3 verify-login-residue` (doc 15, last section); what remains, after the change of doc 86 is merged, re-pinned and installed: `dh3 stop`, the login disk set aside in the worker folder of dh3-worker, `dh3 provision` (it makes an empty login disk, and the golden image must hold the corrected home sanitizer), `dh3 verify-isolation`, the login disk put back, then a PASS of `dh3 verify-login-residue`; closing this gate is a separate owner closure decision' }),
   // Gamma C-9 (AC-7 / AC-8 with E-4 / E-5): the issuer custody classes and the pending protected ACL change
   'G-ISSUER-ACCOUNTS': Object.freeze({ record: 'docs/developer-harness-v3/63-d39-trusted-execution-live-adapters-and-operations.md §1, §13 (C-9; Track 1 PR-2; doc 84 §6)', field: 'owner_step',
     historical: 'create per-role accounts, apply aclPlan(), run each issuer as its own account, verify with icacls',
@@ -207,6 +203,14 @@ export const LOGIN_TRUSTED_MAIN = '10138938e208be17f2beac4a00f4aa127880d0f8'
 export const LOGIN_CLOSED = Object.freeze(['G-OWNER-AUTH', 'G-EXTRA-USAGE'])
 const LOGIN_RUN = Object.freeze(['owner decision in chat 2026-12-25', 'df9ff3bcff69129b57a4ce6cf72a6e20115ead6cbca2066645c449983dc1016f', 'dh3-worker', 'a12f60ec8b560cd8d5bf49b67850d00ee544013dda06a85fe6cc8e7ea97e7871', '44ea4cc83c0373b5f39a5d4786df78e5f957e790', 'PR #346', 'PT-0024'])
 
+/**
+ * CREDENTIAL ISOLATION GATE CLOSURE (doc 87): G-CRED-ISOLATION closed from `open` on the owner-run verify-isolation and verify-login-residue of 2026-12-26, read at trusted main 3d4a1429 (dh3-cli pin 169fd8ab, PR #348, PT-0025).
+ * Its owner step has its historical words again (doc 86 §5.3 had amended them while it was unclosed).
+ */
+export const CRED_CLOSURE_RECORD = 'docs/developer-harness-v3/87-update-b-first-policy-and-credential-isolation-closure-record.md'
+export const CRED_TRUSTED_MAIN = '3d4a14295c525f66363df727da69eedee53a9543'
+export const CRED_CLOSED = Object.freeze(['G-CRED-ISOLATION'])
+
 /** Every owner-approved closure set in landing order: its record, the trusted main its evidence was read at, the status its gates were closed FROM, the section each closure cites,
  *  the residuals each keeps OPEN and the live evidence identifiers each must name. */
 export const CLOSURE_SETS = Object.freeze([
@@ -220,6 +224,9 @@ export const CLOSURE_SETS = Object.freeze([
   Object.freeze({ name: 'login and extra-usage gate closure', record: LOGIN_CLOSURE_RECORD, trusted_main: LOGIN_TRUSTED_MAIN, closed: LOGIN_CLOSED, from: 'open', sections: Object.freeze({ 'G-OWNER-AUTH': '§5.1', 'G-EXTRA-USAGE': '§5.2' }),
     residuals: Object.freeze({ 'G-OWNER-AUTH': Object.freeze(['G-CRED-ISOLATION', 'OWNER-LOGIN-EXPIRY', 'R-GUEST-RELAYED-FACTS', 'R-OWNER-REPORTED-OUTPUT']), 'G-EXTRA-USAGE': Object.freeze(['EXTRA-USAGE-FACT-6H', 'G-UNATTENDED-LONG-WAIT', 'R-GUEST-RELAYED-FACTS']) }),
     evidence_ids: Object.freeze({ 'G-OWNER-AUTH': Object.freeze(['dh3 login', 'dh3 auth-check', 'verified: true', 'claude_max_5x', '99c936273c85e4e322c68d99f80baeb3aada77cfbac5ace71328b4d929515785', 'aborted null', ...LOGIN_RUN]), 'G-EXTRA-USAGE': Object.freeze(['dh3 attest-extra-usage-off', 'dh3 probe-subscription', '2d64da00-8cc2-4d4b-915f-d5bc81e518a9', 'c7c116835ccca672e38b4f0726f9ae715a46be4454d18d096fa291a82000db88', 'enabled: false', 'expired after 6 h', 'AUTH.EXTRA_USAGE_UNVERIFIED', ...LOGIN_RUN]) }) }),
+  Object.freeze({ name: 'credential isolation gate closure', record: CRED_CLOSURE_RECORD, trusted_main: CRED_TRUSTED_MAIN, closed: CRED_CLOSED, from: 'open', sections: Object.freeze({ 'G-CRED-ISOLATION': '§5.1' }),
+    residuals: Object.freeze({ 'G-CRED-ISOLATION': Object.freeze(['R-GUEST-RELAYED-FACTS', 'RESIDUE-SCAN-SCOPE', 'RESIDUE-KEPT-VALUES', 'RESIDUE-RUN-CURRENCY']) }),
+    evidence_ids: Object.freeze({ 'G-CRED-ISOLATION': Object.freeze(['owner decision in chat 2026-12-25', 'dh3 verify-isolation', 'scenarios 1-13 PASS', 'ab7fb433107c3d01441bef99d425fae7e99233f596de32d31280af1ade178bcd', 'dh3 verify-login-residue', '13 of 13 plants', 'the only credential the worker can read', 'ee448cb3e85d0be0705d0e3c1c18b42524c30ea189971d9e74ac7db493784a40', '8ac404540bbd18db69313e3705e2c6ebb424ffcfd27cb86f5705f28a87c795c1', '2a2ac33e89dd5adc0a3a06283cc0d7ff187a32939ee1b15e395b7fb7e80f93c8', '169fd8abc7c82fa71d42494e7ad526d2bb4dff53', 'dh3-worker', 'PR #348', 'PT-0025']) }) }),
 ])
 /** The complete approved closed set, in register order. */
 export const APPROVED_CLOSED = Object.freeze(HISTORICAL_REGISTER.rows.map((r) => r[0]).filter((id) => CLOSURE_SETS.some((s) => s.closed.includes(id))))
