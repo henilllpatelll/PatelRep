@@ -8,7 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { trustRootFingerprint } from '../authority/trust-root.mjs'
-import { AUTHORITY_ROLES, generateAuthorityKey, run, runningAccount } from '../ops/custody/authority-keygen.mjs'
+import { AUTHORITY_ROLES, generateAuthorityKey, run } from '../ops/custody/authority-keygen.mjs'
 import { sealCheckProblems } from '../orchestrator/issuer/key-custody.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -73,8 +73,4 @@ test('authority-keygen command line: exact options, never inside a repository or
   { const r = cli(args('generation', d)); assert.equal(r.code, 3); assert.equal(r.out, ''); assert.match(r.err, process.platform === 'win32' ? /REFUSED AUTHORITY_KEYGEN\.KEY\.DIRECTORY_ACL/ : /REFUSED AUTHORITY_KEYGEN\.KEY\.REAL_KEY_REQUIRES_WINDOWS/) }
   assert.deepEqual(readdirSync(d), [])
   const text = readFileSync(path.join(V3, 'ops/custody/authority-keygen.mjs'), 'utf8'); assert.equal(text.match(/\brun\(\{[^\n]*/g).at(-1).startsWith('run({ argv: process.argv.slice(2), stdout: process.stdout, stderr: process.stderr }) }'), true, 'the program passes no seam')
-})
-
-test('authority-keygen runningAccount: on Windows the name, the machine and the SID come from the process token', { skip: process.platform !== 'win32' && 'Windows only' }, () => {
-  const w = runningAccount(); assert.deepEqual(Object.keys(w).sort(), ['machine', 'name', 'sid']); assert.match(w.sid, /^S-1-5-/); assert.equal(w.name.split('\\').at(-1).toLowerCase(), os.userInfo().username.toLowerCase()); assert.ok(w.machine.length > 0)
 })

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, powerShellEnv, RIGHTS_LINES, RIGHTS_SCRIPT, rightsProblems, rootProblems, runPowerShell } from '../infra/accounts.mjs'
+import { hostCollectors, whoProblem, ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, powerShellEnv, RIGHTS_LINES, RIGHTS_SCRIPT, rightsProblems, rootProblems, runPowerShell } from '../infra/accounts.mjs'
 import { planLines as taskPlanLines } from '../infra/service-task.mjs'
 
 const SID = 'S-1-5-21-1000-2000-3000-1501'; const OWNER = 'S-1-5-21-1000-2000-3000-1001'; const WORKER = 'S-1-5-21-1000-2000-3000-1502'
@@ -235,4 +235,17 @@ test('accounts check: the user-rights reader parses a secedit-style file (real W
     if (process.platform !== 'win32') t.diagnostic('REAL_POWERSHELL_NOT_EXERCISED: not Windows; only the line filter was checked')
     assert.deepEqual(parseRights(lines), { SeDebugPrivilege: ['*S-1-5-32-544'], SeBackupPrivilege: ['*S-1-5-32-544', '*S-1-5-32-551'] })
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('accounts whoProblem: only this machine\'s own local account, and only for the SID the other facts were read for', () => {
+  const sid = 'S-1-5-21-1000-2000-3000-1010'; const who = { sid, name: 'HOST-1\\dh3-reader', machine: 'HOST-1' }; const p = (over, o = {}) => whoProblem(over === null ? null : { ...who, ...over }, { sid, account: 'dh3-reader', ...o })
+  assert.equal(p({}), null); assert.equal(p({ name: 'host-1\\DH3-Reader' }), null, 'Windows account names have no case')
+  for (const name of ['HOST-1\\dh3-controller', 'CORP\\dh3-reader', 'dh3-reader', 'HOST-1\\dh3-reader2', '']) assert.equal(p({ name }), 'NOT_THE_ACCOUNT_OF_THIS_ROLE', name)
+  for (const over of [null, { sid: 'S-1-5-21-1000-2000-3000-1011' }, { sid: undefined }, { name: undefined }, { machine: undefined }, { name: '\\dh3-reader', machine: '' }]) assert.equal(p(over), 'ACCOUNT_UNKNOWN', JSON.stringify(over))
+  assert.equal(p({ sid: undefined }, { sid: undefined }), 'ACCOUNT_UNKNOWN', 'two missing SIDs are not equal')
+})
+
+test('accounts who: on Windows the SID, the name and the machine come from the process token', (t) => {
+  if (process.platform !== 'win32') { assert.equal(hostCollectors.who(), null, 'no Windows folder: unknown, never guessed'); t.diagnostic('REAL_TOKEN_NOT_EXERCISED: not Windows'); return }
+  const w = hostCollectors.who(); assert.deepEqual(Object.keys(w).sort(), ['machine', 'name', 'sid']); assert.equal(w.sid, hostCollectors.running().sid); assert.equal(whoProblem(w, { sid: w.sid, account: os.userInfo().username }), null)
 })

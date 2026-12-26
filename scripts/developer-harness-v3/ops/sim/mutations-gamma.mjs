@@ -677,14 +677,22 @@ export const GAMMA_MUTATIONS = [
   ["M930 update A: the sanitizer keeps what a task attached to the home folder itself","infra/cloud-init.mjs","if a.startswith((\"user.\", \"system.posix_acl_\")): os.removexattr(h, a)","pass","d33-subscription"],
   ["M931 update A: reset leaves a copy of the login behind","bin/dh3.mjs","rmSync(W.authCopy, { force: true })","","d33-subscription"],
   // ---- update B, part 2: the key generator of the three live authorities
-  ["M932 update B: any account may generate an authority key","ops/custody/authority-keygen.mjs","if (who.name.toLowerCase() !== ","if (false && who.name.toLowerCase() !== ","v3z-authority-keygen"],
-  ["M933 update B: the account name may belong to another SID than the ACL facts","ops/custody/authority-keygen.mjs","who.sid !== facts.user_sid || ","","v3z-authority-keygen"],
+  ["M932 update B: any account may generate an authority key","infra/accounts.mjs","return who.name.toLowerCase() === ","return true || who.name.toLowerCase() === ","v3z-authority-keygen"],
+  ["M933 update B: the account name may belong to another SID than the ACL facts","infra/accounts.mjs","who.sid !== sid || ","","v3z-authority-keygen"],
   ["M934 update B: an authority key goes into a directory whose ACL is not the prepared one","ops/custody/authority-keygen.mjs","if (acl.length) return no(","if (false) return no(","v3z-authority-keygen"],
   ["M935 update B: an authority key goes into a directory that already holds something","ops/custody/authority-keygen.mjs","if (notPrepared.length) return no(","if (false) return no(","v3z-authority-keygen"],
   ["M936 update B: a test- id names a real authority key","ops/custody/authority-keygen.mjs"," || keyId.startsWith('test-')","","v3z-authority-keygen"],
   ["M937 update B: the revocation account may hold the restore admission key","ops/custody/authority-keygen.mjs","account: ROLE_ACCOUNTS.issuer_restore_admission","account: ROLE_ACCOUNTS.issuer_revocation","v3z-authority-keygen"],
   ["M938 update B: an authority key may be written inside a repository","ops/custody/authority-keygen.mjs","if (gitRepositoryRoot(keyDir) !== null) return","if (false) return","v3z-authority-keygen"],
   ["M939 update B: a key file that appears after the checks is replaced","ops/custody/authority-keygen.mjs","'wx', 0o600","'w', 0o600","v3z-authority-keygen"],
+  // ---- update B, part 3: the one-time creation of the controller's ledger
+  ["M940 update B: another account may create the ledger","infra/init-ledger.mjs","if (stranger !== null) return no(","if (false) return no(","v3z-init-ledger"],
+  ["M941 update B: the ledger is created below a root others can reach","infra/init-ledger.mjs","if (unsafe !== null) return no(unsafe)","if (unsafe !== null && !running) return no(unsafe)","v3z-init-ledger"],
+  ["M942 update B: a controller folder that is a link is followed","infra/init-ledger.mjs","if (!realDir(path.dirname(file))) return no(","if (false) return no(","v3z-init-ledger"],
+  ["M943 update B: a left-over journal is played into the new ledger","infra/init-ledger.mjs","if (!absent(file + c)) return no(","if (false) return no(","v3z-init-ledger"],
+  ["M944 update B: the ledger is created where it may start without the trust controls","infra/init-ledger.mjs","if (Ledger.isTempLedgerPath(file)) return no(","if (false) return no(","v3z-init-ledger"],
+  ["M945 update B: a file that appears after the checks is taken over","infra/init-ledger.mjs","'wx', 0o600","'a', 0o600","v3z-init-ledger"],
+  ["M946 update B: a ledger that was not finished looks like a refusal that wrote nothing","infra/init-ledger.mjs","{ incomplete: file }","{}","v3z-init-ledger"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1112,4 +1120,11 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M937: S("authority-keygen: each role gets one key"),
   M938: S("authority-keygen command line"),
   M939: S("authority-keygen: every other refusal comes before the key"),
+  M940: S("init-ledger: only dh3-controller"),
+  M941: S("init-ledger: only dh3-controller"),
+  M942: S("init-ledger: an existing ledger"),
+  M943: S("init-ledger: an existing ledger"),
+  M944: S("init-ledger: an existing ledger"),
+  M945: S("init-ledger: an existing ledger"),
+  M946: S("init-ledger: a failure in the middle"),
 })

@@ -471,6 +471,15 @@ export function runningRootProblem({ root, running, acl, facts, names = null, pl
   return q.length ? `SERVICE.ROOT_UNSAFE:${q[0]}` : null
 }
 
+/**
+ * Pure (update B): is this process the LOCAL account `account` of this machine? `who` = hostCollectors.who() (from the process token, never from the environment); `sid` = the SID the caller's other facts (ACL, profile)
+ * were read for, so a name can never vouch for facts of another account. One rule for every program that may run only as one account. @returns {'ACCOUNT_UNKNOWN'|'NOT_THE_ACCOUNT_OF_THIS_ROLE'|null}
+ */
+export function whoProblem(who, { sid, account }) {
+  if (!plain(who) || typeof who.sid !== 'string' || who.sid !== sid || typeof who.name !== 'string' || typeof who.machine !== 'string' || who.machine === '') return 'ACCOUNT_UNKNOWN'
+  return who.name.toLowerCase() === `${who.machine}\\${account}`.toLowerCase() ? null : 'NOT_THE_ACCOUNT_OF_THIS_ROLE'
+}
+
 /** Pure: the report of one check from collected facts. */
 export function evaluateCheck({ account, acl, rootFacts, members, rights, ownerSid = null, otherSids = [] }) {
   const problems = accountProblems(account, { ownerSid, otherSids }); const found = plain(account) && account.found === true
@@ -512,6 +521,9 @@ const ROOT_SCRIPT = "$ErrorActionPreference='Stop'; $r=$env:DH3_ROOT; $a=Get-Acl
 const RUNNING_SCRIPT = "$ErrorActionPreference='Stop'; $sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; " +
   "$k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\'+$sid); " +
   "$pp=$null; if ($k) { $pp=[string]$k.GetValue('ProfileImagePath') }; [pscustomobject]@{ sid=$sid; profile_path=$pp } | ConvertTo-Json -Compress"
+// the running account's name as Windows resolves it for the SID in the process token ('MACHINE\account'; a domain account has its domain there), and the machine's own name to compare the first part with
+const WHO_SCRIPT = "$ErrorActionPreference='Stop'; $u=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; " +
+  '[pscustomobject]@{ sid=$u.Value; name=$u.Translate([System.Security.Principal.NTAccount]).Value; machine=[Environment]::MachineName } | ConvertTo-Json -Compress'
 // effective members of the four privileged groups: nested groups are expanded (bounded depth); a member that cannot be resolved or expanded is COUNTED, never skipped
 const MEMBERS_SCRIPT = "$ErrorActionPreference='Stop'; " +
   "function Sid($o) { $b=$o.GetType().InvokeMember('objectSid','GetProperty',$null,$o,$null); (New-Object System.Security.Principal.SecurityIdentifier($b,0)).Value }; " +
@@ -536,6 +548,8 @@ export const hostCollectors = Object.freeze({
   rootFacts(root, { recurse = true } = {}) { const f = psJson(ROOT_SCRIPT, { DH3_ROOT: root, DH3_RECURSE: recurse ? '1' : '0' }); return f === null ? null : { protected: f.protected, reparse_below: list(f.reparse_below), real_path_ok: noReparsePoint(root) } },
   chainOk(paths) { return paths.every((p) => noReparsePoint(p)) },
   running() { const f = psJson(RUNNING_SCRIPT, {}); return f === null || typeof f.profile_path !== 'string' ? null : f },
+  /** {sid, name: 'MACHINE\\account', machine} of this process, or null (see whoProblem) */
+  who() { return psJson(WHO_SCRIPT, {}) },
   members() {
     const f = psJson(MEMBERS_SCRIPT, { DH3_GROUPS: PRIVILEGED.map((k) => GROUP_SIDS[k]).join(',') }); if (!plain(f)) return null
     return Object.fromEntries(Object.entries(f).map(([k, v]) => [k, plain(v) ? { absent: v.absent === true, sids: list(v.sids), unresolved: v.unresolved } : v]))

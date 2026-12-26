@@ -18,7 +18,7 @@ import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { trustRootFingerprint } from '../../authority/trust-root.mjs'
-import { runPowerShell } from '../../infra/accounts.mjs'
+import { hostCollectors, whoProblem } from '../../infra/accounts.mjs'
 import { assertOutside, collectKeyDirAcl, keyDirAclProblems, keyIdOk, prepareCheckProblems, privatePath } from '../../orchestrator/issuer/key-custody.mjs'
 import { ROLE_ACCOUNTS } from '../../orchestrator/live/custody.mjs'
 import { gitRepositoryRoot, parseArgs } from './issuer-keygen.mjs'
@@ -32,10 +32,6 @@ export const AUTHORITY_ROLES = Object.freeze({
   revocation: { account: ROLE_ACCOUNTS.issuer_revocation, fragment: (key) => ({ revocation_authority: { keys: [key] } }) },
 })
 const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const WHO_SCRIPT = "$ErrorActionPreference='Stop'; $u=[System.Security.Principal.WindowsIdentity]::GetCurrent().User; " +
-  '[pscustomobject]@{ sid=$u.Value; name=$u.Translate([System.Security.Principal.NTAccount]).Value; machine=[Environment]::MachineName } | ConvertTo-Json -Compress'
-/** The account of this process, from its token: {sid, name: 'MACHINE\\account', machine}, or null. */
-export function runningAccount() { const t = runPowerShell(WHO_SCRIPT, {}); return t === null ? null : JSON.parse(t) }
 
 const attempt = (f) => { try { return f() ?? null } catch { return null } }
 
@@ -43,7 +39,7 @@ const attempt = (f) => { try { return f() ?? null } catch { return null } }
  * @param {{role:string, keyId:string, keyDir:string, forbiddenRoots?:string[], platform?:string, account?:Function, keyDirAcl?:Function}} o  platform, account and keyDirAcl are test seams
  * @returns {{ok:true, fragment:object, spki:string}|{ok:false, code:string}} the public half only
  */
-export function generateAuthorityKey({ role, keyId, keyDir, forbiddenRoots = [], platform = process.platform, account = runningAccount, keyDirAcl = collectKeyDirAcl }) {
+export function generateAuthorityKey({ role, keyId, keyDir, forbiddenRoots = [], platform = process.platform, account = hostCollectors.who, keyDirAcl = collectKeyDirAcl }) {
   const no = (code) => ({ ok: false, code: code.slice(0, 200) })
   if (!Object.hasOwn(AUTHORITY_ROLES, role)) return no('KEY.ROLE_NOT_AN_AUTHORITY')
   if (!keyIdOk(keyId) || keyId.startsWith('test-')) return no('KEY.BAD_KEY_ID_OR_TEST_PREFIX')
@@ -53,8 +49,7 @@ export function generateAuthorityKey({ role, keyId, keyDir, forbiddenRoots = [],
   const facts = attempt(() => keyDirAcl(keyDir)); if (facts === null) return no('KEY.DIRECTORY_ACL_UNREADABLE')
   const acl = keyDirAclProblems(facts.items, facts.user_sid); if (acl.length) return no(`KEY.DIRECTORY_ACL:${acl[0]}`)
   // the ACL facts name the running account by SID; the name must belong to the SAME SID and be the role's account on THIS machine
-  const who = attempt(account); if (who === null || who.sid !== facts.user_sid || typeof who.name !== 'string' || typeof who.machine !== 'string' || who.machine === '') return no('KEY.ACCOUNT_UNKNOWN')
-  if (who.name.toLowerCase() !== `${who.machine}\\${AUTHORITY_ROLES[role].account}`.toLowerCase()) return no('KEY.NOT_THE_ACCOUNT_OF_THIS_ROLE')
+  const stranger = whoProblem(attempt(account), { sid: facts.user_sid, account: AUTHORITY_ROLES[role].account }); if (stranger !== null) return no(`KEY.${stranger}`)
 
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   try {
