@@ -214,4 +214,4 @@ Verdicts: `PASS`, `FAIL`, `INCOMPLETE` (it stopped on the way) and `NOT_RUN` (fo
 
 What a `PASS` does not show is listed in the `caveats` of the record: the provider's view of the login (that is `probe-subscription`), compressed or encoded credentials, installed packages under `/usr` and `/opt`, and values the sanitizer keeps by design.
 
-The review of this check found a gap in the sanitizer: it empties the worker home but never deletes the folder itself, so attributes that a task put on the folder survived every boot. The sanitizer now clears them. The fix is part of the golden image, so it takes effect only after the next `provision`; before that, this check must fail.
+The review of this check also led to a correction of the boot sanitizer of the worker home. The correction is part of the golden image, so it takes effect only after the next `provision`; before that, this check must fail.

@@ -257,7 +257,7 @@ test('ENGINE level (inert assembly): composed session prompts over 48 KB run end
     assert.equal(h.ledger.getTask(id).handoff_ready, 1, `state ${h.ledger.getTask(id).state}`)
     assert.ok(ran.some((b) => b > 160 * 1024), `a composed prompt over 160 KB ran (max ${Math.max(...ran)} bytes)`)
     assert.ok(chunkPorts.includes('session_execution') && chunkPorts.includes('review_execution'), 'implementing and review prompts each travelled through their own port')
-    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: r.assembly.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:30/, 'the production engine still refuses (INT-03)')
+    assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: r.assembly.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /LIVE_EXECUTION_DISABLED:28/, 'the production engine still refuses (INT-03)')
   } finally { h.close() }
 })
 

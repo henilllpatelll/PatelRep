@@ -63,6 +63,7 @@ the session (fail closed). What each one does was read from the pinned package; 
   allows no plugin, so a CLI upgrade needs a review of this table first.
 - The probe and every work or review session use the same check, and no caller can leave it out. Any other plugin ends the session.
 - **Not proven yet:** that the setting takes effect inside the worker. The next probe proves it; if it does not, the session is refused.
+  *Added 2026-12-25:* the probe of that day (doc 86 §5.2) listed exactly the two allowed plugins, so the setting takes effect inside the worker.
 - A real session may list another built-in plugin than the probe did. That is refused too and needs a review of the row.
 
 ### §4.3 Protected proposal P16
@@ -143,5 +144,6 @@ Only the text of the owner step changes. No delivery action is active.
 The order of doc 84 §9, with two additions: implementation PR (draft) → independent review → **the owner applies P16** and re-pins from the reviewed commit inside that PR → the complete V3 suite
 on the branch → a register-only PR adds PT-0024 with the exact digests → the owner merges PT-0024 → an ordinary merge of `origin/main` into the implementation PR → fresh CI Gate and Staging Gate
 on its exact head → the owner merges it → installation of the new pin → **`dh3 provision`** → one `verify-isolation` run → the owner's extra-usage attestation and the subscription probe.
-The provision step is new because the managed settings changed: until then the worker holds the old ones and the preflight refuses. The provision keeps the login disk. Until PT-0024 is on trusted
+The provision step is new because the managed settings changed: until then the worker holds the old ones and the preflight refuses. The provision keeps the login disk. *Added 2026-12-25:* `verify-isolation` refuses to run while
+the worker holds a real login, so the login disk is set aside before the provision and put back after the isolation run (doc 82 §4). Until PT-0024 is on trusted
 `main`, Staging is expected to refuse the re-pinned PR. Observed results are recorded only once observed (UNOBSERVED at writing).
