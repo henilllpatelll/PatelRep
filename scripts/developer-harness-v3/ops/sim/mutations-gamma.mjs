@@ -769,6 +769,12 @@ export const GAMMA_MUTATIONS = [
   ["M1019 update B2 (service table): a forgotten service plans the worker task","infra/service-task.mjs","taskInputs({ service, accountSid,","taskInputs({ service = 'worker', accountSid,","v3z-service-task"],
   ["M1020 update B2 (service table): a configuration name the service refuses gets a task","infra/service-task.mjs"," || !CONFIG_NAME.test(path.win32.basename(config))","","v3z-service-task"],
   ["M1021 update B2 (service table): a repeated option replaces the first one","infra/service-task.mjs"," || Object.hasOwn(o, k) || (k === 'xmlFile'"," || (k === 'xmlFile'","v3z-service-task"],
+  ["M1022 GitHub token form: only the short form without a signed part is accepted","transports/github/app-token.mjs","/^ghs_[A-Za-z0-9._~+/=-]{20,8192}$/","/^ghs_[A-Za-z0-9]{20,255}$/","v3e2-github-services"],
+  ["M1023 GitHub token form: any text after the prefix is accepted","transports/github/app-token.mjs","/^ghs_[A-Za-z0-9._~+/=-]{20,8192}$/","/^ghs_[^]{20,8192}$/","v3e2-github-services"],
+  ["M1024 GitHub token form: a token with a signed part is no secret in the controller configuration","orchestrator/live/custody.mjs","^gh[pousr]_[A-Za-z0-9._~+/=-]{20,}$|","^gh[pousr]_[A-Za-z0-9]{20,}$|","v3c-live-assembly"],
+  ["M1025 GitHub token form: a token with a signed part is no credential in a snapshot","orchestrator/snapshot.mjs","(?:[A-Za-z0-9]{30,}|[0-9]+_eyJ[A-Za-z0-9._-]{30,})/","[A-Za-z0-9]{30,}/","d34-context"],
+  ["M1026 GitHub token form: a token with a signed part is left to the general rules of the log redaction","orchestrator/delivery/diagnostics.mjs","(?:[A-Za-z0-9]{20,}|[0-9]+_eyJ[A-Za-z0-9._-]{20,})|","[A-Za-z0-9]{20,}|","v3e2-github-services"],
+  ["M1027 GitHub token form: a token of the greatest accepted length is refused","transports/github/app-token.mjs","{20,8192}$/","{20,8191}$/","v3e2-github-services"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1278,4 +1284,10 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1019: S("service table:"),
   M1020: S("task plan inputs: every value that reaches the printed script"),
   M1021: S("task CLI: plan prints, check evaluates a saved export (UTF-1"),
+  M1022: S("App installation tokens are opaque"),
+  M1023: S("App installation tokens are opaque"),
+  M1024: S("custody, effect routing and escalation"),
+  M1025: S("unsafe snapshot content is refused on the way IN"),
+  M1026: S("App installation tokens are opaque"),
+  M1027: S("App installation tokens are opaque"),
 })
