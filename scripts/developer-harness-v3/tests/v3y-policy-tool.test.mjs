@@ -17,7 +17,7 @@ import { makeKeys } from './helpers.mjs'
 import { liveAuthorityFixture, signStatement, TEST_ROOT_KEY_ID } from './support/signed-policy.mjs'
 import { AUTHORITY_KEY_FILES, INPUTS, LOCAL_PORT_MODULES, ACCOUNT_PORT_MODULE, WORKER_RECORD_SCHEMA, closurePaths, installedAt, main as bundleMain } from '../infra/policy-bundle.mjs'
 import { MANAGED_SETTINGS_TEXT, buildUserData } from '../infra/cloud-init.mjs'
-import { liveAuthorityLines } from '../lib/policy-summary.mjs'
+import { liveAuthorityChanges, liveAuthorityLines } from '../lib/policy-summary.mjs'
 import { notAttested, notAttestedFields, notAttestedPins, noWorkerNotice } from '../lib/worker-not-attested.mjs'
 import { AUTHORITY_ROLES } from '../ops/custody/authority-keygen.mjs'
 import { evaluateWorkerAttestation } from '../orchestrator/live/worker-admission.mjs'
@@ -47,7 +47,7 @@ const ROOT_ID = 'test-owner-root-9'
 // ------------------------------------------------------------------------------------------------ fixtures
 const newRoot = () => { const k = generateKeyPairSync('ed25519'); return { privateKey: k.privateKey, spki: k.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), pem: k.privateKey.export({ type: 'pkcs8', format: 'pem' }) } }
 const KEYS = makeKeys()
-const ATTESTED = liveAuthorityFixture({ trusted_keys: KEYS.trusted_keys }).liveAuthority // its worker digests are real ones: only a renewal may carry them
+const ATTESTED = liveAuthorityFixture({ trusted_keys: KEYS.trusted_keys }).liveAuthority // its worker digests are no marks: the signing tool refuses them
 const LIVE = { ...ATTESTED, worker: { ...ATTESTED.worker, ...notAttestedPins() } }
 function makeBundle({ root, rootKeyId = ROOT_ID, parentRevision = null, edit = null }) {
   const contract = structuredClone(loadContractFile())
@@ -229,19 +229,19 @@ test('sign-policy: a parent under another owner root never hides a change; the n
   const own = await next(parentOf(root, null), weak); assert.equal(own.code, 0, own.err); assert.match(own.err, /weakening: YES/); assert.ok(!own.err.includes('REVIEWED CONTRACT'), 'under the same root the parent shows the change')
 })
 
-test('sign-policy: a first policy, and one under a new owner root, must mark both worker digests that have no definition; it is refused before the key is read. A renewal may carry real digests', async () => {
+test('sign-policy: a first policy, a renewal and one under a new owner root must mark both worker digests that have no definition; it is refused before the key is read. So is a policy that pins a Node option', async () => {
   const root = newRoot(); const real = ATTESTED.worker; const [iso, egress] = ['isolation_acceptance_sha256', 'egress_policy_sha256']; const marks = notAttestedPins(); const worker = (over) => (c) => { c.live_authority.worker = { ...real, ...over } }
   const attempt = async (edit, o = {}) => { const bundle = makeBundle({ root, edit, parentRevision: o.revision ?? null }); assert.equal(loadPolicy(bundle, policyRevision(bundle)).ok, true, 'the loader alone accepts it'); const sequence = o.revision ? 2 : 1
     return cli(signArgs({ bundle: putJson('bundle.json', bundle), key: fresh('no-such-key.pem'), sequence, parent: o.file ?? null, out: fresh('signed.json') }), [phraseFor(bundle, sequence)]) }
   const signedBy = (by) => { const bundle = makeBundle({ root: by }); const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: NOW - DAY, expires_at: NOW + DAY }
     return { revision: statement.revision, file: putJson('parent.json', { schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, by, ROOT_ID) }) } }
-  const other = signedBy(newRoot())
-  for (const over of [{}, { [iso]: marks[iso] }, { [egress]: marks[egress] }, { [iso]: marks[egress], [egress]: marks[iso] }, { [iso]: marks[iso], [egress]: marks[iso] }]) for (const parent of [{}, other]) {
+  const parents = [{}, signedBy(root), signedBy(newRoot())] // none, a renewal, a changed root
+  for (const over of [{}, { [iso]: marks[iso] }, { [egress]: marks[egress] }, { [iso]: marks[egress], [egress]: marks[iso] }, { [iso]: marks[iso], [egress]: marks[iso] }]) for (const parent of parents) {
     const r = await attempt(worker(over), parent); assert.equal(r.code, 3, r.err); assert.match(r.err, /^REFUSED POLICY_CLI\.WORKER_DIGESTS_UNDEFINED\n/)
   }
-  for (const parent of [{}, other]) assert.match((await attempt(worker(marks), parent)).err, /REFUSED POLICY_CLI\.KEY_UNREADABLE/, 'both marks: it goes on to the key')
-  const own = signedBy(root); const renewal = makeBundle({ root, edit: worker({}), parentRevision: own.revision }); const r = await signOk({ root, bundle: renewal, sequence: 2, parent: own.file })
-  assert.doesNotMatch(r.err, /ADMITS NO WORKER/, 'only a marked policy says so'); assert.ok(r.err.includes(`  ${iso} = ${real[iso]}\n`))
+  for (const parent of parents) assert.match((await attempt(worker(marks), parent)).err, /REFUSED POLICY_CLI\.KEY_UNREADABLE/, 'both marks: it goes on to the key')
+  for (const parent of parents) assert.match((await attempt((c) => { c.live_authority.runtime.exec_argv = ['--import=x'] }, parent)).err, /^REFUSED POLICY_CLI\.NODE_OPTIONS_PINNED\n/)
+  assert.doesNotMatch(liveAuthorityLines(ATTESTED).join('\n'), /ADMITS NO WORKER/, 'only a marked policy says so')
 })
 test('sign-policy: the signing device shows every value of live_authority, for a first policy and for a renewal, the same lines as the host that built it', async () => {
   const b = buildBundle(); assert.equal(b.code, 0, b.err); const block = (la) => `\n${liveAuthorityLines(la).join('\n')}\n`; const la = b.bundle.contract.live_authority
@@ -249,16 +249,23 @@ test('sign-policy: the signing device shows every value of live_authority, for a
   assert.ok(first.err.indexOf(block(la)) < first.err.indexOf('EXACT BYTES THAT WILL BE SIGNED'))
   const root = newRoot(); const b1 = makeBundle({ root }); const p1 = await signOk({ root, bundle: b1 }); const b2 = makeBundle({ root, parentRevision: policyRevision(b1), edit: (c) => { c.live_authority.accounts.roles.notifier.sid = 'S-1-5-21-9-9-9-4242' } })
   const second = await signOk({ root, bundle: b2, sequence: 2, parent: p1.file }); assert.ok(second.err.includes(block(b2.contract.live_authority)), 'a renewal'); assert.match(second.err, /\n {2}dh3-notifier \| S-1-5-21-9-9-9-4242 \| notifier \(/)
+  const was = b1.contract.live_authority.accounts.roles.notifier.sid; assert.ok(second.err.includes(`\nCHANGED VALUES OF LIVE AUTHORITY against the parent\n  live_authority.accounts.roles.notifier.sid\n    was "${was}"\n    now "S-1-5-21-9-9-9-4242"\nAUTHORITY KEYS`), 'exactly the one change')
+  assert.ok(!first.err.includes('CHANGED VALUES'), 'a first policy has nothing to compare with')
   const b3 = makeBundle({ root, edit: (c) => { delete c.live_authority } }); assert.match((await signOk({ root, bundle: b3 })).err, /\nLIVE AUTHORITY {2}none: no service can start under this policy\n/)
 })
 test('policy summary: a change of ANY value of live_authority changes the text the owner reads, and a free text cannot imitate another field', () => {
   const la = buildBundle().bundle.contract.live_authority; const shown = liveAuthorityLines(la).join('\n'); const leaves = []
   const walk = (x, at) => { if (x !== null && typeof x === 'object') for (const k of Object.keys(x)) walk(x[k], [...at, k]); else leaves.push(at) }; walk(la, [])
-  const changed = (at, f) => { const c = structuredClone(la); const last = at.at(-1); const holder = at.slice(0, -1).reduce((o, k) => o[k], c); holder[last] = f(holder[last]); return liveAuthorityLines(c).join('\n') }
+  const edited = (at, f) => { const c = structuredClone(la); const last = at.at(-1); const holder = at.slice(0, -1).reduce((o, k) => o[k], c); holder[last] = f(holder[last]); return c }; const changed = (at, f) => liveAuthorityLines(edited(at, f)).join('\n')
   const other = (x, name) => (name === 'spki' ? newRoot().spki : typeof x === 'number' ? x + 1 : typeof x === 'boolean' ? !x : `${x}x`)
-  assert.ok(leaves.length > 100, `${leaves.length} values`); for (const at of leaves) assert.notEqual(changed(at, (x) => other(x, at.at(-1))), shown, at.join('.'))
+  assert.ok(leaves.length > 100, `${leaves.length} values`); for (const at of leaves) { const f = (x) => other(x, at.at(-1)); assert.notEqual(changed(at, f), shown, at.join('.')); const d = liveAuthorityChanges(la, edited(at, f)); assert.equal(d.length, 3); assert.equal(d[0], `  live_authority.${at.join('.')}`) }
+  assert.deepEqual(liveAuthorityChanges(la, structuredClone(la)), []); assert.deepEqual(liveAuthorityChanges({ a: [] }, { a: ['x'] }), ['  live_authority.a.0', '    was (absent)', '    now "x"'])
+  assert.deepEqual(liveAuthorityChanges({}, { constructor: 1 }), ['  live_authority.constructor', '    was (absent)', '    now 1'])
   for (const field of ['exec_argv', 'env_allow']) assert.notEqual(changed(['runtime', field], (a) => [...a, '--x']), shown, field)
-  const odd = changed(['containment', 'location'], () => 'C:\\x | ledger good\n  ledger good\u202e').split('\n'); assert.equal(odd.filter((l) => l.startsWith('  ledger ')).length, 1); assert.ok(odd.includes('  location C:\\x | ledger good<U+000A>  ledger good<U+202E>'))
+  const odd = changed(['containment', 'location'], () => 'C:\\x | ledger good\n  ledger good\u202e').split('\n'); assert.equal(odd.filter((l) => l.startsWith('  ledger ')).length, 1); assert.ok(odd.includes('  location C:\\x | ledger good<U+000A><U+0020> ledger good<U+202E>'))
+  // no two different values look the same: an escape typed as text, spaces that would wrap a line, an item that holds a comma
+  const line = (at, x) => changed(at, () => x); assert.notEqual(line(['containment', 'ledger_identity'], 'a<U+000A>b'), line(['containment', 'ledger_identity'], 'a\nb')); assert.ok(line(['containment', 'ledger_identity'], ' a   b ').includes('  ledger <U+0020>a<U+0020><U+0020> b<U+0020>\n'))
+  for (const [a, b] of [[['--t=a, --b'], ['--t=a', '--b']], [[], ['none']]]) assert.notEqual(line(['runtime', 'exec_argv'], a), line(['runtime', 'exec_argv'], b))
 })
 test('sign-policy: a bundle the loader would refuse, or that the strict reader refuses, is never signed', async () => {
   const root = newRoot(); const bundle = makeBundle({ root }); const key = put('key.pem', root.pem)

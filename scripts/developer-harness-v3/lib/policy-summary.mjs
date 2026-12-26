@@ -7,14 +7,25 @@
 import { trustRootFingerprint } from '../authority/trust-root.mjs'
 import { noWorkerNotice } from './worker-not-attested.mjs'
 
-/** Text for the owner's review: complete (nothing the owner signs is cut) and with single backslashes; a control, bidirectional or other character outside printable ASCII is shown as <U+....>. */
-export const full = (s) => String(s).replace(/[^\x20-\x7e]/g, (c) => `<U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`)
+/** Text for the owner's review: complete (nothing the owner signs is cut) and with single backslashes; a control, bidirectional or other character outside printable ASCII is shown as <U+....>. So is a real "<", and a
+ *  space at the start, at the end or before another space: no value can look like an escaped one, or use blank space to move its own text to a new line of the terminal. */
+export const full = (s) => String(s).replace(/[^\x20-\x7e]|<|^ | (?= |$)/g, (c) => `<U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}>`)
 const key = (k) => `${full(k.key_id)} | sha256 ${trustRootFingerprint(k.spki)}`
-const list = (a) => a.map(full).join(', ') || 'none'
+/** Every item in quotes: an item that holds a comma is not two items, and an item "none" is not an empty list. */
+const list = (a) => a.map((x) => full(JSON.stringify(x))).join(', ') || 'none'
 /** Names that share one value on one line: a value that differs for one name stands out as a line of its own. */
 function grouped(pairs) {
   const by = new Map(); for (const [value, name] of pairs) by.set(value, [...(by.get(value) ?? []), name])
   return [...by].map(([value, names]) => `  ${value} | ${names.join(', ')}`)
+}
+
+/** What a renewal changes: the place, the old and the new value of everything that differs. Among a hundred lines a key that was swapped beside a wanted change is easily missed. @returns {string[]} */
+export function liveAuthorityChanges(before, after, at = 'live_authority') {
+  if (before === after) return []
+  const branch = (x) => typeof x === 'object' && x !== null; const own = (x, k) => (Object.hasOwn(x, k) ? x[k] : undefined) // a role may be named like a member every object has
+  if (branch(before) && branch(after)) return [...new Set([...Object.keys(before), ...Object.keys(after)])].flatMap((k) => liveAuthorityChanges(own(before, k), own(after, k), `${at}.${full(k)}`))
+  const show = (x) => (x === undefined ? '(absent)' : full(JSON.stringify(x)))
+  return [`  ${at}`, `    was ${show(before)}`, `    now ${show(after)}`]
 }
 
 /** @param {object|undefined} la  contract.live_authority of a policy the loader accepts  @returns {string[]} */

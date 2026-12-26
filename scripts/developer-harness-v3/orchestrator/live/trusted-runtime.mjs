@@ -14,8 +14,8 @@ import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 
 // D3.9-R2 (N-8): dynamic-loader and interpreter injection names (LD_PRELOAD / LD_AUDIT / LD_LIBRARY_PATH / every LD_* and DYLD_*, BASH_ENV, ...) are refused UNCONDITIONALLY, pinned or not. Update B (code review M-2):
-// so is every name that Node, its event loop or its TLS library reads (NODE_*, UV_*, OPENSSL*, SSL*) and every proxy name, by PREFIX: a list of the known ones misses the next one (NODE_COMPILE_CACHE, SSLKEYLOGFILE, OPENSSL_MODULES)
-const FORBIDDEN_ENV_PATTERN = /(^|_)(FIXTURE|HISTORICAL|SIMULATED|TEST_ACTIVATION)(_|$)|^(NODE_|OPENSSL|SSL|UV_)|_PROXY$|^(LD_|DYLD_)|^(BASH_ENV|ENV|PERL5OPT|PERL5LIB|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|RUBYOPT|RUBYLIB|_JAVA_OPTIONS|JAVA_TOOL_OPTIONS|GIT_EXEC_PATH|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)$/i
+// so is every name that Node, its event loop, its TLS library or its text library reads (NODE_*, UV_*, OPENSSL*, SSL*, ICU_*) and every proxy name, by PREFIX: a list of the known ones misses the next one (NODE_COMPILE_CACHE, SSLKEYLOGFILE, OPENSSL_MODULES)
+const FORBIDDEN_ENV_PATTERN = /(^|_)(FIXTURE|HISTORICAL|SIMULATED|TEST_ACTIVATION)(_|$)|^(NODE_|OPENSSL|SSL|UV_|ICU_)|_PROXY$|^(LD_|DYLD_)|^(BASH_ENV|ENV|PERL5OPT|PERL5LIB|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|RUBYOPT|RUBYLIB|_JAVA_OPTIONS|JAVA_TOOL_OPTIONS|GIT_EXEC_PATH|GIT_CONFIG_GLOBAL|GIT_CONFIG_SYSTEM)$/i
 /** Names a controller process may inherit without a pin entry (case-insensitive on win32). Everything else must be pinned in `env_allow`.
  *  The two (X86) names are here because every 64-bit Windows gives them to every process and a pin cannot name them: the pin's name pattern (here and in authority/contract.mjs) has no parentheses. No code of this tree reads them. */
 export const BASE_ENV_ALLOW = Object.freeze(['PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'HOME', 'LANG', 'TZ', 'PROGRAMFILES(X86)', 'COMMONPROGRAMFILES(X86)'])

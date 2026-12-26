@@ -15,12 +15,12 @@
 //   3. --parent (the currently accepted signed envelope) passes the loader's checks (checkSignedPolicyDocument) under ITS OWN bundle's owner root, evaluated at its own issued_at (it may have expired by
 //      now: that is normal at renewal); the new bundle names it as its parent and --sequence is its sequence + 1 (else CHAIN_BREAK). Without --parent the bundle must have parent_revision null and
 //      --sequence 1 (else PARENT_REQUIRED). A first policy, and a policy whose parent stands under ANOTHER owner root, must be the reviewed authority-contract.json shipped with this tool plus only the owner's own
-//      fields (CEREMONY_FIELDS): no parent signed by this owner shows what changed, so any other difference is refused (CONTRACT_NOT_REVIEWED). For the same reason its worker
-//      pin must carry both "not attested" marks of lib/worker-not-attested.mjs: a digest that has no definition yet cannot be reviewed by anyone (WORKER_DIGESTS_UNDEFINED). A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
+//      fields (CEREMONY_FIELDS): no parent signed by this owner shows what changed, so any other difference is refused (CONTRACT_NOT_REVIEWED). EVERY policy with a worker pin,
+//      a renewal too, must carry both "not attested" marks of lib/worker-not-attested.mjs: a digest that has no definition yet cannot be reviewed by anyone (WORKER_DIGESTS_UNDEFINED), and none may pin a Node option (NODE_OPTIONS_PINNED). A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
 //   4. the private key is read (an ENCRYPTED PKCS#8 key reads its passphrase as the FIRST stdin line, before anything else); the key it derives must be the bundle's contract.owner_root_of_trust (by
 //      key identity) and --key-id must be that root's key id (else ROOT_KEY_MISMATCH). This happens BEFORE the owner is asked to confirm anything;
 //   5. the statement {revision, parent_revision, sequence, issued_at: now, expires_at: now + days} is built and the owner is SHOWN (stderr) the revision, parent, sequence, both times, the root key id and
-//      fingerprint, the trusted-key table (key id, identity, validity window, sha256 of the DER key), the classification of the change against the parent bundle, EVERY value of live_authority (lib/policy-summary.mjs: the host that built the bundle
+//      fingerprint, the trusted-key table (key id, identity, validity window, sha256 of the DER key), the classification of the change against the parent bundle and each value of live_authority that differs from it, EVERY value of live_authority (lib/policy-summary.mjs: the host that built the bundle
 //      is not trusted to show it; it includes the notice of a policy that admits no worker), and the EXACT BYTES that will be signed (as text, as hex and their sha256). A key file that is not encrypted gives a warning, not a refusal;
 //   6. the owner must TYPE exactly `SIGN POLICY <first 16 hex of the revision> SEQUENCE <n>`. A bare `y`, an empty line, a wrong phrase, end-of-input or a timeout is a refusal (NOT_CONFIRMED).
 //      Unattended signing does not exist: there is no flag, environment variable or file that answers for the owner;
@@ -49,7 +49,7 @@ import { CONTRACT_PATH, MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_V
 import { diffPolicy } from '../../authority/policy-version.mjs'
 import { canonicalTrustRootText, trustRootFingerprint } from '../../authority/trust-root.mjs'
 import { digestOf, isPlainObject, v as valid } from '../../lib/canonical.mjs'
-import { liveAuthorityLines } from '../../lib/policy-summary.mjs'
+import { liveAuthorityChanges, liveAuthorityLines } from '../../lib/policy-summary.mjs'
 import { parseStrictJson } from '../../lib/strict-json.mjs'
 import { ATTESTED_LATER_FIELDS, bothNotAttested } from '../../lib/worker-not-attested.mjs'
 
@@ -101,7 +101,7 @@ export function readDocument(file, maxBytes) {
 /** Shown just above the phrase when the root key file has no passphrase. */
 export const KEY_NOT_ENCRYPTED = 'WARNING          the root key file is NOT encrypted: whoever can read that file can sign as the owner. root-keygen --passphrase makes an encrypted key.'
 const sha256 = (buf) => createHash('sha256').update(buf).digest('hex')
-const exactKeys =(o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
+const exactKeys = (o, keys) => isPlainObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
 
 /** True when `dir` (an existing directory, or the nearest existing ancestor of a path) sits inside a git repository: any ancestor of its real path holds a .git entry. */
 export function insideGitRepository(dir) {
@@ -212,9 +212,10 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   if (parentBundle === null || rootChanged) {
     let differs; try { const bytes = readFileSync(CONTRACT_PATH); reviewedSha = sha256(bytes); differs = notReviewed(parseStrictJson(bytes.toString('utf8'), { maxBytes: MAX_BUNDLE_BYTES }).value, bundle.contract) } catch { return refuse('REVIEWED_CONTRACT_UNREADABLE', EXIT.INPUT) }
     if (differs.length) return refuse('CONTRACT_NOT_REVIEWED', EXIT.INPUT, `a first policy, or one under a new owner root, must be the reviewed contract plus only ${CEREMONY_FIELDS.join(', ')}; it differs in: ${differs.slice(0, 10).map(safe).join(', ')}`)
-    const la = bundle.contract.live_authority
-    if (la !== undefined && !bothNotAttested(la.worker)) return refuse('WORKER_DIGESTS_UNDEFINED', EXIT.INPUT, `${ATTESTED_LATER_FIELDS.join(' and ')} have no definition yet: a first policy, or one under a new owner root, must carry the "not attested" mark in both`)
   }
+  const la = bundle.contract.live_authority
+  if (la !== undefined && !bothNotAttested(la.worker)) return refuse('WORKER_DIGESTS_UNDEFINED', EXIT.INPUT, `${ATTESTED_LATER_FIELDS.join(' and ')} have no definition yet: every policy, a renewal too, must carry the "not attested" mark in both`)
+  if (la !== undefined && la.runtime.exec_argv.length) return refuse('NODE_OPTIONS_PINNED', EXIT.INPUT, 'every V3 service starts without a Node option')
 
   // 4. the private key (a passphrase, when needed, is the FIRST stdin line)
   if (o['--key-id'] !== root.key_id) return refuse('ROOT_KEY_MISMATCH', EXIT.KEY, '--key-id is not the bundle owner_root_of_trust key id')
@@ -256,8 +257,10 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
       for (const c of d.changes.slice(0, 60)) say(`  ${safe(c.severity)} ${safe(c.code)} ${safe(c.ref)}`)
       if (d.changes.length > 60) say(`  ... ${d.changes.length - 60} more`)
     } catch { say('CHANGE          the classification could not be computed (treat as a full review)') }
+    const moved = liveAuthorityChanges(parentBundle.contract.live_authority, la)
+    say(`CHANGED VALUES OF LIVE AUTHORITY against the parent${moved.length ? '' : ': none'}`); for (const l of moved) say(l)
   }
-  for (const l of liveAuthorityLines(bundle.contract.live_authority)) say(l)
+  for (const l of liveAuthorityLines(la)) say(l)
   say('EXACT BYTES THAT WILL BE SIGNED (the domain line, then the canonical statement)')
   for (const l of msg.toString('utf8').split('\n')) say(`  ${l}`)
   say(`SIGNED BYTES HEX: ${msg.toString('hex')}`)
