@@ -11,7 +11,7 @@ const REDACTIONS = [
   [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[REDACTED:private-key]'],
   [/\b(authorization|proxy-authorization|x-api-key|cookie|set-cookie)\s*[:=]\s*[^\n]+/gi, '$1: [REDACTED:header]'],
   [/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED:token]'],
-  [/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{16,}|sk_(live|test)_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,})/g, '[REDACTED:credential]'],
+  [/\b(gh[pousr]_(?:[A-Za-z0-9]{20,}|[0-9]+_eyJ[A-Za-z0-9._-]{20,})|github_pat_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{16,}|sk_(live|test)_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,})/g, '[REDACTED:credential]'],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, '[REDACTED:jwt]'],
   [/([a-z][a-z0-9+.-]*:\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1[REDACTED:userinfo]@'],
   [/\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PRIVATE_KEY|API_KEY|SERVICE_ROLE)[A-Z0-9_]*)\s*[=:]\s*\S+/g, '$1=[REDACTED:assignment]'],

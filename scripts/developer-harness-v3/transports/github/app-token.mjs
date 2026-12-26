@@ -18,7 +18,8 @@ export const ROLE_TOKEN_PERMISSIONS = Object.freeze({
   production_recovery: Object.freeze({ actions: 'write', metadata: 'read' }),
 })
 export const TOKEN_DEFAULTS = Object.freeze({ marginMs: 5 * 60_000, maxKeyBytes: 16 * 1024, timeoutMs: 30_000, jwtTtlMs: 9 * 60_000 })
-const TOKEN = /^ghs_[A-Za-z0-9]{20,255}$/
+// Opaque (GitHub changelog 2026-10-02: `ghs_<app id>_<JWT>`, about 520 characters, the length varies): only the prefix, the bearer-token alphabet and a generous bound are checked.
+const TOKEN = /^ghs_[A-Za-z0-9._~+/=-]{20,8192}$/
 const fail = (code) => Object.assign(new Error(code), { code, certain: true })
 const b64url = (b) => Buffer.from(b).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_')
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype

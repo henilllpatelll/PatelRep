@@ -9,6 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { ROLE_TOKEN_PERMISSIONS, createInstallationTokenProvider } from '../transports/github/app-token.mjs'
+import { redact } from '../orchestrator/delivery/diagnostics.mjs'
 import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
 import { PRODUCTION_MODES, READER_DEFAULTS, READER_WORKFLOWS, createReaderHandlers, parseClaimDocument } from '../transports/github/reader-handlers.mjs'
 import { createRemoteStateReader } from '../orchestrator/live/remote-state.mjs'
@@ -70,6 +71,15 @@ test('client pagination: complete or refused — a changing total, a repeated id
 const keyDir = () => mkdtempSync(path.join(os.tmpdir(), 'dh3e2-key-'))
 const rsaFile = (bits = 2048) => { const d = keyDir(); const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: bits }); const f = path.join(d, 'app.key'); writeFileSync(f, privateKey.export({ type: 'pkcs8', format: 'pem' })); return { f, publicKey } }
 const grant = (role, o = {}) => ({ token: TOKEN, expires_at: new Date(Date.UTC(2030, 0, 1, 1)).toISOString(), permissions: { ...ROLE_TOKEN_PERMISSIONS[role] }, repositories: [{ full_name: REPO, name: 'widgets' }], ...o })
+
+test('App installation tokens are opaque: the form with an app id and a signed part is taken as it is, and so is the older short one; anything an Authorization header could not carry safely is refused', async () => {
+  const { f } = rsaFile(); const clock = () => Date.UTC(2030, 0, 1)
+  const provider = (token) => createInstallationTokenProvider({ role: 'merge', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: async () => reply(201, grant('merge', { token })), clock })
+  const signed = `ghs_123456_${'aB-_'.repeat(12)}.${'c9_-'.repeat(75)}.${'Dz-_'.repeat(42)}`; assert.ok(signed.length > 500)
+  for (const token of [TOKEN, signed, `${signed}~+/=`, `ghs_${'x'.repeat(8192)}`]) assert.equal(await provider(token).get().catch((e) => e.code), token)
+  for (const token of [signed.replace('ghs_', 'ghu_'), signed.replace('ghs_', ''), `${signed} x`, `${signed}\n`, `${signed}\r\nx-other: 1`, `${signed}\u00e9`, 'ghs_short', `ghs_${'x'.repeat(8193)}`, '', null]) await rejectsCode(provider(token).get(), 'TOKEN.RESPONSE_MALFORMED')
+  assert.equal(redact('clone ghs_7_eyJhbGciOiJ9.eyJhIjoxfQ.c2ln done'), 'clone [REDACTED:credential] done', 'an installation token with short parts is one credential')
+})
 
 test('App installation tokens: RS256 JWT from the account key file, ONE repository, the role\'s exact minimal permissions, cached until expiry minus the margin, never exposed', async () => {
   const { f, publicKey } = rsaFile(); let now = Date.UTC(2030, 0, 1, 0); let reads = 0

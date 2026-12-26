@@ -35,7 +35,7 @@ export const fakeCollect = (profile, o = {}) => { const pf = o.pf ?? pfDir(profi
 const reply = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 /** the minimal GitHub double: token mint, repository, rulesets, main, no task branches, no PRs, no runs, no checks, no artifacts; every request is recorded */
 export const github = (seen) => async (url, o = {}) => { const u = new URL(url); seen.push(`${o.method ?? 'GET'} ${u.pathname}`); const q = u.pathname.replace(`/repos/${REPO}/`, '')
-  if (u.pathname === '/app/installations/77/access_tokens') return reply(201, { token: `ghs_${'R'.repeat(36)}`, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { ...ROLE_TOKEN_PERMISSIONS.delivery_verifier }, repositories: [{ full_name: REPO }] })
+  if (u.pathname === '/app/installations/77/access_tokens') return reply(201, { token: `ghs_77_${'R'.repeat(48)}.${'R'.repeat(280)}.${'R'.repeat(170)}`, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { ...ROLE_TOKEN_PERMISSIONS.delivery_verifier }, repositories: [{ full_name: REPO }] })
   if (u.pathname === `/repos/${REPO}`) return reply(200, { full_name: REPO, default_branch: 'main', allow_merge_commit: true, allow_squash_merge: false, allow_rebase_merge: false })
   if (q === 'rulesets') return reply(200, [{ id: 11 }])
   if (q === 'rulesets/11') return reply(200, { id: 11, enforcement: 'active', target: 'branch', conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } }, bypass_actors: [], rules: [{ type: 'pull_request', parameters: { allowed_merge_methods: ['merge'] } }] })

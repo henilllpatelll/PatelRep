@@ -34,7 +34,7 @@ export const ISSUER_ROLE_OF_IDENTITY = Object.freeze({ orchestrator: 'issuer_tes
  */
 const SHAREABLE = Object.freeze({ 'dh3-worker': true, 'dh3-controller': true })
 const SECRET_NAME = /(^|_)(secret|token|password|passphrase|private_?key|client_?secret|api_?key|pat|cookie|session_?key)$/i
-const SECRET_VALUE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|^gh[pousr]_[A-Za-z0-9]{20,}$|^github_pat_[A-Za-z0-9_]{20,}$|^sk-[A-Za-z0-9-]{20,}$|^xox[abp]-|^\d{6,12}:[A-Za-z0-9_-]{30,}$/
+const SECRET_VALUE = /-----BEGIN [A-Z ]*PRIVATE KEY-----|^gh[pousr]_[A-Za-z0-9._~+/=-]{20,}$|^github_pat_[A-Za-z0-9_]{20,}$|^sk-[A-Za-z0-9-]{20,}$|^xox[abp]-|^\d{6,12}:[A-Za-z0-9_-]{30,}$/
 
 /** @returns {string[]} CUSTODY.SECRET_IN_CONTROLLER:<path> for every secret-shaped value or KeyObject in `value` (bounded walk; cycles and exotic objects are reported, never followed). */
 export function secretMaterialProblems(value, { maxNodes = 5000 } = {}) {
