@@ -192,7 +192,7 @@ test('accounts check (C-L1): every built-in privileged group is covered', () => 
 })
 
 test('elevated plans: a variable that holds a script block is assigned once, so the tool path of the final check is still a path', () => {
-  const task = taskPlanLines({ codeSha: SHA, config: 'C:\\Program Files\\PatelRep\\dh3-service\\worker.json', programFiles: 'C:\\Program Files' })
+  const task = taskPlanLines({ service: 'worker', codeSha: SHA, config: 'C:\\Program Files\\PatelRep\\dh3-service\\worker.json', programFiles: 'C:\\Program Files' })
   for (const [name, lines] of [['accounts', planLines({ codeSha: SHA })], ['worker root', workerRootPlanLines()], ['service task', task]]) {
     const assigned = lines.map((l) => /^\s*\$([A-Za-z0-9]+) \+?= (.*)$/.exec(l)).filter(Boolean).map((m) => [m[1].toLowerCase(), m[2]]) // PowerShell names are case-insensitive
     for (const [v, value] of assigned) if (value.startsWith('{')) assert.equal(assigned.filter(([x]) => x === v).length, 1, `${name}: $${v} holds a script block and is assigned again`)

@@ -1,15 +1,18 @@
-// V3 G-WORKER-ACCOUNT stage 2 — infra/service-task.mjs: the dh3-worker scheduled task PLAN (printed, never executed) and the strict evaluation of an exported task XML. Synthetic exports only: nothing here
+// V3 G-WORKER-ACCOUNT stage 2 — infra/service-task.mjs: the scheduled task PLAN of dh3-worker and dh3-reader (printed, never executed) and the strict evaluation of an exported task XML. Synthetic exports only: nothing here
 // registers, reads or starts a task.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { guardLines } from '../infra/accounts.mjs'
-import { MAIN_RELATIVE, NODE_RELATIVE, TASK_NS, TASK_PATH, expectedTask, main, parseTaskXml, planLines, readXmlFile, taskInputs, taskProblems } from '../infra/service-task.mjs'
+import { ROLE_ACCOUNTS } from '../orchestrator/live/custody.mjs'
+import { READER_MODES } from '../transports/reader/reader-entry.mjs'
+import { SERVICE_MODES } from '../transports/service-entry.mjs'
+import { NODE_RELATIVE, SERVICES, TASK_NS, TASK_PATH, expectedTask, main, parseTaskXml, planLines, readXmlFile, taskInputs, taskProblems } from '../infra/service-task.mjs'
 
 const SID = 'S-1-5-21-1000-2000-3000-1502'; const SHA = '5beb779150825549851085ce89362ff0fbae2743'
-const IN = { workerSid: SID, codeSha: SHA, config: 'C:\\Program Files\\PatelRep\\dh3-service\\w1.json', mode: 'serve', programFiles: 'C:\\Program Files' }
+const IN = { service: 'worker', accountSid: SID, codeSha: SHA, config: 'C:\\Program Files\\PatelRep\\dh3-service\\w1.json', mode: 'serve', programFiles: 'C:\\Program Files' }
 const E = expectedTask(IN)
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 const SETTINGS = { MultipleInstancesPolicy: 'IgnoreNew', DisallowStartIfOnBatteries: 'false', StopIfGoingOnBatteries: 'false', AllowHardTerminate: 'true', StartWhenAvailable: 'false', RunOnlyIfNetworkAvailable: 'false',
@@ -43,12 +46,13 @@ test('task plan: Register-ScheduledTask for dh3-worker by SID, S4U, least privil
 
 test('task plan inputs: every value that reaches the printed script passes a strict check first', () => {
   const bad = (over, code) => assert.throws(() => taskInputs({ ...IN, ...over }), (e) => e.code === code, JSON.stringify(over))
-  bad({ workerSid: 'dh3-worker' }, 'TASK.WORKER_SID_INVALID'); bad({ workerSid: 'S-1-5-32-544' }, 'TASK.WORKER_SID_INVALID')
+  bad({ accountSid: 'dh3-worker' }, 'TASK.ACCOUNT_SID_INVALID'); bad({ accountSid: 'S-1-5-32-544' }, 'TASK.ACCOUNT_SID_INVALID')
   bad({ codeSha: 'main' }, 'TASK.CODE_SHA_INVALID'); bad({ codeSha: SHA.toUpperCase() }, 'TASK.CODE_SHA_INVALID'); bad({ codeSha: `${SHA}0` }, 'TASK.CODE_SHA_INVALID')
   bad({ mode: 'serve; calc' }, 'TASK.MODE_INVALID'); bad({ mode: 'toString' }, 'TASK.MODE_INVALID')
   for (const c of ['relative\\w1.json', 'C:\\x\\..\\w1.json', "C:\\x\\a'b.json", 'C:\\x\\a"b.json', 'C:\\x\\$env.json', 'C:\\x\\a%b.json', 'C:\\x\\a`b.json', 'C:\\x\\a;b.json', 'C:\\x\\a&b.json', '\\\\server\\share\\w1.json', 'C:\\x\\dir\\', 'C:\\x\\a.\\b.json', 'C:/x/w1.json', `C:\\${'a'.repeat(300)}`]) bad({ config: c }, 'TASK.CONFIG_PATH_INVALID')
   for (const ch of ["'", '"', '$', '%', '`', ';', '&', '<', '>', '|']) bad({ config: `C:\\Program Files\\PatelRep\\dh3-service\\a${ch}b.json` }, 'TASK.CONFIG_PATH_INVALID') // inside the service directory: only the character rule can refuse it
-  bad({ programFiles: 'C:\\Program Files\\' }, 'TASK.PROGRAM_FILES_INVALID'); bad({ programFiles: 'C:\\P"F' }, 'TASK.PROGRAM_FILES_INVALID')
+  bad({ programFiles: 'C:\\Program Files\\' }, 'TASK.PROGRAM_FILES_INVALID'); for (const ch of ["'", '"', '$', '%', '`', ';', '&', '<', '>', '|']) bad({ programFiles: `C:\\P${ch}F` }, 'TASK.PROGRAM_FILES_INVALID')
+  for (const n of ['W1.json', 'w 1.json', '(w1).json', 'w1.txt', '.json', `${'a'.repeat(65)}.json`]) bad({ config: `C:\\Program Files\\PatelRep\\dh3-service\\${n}` }, 'TASK.CONFIG_PATH_INVALID') // names the service itself refuses (service-common.mjs CONFIG_NAME)
 })
 
 test('task check: the planned task is accepted exactly', () => {
@@ -119,21 +123,50 @@ test('task check: the XML reader is strict (no DOCTYPE, comment, CDATA, entity t
 test('task CLI: plan prints, check evaluates a saved export (UTF-16 or UTF-8) or the injected host export, and refuses strictly', () => {
   const d = mkdtempSync(path.join(os.tmpdir(), 'v3z-task-')); const out = []; const log = (l) => out.push(l)
   try {
-    const pa = ['--code-sha', SHA, '--config', IN.config, '--program-files', 'C:\\Program Files']; const a = ['--worker-sid', SID, ...pa]
+    const pa = ['--service', 'worker', '--code-sha', SHA, '--config', IN.config, '--program-files', 'C:\\Program Files']; const a = ['--account-sid', SID, ...pa]
     assert.equal(main(['plan', ...pa], { log }), 0); assert.deepEqual(out, planLines(IN))
     const f16 = path.join(d, 'task16.xml'); writeFileSync(f16, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml(), 'utf16le')])); const f8 = path.join(d, 'task8.xml'); writeFileSync(f8, xml())
-    for (const f of [f16, f8]) { out.length = 0; assert.equal(main(['check', ...a, '--xml-file', f], { log }), 0, f); assert.deepEqual(JSON.parse(out.join('')), { ok: true, task: E.uri, problems: [] }) }
+    for (const f of [f16, f8]) { out.length = 0; assert.equal(main(['check', ...a, '--xml-file', f], { log }), 0, f); assert.deepEqual(JSON.parse(out.join('')), { ok: true, task: E.uri, account: 'dh3-worker', problems: [] }) }
     writeFileSync(f8, xml({ triggers: '<Triggers><LogonTrigger/></Triggers>' })); out.length = 0; assert.equal(main(['check', ...a, '--xml-file', f8], { log }), 1); assert.deepEqual(JSON.parse(out.join('')).problems, ['TASK.HAS_TRIGGER'])
     out.length = 0; assert.equal(main(['check', ...pa], { log, platform: 'win32', getSid: () => SID, getXml: (name) => { assert.equal(name, E.name); return xml() } }), 0)
     out.length = 0; assert.equal(main(['check', ...pa], { log, platform: 'win32', getSid: () => SID, getXml: () => null }), 1); assert.deepEqual(JSON.parse(out.join('')).problems, ['TASK.NOT_READABLE'])
     out.length = 0; assert.equal(main(['check', ...pa], { log, platform: 'linux', getSid: () => assert.fail('no host read'), getXml: () => assert.fail('no host read') }), 2); assert.equal(JSON.parse(out[0]).code, 'TASK.WINDOWS_ONLY')
     writeFileSync(f8, Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from('x')])); assert.throws(() => readXmlFile(f8), (e) => e.code === 'TASK.XML_ENCODING')
     writeFileSync(f8, 'x'.repeat(200_000)); assert.throws(() => readXmlFile(f8), (e) => e.code === 'TASK.XML_TOO_LARGE')
-    out.length = 0; assert.equal(main(['check', ...pa], { log, platform: 'win32', getSid: () => null, getXml: () => assert.fail('no export without a resolved account') }), 1); assert.deepEqual(JSON.parse(out.join('')).problems, ['TASK.WORKER_ACCOUNT_NOT_RESOLVED'], 'L1')
+    out.length = 0; assert.equal(main(['check', ...pa], { log, platform: 'win32', getSid: () => null, getXml: () => assert.fail('no export without a resolved account') }), 1); assert.deepEqual(JSON.parse(out.join('')).problems, ['TASK.ACCOUNT_NOT_RESOLVED'], 'L1')
     out.length = 0; assert.equal(main(['check', ...a], { log, platform: 'win32', getSid: () => SID, getXml: () => xml() }), 2, 'L1: a live check never takes the SID from an argument')
-    for (const bad of [['plan'], ['plan', ...a, '--xml-file', f8], ['check', '--worker-sid'], ['check', ...a, '--bogus', 'x'], ['plan', '--worker-sid', SID, '--worker-sid', SID], ['x']]) { out.length = 0; const c = main(bad, { log, platform: 'win32', getXml: () => xml() }); assert.equal(c, 2, bad.join(' ')) }
+    for (const bad of [['plan'], ['plan', ...a, '--xml-file', f8], ['check', '--account-sid'], ['check', ...a, '--bogus', 'x'], ['plan', '--account-sid', SID, '--account-sid', SID], ['x'], ['plan', ...a], ['plan', ...pa, '--program-files', 'D:\\Other'], ['plan', ...pa, '--mode', 'serve', '--mode', 'measure'], ['plan', ...pa, '__proto__', 'x'], ['plan', ...pa, 'toString', 'x'], ['check', '--xml-file', f8, ...pa], ['check', '--service', '--xml-file', '--account-sid', SID, ...pa.slice(2)]]) { out.length = 0; const c = main(bad, { log, platform: 'win32', getXml: () => xml() }); assert.equal(c, 2, bad.join(' ')) }
   } finally { rmSync(d, { recursive: true, force: true }) }
-  assert.ok(MAIN_RELATIVE.endsWith('supervisor-main.mjs') && E.command.endsWith(NODE_RELATIVE))
+  assert.ok(E.main.endsWith('supervisor-main.mjs') && E.command.endsWith(NODE_RELATIVE))
+})
+
+test('service table: the reader has its own account, program and one task per mode; a row is chosen, never changed', () => {
+  assert.deepEqual(Object.keys(SERVICES), ['worker', 'reader']); assert.ok(Object.isFrozen(SERVICES) && Object.values(SERVICES).every((s) => Object.isFrozen(s) && Object.isFrozen(s.modes)))
+  assert.equal(SERVICES.worker.account, ROLE_ACCOUNTS.worker_supervisor); assert.equal(SERVICES.reader.account, ROLE_ACCOUNTS.delivery_verifier)
+  assert.deepEqual([...SERVICES.reader.modes].sort(), [...READER_MODES].sort(), 'every mode of the program has a task, and no other'); assert.deepEqual([...SERVICES.worker.modes].sort(), [...SERVICE_MODES].sort())
+  for (const s of Object.values(SERVICES)) assert.ok(existsSync(path.join(import.meta.dirname, '..', '..', '..', ...s.main.split('\\'))), `${s.main} exists`)
+  const R = { ...IN, service: 'reader', config: 'C:\\Program Files\\PatelRep\\dh3-service\\reader.json' }; const names = new Set()
+  for (const mode of SERVICES.reader.modes) {
+    const e = expectedTask({ ...R, mode }); const lines = planLines({ ...R, mode }); const t = lines.join('\n'); const suffix = mode === 'serve' ? '' : ` ${mode}`; names.add(e.name)
+    assert.equal(e.name, mode === 'serve' ? 'dh3-reader-service' : `dh3-reader-service-${mode}`)
+    assert.equal(e.args, `"C:\\Program Files\\PatelRep\\dh3-code\\${SHA}\\scripts\\developer-harness-v3\\transports\\reader\\reader-main.mjs" "${R.config}"${suffix}`)
+    assert.ok(lines.every((l) => l.length <= 78), lines.find((l) => l.length > 78)); assert.ok(!/dh3-worker|supervisor/.test(t), 'nothing of the other service')
+    assert.ok(t.includes("$u = Get-LocalUser -Name 'dh3-reader'") && t.includes("if ($u.Name -ne 'dh3-reader') { throw 'not dh3-reader' }") && t.includes(`$tn = '${e.name}'`) && t.includes('$main = "$main\\reader\\reader-main.mjs"') && t.includes(`$arg = '"{0}" "{1}"${suffix}' -f $main, $cfg`))
+    const good = xml({ uri: e.uri, actions: `<Actions Context="Author"><Exec><Command>${esc(e.command)}</Command><Arguments>${esc(e.args)}</Arguments></Exec></Actions>` }); assert.deepEqual(probs(good, e), [])
+    for (const other of SERVICES.reader.modes.filter((m) => m !== mode)) assert.ok(probs(good, expectedTask({ ...R, mode: other })).includes('TASK.ARGUMENTS_MISMATCH'), `the ${mode} task is not the ${other} task`)
+  }
+  assert.equal(names.size, 4); assert.ok(probs(xml(), expectedTask(R)).includes('TASK.ARGUMENTS_MISMATCH'), "the worker's task is not the reader's")
+  const bad = (over, code) => assert.throws(() => taskInputs({ ...IN, ...over }), (e) => e.code === code, JSON.stringify(over))
+  for (const service of [undefined, '', 'dh3-reader', 'Reader', 'toString', '__proto__', null, 5, ['reader']]) bad({ service }, 'TASK.SERVICE_INVALID')
+  for (const mode of ['init', 'evidence']) bad({ mode }, 'TASK.MODE_INVALID') // modes of the reader, not of the worker
+  // the live check resolves the SID of THIS service's account, and an unknown service reads nothing on the host
+  const pa = ['--service', 'reader', '--code-sha', SHA, '--config', R.config, '--program-files', 'C:\\Program Files']; const out = []; const log = (l) => out.push(l); const asked = []; const e = expectedTask(R)
+  const getXml = (name) => { assert.equal(name, 'dh3-reader-service'); return xml({ uri: e.uri, actions: `<Actions Context="Author"><Exec><Command>${esc(e.command)}</Command><Arguments>${esc(e.args)}</Arguments></Exec></Actions>` }) }
+  assert.equal(main(['check', ...pa], { log, platform: 'win32', getSid: (a) => { asked.push(a); return SID }, getXml }), 0); assert.deepEqual(asked, ['dh3-reader']); assert.deepEqual(JSON.parse(out.join('')), { ok: true, task: e.uri, account: 'dh3-reader', problems: [] })
+  out.length = 0; assert.equal(main(['check', ...pa], { log, platform: 'win32', getSid: () => 'S-1-5-21-1-2-3-4', getXml }), 1); assert.deepEqual(JSON.parse(out.join('')).problems, ['TASK.PRINCIPAL_SID_MISMATCH'])
+  out.length = 0; assert.equal(main(['plan', ...pa, '--mode', 'init'], { log }), 0); assert.deepEqual(out, planLines({ ...R, mode: 'init' }))
+  out.length = 0; assert.equal(main(['plan', ...pa.slice(2)], { log }), 2); assert.equal(JSON.parse(out[0]).code, 'TASK.SERVICE_INVALID', 'a forgotten service plans nothing')
+  out.length = 0; assert.equal(main(['check', '--service', 'other', ...pa.slice(2)], { log, platform: 'win32', getSid: () => assert.fail('no host read'), getXml: () => assert.fail('no host read') }), 2); assert.equal(JSON.parse(out[0]).code, 'TASK.SERVICE_INVALID')
 })
 
 test('task plan (paste safety) and strict attributes (L2)', () => {

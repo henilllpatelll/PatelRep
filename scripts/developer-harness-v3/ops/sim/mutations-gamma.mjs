@@ -483,7 +483,7 @@ export const GAMMA_MUTATIONS = [
   ["M736 G-WORKER-ACCOUNT stage 2 (review M4): a broad well-known group inside a privileged group passes","infra/accounts.mjs","if (BROAD_SIDS.includes(s)) p.push(","if (false) p.push(","v3z-accounts"],
   ["M737 G-WORKER-ACCOUNT stage 2 (review M4): a check that was not elevated passes the user-rights test","infra/accounts.mjs","if (r.elevated !== true) return ['ACCOUNT.RIGHTS_NOT_ELEVATED']","","v3z-accounts"],
   ["M738 G-WORKER-ACCOUNT stage 2 (review M4): SeTcbPrivilege is not on the deny list","infra/accounts.mjs","'SeTcbPrivilege', ","","v3z-accounts"],
-  ["M739 G-WORKER-ACCOUNT stage 2 (review L1): a live task check accepts the worker SID from an argument","infra/service-task.mjs","(k === 'workerSid' && (cmd !== 'check' || !argv.includes('--xml-file')))","false","v3z-service-task"],
+  ["M739 G-WORKER-ACCOUNT stage 2 (review L1): a live task check accepts the worker SID from an argument","infra/service-task.mjs","if ((o.xmlFile === undefined) !== (o.accountSid === undefined)) return usage()","if (o.xmlFile !== undefined && o.accountSid === undefined) return usage()","v3z-service-task"],
   ["M740 G-WORKER-ACCOUNT stage 2 (review L2): an unexpected attribute below the root element is accepted","infra/service-task.mjs","if (!allowed.includes(k)) p.push(`TASK.UNEXPECTED_ATTRIBUTE:${n.name}`)","","v3z-service-task"],
   ["M741 G-WORKER-ACCOUNT stage 2 (review L3): a credential-shaped token reaches a refusal code","transports/service-common.mjs",".replace(CRED, 'REDACTED')","","v3z-service-entry"],
   ["M742 G-WORKER-ACCOUNT stage 2 (review L3): a runtime refusal code carries the environment-variable name","transports/service-entry.mjs","return refuse(`SERVICE.RUNTIME_REFUSED:${String(rt.problems[0]).split(':')[0]}`)","return refuse(`SERVICE.RUNTIME_REFUSED:${String(rt.problems[0])}`)","v3z-service-entry"],
@@ -761,6 +761,14 @@ export const GAMMA_MUTATIONS = [
   ["M1011 update B: text that looks like an escape is shown like a real one","lib/policy-summary.mjs","[^\\x20-\\x7e]|<|","[^\\x20-\\x7e]|","v3y-policy-tool"],
   ["M1012 update B: a list item that holds a comma looks like two items","lib/policy-summary.mjs","full(JSON.stringify(x))).join(","full(x)).join(","v3y-policy-tool"],
   ["M1013 update B: an ICU_ name is accepted once a pin names it","orchestrator/live/trusted-runtime.mjs","|UV_|ICU_)","|UV_)","d39-trusted-controls"],
+  ["M1014 update B2 (service table): a mode the program does not have gets a task","infra/service-task.mjs","if (!SERVICES[service].modes.includes(mode)) throw fail('TASK.MODE_INVALID')","","v3z-service-task"],
+  ["M1015 update B2 (service table): the reader's task is registered for the worker account","infra/service-task.mjs","Get-LocalUser -Name '${e.account}'`","Get-LocalUser -Name 'dh3-worker'`","v3z-service-task"],
+  ["M1016 update B2 (service table): the live check compares the worker's SID for every service","infra/service-task.mjs","getSid(e.account)","getSid('dh3-worker')","v3z-service-task"],
+  ["M1017 update B2 (service table): the mode is left out of the arguments: an init task would serve","infra/service-task.mjs","(mode === 'serve' ? '' : ` ${mode}`)","(mode === 'measure' ? ' measure' : '')","v3z-service-task"],
+  ["M1018 update B2 (service table): an inherited name counts as a service","infra/service-task.mjs","!Object.hasOwn(SERVICES, service)","!(service in SERVICES)","v3z-service-task"],
+  ["M1019 update B2 (service table): a forgotten service plans the worker task","infra/service-task.mjs","taskInputs({ service, accountSid,","taskInputs({ service = 'worker', accountSid,","v3z-service-task"],
+  ["M1020 update B2 (service table): a configuration name the service refuses gets a task","infra/service-task.mjs"," || !CONFIG_NAME.test(path.win32.basename(config))","","v3z-service-task"],
+  ["M1021 update B2 (service table): a repeated option replaces the first one","infra/service-task.mjs"," || Object.hasOwn(o, k) || (k === 'xmlFile'"," || (k === 'xmlFile'","v3z-service-task"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1262,4 +1270,12 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1011: S("policy summary:"),
   M1012: S("policy summary:"),
   M1013: S("trusted runtime: the pinned Node version AND executable (path + raw-byte sha256)"),
+  M1014: S("service table:"),
+  M1015: S("service table:"),
+  M1016: S("service table:"),
+  M1017: S("service table:"),
+  M1018: S("service table:"),
+  M1019: S("service table:"),
+  M1020: S("task plan inputs: every value that reaches the printed script"),
+  M1021: S("task CLI: plan prints, check evaluates a saved export (UTF-1"),
 })

@@ -1,7 +1,8 @@
-// Developer Harness V3 (G-WORKER-ACCOUNT stage 2, doc 78 §3.5) — the SCHEDULED TASK that runs the supervisor service (transports/supervisor/supervisor-main.mjs) as `dh3-worker`: an OWNER PLAN and a READ-ONLY CHECK.
+// Developer Harness V3 (G-WORKER-ACCOUNT stage 2, doc 78 §3.5; the reader: doc 88) — the SCHEDULED TASK that runs a service of the table SERVICES under its own account (the supervisor as `dh3-worker`, the reader as
+// `dh3-reader`): an OWNER PLAN and a READ-ONLY CHECK. The account, the program and the modes come from the table only; an argument can choose a row, never change one.
 // This tool registers nothing, starts nothing and never elevates.
-//   plan    prints `Register-ScheduledTask` for the owner's elevated window: principal `dh3-worker` by SID, logon type S4U (no stored password), run level Limited (least privilege), the PINNED node.exe started directly
-//           (no shell, no script host, no node option: the runtime pin requires an empty option list), the arguments `"<installed supervisor-main.mjs>" "<config>"` (+ ` measure` for the measure task), NO trigger (the
+//   plan    prints `Register-ScheduledTask` for the owner's elevated window: principal = the service's account by SID, logon type S4U (no stored password), run level Limited (least privilege), the PINNED node.exe started directly
+//           (no shell, no script host, no node option: the runtime pin requires an empty option list), the arguments `"<installed main program>" "<config>"` (+ ` <mode>` for every mode but serve), NO trigger (the
 //           owner starts it: Start-ScheduledTask), no execution time limit, a second instance ignored, no automatic restart (a refused or crashed service stays down until the owner looks), battery conditions off.
 //           Lines are short so a terminal does not wrap them; every value that reaches the script passes a strict character check first (nothing is quoted around a hostile value).
 //   check   exports the registered task's XML (Export-ScheduledTask) and evaluates it STRICTLY with a pure evaluator: principal SID, logon type, run level, exactly one Exec action with the exact command and arguments,
@@ -9,40 +10,48 @@
 // UNVERIFIED on this host until the owner measures it (doc 78 §3.5 open checks): that S4U needs no extra right for a standard account (the right "Log on as a batch job" may be required), that the exported UserId is
 // the SID (a name form is refused here, so the owner would see it), and the environment an S4U logon gives the process (run `measure` under the measure task). Nothing here claims the task works.
 //
-//   node scripts/developer-harness-v3/infra/service-task.mjs plan  --worker-sid <S-1-5-21-...> --code-sha <40 hex> --config <absolute path> [--mode serve|measure] [--program-files <dir>]
-//   node scripts/developer-harness-v3/infra/service-task.mjs check --worker-sid ... --code-sha ... --config ... [--mode ...] [--program-files ...] [--xml-file <path>]
+//   node scripts/developer-harness-v3/infra/service-task.mjs plan  --service worker|reader --code-sha <40 hex> --config <absolute path> [--mode <a mode of the service>] [--program-files <dir>]
+//   node scripts/developer-harness-v3/infra/service-task.mjs check --service ... --code-sha ... --config ... [--mode ...] [--program-files ...] [--xml-file <path> --account-sid <S-1-5-21-...>]
 import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DRIVE_PATH } from '../authority/trust-root.mjs'
+import { CONFIG_NAME } from '../transports/service-common.mjs'
 import { ADMIN_ADVICE, MODULE_LINES, guardLines, runPowerShell } from './accounts.mjs'
 
 export const TASK_PATH = '\\PatelRep\\'
-export const TASK_NAMES = Object.freeze({ serve: 'dh3-worker-supervisor', measure: 'dh3-worker-supervisor-measure' })
 export const NODE_RELATIVE = 'node-v24.24.0-win-x64\\node.exe'
-export const MAIN_RELATIVE = 'scripts\\developer-harness-v3\\transports\\supervisor\\supervisor-main.mjs'
+const row = (account, task, main, modes) => Object.freeze({ account, task, main: `scripts\\developer-harness-v3\\transports\\${main}`, modes: Object.freeze(modes) })
+/** The services with a task: every mode of the program has one. `task` = the task of `serve`; the task of another mode is `<task>-<mode>`. Every mode has the same logon, so the environment `measure` reports is the one `serve` gets. */
+export const SERVICES = Object.freeze({
+  worker: row('dh3-worker', 'dh3-worker-supervisor', 'supervisor\\supervisor-main.mjs', ['serve', 'measure', 'init-custody', 'init-fences']),
+  reader: row('dh3-reader', 'dh3-reader-service', 'reader\\reader-main.mjs', ['serve', 'measure', 'init', 'evidence']),
+})
+/** the last argument of the program: nothing for `serve` */
+const modeArgument = (mode) => (mode === 'serve' ? '' : ` ${mode}`)
 export const TASK_NS = 'http://schemas.microsoft.com/windows/2004/02/mit/task'
 export const MAX_XML_BYTES = 64 * 1024
 const LOCAL_SID = /^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$/
 const SAFE_PATH = /^[A-Za-z]:\\[A-Za-z0-9 ._\\()-]{1,230}$/ // no quote, `$`, `%`, `;`, `&`, backtick, `<`, `>` or other shell syntax can reach the printed script or the compared text
 const fail = (code) => Object.assign(new Error(code), { code })
 
-/** Validate the inputs of plan and check. @returns {{sid:string, codeSha:string, config:string, mode:string, programFiles:string}} (throws a fixed code) */
-export function taskInputs({ workerSid, codeSha, config, mode = 'serve', programFiles }) {
-  if (workerSid !== undefined && (typeof workerSid !== 'string' || !LOCAL_SID.test(workerSid))) throw fail('TASK.WORKER_SID_INVALID')
+/** Validate the inputs of plan and check. The service is always named: a forgotten one must not plan the task of another service. @returns {{service:string, sid:string|null, codeSha:string, config:string, mode:string, programFiles:string}} (throws a fixed code) */
+export function taskInputs({ service, accountSid, codeSha, config, mode = 'serve', programFiles }) {
+  if (typeof service !== 'string' || !Object.hasOwn(SERVICES, service)) throw fail('TASK.SERVICE_INVALID')
+  if (accountSid !== undefined && (typeof accountSid !== 'string' || !LOCAL_SID.test(accountSid))) throw fail('TASK.ACCOUNT_SID_INVALID')
   if (typeof codeSha !== 'string' || !/^[0-9a-f]{40}$/.test(codeSha)) throw fail('TASK.CODE_SHA_INVALID')
-  if (!Object.hasOwn(TASK_NAMES, mode)) throw fail('TASK.MODE_INVALID')
+  if (!SERVICES[service].modes.includes(mode)) throw fail('TASK.MODE_INVALID')
   const okPath = (p) => typeof p === 'string' && DRIVE_PATH.test(p) && SAFE_PATH.test(p) && !p.endsWith('\\') && !p.split('\\').some((s) => s === '.' || s === '..' || /[. ]$/.test(s))
   if (!okPath(programFiles)) throw fail('TASK.PROGRAM_FILES_INVALID')
-  if (!okPath(config) || path.win32.dirname(config).toLowerCase() !== `${programFiles}\\PatelRep\\dh3-service`.toLowerCase()) throw fail('TASK.CONFIG_PATH_INVALID') // the service reads only <Program Files>\\PatelRep\\dh3-service\\<name>.json
-  return { sid: workerSid ?? null, codeSha, config, mode, programFiles }
+  if (!okPath(config) || path.win32.dirname(config).toLowerCase() !== `${programFiles}\\PatelRep\\dh3-service`.toLowerCase() || !CONFIG_NAME.test(path.win32.basename(config))) throw fail('TASK.CONFIG_PATH_INVALID') // the service reads only <Program Files>\\PatelRep\\dh3-service\\<name>.json
+  return { service, sid: accountSid ?? null, codeSha, config, mode, programFiles }
 }
 
 /** The exact action the task must have. */
 export function expectedTask(input) {
-  const i = taskInputs(input); const base = `${i.programFiles}\\PatelRep`
-  const main = `${base}\\dh3-code\\${i.codeSha}\\${MAIN_RELATIVE}`
-  return Object.freeze({ name: TASK_NAMES[i.mode], uri: `${TASK_PATH}${TASK_NAMES[i.mode]}`, sid: i.sid, command: `${base}\\${NODE_RELATIVE}`, args: `"${main}" "${i.config}"${i.mode === 'measure' ? ' measure' : ''}`,
+  const i = taskInputs(input); const s = SERVICES[i.service]; const base = `${i.programFiles}\\PatelRep`
+  const main = `${base}\\dh3-code\\${i.codeSha}\\${s.main}`; const name = i.mode === 'serve' ? s.task : `${s.task}-${i.mode}`
+  return Object.freeze({ name, uri: `${TASK_PATH}${name}`, account: s.account, main: s.main, sid: i.sid, command: `${base}\\${NODE_RELATIVE}`, args: `"${main}" "${i.config}"${modeArgument(i.mode)}`,
     base, codeSha: i.codeSha, config: i.config, mode: i.mode })
 }
 
@@ -63,13 +72,13 @@ export function planLines(input) {
     '  $wp = New-Object Security.Principal.WindowsPrincipal($wi)',
     '  $ra = [Security.Principal.WindowsBuiltInRole]::Administrator',
     "  if (-not $wp.IsInRole($ra)) { throw 'not elevated' }",
-    "  $u = Get-LocalUser -Name 'dh3-worker'",
+    `  $u = Get-LocalUser -Name '${e.account}'`,
     '  $sid = $u.SID.Value',
-    "  if ($u.Name -ne 'dh3-worker') { throw 'not dh3-worker' }",
+    `  if ($u.Name -ne '${e.account}') { throw 'not ${e.account}' }`,
     ...guardLines(),
     `  $code = "$pb\\dh3-code\\${e.codeSha}"`,
-    `  $main = "$code\\${MAIN_RELATIVE.split('\\').slice(0, 3).join('\\')}"`,
-    `  $main = "$main\\${MAIN_RELATIVE.split('\\').slice(3).join('\\')}"`,
+    `  $main = "$code\\${e.main.split('\\').slice(0, 3).join('\\')}"`,
+    `  $main = "$main\\${e.main.split('\\').slice(3).join('\\')}"`,
     `  $cfg = "$pb\\dh3-service\\${e.config.split('\\').at(-1)}"`, // derived at run time from the two Program Files sources
     "  foreach ($x in $node, $main, $cfg) {",
     "    $ok = Test-Path -LiteralPath $x -PathType Leaf",
@@ -80,7 +89,7 @@ export function planLines(input) {
     '  $g = @{ TaskName = $tn; TaskPath = $tp; ErrorAction = "SilentlyContinue" }',
     '  $old = Get-ScheduledTask @g',
     "  if ($old) { throw 'the task already exists' }",
-    `  $arg = '"{0}" "{1}"${e.mode === 'measure' ? ' measure' : ''}' -f $main, $cfg`,
+    `  $arg = '"{0}" "{1}"${modeArgument(e.mode)}' -f $main, $cfg`,
     '  $ac = New-ScheduledTaskAction -Execute $node -Argument $arg',
     '  $id = "$env:COMPUTERNAME\\$($u.Name)"',
     '  $p = @{',
@@ -199,8 +208,8 @@ export function taskProblems(xmlText, expected) {
   return [...new Set(p)]
 }
 
-/** L1: the SID of the local account `dh3-worker`, resolved on the host (never taken from an argument); null when it cannot be. */
-export function hostWorkerSid() { const t = runPowerShell("$ErrorActionPreference='Stop'; (Get-LocalUser -Name 'dh3-worker').SID.Value", {}); return t !== null && LOCAL_SID.test(t) ? t : null }
+/** L1: the SID of the service's local account (a name of the table SERVICES), resolved on the host (never taken from an argument); null when it cannot be. */
+export function hostAccountSid(account) { const t = runPowerShell("$ErrorActionPreference='Stop'; (Get-LocalUser -Name $env:DH3_ACCOUNT).SID.Value", { DH3_ACCOUNT: account }); return t !== null && LOCAL_SID.test(t) ? t : null }
 
 /** The registered task's XML from the host (Export-ScheduledTask), as text; null when it cannot be read. The names travel in the environment. */
 export function hostTaskXml(name) {
@@ -218,19 +227,23 @@ export function readXmlFile(file) {
   return b.toString('utf8')
 }
 
-const OPTS = Object.freeze({ '--worker-sid': 'workerSid', '--code-sha': 'codeSha', '--config': 'config', '--mode': 'mode', '--program-files': 'programFiles', '--xml-file': 'xmlFile' })
-export function main(argv, { log = console.log, env = process.env, getXml = hostTaskXml, getSid = hostWorkerSid, platform = process.platform } = {}) {
-  const cmd = argv[0]; const usage = () => { log('usage: service-task.mjs plan|check --code-sha <40 hex> --config <abs path> [--mode serve|measure] [--program-files <dir>] [--xml-file <path>]'); return 2 }
+const OPTS = Object.freeze({ '--service': 'service', '--account-sid': 'accountSid', '--code-sha': 'codeSha', '--config': 'config', '--mode': 'mode', '--program-files': 'programFiles', '--xml-file': 'xmlFile' })
+export function main(argv, { log = console.log, env = process.env, getXml = hostTaskXml, getSid = hostAccountSid, platform = process.platform } = {}) {
+  const cmd = argv[0]; const usage = () => { log('usage: service-task.mjs plan|check --service worker|reader --code-sha <40 hex> --config <abs path> [--mode <mode>] [--program-files <dir>] [--xml-file <path> --account-sid <sid>]'); return 2 }
   if (cmd !== 'plan' && cmd !== 'check') return usage()
-  const o = { programFiles: env.ProgramFiles ?? 'C:\\Program Files' }
-  for (let i = 1; i < argv.length; i += 2) { const k = OPTS[argv[i]]; if (!k || typeof argv[i + 1] !== 'string' || Object.hasOwn(o, k) && k !== 'programFiles' || (k === 'xmlFile' && cmd !== 'check') || (k === 'workerSid' && (cmd !== 'check' || !argv.includes('--xml-file')))) return usage(); o[k] = argv[i + 1] }
-  if (cmd === 'check' && !o.xmlFile) { if (platform !== 'win32') { log(JSON.stringify({ ok: false, code: 'TASK.WINDOWS_ONLY' })); return 2 } const sid = getSid(); if (sid === null) { log(JSON.stringify({ ok: false, problems: ['TASK.WORKER_ACCOUNT_NOT_RESOLVED'] })); return 1 } o.workerSid = sid }
-  if (cmd === 'check' && o.xmlFile && o.workerSid === undefined) return usage()
-  let e; try { e = expectedTask(o) } catch (x) { log(JSON.stringify({ ok: false, code: String(x?.code ?? 'TASK.INPUT_INVALID') })); return 2 }
+  const o = {}
+  for (let i = 1; i < argv.length; i += 2) { const k = Object.hasOwn(OPTS, argv[i]) ? OPTS[argv[i]] : null; if (k === null || typeof argv[i + 1] !== 'string' || Object.hasOwn(o, k) || (k === 'xmlFile' && cmd !== 'check')) return usage(); o[k] = argv[i + 1] }
+  if ((o.xmlFile === undefined) !== (o.accountSid === undefined)) return usage() // L1: an argument gives the SID only for a saved export; a live check resolves it on the host
+  o.programFiles ??= env.ProgramFiles ?? 'C:\\Program Files'
+  let e
+  try {
+    e = expectedTask(o) // the row of the table first: it names the account whose SID is resolved
+    if (cmd === 'check' && o.xmlFile === undefined) { if (platform !== 'win32') { log(JSON.stringify({ ok: false, code: 'TASK.WINDOWS_ONLY' })); return 2 } const sid = getSid(e.account); if (sid === null) { log(JSON.stringify({ ok: false, account: e.account, problems: ['TASK.ACCOUNT_NOT_RESOLVED'] })); return 1 } e = expectedTask({ ...o, accountSid: sid }) }
+  } catch (x) { log(JSON.stringify({ ok: false, code: String(x?.code ?? 'TASK.INPUT_INVALID') })); return 2 }
   if (cmd === 'plan') { for (const l of planLines(o)) log(l); return 0 }
-  let xml; try { if (o.xmlFile) xml = readXmlFile(o.xmlFile); else if (platform !== 'win32') { log(JSON.stringify({ ok: false, code: 'TASK.WINDOWS_ONLY' })); return 2 } else xml = getXml(e.name) } catch (x) { log(JSON.stringify({ ok: false, code: String(x?.code ?? 'TASK.XML_UNREADABLE') })); return 2 }
-  if (xml === null) { log(JSON.stringify({ ok: false, task: e.uri, problems: ['TASK.NOT_READABLE'] })); return 1 }
-  const problems = taskProblems(xml, e); log(JSON.stringify({ ok: problems.length === 0, task: e.uri, problems }, null, 2)); return problems.length === 0 ? 0 : 1
+  let xml; try { if (o.xmlFile !== undefined) xml = readXmlFile(o.xmlFile); else if (platform !== 'win32') { log(JSON.stringify({ ok: false, code: 'TASK.WINDOWS_ONLY' })); return 2 } else xml = getXml(e.name) } catch (x) { log(JSON.stringify({ ok: false, code: String(x?.code ?? 'TASK.XML_UNREADABLE') })); return 2 }
+  if (xml === null) { log(JSON.stringify({ ok: false, task: e.uri, account: e.account, problems: ['TASK.NOT_READABLE'] })); return 1 }
+  const problems = taskProblems(xml, e); log(JSON.stringify({ ok: problems.length === 0, task: e.uri, account: e.account, problems }, null, 2)); return problems.length === 0 ? 0 : 1
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv.slice(2))
