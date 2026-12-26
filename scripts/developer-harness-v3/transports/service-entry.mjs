@@ -22,10 +22,9 @@ import { lstatSync, mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
 import { hostCollectors } from '../infra/accounts.mjs'
 import { layout } from '../infra/layout.mjs'
-import { atomicWriteJson } from '../lib/atomic.mjs'
 import { DurableBrokerFence, readDurableFence } from '../orchestrator/exclusion/broker-fence-store.mjs'
 import { validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
-import { LIMITS, V3_ROOT, exactKeys, fixedCode, holdService, loadPolicyForRoles, plain, readStrictJsonFile, realDir, rootProblem, runServiceMain, runtimeReport, strictConfigProblem, verifyAccountRoot, verifyConfigFile, writeServiceStatus } from './service-common.mjs'
+import { LIMITS, V3_ROOT, exactKeys, fixedCode, holdService, loadPolicyForRoles, measureService, plain, readStrictJsonFile, realDir, rootProblem, runServiceMain, strictConfigProblem, verifyAccountRoot, verifyConfigFile, writeServiceStatus } from './service-common.mjs'
 import { SUPERVISOR_ROLES, serveSupervisors } from './supervisor/supervisor-service.mjs'
 import { WorkerCustody } from './supervisor/worker-custody.mjs'
 import { createVmBackend } from './supervisor/vm-backend.mjs'
@@ -164,15 +163,7 @@ export function initFences({ config, trustRoot, deps = {} }) {
  * `measure`: the facts an owner needs to write the signed policy's runtime pin for THIS process. Run it under the scheduled task (the environment of an S4U logon is not the environment of a console): it writes
  * `service\measure.json` too. A candidate only: environment NAMES, the values of the five executable-resolution names, the executable and the closure digest. Never authority.
  */
-export function measureRuntime({ config, env = process.env, execPath = process.execPath, execArgv = process.execArgv, version = process.version, deps = {} } = {}) {
-  const bad = serviceConfigProblem(config); if (bad) return { ok: false, code: bad }
-  const gate = verifyServiceRoot(config, { collect: deps.collect }); if (gate) return { ok: false, code: fixedCode(gate) }
-  if (!Object.hasOwn(config, 'measure_closure_paths')) return { ok: false, code: 'SERVICE.MEASURE_NEEDS_CLOSURE_PATHS' }
-  const report = runtimeReport({ closurePaths: config.measure_closure_paths, env, execPath, execArgv, version })
-  const P = servicePaths(config.root)
-  if (realDir(P.dir)) { try { atomicWriteJson(P.measure, report) } catch { /* printed anyway */ } }
-  return { ok: true, report }
-}
+export const measureRuntime = (o) => measureService({ configProblem: serviceConfigProblem, verifyRoot: verifyServiceRoot, paths: servicePaths }, o)
 
 const ENTRY = Object.freeze({ modes: SERVICE_MODES, configProblem: serviceConfigProblem, verifyRoot: verifyServiceRoot, paths: servicePaths, status: writeStatus, start: startService,
   offline: Object.freeze({ measure: measureRuntime, 'init-custody': initCustody }), signed: Object.freeze({ 'init-fences': initFences }) })

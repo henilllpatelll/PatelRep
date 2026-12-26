@@ -154,6 +154,19 @@ export function runtimeReport({ closurePaths, env = process.env, execPath = proc
 }
 
 /**
+ * The `measure` mode of every service: runtimeReport of THIS process, also written to `service\\measure.json` when that folder exists (Task Scheduler gives no console). `entry` = the service's {configProblem, verifyRoot, paths}.
+ * @returns {{ok:true, report:object}|{ok:false, code:string}}
+ */
+export function measureService(entry, { config, env = process.env, execPath = process.execPath, execArgv = process.execArgv, version = process.version, deps = {} } = {}) {
+  const bad = entry.configProblem(config); if (bad) return { ok: false, code: bad }
+  const gate = entry.verifyRoot(config, { collect: deps.collect }); if (gate) return { ok: false, code: fixedCode(gate) }
+  if (!Object.hasOwn(config, 'measure_closure_paths')) return { ok: false, code: 'SERVICE.MEASURE_NEEDS_CLOSURE_PATHS' }
+  const report = runtimeReport({ closurePaths: config.measure_closure_paths, env, execPath, execArgv, version }); const P = entry.paths(config.root)
+  if (realDir(P.dir)) { try { atomicWriteJson(P.measure, report) } catch { /* printed anyway */ } }
+  return { ok: true, report }
+}
+
+/**
  * The end of every start, once `served` answers. ONLY NOW the stored revision advances (commitAcceptedPolicy): every check passed and the service is up. A failed commit closes what was served and refuses.
  * M1: the policy's expiry is enforced while serving by a short interval (never one long timer: setTimeout overflows above ~24.8 days, and a sleeping host resumes late) that closes the service and records the refusal.
  * `status(state, code, revision)` writes the status file, `refuse(code)` records and returns a refusal. @returns {Promise<{ok:true, revision:string, expired:Promise<{code:string}>, release_warning?:string, close:()=>Promise<void>}|{ok:false, code:string}>}
