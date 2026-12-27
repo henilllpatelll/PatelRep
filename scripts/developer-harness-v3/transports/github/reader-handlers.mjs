@@ -1,7 +1,7 @@
 // Developer Harness V3 (V3 activation WP-E2) — the READER handlers (delivery_verifier account, read-only App token): the remote state every issuer signs from, read by the reader ITSELF. Ports and what they answer:
-//   remote_reader    read_view {} -> {observed_at, view}   the delivery view remote-state.mjs validates: repository, main, refs (dh3/*), prs, runs (CI, Mobile CI, Staging Candidate within a window), checks of
-//                                                         those heads, jobs + job_listings per run attempt (reader-jobs.mjs normalizeJobsListing: complete or explicitly incomplete), each run's workflow_blob_sha
-//                                                         and trusted main's workflow blobs (INT-05), check_suite ids;
+//   remote_reader    read_view {} -> {observed_at, view}   the delivery view remote-state.mjs validates: repository, main, refs (dh3/*), prs, runs (CI, Mobile CI, Staging Candidate within a window); for the runs at
+//                                                         a V3 candidate's head and main's newest CI push runs also the checks and the jobs + job_listings per run attempt (reader-jobs.mjs normalizeJobsListing:
+//                                                         complete or explicitly incomplete); each CI / Mobile CI run's workflow_blob_sha and trusted main's workflow blobs (INT-05), check_suite ids;
 //                    read_job_log {run_id, attempt} -> {log}   the failed jobs' logs of that attempt (GitHub's signed download, no Authorization header, allowlisted hosts), bounded to 1 MiB (the TAIL is kept,
 //                                                         marked; the start of a log is never silently presented as the whole);
 //   ci_observer      read_checks {head_sha} / read_run_attempt {run_id, attempt} / read_jobs {run_id, attempt}
@@ -23,7 +23,7 @@
 // equal to the tree read); a claim seen at two commits in this process is `moved` (invalid); (d) coverage is stated PER WORKFLOW and the fence is pinned PER WORKFLOW (W8 order: release, rollback); (e) each
 // production run carries the blob of its workflow at the run's own head (the definition that ran).
 import { createHash, randomBytes } from 'node:crypto'
-import { githubError, repoPath, readBounded } from './github-client.mjs'
+import { githubError, mapBounded, repoPath, readBounded } from './github-client.mjs'
 import { bodyForDigest } from './broker-handlers.mjs'
 import { normalizeJobsListing } from '../../orchestrator/live/reader-jobs.mjs'
 import { canonicalize } from '../../lib/canonical.mjs'
@@ -114,6 +114,8 @@ export function createReaderHandlers({ client, clock = Date.now, windowMs = READ
   }
   const blobAt = async (workflow, ref, signal) => { const r = await client.request({ path: p('contents', ...workflow.split('/')), query: { ref }, signal }); if (!plain(r.json) || r.json.type !== 'file' || !SHA.test(r.json.sha ?? '')) throw githubError('READER.BLOB_MALFORMED'); return r.json.sha }
   const checksOf = async (sha, signal) => (await client.paginate({ path: p('commits', sha, 'check-runs'), query: { filter: 'all' }, itemsKey: 'check_runs', signal })).items
+  /** the check runs of ONE check suite (a workflow run's own): its jobs' check runs, without every other check of the same commit */
+  const suiteChecksOf = async (suite, signal) => (await client.paginate({ path: p('check-suites', String(suite), 'check-runs'), query: { filter: 'all' }, itemsKey: 'check_runs', signal })).items
   // E-2 + Gamma C-4/C-6: claim tags. A claim commit is an immutable orphan commit, so its re-validated document is cached by commit id. Every object of the chain is IDENTITY-checked: the blob and the tree are
   // re-hashed from their bytes (git object ids), the commit names exactly that tree and is the object the ref names. A ref seen at another commit than before in THIS process is `moved` (invalid, never ours).
   const claimCache = new Map(); const claimSeen = new Map()
@@ -171,36 +173,35 @@ export function createReaderHandlers({ client, clock = Date.now, windowMs = READ
     if (!Array.isArray(refsJson)) throw githubError('READER.REFS_MALFORMED')
     const refs = {}; for (const r of refsJson) { const b = String(r?.ref ?? '').replace(/^refs\/heads\//, ''); if (BRANCH.test(b) && SHA.test(r?.object?.sha ?? '')) refs[b] = r.object.sha }
     const prs = (await client.paginate({ path: p('pulls'), query: { state: 'all', base: 'main', sort: 'created', direction: 'desc' }, signal, pages: 10 })).items.filter((x) => BRANCH.test(x?.head?.ref ?? '') && x?.head?.repo?.full_name === R).map(normalizePull)
-    const all = []; for (const wf of Object.values(READER_WORKFLOWS)) all.push(...(await runsOf(wf, { signal })))
-    const runs = all.filter((r) => r.workflow === READER_WORKFLOWS.staging || BRANCH.test(r.head_branch ?? '')) // the delivery reads V3 candidate runs (dh3/*) and the shared Staging Candidate group; per-run reads stay bounded
-    const trusted_workflow_blobs = {}; for (const wf of Object.values(READER_WORKFLOWS)) trusted_workflow_blobs[wf] = await blobAt(wf, main, signal)
-    const blobCache = new Map()
-    for (const r of runs) if (r.workflow !== READER_WORKFLOWS.staging) { const k = `${r.workflow}@${r.head_sha}`; if (!blobCache.has(k)) blobCache.set(k, await blobAt(r.workflow, r.head_sha, signal)); r.workflow_blob_sha = blobCache.get(k) } // the definition at the run's head (residual: a pull_request run executes the merge ref)
-    const jobs = []; const job_listings = []
-    for (const r of runs) for (let a = 1; a <= Math.min(r.attempt, READER_DEFAULTS.maxAttempts); a += 1) { const l = await jobsOf(r.id, a, signal); job_listings.push(l.listing); jobs.push(...l.jobs) }
-    const byCheckRun = new Map(jobs.map((j) => [j.check_run_id, j]))
-    const checks = []
-    for (const sha of [...new Set(runs.map((r) => r.head_sha))]) for (const c of await checksOf(sha, signal)) {
-      if (!plain(c) || !posInt(c.id)) throw githubError('READER.CHECK_MALFORMED')
-      const j = byCheckRun.get(c.id) // R-38: a check run is attributable ONLY through the job whose check run it is; otherwise it binds to no run (run_id null) and never counts
-      checks.push({ id: c.id, name: String(c.name ?? ''), head_sha: c.head_sha, app_id: c.app?.id ?? null, status: c.status, conclusion: c.conclusion ?? null, check_suite_id: c.check_suite?.id ?? null, details_url: typeof c.details_url === 'string' ? c.details_url.slice(0, 300) : null,
-        run_id: j ? j.run_id : null, attempt: j ? j.run_attempt : null, completed_at: ms(c.completed_at) })
-    }
+    const all = (await mapBounded(Object.values(READER_WORKFLOWS), (wf) => runsOf(wf, { signal }))).flat()
+    const runs = all.filter((r) => r.workflow === READER_WORKFLOWS.staging || BRANCH.test(r.head_branch ?? '')) // the delivery reads V3 candidate runs (dh3/*) and the shared Staging Candidate group
+    const trusted_workflow_blobs = {}; const trusted = await mapBounded(Object.values(READER_WORKFLOWS), (wf) => blobAt(wf, main, signal)); Object.values(READER_WORKFLOWS).forEach((wf, i) => { trusted_workflow_blobs[wf] = trusted[i] })
+    // Doc 89 §3: jobs and checks are read only for the runs a V3 candidate can have: those at the head of a dh3/* ref, of a V3 pull or of a dh3/* run. On GitHub a Staging Candidate run carries MAIN's commit
+    // (R-35): it stays in `runs` (is the shared staging group busy?) and costs no further request.
+    const heads = new Set([...Object.values(refs), ...prs.map((x) => x.head_sha), ...runs.filter((r) => BRANCH.test(r.head_branch ?? '')).map((r) => r.head_sha)])
+    const read = runs.filter((r) => heads.has(r.head_sha)); const attempts = read.flatMap((r) => Array.from({ length: Math.min(r.attempt, READER_DEFAULTS.maxAttempts) }, (_, i) => [r.id, i + 1]))
     // Gamma C-8 (E-2 release ancestry): the CI Gate of the commits main was pushed to — the release reader admits a release target only with it — read for the newest `maxMainHeads` CI push runs on main and
     // bound to a run ONLY through that run's own COMPLETE jobs listing of its latest attempt (R-38: an API-created check run binds to no job and is not included at all)
-    const seen = new Set(checks.map((c) => c.id))
     const mainRuns = all.filter((r) => r.workflow === READER_WORKFLOWS.ci && r.head_branch === 'main' && r.event === 'push').sort((a, b) => b.created_at - a.created_at || b.id - a.id).slice(0, READER_DEFAULTS.maxMainHeads)
-    for (const r of mainRuns) {
-      const l = await jobsOf(r.id, r.attempt, signal); if (!l.ok) continue
-      // Gamma S8 (D1, R-38): the run, the definition that ran (its workflow blob at its head) and its COMPLETE jobs listing join the view, so the release admission judges the CI Gate exactly like a delivery
-      // check (required-checks.mjs checkState: the github-actions app, a job's own check run of this run attempt, the trusted ci.yml definition, a push on main of the exact target)
-      if (!runs.some((x) => x.id === r.id)) { r.workflow_blob_sha = await blobAt(r.workflow, r.head_sha, signal); runs.push(r); job_listings.push(l.listing); jobs.push(...l.jobs) }
+    const listings = await mapBounded([...attempts, ...mainRuns.map((r) => [r.id, r.attempt])], ([id, attempt]) => jobsOf(id, attempt, signal))
+    const mainRead = mainRuns.map((r, i) => ({ r, l: listings[attempts.length + i] })).filter((x) => x.l.ok)
+    // Gamma S8 (D1, R-38): the run, the definition that ran (its workflow blob at its head) and its COMPLETE jobs listing join the view, so the release admission judges the CI Gate exactly like a delivery
+    // check (required-checks.mjs checkState: the github-actions app, a job's own check run of this run attempt, the trusted ci.yml definition, a push on main of the exact target)
+    runs.push(...mainRead.map((x) => x.r))
+    const defined = runs.filter((r) => r.workflow !== READER_WORKFLOWS.staging); const definitions = [...new Map(defined.map((r) => [`${r.workflow}@${r.head_sha}`, r])).entries()]
+    const blobs = new Map((await mapBounded(definitions, ([, r]) => blobAt(r.workflow, r.head_sha, signal))).map((b, i) => [definitions[i][0], b]))
+    for (const r of defined) r.workflow_blob_sha = blobs.get(`${r.workflow}@${r.head_sha}`) // the definition at the run's head (residual: a pull_request run executes the merge ref)
+    const read_listings = [...listings.slice(0, attempts.length), ...mainRead.map((x) => x.l)]; const jobs = read_listings.flatMap((l) => l.jobs); const job_listings = read_listings.map((l) => l.listing)
+    const byCheckRun = new Map(jobs.map((j) => [j.check_run_id, j])) // EVERY job is known before the first check is bound: a check of main's commit keeps its run whichever listing shows it first
+    const checks = []; const seen = new Set()
+    const add = (c, j) => { seen.add(c.id); checks.push({ id: c.id, name: String(c.name ?? ''), head_sha: c.head_sha, app_id: c.app?.id ?? null, status: c.status, conclusion: c.conclusion ?? null, check_suite_id: c.check_suite?.id ?? null, details_url: typeof c.details_url === 'string' ? c.details_url.slice(0, 300) : null,
+      run_id: j ? j.run_id : null, attempt: j ? j.run_attempt : null, completed_at: ms(c.completed_at) }) }
+    const wellFormed = (c) => { if (!plain(c) || !posInt(c.id)) throw githubError('READER.CHECK_MALFORMED') }
+    for (const c of (await mapBounded([...new Set(read.map((r) => r.head_sha))], (sha) => checksOf(sha, signal))).flat()) { wellFormed(c); add(c, byCheckRun.get(c.id)) } // R-38: a check run is attributable ONLY through the job whose check run it is; otherwise it binds to no run (run_id null) and never counts
+    const suites = await mapBounded(mainRead, (x) => suiteChecksOf(x.r.check_suite_id, signal))
+    for (const [i, { r, l }] of mainRead.entries()) {
       const own = new Map(l.jobs.map((j) => [j.check_run_id, j]))
-      for (const c of await checksOf(r.head_sha, signal)) {
-        if (!plain(c) || !posInt(c.id)) throw githubError('READER.CHECK_MALFORMED')
-        const j = own.get(c.id); if (!j || seen.has(c.id) || c.head_sha !== r.head_sha) continue
-        seen.add(c.id); checks.push({ id: c.id, name: String(c.name ?? ''), head_sha: c.head_sha, app_id: c.app?.id ?? null, status: c.status, conclusion: c.conclusion ?? null, check_suite_id: c.check_suite?.id ?? null, details_url: typeof c.details_url === 'string' ? c.details_url.slice(0, 300) : null, run_id: j.run_id, attempt: j.run_attempt, completed_at: ms(c.completed_at) })
-      }
+      for (const c of suites[i]) { wellFormed(c); const j = own.get(c.id); if (!j || seen.has(c.id) || c.head_sha !== r.head_sha) continue; add(c, j) }
     }
     // Gamma C-8 (E-2 release ancestry): the commit graph reachable from main (GitHub's commit listing of exactly that commit: each commit with its parents and tree), at most `maxCommitPages` pages. A graph cut at
     // the bound says so (`commits_complete: false`); every consumer (merge-lineage.mjs isAncestor / releaseRange / firstParentChain) treats a commit it cannot see as NOT an ancestor: no admission, range or lineage

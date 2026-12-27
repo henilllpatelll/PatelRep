@@ -119,8 +119,8 @@ export function createFakeGitHubWorld({ github, production, clock, faults = {} }
       const run = Number(m[1]); const a = Number(m[2]); const jobs = (github.s.jobs ?? []).filter((j) => j.run_id === run && j.run_attempt === a)
       return json(200, page(jobs.map((j) => ({ id: j.id, run_id: j.run_id, run_attempt: j.run_attempt, head_sha: j.head_sha, name: j.name, status: j.status, conclusion: j.status === 'completed' ? j.conclusion ?? null : null, check_run_url: `https://api.github.com/repos/${R}/check-runs/${j.check_run_id}` })), q, 'jobs'))
     }
-    if ((m = /^commits\/([0-9a-f]{40})\/check-runs$/.exec(p))) {
-      const checks = [...github.s.checks, ...(github.s.spoofed ?? [])].filter((c) => c.head_sha === m[1])
+    if ((m = /^(?:commits\/([0-9a-f]{40})|check-suites\/(\d+))\/check-runs$/.exec(p))) {
+      const checks = [...github.s.checks, ...(github.s.spoofed ?? [])].filter((c) => (m[1] ? c.head_sha === m[1] : c.check_suite_id === Number(m[2])))
       return json(200, page(checks.map((c) => ({ id: c.id, name: c.name, head_sha: c.head_sha, app: { id: c.app_id ?? null }, status: c.status ?? 'completed', conclusion: c.conclusion ?? null, check_suite: { id: c.check_suite_id ?? null }, details_url: c.details_url ?? null, completed_at: c.completed_at ? iso(c.completed_at) : null })), q, 'check_runs'))
     }
     if ((m = /^git\/ref\/tags\/p10-claim\/([A-Za-z0-9-]{1,80})$/.exec(p))) { const r = claimRef(m[1]); return r ? json(200, r) : json(404, { message: 'Not Found' }) }

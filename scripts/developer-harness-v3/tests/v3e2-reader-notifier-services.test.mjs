@@ -29,7 +29,7 @@ import { makeSignedPolicy } from './support/signed-policy.mjs'
 
 const REPO = 'acme/widgets'
 const SHA = (c) => c.repeat(40)
-const GH_TOKEN = `ghs_${'R'.repeat(36)}`
+const GH_TOKEN = `ghs_77_${'R'.repeat(48)}.${'R'.repeat(280)}.${'R'.repeat(170)}`
 const BOT = `123456789:${'B'.repeat(35)}`
 const OK = Object.freeze({ verify: async () => ({ ok: true }) })
 const sid = (n) => `S-1-5-21-1111111111-2222222222-3333333333-${1000 + n}`

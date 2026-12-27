@@ -50,7 +50,7 @@ try {
     const keyFile = path.join(dir, 'app.key'); writeFileSync(keyFile, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }))
     const stateDir = mkdtempSync(path.join(dir, 'state-')); CheckpointStore.initialize(stateDir, { ledgerIdentity: A.containment.ledger_identity })
     const gh = []; const fetchImpl = async (url, o = {}) => { const u = new URL(url); gh.push(`${o.method ?? 'GET'} ${u.pathname}`)
-      if (u.pathname === '/app/installations/77/access_tokens') return reply(201, { token: `ghs_${'R'.repeat(36)}`, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { ...ROLE_TOKEN_PERMISSIONS.delivery_verifier }, repositories: [{ full_name: REPO }] })
+      if (u.pathname === '/app/installations/77/access_tokens') return reply(201, { token: `ghs_77_${'R'.repeat(48)}.${'R'.repeat(280)}.${'R'.repeat(170)}`, expires_at: new Date(Date.now() + 3600_000).toISOString(), permissions: { ...ROLE_TOKEN_PERMISSIONS.delivery_verifier }, repositories: [{ full_name: REPO }] })
       if (u.pathname === `/repos/${REPO}`) return reply(200, { full_name: REPO, default_branch: 'main', allow_merge_commit: true, allow_squash_merge: false, allow_rebase_merge: false })
       if (u.pathname === `/repos/${REPO}/rulesets`) return reply(200, [{ id: 11 }])
       if (u.pathname === `/repos/${REPO}/rulesets/11`) return reply(200, { id: 11, enforcement: 'active', target: 'branch', conditions: { ref_name: { include: ['~DEFAULT_BRANCH'], exclude: [] } }, bypass_actors: [], rules: [{ type: 'pull_request', parameters: { allowed_merge_methods: ['merge'] } }] })

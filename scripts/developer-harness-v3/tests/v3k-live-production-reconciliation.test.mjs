@@ -172,7 +172,7 @@ test('Gamma C-8 reader (E-2 release ancestry): the live view carries the commit 
     if (q === 'actions/workflows/ci.yml/runs') return ok({ total_count: 1, workflow_runs: [ci] }); if (q.endsWith('/runs')) return ok({ total_count: 0, workflow_runs: [] })
     if (q.startsWith('contents/')) return ok({ type: 'file', sha: S(7) })
     if (q === 'actions/runs/900/attempts/1/jobs') return ok({ total_count: 1, jobs: [{ id: 1, run_id: 900, run_attempt: 1, head_sha: main, name: 'CI Gate', status: 'completed', conclusion: 'success', check_run_url: `https://api.github.com/repos/${R}/check-runs/71` }] })
-    if (q === `commits/${main}/check-runs`) return ok({ total_count: 2, check_runs: [{ id: 71, name: 'CI Gate', head_sha: main, app: { id: 15368 }, status: 'completed', conclusion: 'success', check_suite: { id: 5 } }, { id: 72, name: 'CI Gate', head_sha: main, app: { id: 1 }, status: 'completed', conclusion: 'success', check_suite: { id: 6 } }] })
+    if (q === 'check-suites/5/check-runs') return ok({ total_count: 2, check_runs: [{ id: 71, name: 'CI Gate', head_sha: main, app: { id: 15368 }, status: 'completed', conclusion: 'success', check_suite: { id: 5 } }, { id: 72, name: 'CI Gate', head_sha: main, app: { id: 15368 }, status: 'completed', conclusion: 'success', check_suite: { id: 5 } }] }) // 72: created through the API, even inside the run's own suite
     if (q === 'commits') { const from = (page - 1) * 100 + 1; return ok(commitsBad ? [{ sha: main, parents: [{ sha: 'nope' }], commit: { tree: { sha: S(9) } } }] : Array.from({ length: 100 }, (_, k) => ({ sha: S(from + k), parents: [{ sha: S(from + k + 1) }], commit: { tree: { sha: S(1_000_000 + from + k) } } }))) }
     return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 })
   }

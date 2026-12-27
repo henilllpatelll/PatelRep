@@ -8,7 +8,7 @@
 //   * complete pagination only: a listing whose total changes between pages, repeats an id, ends short of its total or needs more than `maxPages` pages is refused (GITHUB.LISTING_INCOMPLETE), never truncated;
 //   * nothing it throws carries the token, a URL with a secret, or a GitHub message: fixed codes only.
 export const GITHUB_API = 'https://api.github.com'
-export const CLIENT_DEFAULTS = Object.freeze({ timeoutMs: 30_000, maxResponseBytes: 8 * 1024 * 1024, perPage: 100, maxPages: 20, userAgent: 'patelrep-dh3-account-service' })
+export const CLIENT_DEFAULTS = Object.freeze({ timeoutMs: 30_000, maxResponseBytes: 8 * 1024 * 1024, perPage: 100, maxPages: 20, maxParallelReads: 6, userAgent: 'patelrep-dh3-account-service' })
 export const REPO = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/
 const SEGMENT = /^[A-Za-z0-9._:@=+-]+$/
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
@@ -23,6 +23,15 @@ export function repoPath(repository, ...segments) {
   if (typeof repository !== 'string' || !REPO.test(repository)) throw githubError('GITHUB.REPOSITORY_INVALID', { certain: true })
   for (const s of segments) if (typeof s !== 'string' || !SEGMENT.test(s) || s === '.' || s === '..') throw githubError('GITHUB.PATH_REFUSED', { certain: true })
   return `/repos/${repository}/${segments.join('/')}`
+}
+
+const RANGE = /^\/compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}$/ // the one path of this repository that holds dots in a row: a commit range between two full ids
+
+/** Independent reads side by side, at most `limit` at once; results in the order of `items`. The first failure refuses the whole and starts no further item. */
+export async function mapBounded(items, fn, limit = CLIENT_DEFAULTS.maxParallelReads) {
+  const out = new Array(items.length); let next = 0; let failed = false
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => { while (!failed && next < items.length) { const i = next; next += 1; try { out[i] = await fn(items[i]) } catch (e) { failed = true; throw e } } }))
+  return out
 }
 
 /** Reads a fetch Response body with a hard byte bound (checked on content-length first, then while streaming). Gamma E-2: `readBoundedBytes` returns the exact bytes (an artifact archive is never text). */
@@ -54,7 +63,7 @@ const rateLimitReset = (res, clock) => {
 export function createGitHubClient({ repository, token, fetchImpl = globalThis.fetch, clock = Date.now, timeoutMs = CLIENT_DEFAULTS.timeoutMs, maxResponseBytes = CLIENT_DEFAULTS.maxResponseBytes, maxPages = CLIENT_DEFAULTS.maxPages }) {
   if (typeof repository !== 'string' || !REPO.test(repository)) throw githubError('GITHUB.REPOSITORY_INVALID', { certain: true })
   if (typeof token !== 'function' || typeof fetchImpl !== 'function') throw githubError('GITHUB.CLIENT_NOT_CONFIGURED', { certain: true })
-  const allowedPath = (p) => p === '/graphql' || p === `/repos/${repository}` /* Gamma E-13: the repository object itself (merge settings), exactly */ || (typeof p === 'string' && p.startsWith(`/repos/${repository}/`) && !p.includes('..') && !p.includes('%') && !p.includes('\\') && !/[?#\s]/.test(p))
+  const allowedPath = (p) => p === '/graphql' || p === `/repos/${repository}` /* Gamma E-13: the repository object itself (merge settings), exactly */ || (typeof p === 'string' && p.startsWith(`/repos/${repository}/`) && (!p.includes('..') || RANGE.test(p.slice(`/repos/${repository}`.length))) && !p.includes('%') && !p.includes('\\') && !/[?#\s]/.test(p))
 
   /** One request. @returns {Promise<{status:number, json:any, headers:object}>} */
   async function request({ method = 'GET', path, query = null, body = undefined, signal = undefined, expect = [200], accept = 'application/vnd.github+json', manualRedirect = false }) {

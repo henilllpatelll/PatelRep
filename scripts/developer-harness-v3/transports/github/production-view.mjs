@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { crc32, inflateRawSync } from 'node:zlib'
-import { githubError, readBounded, repoPath } from './github-client.mjs'
+import { githubError, mapBounded, readBounded, repoPath } from './github-client.mjs'
 import { WORKFLOWS } from '../../orchestrator/release/release-contract.mjs'
 
 export const MODEL_LIMITS = Object.freeze({ maxArchiveBytes: 512 * 1024, maxEntryBytes: 256 * 1024, maxIdentityBytes: 16 * 1024, releasePages: 3, healthKeep: 40, artifactHosts: Object.freeze(['.blob.core.windows.net', '.actions.githubusercontent.com']) })
@@ -90,14 +90,12 @@ export function createProductionModel({ client, fetchImpl = globalThis.fetch, en
   const stabilizationRuns = async (since, signal) => (await client.paginate({ path: p('actions', 'workflows', WORKFLOWS.stabilization.split('/').pop(), 'runs'), query: { created: `>=${new Date(since).toISOString()}` }, itemsKey: 'workflow_runs', signal, pages: 10 })).items
   async function releases(signal) {
     const items = (await client.paginate({ path: p('releases'), signal, pages: MODEL_LIMITS.releasePages })).items.filter((x) => x?.draft !== true && x?.prerelease !== true)
-    const out = []
-    for (const x of items) {
-      if (!VERSION.test(x.tag_name ?? '')) continue // not a managed release tag
+    const out = await mapBounded(items.filter((x) => VERSION.test(x.tag_name ?? '')), async (x) => { // any other tag is not a managed release tag
       const ref = (await client.request({ path: p('git', 'ref', 'tags', x.tag_name), signal })).json
       let obj = ref?.object; if (obj?.type === 'tag') obj = (await client.request({ path: p('git', 'tags', obj.sha), signal })).json?.object
       if (obj?.type !== 'commit' || !SHA.test(obj.sha ?? '')) throw fail('PRODUCTION.RELEASE_TAG_UNRESOLVED')
-      out.push({ tag: x.tag_name, sha: obj.sha, draft: false, created_at: ms(x.created_at) })
-    }
+      return { tag: x.tag_name, sha: obj.sha, draft: false, created_at: ms(x.created_at) }
+    })
     return out.sort((a, b) => (a.created_at ?? 0) - (b.created_at ?? 0)).map(({ created_at, ...r }) => r)
   }
 
