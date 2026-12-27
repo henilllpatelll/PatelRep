@@ -7,7 +7,7 @@ import { digestOf } from '../lib/canonical.mjs'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createGitHubClient } from '../transports/github/github-client.mjs'
+import { createGitHubClient, mapBounded } from '../transports/github/github-client.mjs'
 import { ROLE_TOKEN_PERMISSIONS, createInstallationTokenProvider } from '../transports/github/app-token.mjs'
 import { redact } from '../orchestrator/delivery/diagnostics.mjs'
 import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
@@ -16,6 +16,7 @@ import { createRemoteStateReader } from '../orchestrator/live/remote-state.mjs'
 import { completeListing, jobFactsProblems } from '../orchestrator/live/reader-jobs.mjs'
 import { confirmResponse, observeEffect } from '../orchestrator/delivery/effect-subjects.mjs'
 import { fenceAbsenceProven } from '../orchestrator/delivery/observation.mjs'
+import { checkState } from '../orchestrator/delivery/required-checks.mjs'
 import { REPOSITORY_RELEASE_CONTRACT } from '../orchestrator/release/release-contract.mjs'
 import { claimDocument } from '../../production-v3-request.mjs'
 import { approvalWorld } from './support/approval-fixture.mjs'
@@ -240,6 +241,59 @@ test('reader view: built by the reader itself — this repository, dh3/* refs an
   await rejectsCode(createReaderHandlers({ client: client(readerWorld({ runsTotalShift: true })).c }).buildView(), 'GITHUB.LISTING_INCOMPLETE')
   await rejectsCode(rd.handlers.remote_reader.read_view({ since: 1 }, {}), 'READER.ARGS_REFUSED:READ_VIEW', { certain: true })
   await rejectsCode(rd.handlers.ci_observer.read_checks({ head_sha: SHA('b'), extra: 1 }, {}), 'READER.ARGS_REFUSED:READ_CHECKS', { certain: true })
+})
+
+test('reader view on the shape of real GitHub (doc 89 §3): Staging Candidate runs carry main\'s commit and cost no job or check read; main\'s CI Gate stays bound to its own run, also when a candidate starts at main\'s commit; at most six requests at once', async () => {
+  const main = SHA('a'); const at = Date.UTC(2030, 0, 1, 1)
+  const run = (id, workflow, event, suite) => ({ id, path: workflow, event, head_sha: main, head_branch: 'main', pull_requests: [], run_attempt: 1, status: 'completed', conclusion: 'success', created_at: '2030-01-01T00:00:00Z', run_started_at: '2030-01-01T00:00:00Z', check_suite_id: suite })
+  const staging = Array.from({ length: 30 }, (_, i) => run(300 + i, READER_WORKFLOWS.staging, 'workflow_run', 9300 + i)); const push = run(99, READER_WORKFLOWS.ci, 'push', 9099)
+  const jobs = (id, check, name) => ({ total_count: 1, jobs: [{ id: check, run_id: id, run_attempt: 1, head_sha: main, name, status: 'completed', conclusion: 'success', check_run_url: `https://api.github.com/repos/${REPO}/check-runs/${check}` }] })
+  const check = (id, name, suite) => ({ id, name, head_sha: main, app: { id: 15368 }, status: 'completed', conclusion: 'success', check_suite: { id: suite } })
+  const read = async (refs) => {
+    const base = readerWorld(); let running = 0; let most = 0
+    const routes = (r) => {
+      const q = r.path.replace(`/repos/${REPO}/`, ''); const attempt = /^actions\/runs\/(\d+)\/attempts\/1\/jobs$/.exec(q)
+      if (q === 'actions/workflows/ci.yml/runs') return reply(200, { total_count: 1, workflow_runs: [push] })
+      if (q === 'actions/workflows/staging-candidate.yml/runs') return reply(200, { total_count: staging.length, workflow_runs: staging })
+      if (q === 'git/matching-refs/heads/dh3') return reply(200, refs)
+      if (q === 'pulls') return reply(200, [])
+      if (attempt) return reply(200, attempt[1] === '99' ? jobs(99, 5001, 'CI Gate') : jobs(Number(attempt[1]), 6000 + Number(attempt[1]), 'Staging Gate'))
+      if (q === 'check-suites/9099/check-runs') return reply(200, { total_count: 1, check_runs: [check(5001, 'CI Gate', 9099)] })
+      if (q === `commits/${main}/check-runs`) return reply(200, { total_count: 2, check_runs: [check(6300, 'Staging Gate', 9300), check(5001, 'CI Gate', 9099)] })
+      return base(r)
+    }
+    const { f, c } = client(async (r) => { running += 1; most = Math.max(most, running); await new Promise((d) => setImmediate(d)); running -= 1; return routes(r) }, { clock: () => at })
+    const { view } = await createReaderHandlers({ client: c, clock: () => at }).buildView(); const paths = f.calls.map((x) => x.path.replace(`/repos/${REPO}/`, ''))
+    return { view, most, jobReads: paths.filter((x) => x.endsWith('/jobs')).length, checkReads: paths.filter((x) => x.endsWith('/check-runs')), bound: view.checks.map((x) => [x.id, x.run_id, x.attempt]),
+      gate: checkState(view, { name: 'CI Gate', workflow: READER_WORKFLOWS.ci, head_sha: main, head_branch: 'main', events: ['push'] }).state }
+  }
+  const idle = await read([])
+  assert.deepEqual(idle.view.runs.map((r) => r.id), [...staging.map((r) => r.id), 99], 'every staging run stays in the view: it says whether the shared staging group is busy')
+  assert.equal(idle.jobReads, 1, 'only the jobs of main\'s CI run are read'); assert.deepEqual(idle.checkReads, ['check-suites/9099/check-runs'], 'one check read, of that run\'s own suite')
+  assert.deepEqual(idle.bound, [[5001, 99, 1]]); assert.equal(idle.gate, 'success'); assert.deepEqual(jobFactsProblems(idle.view), [])
+  const started = await read([{ ref: 'refs/heads/dh3/task-1', object: { sha: main } }])
+  assert.equal(started.jobReads, 31); assert.deepEqual(started.bound, [[6300, 300, 1], [5001, 99, 1]], 'each check once, each with its own run, although the listing of the candidate\'s commit holds main\'s check too')
+  assert.equal(started.gate, 'success'); assert.deepEqual(jobFactsProblems(started.view), [])
+  assert.equal(started.most, 6, 'independent reads run side by side, never more than six')
+})
+
+test('bounded parallel reads (doc 89 §3): results in the order of the items, never more than the limit at once, nothing to do for an empty list; the first failure refuses the whole and starts nothing more', async () => {
+  const running = new Map(); const started = []; const settle = () => new Promise((d) => setImmediate(d))
+  const fn = (x) => { started.push(x); return new Promise((done, fail) => running.set(x, { done: () => done(x * 10), fail: () => fail(Object.assign(new Error('x'), { code: 'TEST.FAILED' })) })) }
+  const all = mapBounded([1, 2, 3, 4], fn, 2); assert.deepEqual(started, [1, 2])
+  running.get(2).done(); await settle(); assert.deepEqual(started, [1, 2, 3], 'one ends, one starts'); running.get(3).done(); await settle(); running.get(4).done(); await settle(); running.get(1).done()
+  assert.deepEqual(await all, [10, 20, 30, 40], 'the order of the items, not of the answers'); assert.deepEqual(await mapBounded([], fn, 2), [])
+  started.length = 0; const refused = mapBounded([1, 2, 3, 4], fn, 2).then(() => 'answered', (e) => e.code)
+  running.get(2).fail(); assert.equal(await refused, 'TEST.FAILED'); running.get(1).done(); await settle(); assert.deepEqual(started, [1, 2], 'nothing starts after the failure, also when a running read ends later')
+})
+
+test('read_commits (doc 89 §3): the range between two full commit ids reaches GitHub; every other path with dots in a row is refused before any request', async () => {
+  const [base, head] = [SHA('a'), SHA('b')]; const range = `compare/${base}...${head}`
+  const { f, c } = client(async (r) => (r.path === `/repos/${REPO}/${range}` ? reply(200, { status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1, merge_base_commit: { sha: base }, commits: [{ sha: head, parents: [{ sha: base }] }] }) : null))
+  assert.deepEqual(await createReaderHandlers({ client: c }).handlers.release_range.read_commits({ base, head }, {}).then((r) => r.body, (e) => e.code), { status: 'ahead', ahead_by: 1, behind_by: 0, merge_base: base, commits: [{ sha: head, parents: [base] }] })
+  assert.deepEqual(f.calls.map((x) => [x.method, x.query.per_page]), [['GET', '250']])
+  for (const bad of [`compare/${base}..${head}`, `compare/${base}....${head}`, 'compare/main...dh3-task-1', `${range}/../../../other/repo`, `x/../${range}`, `${range}c`, `compare/c${base}...${head}`, `contents/${range}`]) assert.equal(await c.request({ path: `/repos/${REPO}/${bad}` }).then(() => 'answered', (e) => e.code), 'GITHUB.PATH_REFUSED', bad)
+  assert.equal(f.calls.length, 1, 'nothing was sent for a refused path')
 })
 
 // ---------------------------------------------------------------- Gamma E-2: the live reader's production EFFECT facts (R-49 reader side; F-3 T-3, T-4, T-6; B-A2, B-A4) — corrected by Gamma review C-3..C-6

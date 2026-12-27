@@ -775,6 +775,12 @@ export const GAMMA_MUTATIONS = [
   ["M1025 GitHub token form: a token with a signed part is no credential in a snapshot","orchestrator/snapshot.mjs","(?:[A-Za-z0-9]{30,}|[0-9]+_eyJ[A-Za-z0-9._-]{30,})/","[A-Za-z0-9]{30,}/","d34-context"],
   ["M1026 GitHub token form: a token with a signed part is left to the general rules of the log redaction","orchestrator/delivery/diagnostics.mjs","(?:[A-Za-z0-9]{20,}|[0-9]+_eyJ[A-Za-z0-9._-]{20,})|","[A-Za-z0-9]{20,}|","v3e2-github-services"],
   ["M1027 GitHub token form: a token of the greatest accepted length is refused","transports/github/app-token.mjs","{20,8192}$/","{20,8191}$/","v3e2-github-services"],
+  ["M1028 GitHub reads: a commit range is refused like any other path with dots in a row","transports/github/github-client.mjs"," || RANGE.test(p.slice(`/repos/${repository}`.length))","","v3e2-github-services"],
+  ["M1029 GitHub reads: any path that names a comparison may hold dots in a row","transports/github/github-client.mjs","const RANGE = /^\\/compare\\/[0-9a-f]{40}\\.\\.\\.[0-9a-f]{40}$/","const RANGE = /compare/","v3e2-github-services"],
+  ["M1030 GitHub reads: jobs and checks are read for every Staging Candidate run","transports/github/reader-handlers.mjs","const read = runs.filter((r) => heads.has(r.head_sha))","const read = runs.slice()","v3e2-github-services"],
+  ["M1031 GitHub reads: checks are bound before the jobs of main's CI runs are known","transports/github/reader-handlers.mjs","const byCheckRun = new Map(jobs.map((j) => [j.check_run_id, j]))","const byCheckRun = new Map(listings.slice(0, attempts.length).flatMap((l) => l.jobs).map((j) => [j.check_run_id, j]))","v3e2-github-services"],
+  ["M1032 GitHub reads: every read starts at once","transports/github/github-client.mjs","Math.min(limit, items.length)","items.length","v3e2-github-services"],
+  ["M1033 GitHub reads: reads go on after the first failure","transports/github/github-client.mjs","while (!failed && next < items.length)","while (next < items.length)","v3e2-github-services"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1290,4 +1296,10 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1025: S("unsafe snapshot content is refused on the way IN"),
   M1026: S("App installation tokens are opaque"),
   M1027: S("App installation tokens are opaque"),
+  M1028: S("read_commits (doc 89"),
+  M1029: S("read_commits (doc 89"),
+  M1030: S("reader view on the shape of real GitHub"),
+  M1031: S("reader view on the shape of real GitHub"),
+  M1032: S("bounded parallel reads"),
+  M1033: S("bounded parallel reads"),
 })
