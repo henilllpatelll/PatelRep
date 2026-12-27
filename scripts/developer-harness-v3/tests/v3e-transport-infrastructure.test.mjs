@@ -102,14 +102,16 @@ test('account service deny-by-default: wrong role, foreign port, unlisted or unc
 })
 
 test('cancellation, timeout, concurrency bound, response bounds and secrets: a cancelled or timed-out WRITE is uncertain and aborts the handler; a refused one is certain; no secret crosses either way', async () => {
-  const ep = endpoint(); let started = 0; let aborted = 0; let release = null
-  const slow = async (args, { signal }) => { started += 1; return new Promise((resolve, reject) => { release = () => resolve({ status: 200, body: { late: true } }); signal.addEventListener('abort', () => { aborted += 1; reject(Object.assign(new Error('x'), { code: 'HANDLER.ABORTED' })) }, { once: true }) }) }
+  const ep = endpoint(); let started = 0; let aborted = 0; let release = null; let answerAfter = Promise.resolve()
+  // The client's time limit and the service's deadline are the same moment. The handler answers its abort only after `answerAfter`, so the client's own timeout is what the test sees
+  // (bounded: a client that never times out gets the handler's answer after 2 s and the test fails).
+  const slow = async (args, { signal }) => { started += 1; return new Promise((resolve, reject) => { release = () => resolve({ status: 200, body: { late: true } }); signal.addEventListener('abort', () => { aborted += 1; answerAfter.then(() => reject(Object.assign(new Error('x'), { code: 'HANDLER.ABORTED' }))) }, { once: true }) }) }
   const svc = createAccountService({ role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, maxConcurrent: 1, handlers: { merger: { merge_pull: slow } } }); await svc.listen(ep)
   const ipc = createIpcClient({ endpoint: ep, role: 'merge', expectedSid: sid(5), peerVerifier: OK }); const gen = { gen: 7 }
   try {
     const ac = new AbortController(); const p = ipc.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen, signal: ac.signal }); await until(() => started === 1)
     ac.abort(); await assert.rejects(p, code('TRANSPORT.CANCELLED', { uncertain: true })); await until(() => aborted === 1)
-    const q = ipc.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen, timeoutMs: 150 }); await assert.rejects(q, code('TRANSPORT.TIMEOUT', { uncertain: true })); await until(() => aborted === 2)
+    const q = ipc.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen, timeoutMs: 150 }); answerAfter = Promise.race([q.then(() => {}, () => {}), new Promise((r) => setTimeout(r, 2000).unref())]); await assert.rejects(q, code('TRANSPORT.TIMEOUT', { uncertain: true })); await until(() => aborted === 2)
     await until(() => svc.inflight() === 0)
     const first = ipc.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen }); await until(() => started === 3)
     await assert.rejects(ipc.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen }), code('SERVICE.REFUSED.BUSY', { uncertain: false }), 'bounded concurrency: refused, certain')
