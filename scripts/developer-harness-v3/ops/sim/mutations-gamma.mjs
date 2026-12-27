@@ -772,8 +772,8 @@ export const GAMMA_MUTATIONS = [
   ["M1022 GitHub token form: only the short form without a signed part is accepted","transports/github/app-token.mjs","/^ghs_[A-Za-z0-9._~+/=-]{20,8192}$/","/^ghs_[A-Za-z0-9]{20,255}$/","v3e2-github-services"],
   ["M1023 GitHub token form: any text after the prefix is accepted","transports/github/app-token.mjs","/^ghs_[A-Za-z0-9._~+/=-]{20,8192}$/","/^ghs_[^]{20,8192}$/","v3e2-github-services"],
   ["M1024 GitHub token form: a token with a signed part is no secret in the controller configuration","orchestrator/live/custody.mjs","^gh[pousr]_[A-Za-z0-9._~+/=-]{20,}$|","^gh[pousr]_[A-Za-z0-9]{20,}$|","v3c-live-assembly"],
-  ["M1025 GitHub token form: a token with a signed part is no credential in a snapshot","orchestrator/snapshot.mjs","(?:[A-Za-z0-9]{30,}|[0-9]+_eyJ[A-Za-z0-9._-]{30,})/","[A-Za-z0-9]{30,}/","d34-context"],
-  ["M1026 GitHub token form: a token with a signed part is left to the general rules of the log redaction","orchestrator/delivery/diagnostics.mjs","(?:[A-Za-z0-9]{20,}|[0-9]+_eyJ[A-Za-z0-9._-]{20,})|","[A-Za-z0-9]{20,}|","v3e2-github-services"],
+  ["M1025 GitHub token form: a token with a signed part is no credential in a snapshot","orchestrator/snapshot.mjs","/\\bgh[pousr]_[A-Za-z0-9._~+/=-]{30,}/","/\\bgh[pousr]_[A-Za-z0-9]{30,}/","d34-context"],
+  ["M1026 GitHub token form: a token with a signed part is left to the general rules of the log redaction","orchestrator/delivery/diagnostics.mjs","gh[pousr]_[A-Za-z0-9._~+/=-]{20,}|","gh[pousr]_[A-Za-z0-9]{20,}|","v3e2-github-services"],
   ["M1027 GitHub token form: a token of the greatest accepted length is refused","transports/github/app-token.mjs","{20,8192}$/","{20,8191}$/","v3e2-github-services"],
   ["M1028 GitHub reads: a commit range is refused like any other path with dots in a row","transports/github/github-client.mjs"," || RANGE.test(p.slice(`/repos/${repository}`.length))","","v3e2-github-services"],
   ["M1029 GitHub reads: any path that names a comparison may hold dots in a row","transports/github/github-client.mjs","const RANGE = /^\\/compare\\/[0-9a-f]{40}\\.\\.\\.[0-9a-f]{40}$/","const RANGE = /compare/","v3e2-github-services"],
@@ -781,6 +781,8 @@ export const GAMMA_MUTATIONS = [
   ["M1031 GitHub reads: checks are bound before the jobs of main's CI runs are known","transports/github/reader-handlers.mjs","const byCheckRun = new Map(jobs.map((j) => [j.check_run_id, j]))","const byCheckRun = new Map(listings.slice(0, attempts.length).flatMap((l) => l.jobs).map((j) => [j.check_run_id, j]))","v3e2-github-services"],
   ["M1032 GitHub reads: every read starts at once","transports/github/github-client.mjs","Math.min(limit, items.length)","items.length","v3e2-github-services"],
   ["M1033 GitHub reads: reads go on after the first failure","transports/github/github-client.mjs","while (!failed && next < items.length)","while (next < items.length)","v3e2-github-services"],
+  ["M1034 GitHub reads: the head of a V3 pull request is no candidate's head","transports/github/reader-handlers.mjs","...prs.map((x) => x.head_sha), ","","v3e2-github-services"],
+  ["M1035 GitHub reads: a CI run on main joins the view without a complete listing of its jobs","transports/github/reader-handlers.mjs",".filter((x) => x.l.ok)","","v3e2-github-services"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1302,4 +1304,6 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1031: S("reader view on the shape of real GitHub"),
   M1032: S("bounded parallel reads"),
   M1033: S("bounded parallel reads"),
+  M1034: S("reader view on the shape of real GitHub"),
+  M1035: S("reader view on the shape of real GitHub"),
 })

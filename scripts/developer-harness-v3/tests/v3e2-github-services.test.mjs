@@ -79,7 +79,7 @@ test('App installation tokens are opaque: the form with an app id and a signed p
   const signed = `ghs_123456_${'aB-_'.repeat(12)}.${'c9_-'.repeat(75)}.${'Dz-_'.repeat(42)}`; assert.ok(signed.length > 500)
   for (const token of [TOKEN, signed, `${signed}~+/=`, `ghs_${'x'.repeat(8192)}`]) assert.equal(await provider(token).get().catch((e) => e.code), token)
   for (const token of [signed.replace('ghs_', 'ghu_'), signed.replace('ghs_', ''), `${signed} x`, `${signed}\n`, `${signed}\r\nx-other: 1`, `${signed}\u00e9`, 'ghs_short', `ghs_${'x'.repeat(8193)}`, '', null]) await rejectsCode(provider(token).get(), 'TOKEN.RESPONSE_MALFORMED')
-  assert.equal(redact('clone ghs_7_eyJhbGciOiJ9.eyJhIjoxfQ.c2ln done'), 'clone [REDACTED:credential] done', 'an installation token with short parts is one credential')
+  for (const rest of ['eyJhbGciOiJ9.eyJhIjoxfQ.c2ln', `${'a1'.repeat(10)}~+/=`]) assert.equal(redact(`clone ghs_7_${rest} done`), 'clone [REDACTED:credential] done', 'whatever the token check accepts is one credential, also with short parts and without a JWT')
 })
 
 test('App installation tokens: RS256 JWT from the account key file, ONE repository, the role\'s exact minimal permissions, cached until expiry minus the margin, never exposed', async () => {
@@ -249,15 +249,15 @@ test('reader view on the shape of real GitHub (doc 89 §3): Staging Candidate ru
   const staging = Array.from({ length: 30 }, (_, i) => run(300 + i, READER_WORKFLOWS.staging, 'workflow_run', 9300 + i)); const push = run(99, READER_WORKFLOWS.ci, 'push', 9099)
   const jobs = (id, check, name) => ({ total_count: 1, jobs: [{ id: check, run_id: id, run_attempt: 1, head_sha: main, name, status: 'completed', conclusion: 'success', check_run_url: `https://api.github.com/repos/${REPO}/check-runs/${check}` }] })
   const check = (id, name, suite) => ({ id, name, head_sha: main, app: { id: 15368 }, status: 'completed', conclusion: 'success', check_suite: { id: suite } })
-  const read = async (refs) => {
+  const read = async (refs, { pulls = [], cut = false } = {}) => {
     const base = readerWorld(); let running = 0; let most = 0
     const routes = (r) => {
       const q = r.path.replace(`/repos/${REPO}/`, ''); const attempt = /^actions\/runs\/(\d+)\/attempts\/1\/jobs$/.exec(q)
       if (q === 'actions/workflows/ci.yml/runs') return reply(200, { total_count: 1, workflow_runs: [push] })
       if (q === 'actions/workflows/staging-candidate.yml/runs') return reply(200, { total_count: staging.length, workflow_runs: staging })
       if (q === 'git/matching-refs/heads/dh3') return reply(200, refs)
-      if (q === 'pulls') return reply(200, [])
-      if (attempt) return reply(200, attempt[1] === '99' ? jobs(99, 5001, 'CI Gate') : jobs(Number(attempt[1]), 6000 + Number(attempt[1]), 'Staging Gate'))
+      if (q === 'pulls') return reply(200, pulls)
+      if (attempt) return reply(200, attempt[1] === '99' ? { ...jobs(99, 5001, 'CI Gate'), total_count: cut ? 2 : 1 } : jobs(Number(attempt[1]), 6000 + Number(attempt[1]), 'Staging Gate'))
       if (q === 'check-suites/9099/check-runs') return reply(200, { total_count: 1, check_runs: [check(5001, 'CI Gate', 9099)] })
       if (q === `commits/${main}/check-runs`) return reply(200, { total_count: 2, check_runs: [check(6300, 'Staging Gate', 9300), check(5001, 'CI Gate', 9099)] })
       return base(r)
@@ -275,6 +275,10 @@ test('reader view on the shape of real GitHub (doc 89 §3): Staging Candidate ru
   assert.equal(started.jobReads, 31); assert.deepEqual(started.bound, [[6300, 300, 1], [5001, 99, 1]], 'each check once, each with its own run, although the listing of the candidate\'s commit holds main\'s check too')
   assert.equal(started.gate, 'success'); assert.deepEqual(jobFactsProblems(started.view), [])
   assert.equal(started.most, 6, 'independent reads run side by side, never more than six')
+  const gone = await read([], { pulls: [pull(8, { head: { ref: 'dh3/task-2', sha: main, repo: { full_name: REPO } } })] })
+  assert.equal(gone.jobReads, 31, 'the head of a V3 pull request is read also when its branch is gone'); assert.equal(gone.gate, 'success')
+  const cut = await read([], { cut: true })
+  assert.deepEqual([cut.view.runs.some((r) => r.id === 99), cut.checkReads, cut.bound, cut.gate], [false, [], [], 'missing'], 'a CI run on main without a complete listing of its jobs is left out: no CI Gate, never a partial one')
 })
 
 test('bounded parallel reads (doc 89 §3): results in the order of the items, never more than the limit at once, nothing to do for an empty list; the first failure refuses the whole and starts nothing more', async () => {

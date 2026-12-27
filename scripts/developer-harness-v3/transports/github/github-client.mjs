@@ -27,7 +27,7 @@ export function repoPath(repository, ...segments) {
 
 const RANGE = /^\/compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}$/ // the one path of this repository that holds dots in a row: a commit range between two full ids
 
-/** Independent reads side by side, at most `limit` at once; results in the order of `items`. The first failure refuses the whole and starts nothing more. */
+/** Independent reads side by side, at most `limit` at once; results in the order of `items`. The first failure refuses the whole and starts no further item. */
 export async function mapBounded(items, fn, limit = CLIENT_DEFAULTS.maxParallelReads) {
   const out = new Array(items.length); let next = 0; let failed = false
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => { while (!failed && next < items.length) { const i = next; next += 1; try { out[i] = await fn(items[i]) } catch (e) { failed = true; throw e } } }))
