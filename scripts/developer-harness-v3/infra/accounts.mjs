@@ -34,15 +34,17 @@ export const GROUP_SIDS = Object.freeze({ users: 'S-1-5-32-545', administrators:
 export const SYSTEM_SID = 'S-1-5-18'
 export const FULL_CONTROL = 0x1f01ff
 /** principals that apply to any local logon, or that would include a standard account: a member of one of the four privileged groups is never acceptable */
-export const BROAD_SIDS = Object.freeze(['S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-3', 'S-1-5-2', 'S-1-5-15', 'S-1-5-113', 'S-1-5-114', 'S-1-2-0', 'S-1-2-1', 'S-1-5-32-545', 'S-1-5-32-546'])
+export const BROAD_SIDS = Object.freeze(['S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-3', 'S-1-5-2', 'S-1-5-15', 'S-1-5-113', 'S-1-5-114', 'S-1-2-0', 'S-1-2-1', 'S-1-5-64-10', 'S-1-5-32-545', 'S-1-5-32-546'])
 /** well-known principals every local interactive, batch or S4U logon of a local account carries (user rights granted to them apply to the account) */
-export const LOGON_SIDS = Object.freeze(['S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-3', 'S-1-5-113', 'S-1-2-0', 'S-1-2-1'])
+export const LOGON_SIDS = Object.freeze(['S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-3', 'S-1-5-113', 'S-1-2-0', 'S-1-2-1', 'S-1-5-64-10'])
 export const DENIED_RIGHTS = Object.freeze(['SeDebugPrivilege', 'SeBackupPrivilege', 'SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeImpersonatePrivilege', 'SeLoadDriverPrivilege', 'SeTcbPrivilege', 'SeAssignPrimaryTokenPrivilege', 'SeCreateTokenPrivilege', 'SeManageVolumePrivilege', 'SeRelabelPrivilege',
   'SeSystemtimePrivilege', 'SeSecurityPrivilege', 'SeCreateSymbolicLinkPrivilege', 'SeSystemEnvironmentPrivilege', 'SeTrustedCredManAccessPrivilege', 'SeDelegateSessionUserImpersonatePrivilege'])
 // SeIncreaseQuotaPrivilege is deliberately NOT listed: its defaults (Administrators, LOCAL SERVICE, NETWORK SERVICE) could not be read here (secedit needs elevation), so it is left to one elevated export first
 const PRIVILEGED = Object.freeze(Object.keys(GROUP_SIDS).filter((k) => k !== 'users'))
 const LOCAL_SID = /^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$/
 const SHA40 = /^[0-9a-f]{40}$/
+/** the group every local account of this machine is in (Windows calls it None): the SID of the machine with the last part 513. An account's own list of groups does not name it. */
+const machineGroup = (sid) => (typeof sid === 'string' && LOCAL_SID.test(sid) ? sid.replace(/\d+$/, '513') : null)
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const list = (x) => (Array.isArray(x) ? x : x === undefined || x === null ? [] : [x])
 export const ROOT_RELATIVE = Object.freeze(['AppData', 'Local', 'PatelRep', 'dh3'])
@@ -393,19 +395,21 @@ export function accountProblems(f, { ownerSid = null, otherSids = [] } = {}) {
 
 /**
  * Pure (M4): the members of the four privileged groups. `m` = {<group sid>: {absent?:boolean, sids:[sid...], unresolved:number}} where `sids` are the EFFECTIVE members (nested groups expanded by the collector)
- * and `unresolved` counts members it could not resolve or expand. A group that does not exist on this edition of Windows (absent) holds no one. A missing entry is a refusal, never a pass.
+ * and `unresolved` counts members it could not resolve or expand. A group that does not exist on this edition of Windows (absent) holds no one; Administrators exists on every one, so `absent` is a failed
+ * reading there. A missing entry is a refusal, never a pass.
  */
 export function membershipProblems(m, accountSid) {
   if (!plain(m)) return ['ACCOUNT.MEMBERSHIP_UNREADABLE']
-  const p = []
+  const p = []; const own = machineGroup(accountSid)
   for (const name of PRIVILEGED) {
     const g = m[GROUP_SIDS[name]]
     if (!plain(g)) { p.push(`ACCOUNT.MEMBERSHIP_UNREADABLE:${name}`); continue }
-    if (g.absent === true) continue
+    if (g.absent === true) { if (name === 'administrators') p.push(`ACCOUNT.MEMBERSHIP_UNREADABLE:${name}`); continue }
     if (!Array.isArray(g.sids) || !g.sids.every((s) => typeof s === 'string') || !Number.isSafeInteger(g.unresolved) || g.unresolved < 0) { p.push(`ACCOUNT.MEMBERSHIP_UNREADABLE:${name}`); continue }
     if (g.unresolved > 0) p.push(`ACCOUNT.GROUP_MEMBERS_UNRESOLVED:${name}`)
     if (g.sids.includes(accountSid)) p.push(`ACCOUNT.IN_GROUP:${name}`)
     for (const s of g.sids) if (BROAD_SIDS.includes(s)) p.push(`ACCOUNT.BROAD_GROUP_IN:${name}:${s}`)
+    if (own !== null && g.sids.includes(own)) p.push(`ACCOUNT.BROAD_GROUP_IN:${name}:${own}`)
   }
   return [...new Set(p)]
 }
@@ -424,7 +428,7 @@ export function rightsProblems(r, { accountSid, groups = [], name = ACCOUNT }) {
   if (!plain(r)) return ['ACCOUNT.RIGHTS_UNREADABLE']
   if (r.elevated !== true) return ['ACCOUNT.RIGHTS_NOT_ELEVATED']
   if (!plain(r.rights)) return ['ACCOUNT.RIGHTS_UNREADABLE']
-  const mine = new Set([accountSid, ...list(groups), ...LOGON_SIDS]); const p = []
+  const mine = new Set([accountSid, machineGroup(accountSid), ...list(groups), ...LOGON_SIDS]); const p = []
   for (const priv of DENIED_RIGHTS) {
     const entries = list(r.rights[priv])
     if (entries.some((e) => (e.startsWith('*') ? mine.has(e.slice(1)) : e.split('\\').at(-1).toLowerCase() === name))) p.push(`ACCOUNT.RIGHT_GRANTED:${priv}`)
@@ -504,9 +508,12 @@ export const ROLE_NAMES = Object.freeze([...new Set(Object.values(ROLE_ACCOUNTS)
 /** rights that Administrators hold on every Windows: a reading without them is a failed one */
 const ALWAYS_HELD = Object.freeze(['SeDebugPrivilege', 'SeImpersonatePrivilege', 'SeRestorePrivilege'])
 const MIN_SERVICES = 20
+const ANY_SID = /^S-1-[0-9-]+$/
+/** the end of the name that all per-user services of one sign-in share (`_16d012`), or null */
+const signInOf = (s) => (s.per_user === true ? /_[0-9a-f]{1,16}$/i.exec(s.name)?.[0].toLowerCase() ?? null : null)
 /**
- * Pure (doc 92 §3, doc 93 §5): the problems of ALL service accounts. `accounts` = {<name>: the facts of accountProblems}, `services` = [{name, sid|null, idle}] (sid = the account the Windows service runs as, null = not known;
- * idle = a per-user service without a process: it has no account of its own and runs as nobody now),
+ * Pure (doc 92 §3, doc 93 §5): the problems of ALL service accounts. `accounts` = {<name>: the facts of accountProblems}, `services` = [{name, sid|null, per_user}] (sid = the account the Windows service runs as, null = not known;
+ * per_user = Windows made it for one sign-in: it has no account of its own and runs as whoever signed in. Without a process its account can only be read from another one of the SAME sign-in),
  * `members` and `rights` as in membershipProblems and rightsProblems. A problem of one account ends with its name; one without a name concerns the reading or every account.
  */
 export function rolesProblems({ accounts, members, rights, services, ownerSid = null }) {
@@ -524,7 +531,13 @@ export function rolesProblems({ accounts, members, rights, services, ownerSid = 
     for (const x of [...membershipProblems(members, f.sid), ...rightsProblems(rights, { accountSid: f.sid, groups, name })]) if (!common.has(x)) p.push(`${x}:${name}`)
   }
   if (!Array.isArray(services) || services.length < MIN_SERVICES || !services.every((s) => plain(s) && typeof s.name === 'string')) p.push('ROLE.SERVICES_UNREADABLE') // a running Windows has hundreds
-  else for (const s of services) { if (s.idle === true && s.sid === null) continue; if (typeof s.sid !== 'string' || !/^S-1-[0-9-]+$/.test(s.sid)) p.push(`ROLE.SERVICE_ACCOUNT_UNRESOLVED:${s.name.slice(0, 60)}`); else if (bySid.has(s.sid)) p.push(`ROLE.RUNS_AS_WINDOWS_SERVICE:${bySid.get(s.sid)}`) }
+  else {
+    const isSid = (s) => typeof s.sid === 'string' && ANY_SID.test(s.sid); const judged = new Set(services.filter(isSid).map(signInOf)); judged.delete(null) // the sign-ins whose account is known (and judged below)
+    for (const s of services) {
+      if (s.sid === null && judged.has(signInOf(s))) continue
+      if (!isSid(s)) p.push(`ROLE.SERVICE_ACCOUNT_UNRESOLVED:${s.name.slice(0, 60)}`); else if (bySid.has(s.sid)) p.push(`ROLE.RUNS_AS_WINDOWS_SERVICE:${bySid.get(s.sid)}`)
+    }
+  }
   return [...new Set(p)]
 }
 
@@ -575,13 +588,13 @@ export const RIGHTS_SCRIPT = "$ErrorActionPreference='Stop'; $id=[System.Securit
   "$l=" + RIGHTS_LINES + "; [pscustomobject]@{ elevated=$true; lines=$l } | ConvertTo-Json -Compress -Depth 3 } } finally { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }"
 
 // every Windows service with the SID of the account it runs as. No name in Windows' answer has two reasons (measured 2026-12-29): the caller may not read that service (its name is in the registry), or it is a PER-USER
-// service (type bit 0x80), which runs as whoever is signed in: then the owner of its process counts, and without a process it runs as nobody (idle). Anything else without a SID is reported as null, never as SYSTEM.
-const SERVICES_SCRIPT = "$ErrorActionPreference='Stop'; $known=@{}; $l=@(Get-CimInstance Win32_Service | ForEach-Object { $n=[string]$_.StartName; $s=$null; $idle=$false; $type=0; " +
+// service (type bit 0x80), which runs as whoever is signed in: then the owner of its process counts. Without a process, or with an owner that cannot be read, it is reported as null and per_user. Never as SYSTEM.
+const SERVICES_SCRIPT = "$ErrorActionPreference='Stop'; $known=@{}; $l=@(Get-CimInstance Win32_Service | ForEach-Object { $n=[string]$_.StartName; $s=$null; $pu=$false; $type=0; " +
   "if (-not $n) { $k=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\\CurrentControlSet\\Services\\'+$_.Name); if ($k) { $n=[string]$k.GetValue('ObjectName'); $type=[int]$k.GetValue('Type') } }; " +
   "if ($n) { if (-not $known.ContainsKey($n)) { $q=$n; if ($n -eq 'LocalSystem') { $q='NT AUTHORITY\\SYSTEM' } elseif ($n.StartsWith('.\\')) { $q=[Environment]::MachineName+$n.Substring(1) }; " +
   "$x=$null; try { $x=(New-Object System.Security.Principal.NTAccount($q)).Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { }; $known[$n]=$x }; $s=$known[$n] } " +
-  "elseif ($type -band 0x80) { if ($_.ProcessId) { try { $o=Get-CimInstance Win32_Process -Filter ('ProcessId='+$_.ProcessId) | Invoke-CimMethod -MethodName GetOwnerSid; if ($o.ReturnValue -eq 0) { $s=$o.Sid } } catch { } } else { $idle=$true } }; " +
-  "[pscustomobject]@{ name=[string]$_.Name; sid=$s; idle=$idle } }); [pscustomobject]@{ services=$l } | ConvertTo-Json -Compress -Depth 3"
+  "elseif ($type -band 0x80) { $pu=$true; if ($_.ProcessId) { try { $o=Get-CimInstance Win32_Process -Filter ('ProcessId='+$_.ProcessId) | Invoke-CimMethod -MethodName GetOwnerSid; if ($o.ReturnValue -eq 0) { $s=$o.Sid } } catch { } } }; " +
+  "[pscustomobject]@{ name=[string]$_.Name; sid=$s; per_user=$pu } }); [pscustomobject]@{ services=$l } | ConvertTo-Json -Compress -Depth 3"
 
 /** The real collectors (Windows). Each returns facts or null; tests inject their own. */
 export const hostCollectors = Object.freeze({

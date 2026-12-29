@@ -809,9 +809,18 @@ export const GAMMA_MUTATIONS = [
   ["M1056 doc 93: everybody may change what is in a task folder the plan makes","infra/service-task.mjs","FOLDER_SDDL = 'D:P(A;OICI;FA;;;BA)","FOLDER_SDDL = 'D:P(A;OICI;FA;;;AU)(A;OICI;FA;;;BA)","v3z-service-task"],
   ["M1057 doc 93: a name of the .NET runtime is accepted once a pin names it","orchestrator/live/trusted-runtime.mjs","|^(COR_|CORECLR_|DOTNET_|COMPLUS_|APPDOMAIN_MANAGER_)","","d39-trusted-controls"],
   ["M1058 doc 93: a Windows service that runs as a role account is not reported","infra/accounts.mjs","else if (bySid.has(s.sid)) p.push(","else if (false) p.push(","v3z-accounts"],
-  ["M1059 doc 93: a running per-user service of an unknown account is excused","infra/accounts.mjs","if (s.idle === true && s.sid === null) continue;","if (s.sid === null) continue;","v3z-accounts"],
+  ["M1059 doc 93: a per-user service whose account nobody names is excused","infra/accounts.mjs","if (s.sid === null && judged.has(signInOf(s))) continue","if (s.sid === null && s.per_user === true) continue","v3z-accounts"],
   ["M1060 doc 93: a reading of the user rights that cannot be true is accepted","infra/accounts.mjs","p.push('ROLE.RIGHTS_IMPLAUSIBLE')","void 0","v3z-accounts"],
   ["M1061 doc 93: a right given to every network sign-in is not reported","infra/accounts.mjs","groups: BROAD_SIDS, name: '' }","groups: [], name: '' }","v3z-accounts"],
+  ["M1062 doc 93: a per-user service is excused by a service of another sign-in","infra/accounts.mjs","if (s.sid === null && judged.has(signInOf(s))) continue","if (s.sid === null && s.per_user === true && judged.size > 0) continue","v3z-accounts"],
+  ["M1063 doc 93: a right given to every NTLM sign-in is not reported","infra/accounts.mjs","'S-1-2-1', 'S-1-5-64-10'])","'S-1-2-1'])","v3z-accounts"],
+  ["M1064 doc 93: a right given to the group None of the machine is not reported","infra/accounts.mjs","machineGroup(accountSid), ...list(groups)","...list(groups)","v3z-accounts"],
+  ["M1065 doc 93: the group None of the machine may be a member of a privileged group","infra/accounts.mjs","if (own !== null && g.sids.includes(own))","if (false)","v3z-accounts"],
+  ["M1066 doc 93: a reading without the group Administrators is accepted","infra/accounts.mjs","{ if (name === 'administrators') p.push(`ACCOUNT.MEMBERSHIP_UNREADABLE:${name}`); continue }","continue","v3z-accounts"],
+  ["M1067 doc 93: the plan uses an existing task folder without a look at its rights","infra/service-task.mjs","    '  if ($ok -cnotcontains $sd) { throw \"rights of the folder: $sd\" }',\n","","v3z-service-task"],
+  ["M1068 doc 93: a web page that does not name its API counts as right","orchestrator/issuer/release-reader.mjs","api_url_ok: w.api_url === EXPECTED_API_URL","api_url_ok: (w.api_url ?? EXPECTED_API_URL) === EXPECTED_API_URL","d37-recovery"],
+  ["M1069 doc 93: a page that does not name its API is a reason for a rollback","orchestrator/issuer/release-reader.mjs","typeof p.runtime.web.api_url === 'string' ? 'ISSUER.API_URL_DRIFT' : 'ISSUER.API_URL_UNVERIFIED'","'ISSUER.API_URL_DRIFT'","d37-recovery"],
+  ["M1070 doc 93: an API address nobody could prove hides an open incident","orchestrator/issuer/release-reader.mjs","if (openIncident(p)) return refuse('ISSUER.INCIDENT_OPEN') // before","if (rt.api_url_ok && openIncident(p)) return refuse('ISSUER.INCIDENT_OPEN') // before","d37-recovery"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1350,4 +1359,6 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1054: S("task plan (doc 93): the password of the account"), M1055: S("task plan (doc 93): the password of the account"), M1056: S("task plan (doc 93): the password of the account"),
   M1057: S("trusted runtime: the pinned Node version AND executable"),
   M1058: S("accounts check-roles (doc 93): every account"), M1059: S("accounts check-roles (doc 93): every account"), M1060: S("accounts check-roles (doc 93): every account"), M1061: S("accounts check-roles (doc 93): every account"),
+  M1062: S("accounts check-roles (doc 93): every account"), M1063: S("accounts check (M4): privileged-group members"), M1064: S("accounts check (M4): privileged-group members"), M1065: S("accounts check (M4): privileged-group members"), M1066: S("accounts check (M4): privileged-group members"),
+  M1067: S("task plan (doc 93): the password of the account"), M1068: S("doc 93: a web page that does not name its API"), M1069: S("doc 93: a web page that does not name its API"), M1070: S("doc 93: a web page that does not name its API"),
 })

@@ -215,12 +215,51 @@ test('task check on a real export (doc 93): Windows leaves the default run level
 test('task plan (doc 93): the password of the account is random, given to Windows once, and replaced in every case', () => {
   const lines = planLines(IN); const text = lines.join('\n')
   const at = (s) => { assert.equal(text.split(s).length, 2, `exactly once: ${s}`); return text.indexOf(s) }
-  const order = [at('  $new = {\n'), at('    $pw = & $new\n'), at('    Set-LocalUser -Name $u.Name -Password $pw\n'), at('    $f.RegisterTaskDefinition($tn, $d, 2, $id,\n      $c.Password, 2) | Out-Null\n'), at('  } finally {\n'), at('    Set-LocalUser -Name $u.Name -Password (& $new)\n  }\n'), at("  'registered; now run")]
+  const order = [at('  $new = {\n'), at('    $pw = & $new\n'), at('    Set-LocalUser -Name $u.Name -Password $pw\n'), at('    $f.RegisterTaskDefinition($tn, $d, 2, $id,\n      $c.Password, 2) | Out-Null\n'), at("    'the task is registered'\n"), at('  } finally {\n'), at('    Set-LocalUser -Name $u.Name -Password (& $new)\n  }\n'), at("  'done; now run")]
   assert.deepEqual(order, [...order].sort((a, b) => a - b)); assert.equal(text.match(/Set-LocalUser/g).length, 2 + lines.filter((l) => l.startsWith('#') && l.includes('Set-LocalUser')).length)
   assert.ok(/RandomNumberGenerator\]::Create\(\)/.test(text) && /New-Object byte\[\] 36/.test(text), 'from the random source of Windows')
   assert.ok(!/\$(pw|c|z)\b[^\n]*(Out-File|Write-|Set-Content|Export)/.test(text) && !/^\s*\$(pw|c)(\.Password)?\s*$/m.test(text), 'neither password is printed or saved')
   assert.ok(lines.some((l) => l.startsWith('# The password of dh3-worker is replaced')) && planLines({ ...IN, service: 'reader', config: 'C:\\Program Files\\PatelRep\\dh3-service\\reader.json' }).some((l) => l.startsWith('# The password of dh3-reader is replaced')), 'the owner is told first')
   assert.equal(FOLDER_SDDL, 'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)', 'administrators and SYSTEM only'); assert.ok(text.includes(`$sd = '${FOLDER_SDDL}'`) && at('CreateFolder(') > at('if ($null -eq $f) {'), 'a folder is made only when there is none')
+  // the end of the plan, line for line: what is not in this list is not in the plan
+  assert.deepEqual(lines.slice(lines.indexOf('  $f = $null')), [
+    '  $f = $null',
+    "  try { $f = $s.GetFolder($tp.TrimEnd('\\')) } catch { }",
+    '  if ($null -eq $f) {',
+    "    $sd = 'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'",
+    "    $f = $s.GetFolder('\\').CreateFolder($tp.Trim('\\'), $sd)",
+    '  }',
+    '  # An old folder may let others change the task in it. 4 = its rights.',
+    '  $sd = $f.GetSecurityDescriptor(4)',
+    '  $ok = @(',
+    "    'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)',",
+    "    'D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')",
+    '  if ($ok -cnotcontains $sd) { throw "rights of the folder: $sd" }',
+    '  $new = {',
+    '    $b = New-Object byte[] 36',
+    '    $r = [Security.Cryptography.RandomNumberGenerator]::Create()',
+    '    try { $r.GetBytes($b) } finally { $r.Dispose() }',
+    '    $z = New-Object Security.SecureString',
+    "    $c = [Convert]::ToBase64String($b) + 'aZ7!'",
+    '    foreach ($x in $c.ToCharArray()) { $z.AppendChar($x) }',
+    '    $z',
+    '  }',
+    '  try {',
+    '    $pw = & $new',
+    '    Set-LocalUser -Name $u.Name -Password $pw',
+    "    $c = New-Object Net.NetworkCredential('', $pw)",
+    '    # 2 = only a new task, never replaces one; 2 = S4U',
+    '    $f.RegisterTaskDefinition($tn, $d, 2, $id,',
+    '      $c.Password, 2) | Out-Null',
+    "    'the task is registered'",
+    '  } finally {',
+    '    # In every case: a last password that nobody has.',
+    '    $pw = $null; $c = $null',
+    '    Set-LocalUser -Name $u.Name -Password (& $new)',
+    '  }',
+    "  'done; now run the read-only check (same arguments, no SID)'",
+    '}',
+  ])
 })
 
 test('task plan (paste safety) and strict attributes (L2)', () => {

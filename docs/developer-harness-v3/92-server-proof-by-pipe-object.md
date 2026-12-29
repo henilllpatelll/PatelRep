@@ -20,7 +20,8 @@ can do anything here; they were trusted before too. Rejected: giving the client 
 ## 3. Preconditions
 - No service account may hold a privilege that lets it name a foreign owner or act as another account (SeRestore, SeTakeOwnership, SeImpersonate, SeAssignPrimaryToken, SeDebug, SeTcb, SeCreateToken).
 - **A role must never run as a Windows service**, only as a scheduled task or an owner-started program: service sign-ins bring SeImpersonate.
-Both were measured for the 17 real accounts on 2026-12-29 and hold (section 7). They are facts of that day. `infra/accounts.mjs check-roles` reads them again (doc 93 §6); the owner runs it, nothing in V3 does so by itself.
+What was measured on 2026-12-29 for the 17 real accounts (section 7): the rights and groups in an elevated window, and no service with an account of its own runs as one of them. The services were read again the same day
+without elevation by the first version of `check-roles`, with the same answer. The full elevated reading of `check-roles` has NOT run yet. These are facts of that day. `infra/accounts.mjs check-roles` reads them again (doc 93 §6); the owner runs it, nothing in V3 does so by itself.
 
 ## 4. Records
 - The report of the helper carries `server_proof` (`pipe-owner-and-access-list`) and the owner that was READ. The driver refuses a report with another proof or none, so an older helper is refused.

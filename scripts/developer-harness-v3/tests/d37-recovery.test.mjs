@@ -46,6 +46,19 @@ test('V3 rollback through production-rollback.yml when the existing automation i
   assert.equal(st(h, a), 'blocked', 'restored, but the change is not delivered: forward fix needs authority'); h.close()
 })
 
+test('doc 93: a web page that does not name its API leaves production unverified and is never a reason for a rollback; a WRONG address is one', async () => {
+  const run = async (prod, incident = false) => { const h = await rh({ prod: { ...prod, autoRollbackEnabled: false } }); const a = api(h)
+    if (incident) { await h.drive({ until: until(h, a, 'production_verification'), maxRounds: 900 }); const s = h.production.s; s.incidents.push({ release_run_id: s.runs.find((r) => r.workflow.endsWith('production-release.yml')).id, state: 'open', rollback_run_id: null }) }
+    await h.drive({ until: () => ['blocked', 'completed', 'technical_suspension'].includes(st(h, a)), maxRounds: 900 })
+    const r = { state: st(h, a), verified: h.ledger.db.prepare("SELECT COUNT(*) n FROM evidence WHERE evidence_type='production_verification'").get().n, release: h.ledger.db.prepare('SELECT state FROM releases').get().state,
+      plans: h.ledger.db.prepare('SELECT strategy, failure_class FROM production_recoveries').all().map((x) => `${x.strategy}:${x.failure_class}`), rollbacks: prodDispatches(h, 'production-rollback.yml').length }
+    const all = h.ledger.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((x) => JSON.stringify(h.ledger.db.prepare(`SELECT * FROM "${x.name}"`).all())).join() // every reason the ledger holds
+    r.reasons = ['API_URL_UNVERIFIED', 'API_URL_DRIFT', 'INCIDENT_OPEN'].filter((c) => all.includes(`ISSUER.${c}`)); h.close(); return r }
+  assert.deepEqual(await run({ apiUrlMissing: true }), { state: 'technical_suspension', verified: 0, release: 'suspended', plans: [], rollbacks: 0, reasons: ['API_URL_UNVERIFIED'] }, 'unproven is no fault of the release: looked at again, then stopped')
+  assert.deepEqual(await run({ apiUrlDrift: true }), { state: 'blocked', verified: 0, release: 'suspended', plans: ['dispatch_rollback:post_release_regression'], rollbacks: 0, reasons: ['API_URL_DRIFT'] }, 'planned, and not admitted without an open incident: the owner decides')
+  const i = await run({ apiUrlMissing: true }, true); assert.equal(i.verified, 0); assert.deepEqual(i.reasons, ['INCIDENT_OPEN'], 'an open incident is judged before the address: a missing tag cannot hide it')
+})
+
 test('safe recovery impossible (a migration was applied): no automatic or V3 rollback, no reverse migration, no forward fix without authority -> the harness STOPS with a genuine owner blocker instead of bypassing anything', async () => {
   const h = await rh({ prod: { deployPlan: ['regression_with_migration'] } }); const a = api(h)
   await h.drive({ until: () => st(h, a) === 'blocked' || st(h, a) === 'completed' || !!h.ledger.getSuspension(a), maxRounds: 900 })

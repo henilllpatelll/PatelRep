@@ -50,7 +50,7 @@ export function singleJsonArchive(buf, { maxEntryBytes = MODEL_LIMITS.maxEntryBy
   } catch { return null }
 }
 
-/** member of the web identity -> the meta tag that carries it (apps/web/app/layout.tsx). `api_url` is optional: the web app does not publish it today, so the drift check of the release reader has nothing to judge until it does. */
+/** member of the web identity -> the meta tag that carries it (apps/web/app/layout.tsx). `api_url` is optional: the web app does not publish it today, and until it does the release reader calls the address unverified. */
 const WEB_TAGS = Object.freeze({ release_sha: 'patelrep-release-sha', release_version: 'patelrep-release-version', api_url: 'patelrep-api-url' })
 /** The release identity a page of the web app states: exactly ONE tag per name, in exactly the form the app renders. Anything else (absent, twice, another form) is no identity: null, never a guess. */
 export function webIdentityOf(html) {

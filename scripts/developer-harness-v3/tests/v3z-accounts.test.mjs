@@ -130,13 +130,16 @@ test('accounts check (M4): privileged-group members by SID, broad groups, unreso
     assert.deepEqual(m({ [sid]: undefined }), [`ACCOUNT.MEMBERSHIP_UNREADABLE:${name}`], 'a missing entry is never a pass')
   }
   for (const b of BROAD_SIDS) assert.deepEqual(m({ [GROUP_SIDS.backup_operators]: { absent: false, sids: [b], unresolved: 0 } }), [`ACCOUNT.BROAD_GROUP_IN:backup_operators:${b}`], b)
-  for (const b of ['S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-113', 'S-1-5-32-545']) assert.ok(BROAD_SIDS.includes(b))
+  for (const b of ['S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-113', 'S-1-5-64-10', 'S-1-5-32-545']) assert.ok(BROAD_SIDS.includes(b))
+  const none = SID.replace(/\d+$/, '513'); assert.deepEqual(m({ [GROUP_SIDS.backup_operators]: { absent: false, sids: [none], unresolved: 0 } }), [`ACCOUNT.BROAD_GROUP_IN:backup_operators:${none}`], 'every local account is in the group None of its machine')
+  assert.deepEqual(m({ [GROUP_SIDS.backup_operators]: { absent: false, sids: ['S-1-5-21-9-9-9-513'], unresolved: 0 } }), [], 'the group None of another machine'); assert.deepEqual(membershipProblems(members({ [GROUP_SIDS.backup_operators]: { absent: false, sids: ['S-1-5-21-9-9-9-513'], unresolved: 0 } }), null), [])
   assert.deepEqual(membershipProblems(null, acct), ['ACCOUNT.MEMBERSHIP_UNREADABLE']); assert.deepEqual(m({ [GROUP_SIDS.administrators]: { absent: false, sids: 'x', unresolved: 0 } }), ['ACCOUNT.MEMBERSHIP_UNREADABLE:administrators'])
-  assert.deepEqual(m({ [GROUP_SIDS.remote_desktop_users]: { absent: true, sids: [], unresolved: 0 } }), [], 'a group this Windows edition lacks holds no one')
+  assert.deepEqual(m({ [GROUP_SIDS.remote_desktop_users]: { absent: true, sids: [], unresolved: 0 } }), [], 'a group this Windows edition lacks holds no one'); assert.deepEqual(m({ [GROUP_SIDS.administrators]: { absent: true, sids: [], unresolved: 0 } }), ['ACCOUNT.MEMBERSHIP_UNREADABLE:administrators'], 'every Windows has Administrators: absent is a failed reading')
   const r = (x, o = {}) => rightsProblems(x, { accountSid: SID, groups: [GROUP_SIDS.users], ...o })
   assert.deepEqual(r(rights()), []); assert.deepEqual(r(null), ['ACCOUNT.RIGHTS_UNREADABLE']); assert.deepEqual(r({ elevated: false, rights: null }), ['ACCOUNT.RIGHTS_NOT_ELEVATED'], 'never a pass without the read'); assert.deepEqual(r({ elevated: true, rights: null }), ['ACCOUNT.RIGHTS_UNREADABLE'])
   for (const p of DENIED_RIGHTS) {
     assert.deepEqual(r(rights({ [p]: [`*${SID}`] })), [`ACCOUNT.RIGHT_GRANTED:${p}`], p + ' to the account'); assert.deepEqual(r(rights({ [p]: [`*${GROUP_SIDS.users}`] })), [`ACCOUNT.RIGHT_GRANTED:${p}`], p + ' to Users'); assert.deepEqual(r(rights({ [p]: ['*S-1-5-11'] })), [`ACCOUNT.RIGHT_GRANTED:${p}`], p + ' to Authenticated Users')
+    for (const [s, why] of [['S-1-5-64-10', 'to every NTLM sign-in'], [SID.replace(/\d+$/, '513'), 'to the group None of the machine']]) assert.deepEqual(r(rights({ [p]: [`*${s}`] })), [`ACCOUNT.RIGHT_GRANTED:${p}`], `${p} ${why}`)
     assert.deepEqual(r(rights({ [p]: ['PC\\dh3-controller'] })), [`ACCOUNT.RIGHT_GRANTED:${p}`], p + ' by name')
   }
   for (const r of ['SeSystemtimePrivilege', 'SeSecurityPrivilege', 'SeCreateSymbolicLinkPrivilege', 'SeSystemEnvironmentPrivilege', 'SeTrustedCredManAccessPrivilege', 'SeDelegateSessionUserImpersonatePrivilege']) assert.ok(DENIED_RIGHTS.includes(r), r); assert.ok(!DENIED_RIGHTS.includes('SeIncreaseQuotaPrivilege'), 'left out: defaults not verified'); assert.equal(DENIED_RIGHTS.length, 17); assert.ok(DENIED_RIGHTS.includes('SeManageVolumePrivilege') && DENIED_RIGHTS.includes('SeRelabelPrivilege')); assert.deepEqual(r(rights({ SeDebugPrivilege: ['*S-1-1-0'] })), ['ACCOUNT.RIGHT_GRANTED:SeDebugPrivilege'], 'Everyone applies to every logon')
@@ -268,8 +271,14 @@ test('accounts check-roles (doc 93): every account of the custody map, its right
   // the Windows services
   assert.deepEqual(f({ services: services({ name: 'Evil', sid: sidOf('dh3-reader') }) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-reader']); assert.deepEqual(f({ services: services({ name: 'Other', sid: OWNER }) }), [], 'another account is not judged')
   for (const sid of [null, undefined, '', 'dh3-reader']) assert.deepEqual(f({ services: services({ name: 'Odd', sid }) }), ['ROLE.SERVICE_ACCOUNT_UNRESOLVED:Odd'], String(sid))
-  assert.deepEqual(f({ services: services({ name: 'CDPUserSvc_1', sid: null, idle: true }) }), [], 'a per-user service without a process runs as nobody'); assert.deepEqual(f({ services: services({ name: 'CDPUserSvc_1', sid: null, idle: false }) }), ['ROLE.SERVICE_ACCOUNT_UNRESOLVED:CDPUserSvc_1'], 'it runs, its owner is not known')
-  assert.deepEqual(f({ services: services({ name: 'CDPUserSvc_1', sid: sidOf('dh3-worker'), idle: false }) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-worker'], 'a per-user service of a role that is signed in'); assert.deepEqual(f({ services: services({ name: 'X', sid: sidOf('dh3-worker'), idle: true }) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-worker'], 'idle excuses only a missing account')
+  // a per-user service runs as whoever signed in. `_16d012` names the sign-in: without an account of its own it is judged by another one of the SAME sign-in, never excused by itself
+  const pu = (name, sid = null) => ({ name, sid, per_user: true }); const idle = pu('CDPUserSvc_16d012'); const unresolved = ['ROLE.SERVICE_ACCOUNT_UNRESOLVED:CDPUserSvc_16d012']
+  assert.deepEqual(f({ services: services(idle, pu('WpnUserService_16d012', OWNER)) }), [], 'the same sign-in is that of no role'); assert.deepEqual(f({ services: services(idle, pu('WpnUserService_16D012', OWNER)) }), [], 'upper or lower case')
+  assert.deepEqual(f({ services: services(idle, pu('WpnUserService_16d012', sidOf('dh3-worker'))) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-worker'], 'the sign-in of a role')
+  for (const [why, more] of [['alone', []], ['another sign-in', [pu('WpnUserService_16d013', OWNER)]], ['an ending inside a longer one', [pu('WpnUserService_116d012', OWNER)]], ['no per-user service', [{ name: 'WpnUserService_16d012', sid: OWNER, per_user: false }]]]) assert.deepEqual(f({ services: services(idle, ...more) }), unresolved, why)
+  assert.deepEqual(f({ services: services(idle, pu('WpnUserService_16d012')) }), [...unresolved, 'ROLE.SERVICE_ACCOUNT_UNRESOLVED:WpnUserService_16d012'], 'nobody of that sign-in is known'); assert.deepEqual(f({ services: services(idle, pu('WpnUserService_16d012', 'someone')) }), [...unresolved, 'ROLE.SERVICE_ACCOUNT_UNRESOLVED:WpnUserService_16d012'], 'a name is no SID')
+  assert.deepEqual(f({ services: services({ ...idle, per_user: false }, pu('WpnUserService_16d012', OWNER)) }), unresolved, 'only a per-user service has neighbours'); assert.deepEqual(f({ services: services({ ...idle, sid: '' }, pu('WpnUserService_16d012', OWNER)) }), unresolved, 'a broken answer is not a missing one')
+  assert.deepEqual(f({ services: services(pu('CDPUserSvc'), pu('WpnUserService', OWNER)) }), ['ROLE.SERVICE_ACCOUNT_UNRESOLVED:CDPUserSvc'], 'a name without a sign-in has no neighbours'); assert.deepEqual(f({ services: services(pu('X_1', sidOf('dh3-worker'))) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-worker'])
   for (const s of [null, [], services().slice(0, 19), [...services(), null], [...services(), { sid: SYSTEM_SID }]]) assert.deepEqual(f({ services: s }), ['ROLE.SERVICES_UNREADABLE'])
   // the command
   const asked = []; const collect = collectors({ account: (n) => { asked.push(n); return one(n) }, rights: () => full(), services: () => services() }); const out = []; const log = (l) => out.push(l)
@@ -282,7 +291,8 @@ test('accounts check-roles (doc 93): every account of the custody map, its right
 
 test('accounts check-roles: Windows names the account of every service (real Windows PowerShell on Windows)', (t) => {
   const s = hostCollectors.services(); if (process.platform !== 'win32') { assert.equal(s, null, 'no Windows folder: unknown, never guessed'); t.diagnostic('REAL_SERVICES_NOT_EXERCISED: not Windows'); return }
-  assert.ok(s.length >= 20 && s.some((x) => x.sid === SYSTEM_SID) && s.some((x) => x.sid === 'S-1-5-19')); assert.deepEqual(s.filter((x) => x.sid === null && x.idle !== true), [], 'every one is resolved, or is a per-user service without a process'); assert.ok(s.every((x) => x.idle === false || x.sid === null))
+  assert.ok(s.length >= 20 && s.some((x) => x.sid === SYSTEM_SID) && s.some((x) => x.sid === 'S-1-5-19')); assert.deepEqual(s.filter((x) => x.sid === null && x.per_user !== true), [], 'every one is resolved, or is a per-user service without a readable process'); assert.ok(s.every((x) => typeof x.per_user === 'boolean'))
+  const mine = hostCollectors.running().sid; for (const x of s.filter((y) => y.per_user && y.sid === mine)) assert.match(x.name, /_[0-9a-f]{1,16}$/i, 'the name ends with the sign-in')
 })
 
 test('accounts who: on Windows the SID, the name and the machine come from the process token', (t) => {

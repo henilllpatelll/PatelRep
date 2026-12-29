@@ -60,6 +60,8 @@ export function expectedTask(input) {
 
 /** The rights of a task folder the plan makes: SYSTEM and Administrators, inherited by the tasks in it (the folder of this host has them since 2026-12-27). */
 export const FOLDER_SDDL = 'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'
+/** the same rights in the words in which Windows gives them back (read from the folder of this host, 2026-12-27) */
+const FOLDER_SDDL_READ = FOLDER_SDDL.replace('D:P(', 'D:PAI(')
 /** The owner's PowerShell as short lines (<= 78 characters). Nothing here is executed by this tool. */
 export function planLines(input) {
   const e = expectedTask(input)
@@ -123,6 +125,12 @@ export function planLines(input) {
     `    $sd = '${FOLDER_SDDL}'`,
     "    $f = $s.GetFolder('\\').CreateFolder($tp.Trim('\\'), $sd)",
     '  }',
+    '  # An old folder may let others change the task in it. 4 = its rights.',
+    '  $sd = $f.GetSecurityDescriptor(4)',
+    '  $ok = @(',
+    `    '${FOLDER_SDDL}',`,
+    `    '${FOLDER_SDDL_READ}')`,
+    '  if ($ok -cnotcontains $sd) { throw "rights of the folder: $sd" }',
     '  $new = {',
     '    $b = New-Object byte[] 36',
     '    $r = [Security.Cryptography.RandomNumberGenerator]::Create()',
@@ -139,12 +147,13 @@ export function planLines(input) {
     '    # 2 = only a new task, never replaces one; 2 = S4U',
     '    $f.RegisterTaskDefinition($tn, $d, 2, $id,',
     '      $c.Password, 2) | Out-Null',
+    "    'the task is registered'",
     '  } finally {',
     '    # In every case: a last password that nobody has.',
     '    $pw = $null; $c = $null',
     '    Set-LocalUser -Name $u.Name -Password (& $new)',
     '  }',
-    "  'registered; now run the read-only check (same arguments, no SID)'",
+    "  'done; now run the read-only check (same arguments, no SID)'",
     '}',
   ]
 }
@@ -183,7 +192,7 @@ export function parseTaskXml(text) {
 }
 
 const leaf = (n) => n.children.length === 0
-const SETTINGS_REQUIRED = Object.freeze({ MultipleInstancesPolicy: 'IgnoreNew', DisallowStartIfOnBatteries: 'false', StopIfGoingOnBatteries: 'false', ExecutionTimeLimit: 'PT0S' }) // Windows' own default is another value: absent is wrong
+const SETTINGS_REQUIRED = Object.freeze({ MultipleInstancesPolicy: 'IgnoreNew', DisallowStartIfOnBatteries: 'false', StopIfGoingOnBatteries: 'false', ExecutionTimeLimit: 'PT0S' }) // must be written out: for the last three Windows' own default is another value, the first one is asked for in so many words
 const SETTINGS_OPTIONAL = Object.freeze({ Enabled: 'true', AllowHardTerminate: 'true', StartWhenAvailable: 'false', RunOnlyIfNetworkAvailable: 'false', AllowStartOnDemand: 'true', Hidden: 'false', RunOnlyIfIdle: 'false', WakeToRun: 'false', Priority: '7',
   DisallowStartOnRemoteAppSession: 'false' })
 const SETTINGS_IGNORED = Object.freeze(['IdleSettings', 'UseUnifiedSchedulingEngine']) // values do not change what runs: no idle condition is set (RunOnlyIfIdle must be false above)
@@ -223,7 +232,7 @@ export function taskProblems(xmlText, expected) {
       if (want === null) p.push(c.name === 'RestartOnFailure' ? 'TASK.RESTART_ON_FAILURE' : `TASK.SETTING_UNEXPECTED:${c.name}`)
       else if (!leaf(c) || c.text !== want) p.push(`TASK.SETTING_VALUE:${c.name}`)
     }
-    for (const k of Object.keys(SETTINGS_REQUIRED)) if (!seen.has(k)) p.push(`TASK.SETTING_MISSING:${k}`) // its default is another value
+    for (const k of Object.keys(SETTINGS_REQUIRED)) if (!seen.has(k)) p.push(`TASK.SETTING_MISSING:${k}`)
   }
   const ac = top.get('Actions')
   if (ac) {
