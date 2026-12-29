@@ -298,9 +298,9 @@ test('E-13 transport: the acceptance surface served by the pinned pipe helper at
     assert.equal(s.ok, true, s.code)
     try {
       const out = await run(S, A); assert.equal(out.record.complete, expectOk, `${clientSid === ACC ? 'acceptance principal' : 'controller'}: ${JSON.stringify(out.record.calls)}`)
-      if (expectOk) { assert.equal(out.record.service.measured_sid, sid(3), 'the server SID measured by the pinned helper'); assert.equal(s.evidence(out.record.grant_id)[0].outcome, 'answered') }
+      if (expectOk) { assert.equal(out.record.service.measured_sid, sid(3), 'the server SID measured by the pinned helper'); assert.deepEqual([out.record.version, out.record.service.measured_by], [2, 'pipe-owner-and-access-list'], 'the record says what the measurement rests on'); assert.equal(s.evidence(out.record.grant_id)[0].outcome, 'answered') }
       else assert.ok(s.server.refusals().includes('PIPE.CLIENT_NOT_ALLOWED'), 'the helper itself refused the controller')
-      if (expectOk) { const wrong = await run(S, A, sid(8)); assert.equal(wrong.record.calls[0].code, 'ACCEPTANCE.SERVER_NOT_AUTHENTICATED', 'an endpoint whose measured account is not the expected service is never sent to') }
+      if (expectOk) { const wrong = await run(S, A, sid(8)); assert.equal(wrong.record.calls[0].transport_code, 'PIPE.SERVER_NOT_EXPECTED_ACCOUNT', 'the record keeps why the transport refused (doc 92)'); assert.deepEqual([wrong.record.service.measured_sid, wrong.record.service.measured_by], [null, null]); assert.equal(wrong.record.calls[0].code, 'ACCEPTANCE.SERVER_NOT_AUTHENTICATED', 'an endpoint whose measured account is not the expected service is never sent to') }
     } finally { await s.close() }
   }
   // the controller-facing reader service and an issuer surface (both allow: the controller) refuse the acceptance principal at the helper; no verifier trusts an acceptance connection

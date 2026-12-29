@@ -71,7 +71,8 @@ export const GAMMA_MUTATIONS = [
   ["M366 E-4: a service helper running in another account than the role's provisioned one is accepted", "transports/pipe-helper.mjs", "if (l.self_sid !== self.sid) return stop('PIPE.SERVICE_NOT_PROVISIONED_ACCOUNT')", "if (false) return stop('PIPE.SERVICE_NOT_PROVISIONED_ACCOUNT')", "v3h-pipe-peer-authentication"],
   ["M367 E-4: a multiplexed frame larger than the bound is buffered", "transports/pipe-helper.mjs", "if (len > MAX_MUX_PAYLOAD) return stop('PIPE.MUX_FRAME_TOO_LARGE')", "if (false) return stop('PIPE.MUX_FRAME_TOO_LARGE')", "v3h-pipe-peer-authentication"],
   ["M368 E-4: an unterminated helper report is buffered without bound", "transports/pipe-helper.mjs", "if (i < 0) { if (head.length > MAX_AUTH_LINE_BYTES) refuse('PIPE.HELPER_REPORT_INVALID', true); return }", "if (i < 0) { return }", "v3h-pipe-peer-authentication"],
-  ["M369 E-4 (native source): the client no longer re-checks the server pid after holding its handle", "native/dh3-pipe-helper.cs", "            uint pid2; if (!GetNamedPipeServerProcessId(h, out pid2) || pid2 != pid) throw new Refusal(\"PIPE.SERVER_PID_CHANGED\");", "            uint pid2 = 0;", "v3h-pipe-peer-authentication"],
+  // doc 92 AMENDMENT: the client no longer opens the server process, so the pid re-check this mutant removed is gone with its code; the same identity (E-4) now rests on the owner of the pipe, whose check it removes
+  ["M369 E-4 (native source): the client no longer demands the expected account as owner of the pipe", "native/dh3-pipe-helper.cs", "        if (actual.Owner == null || !string.Equals(actual.Owner.Value, expectSid, StringComparison.Ordinal)) throw new Refusal(\"PIPE.SERVER_NOT_EXPECTED_ACCOUNT\");\n", "", "v3h-pipe-peer-authentication"],
   ["M370 E-4 (native source): a failed revert of the client impersonation no longer ends the process", "native/dh3-pipe-helper.cs", "finally { if (!RevertToSelf()) Environment.FailFast(", "finally { if (false) Environment.FailFast(", "v3h-pipe-peer-authentication"],
   ["M371 E-4 (native source): the pipe DACL lets the client account create instances", "native/dh3-pipe-helper.cs", "\"D:P(A;;0x0012008B;;;\" + allowSid", "\"D:P(A;;GA;;;\" + allowSid", "v3h-pipe-peer-authentication"],
   ["M372 E-4 (native source): the client lets the server impersonate it (not identification-only)", "native/dh3-pipe-helper.cs", "FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION", "FILE_FLAG_OVERLAPPED", "v3h-pipe-peer-authentication"],
@@ -783,6 +784,15 @@ export const GAMMA_MUTATIONS = [
   ["M1033 GitHub reads: reads go on after the first failure","transports/github/github-client.mjs","while (!failed && next < items.length)","while (next < items.length)","v3e2-github-services"],
   ["M1034 GitHub reads: the head of a V3 pull request is no candidate's head","transports/github/reader-handlers.mjs","...prs.map((x) => x.head_sha), ","","v3e2-github-services"],
   ["M1035 GitHub reads: a CI run on main joins the view without a complete listing of its jobs","transports/github/reader-handlers.mjs",".filter((x) => x.l.ok)","","v3e2-github-services"],
+  // ---- doc 92: the client proves the account of the server from the pipe object
+  ["M1036 doc 92: an access list that is not protected is accepted", "native/dh3-pipe-helper.cs", "(actual.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 || ", "", "v3h-pipe-peer-authentication"],
+  ["M1037 doc 92: extra entries in the access list are accepted", "native/dh3-pipe-helper.cs", "        if (found.Count != want.Count) throw new Refusal(\"PIPE.SERVER_DACL_NOT_EXPECTED\");\n", "", "v3h-pipe-peer-authentication"],
+  ["M1038 doc 92: the entries of the access list are not compared", "native/dh3-pipe-helper.cs", "if (!string.Equals(found[i], want[i], StringComparison.Ordinal)) throw", "if (false) throw", "v3h-pipe-peer-authentication"],
+  ["M1039 doc 92: only the account of an entry is compared, not its kind, flags and rights", "native/dh3-pipe-helper.cs", "ace.GetBinaryForm(b, 0); all.Add(Convert.ToBase64String(b));", "all.Add(((KnownAce)ace).SecurityIdentifier.Value);", "v3h-pipe-peer-authentication"],
+  ["M1040 doc 92: a client accepts its own account as the server", "native/dh3-pipe-helper.cs", "        if (string.Equals(selfSid, expectSid, StringComparison.Ordinal)) throw new Refusal(\"PIPE.SERVICE_IN_CLIENT_ACCOUNT\"); // nothing was opened yet\n", "", "v3h-pipe-peer-authentication"],
+  ["M1041 doc 92: the report names the account that was asked for, not the owner that was read", "native/dh3-pipe-helper.cs", "\\\"server_sid\\\":\" + Str(ownerSid)", "\\\"server_sid\\\":\" + Str(expectSid)", "v3h-pipe-peer-authentication"],
+  ["M1042 doc 92: the driver accepts a report that rests on another proof", "transports/pipe-helper.mjs", " || r.server_proof !== SERVER_PROOF", "", "v3h-pipe-peer-authentication"],
+  ["M1043 doc 92: the record of a refused connection loses the code of the transport", "ops/acceptance/acceptance-client.mjs", "if (typeof sock.code === 'string' && TRANSPORT_CODE.test(sock.code)) row.transport_code = sock.code; ", "", "v3l-acceptance-client"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -798,7 +808,7 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M353: S('E-3 controller exclusion'), M354: S('E-3 controller exclusion'), M355: S('reader assembly: fails closed'), M356: S('reader assembly: fails closed'), M357: S('E-3 owner decisions'), M358: S('E-3 owner decisions'),
   M359: S('E-3 wiring'), M360: S('E-3 restore admission'), M361: S('reader assembly: fails closed'), M362: S('E-3 release authority'),
   M363: S('E-4 client side'), M364: S('E-4 client side'), M365: S('E-4 verifiers trust only'), M366: S('E-4 server side'), M367: S('E-4 server side'), M368: S('E-4 client side'),
-  M369: S('E-4 static'), M370: S('E-4 static'), M371: S('E-4 static'), M372: S('E-4 static'),
+  M369: S('doc 92 static'), M370: S('E-4 static'), M371: S('E-4 static'), M372: S('E-4 static'),
   M373: S('E-5 custody classes'), M374: S('the issuer process refuses to start'), M375: S('a server that is not the issuer account'), M376: S('Gamma R-G-4: the admission binds'), M377: S('Gamma E-12 login relay'),
   M378: S('Gamma E-12 proxy backpressure, client to upstream'), M379: S('Gamma E-12 proxy termination'), M380: S('Gamma E-12 proxy termination'), M381: S('Gamma E-12 proxy process'), M382: S('Gamma E-12 proxy process'),
   M383: S('Gamma E-6 sessions'), M384: S('Gamma E-6 sessions'), M385: S('Gamma E-6 review'), M386: S('Gamma E-6 sessions'), M387: S('Gamma E-6 lifecycle'), M388: S('Gamma E-6 lifecycle'), M389: S('Gamma E-6 sessions'),
@@ -1306,4 +1316,12 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1033: S("bounded parallel reads"),
   M1034: S("reader view on the shape of real GitHub"),
   M1035: S("reader view on the shape of real GitHub"),
+  M1036: S("doc 92 static"),
+  M1037: S("doc 92 static"),
+  M1038: S("doc 92 static"),
+  M1039: S("doc 92 static"),
+  M1040: S("doc 92 static"),
+  M1041: S("doc 92 static"),
+  M1042: S("E-4 client side: a server measured as another account"),
+  M1043: S("E-13 transport: the acceptance surface served by the pinned pipe helper"),
 })

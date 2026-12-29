@@ -5,7 +5,7 @@
 import { createPublicKey, verify as edVerify } from 'node:crypto'
 import { digestOf } from '../../lib/canonical.mjs'
 import { grantMessage } from '../../transports/acceptance-scope.mjs'
-import { ACCEPTANCE_EVIDENCE_SCHEMA } from './acceptance-client.mjs'
+import { ACCEPTANCE_EVIDENCE_SCHEMA, ACCEPTANCE_EVIDENCE_VERSION } from './acceptance-client.mjs'
 
 export const STILL_REQUIRED = Object.freeze(['owner attestation of the run', 'independent review of the evidence', 'register-closure PR and human merge'])
 const RECORD_FIELDS = ['gate', 'baseline', 'policy_revision', 'runtime_closure', 'transport_pins_digest', 'helper_pins_digest', 'grant_id', 'principal_sid']
@@ -21,7 +21,7 @@ export function checkAcceptanceEvidence({ envelope, record, bodies, serviceRows,
     if (!g || !s || s.alg !== 'ed25519' || typeof trustRoot?.public_key !== 'string' || s.key_id !== trustRoot.key_id) return no('ACCEPTANCE_EVIDENCE.GRANT_NOT_OWNER_SIGNED')
     let signed = false; try { signed = edVerify(null, grantMessage(g), createPublicKey({ key: Buffer.from(trustRoot.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(String(s.value), 'base64')) } catch { signed = false }
     if (!signed) return no('ACCEPTANCE_EVIDENCE.GRANT_NOT_OWNER_SIGNED')
-    if (record?.schema !== ACCEPTANCE_EVIDENCE_SCHEMA || record.version !== 1 || RECORD_FIELDS.some((k) => record[k] !== g[k]) || record.grant_digest !== digestOf(envelope)) return no('ACCEPTANCE_EVIDENCE.RECORD_NOT_THE_GRANT')
+    if (record?.schema !== ACCEPTANCE_EVIDENCE_SCHEMA || record.version !== ACCEPTANCE_EVIDENCE_VERSION || RECORD_FIELDS.some((k) => record[k] !== g[k]) || record.grant_digest !== digestOf(envelope)) return no('ACCEPTANCE_EVIDENCE.RECORD_NOT_THE_GRANT')
     if (record.complete !== true || !Array.isArray(record.calls) || record.calls.length !== g.calls.length) return no('ACCEPTANCE_EVIDENCE.INCOMPLETE')
     // the client's record alone is never enough: the service's own rows are required
     if (!Array.isArray(serviceRows) || serviceRows.length === 0) return no('ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISSING')

@@ -1,7 +1,7 @@
-// Developer Harness V3 (Gamma E-4, AC-1) — the NODE DRIVER of the reviewed native pipe helper (native/dh3-pipe-helper.cs). Peer identity on every account-service connection is the token-user SID the
-// helper measures from the kernel, on BOTH sides, and nothing else (no shared secret, no fallback):
+// Developer Harness V3 (Gamma E-4, AC-1) — the NODE DRIVER of the reviewed native pipe helper (native/dh3-pipe-helper.cs). Peer identity on every account-service connection is the account SID the
+// helper measures from the kernel, on BOTH sides, and nothing else (no shared secret, no fallback): the server's from the owner and exact access list of the pipe object, the client's from its token (doc 92):
 //   * CLIENT (controller): `createPipeConnector({authority})` — the helper runs ONLY under the SIGNED policy's `native_helpers.pipe` pin (re-hashed before every spawn; the running image must report the
-//     pinned digest). It proves the server's token-user SID (held process handle, pid re-checked) before relaying; this driver then requires the report to name EXACTLY the provisioned SID. Until that
+//     pinned digest). It proves the server's account by the pipe object (owner = that account, protected access list = exactly the one `serve` sets) before relaying; this driver then requires the report to name EXACTLY the provisioned SID and that proof. Until that
 //     report is accepted the socket emits nothing and accepts no write: no application byte can precede authentication. `peerVerifier` trusts ONLY sockets authenticated here.
 //   * SERVER (account service): `servePipe` / `servePipeAccountService` — the helper owns the pipe (first instance, restrictive DACL, client impersonation + revert) and admits only the policy's CONTROLLER
 //     account; this driver requires the helper's own account to be the role's provisioned account, demultiplexes the bounded frame stream into per-connection sockets and `pipeClientVerifier` trusts ONLY
@@ -22,8 +22,10 @@ const HEADER = 9
 const SID = /^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$/
 const HEX64 = /^[0-9a-f]{64}$/
 const CODE = /^(PIPE|NATIVE|PROCESS)\.[A-Z0-9_]{1,60}$/
-const PEER_IDENTITY_CODES = Object.freeze(['PIPE.SERVER_NOT_EXPECTED_ACCOUNT', 'PIPE.SERVER_PID_CHANGED', 'PIPE.SERVER_EXITED', 'PIPE.SERVER_NOT_QUERYABLE', 'PIPE.SERVER_PID_UNREADABLE', 'PROCESS.NATIVE_HELPER_NOT_PINNED_IDENTITY', 'PIPE.HELPER_REPORT_INVALID'])
-const SERVER_AUTH = new WeakMap() // client socket -> { server_sid, server_pid }   (only this module adds)
+const PEER_IDENTITY_CODES = Object.freeze(['PIPE.SERVER_NOT_EXPECTED_ACCOUNT', 'PIPE.SERVER_DACL_NOT_EXPECTED', 'PIPE.SERVER_SECURITY_UNREADABLE', 'PIPE.SERVICE_IN_CLIENT_ACCOUNT', 'PIPE.TOKEN_UNREADABLE', 'PIPE.SERVER_PID_UNREADABLE', 'PROCESS.NATIVE_HELPER_NOT_PINNED_IDENTITY', 'PIPE.HELPER_REPORT_INVALID'])
+/** What `server_sid` rests on. The report must name it: a helper that proves the server in another way is not the reviewed one. */
+export const SERVER_PROOF = 'pipe-owner-and-access-list'
+const SERVER_AUTH = new WeakMap() // client socket -> { server_sid, server_pid (information only), server_proof }   (only this module adds)
 const CLIENT_AUTH = new WeakMap() // server-side connection -> { client_sid, client_pid }
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const exactKeys = (o, keys) => plain(o) && Object.keys(o).sort().join() === [...keys].sort().join()
@@ -80,10 +82,10 @@ export function createPipeConnector({ authority, launcher = null, timeoutMs = 10
         let r; try { r = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(head.subarray(0, i))) } catch { return refuse('PIPE.HELPER_REPORT_INVALID', true) }
         clearTimeout(timer)
         if (plain(r) && Object.keys(r).length === 1 && typeof r.error === 'string') { const c = CODE.test(r.error) ? r.error : 'NATIVE.HELPER_ERROR'; return refuse(c, PEER_IDENTITY_CODES.includes(c)) }
-        if (!exactKeys(r, ['event', 'helper_sha256', 'server_pid', 'server_sid']) || r.event !== 'connected' || !HEX64.test(String(r.helper_sha256)) || !Number.isSafeInteger(r.server_pid) || r.server_pid < 1 || typeof r.server_sid !== 'string') return refuse('PIPE.HELPER_REPORT_INVALID', true)
+        if (!exactKeys(r, ['event', 'helper_sha256', 'server_pid', 'server_proof', 'server_sid']) || r.event !== 'connected' || r.server_proof !== SERVER_PROOF || !HEX64.test(String(r.helper_sha256)) || !Number.isSafeInteger(r.server_pid) || r.server_pid < 1 || typeof r.server_sid !== 'string') return refuse('PIPE.HELPER_REPORT_INVALID', true)
         if (r.helper_sha256 !== v.sha256) return refuse('PROCESS.NATIVE_HELPER_NOT_PINNED_IDENTITY', true)
         if (r.server_sid !== expectedSid) return refuse('PIPE.SERVER_NOT_EXPECTED_ACCOUNT', true) // the native helper refuses first; this is the driver's own check of its report
-        SERVER_AUTH.set(sock, Object.freeze({ server_sid: r.server_sid, server_pid: r.server_pid })); sock.connected = true; sock.emit('connect')
+        SERVER_AUTH.set(sock, Object.freeze({ server_sid: r.server_sid, server_pid: r.server_pid, server_proof: r.server_proof })); sock.connected = true; sock.emit('connect')
         const rest = head.subarray(i + 1); head = null; if (rest.length) sock.emit('data', rest)
       })
     })

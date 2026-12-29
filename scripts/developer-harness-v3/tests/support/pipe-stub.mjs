@@ -20,7 +20,7 @@ if (a[0] === 'connect') {
   sock.on('connect', () => {
     const measured = SIDS[handleOf(ep)] || 'S-1-5-21-0-0-0-0'
     if (measured !== expect) { line({ error: 'PIPE.SERVER_NOT_EXPECTED_ACCOUNT' }); process.exit(2) }
-    sock.write(Buffer.from([1])); line({ event: 'connected', helper_sha256: self, server_pid: process.pid, server_sid: measured }); relaying = true
+    sock.write(Buffer.from([1])); line({ event: 'connected', helper_sha256: self, server_pid: process.pid, server_proof: 'pipe-owner-and-access-list', server_sid: measured }); relaying = true
     process.stdin.on('data', (d) => sock.write(d)); sock.on('data', (d) => process.stdout.write(d)); sock.on('close', () => process.exit(0))
   })
 } else {
