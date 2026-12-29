@@ -23,7 +23,8 @@
 // equal to the tree read); a claim seen at two commits in this process is `moved` (invalid); (d) coverage is stated PER WORKFLOW and the fence is pinned PER WORKFLOW (W8 order: release, rollback); (e) each
 // production run carries the blob of its workflow at the run's own head (the definition that ran).
 import { createHash, randomBytes } from 'node:crypto'
-import { githubError, mapBounded, repoPath, readBounded } from './github-client.mjs'
+import { githubError, mapBounded, repoPath } from './github-client.mjs'
+import { identityAccept, identityDocument } from './production-view.mjs'
 import { bodyForDigest } from './broker-handlers.mjs'
 import { normalizeJobsListing } from '../../orchestrator/live/reader-jobs.mjs'
 import { canonicalize } from '../../lib/canonical.mjs'
@@ -38,7 +39,7 @@ const refuse = (op) => githubError(`READER.ARGS_REFUSED:${op.toUpperCase()}`.sli
 const exactKeys = (o, keys) => plain(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k))
 export const READER_WORKFLOWS = Object.freeze({ ci: '.github/workflows/ci.yml', mobile: '.github/workflows/mobile-ci.yml', staging: '.github/workflows/staging-candidate.yml' })
 export const PRODUCTION_WORKFLOWS = Object.freeze(['.github/workflows/production-release.yml', '.github/workflows/production-rollback.yml'])
-export const READER_DEFAULTS = Object.freeze({ windowMs: 7 * 24 * 3600_000, maxRunsPerWorkflow: 1000, maxAttempts: 5, maxLogBytes: 1024 * 1024, maxFailedLogs: 5, maxRuntimeBytes: 16 * 1024,
+export const READER_DEFAULTS = Object.freeze({ windowMs: 7 * 24 * 3600_000, maxRunsPerWorkflow: 1000, maxAttempts: 5, maxLogBytes: 1024 * 1024, maxFailedLogs: 5,
   logHosts: Object.freeze(['.actions.githubusercontent.com', '.blob.core.windows.net']), maxClaims: 5000, maxCommitPages: 5, maxMainHeads: 20 })
 /** E-2: the V3 production modes as the reader reads them: workflow, run-name grammar (production-release.yml / production-rollback.yml `run-name`), request id shape, the V3 App actor. */
 export const PRODUCTION_MODES = Object.freeze({
@@ -59,7 +60,7 @@ export function normalizeRun(r, workflow) {
   const created = ms(r.created_at); const started = r.run_started_at ? ms(r.run_started_at) : null
   if (created === null || (r.run_started_at && started === null)) throw githubError('READER.RUN_MALFORMED')
   const prs = Array.isArray(r.pull_requests) ? r.pull_requests.filter((x) => posInt(x?.number)) : []
-  return { id: r.id, workflow, event: String(r.event ?? ''), head_sha: r.head_sha, head_branch: typeof r.head_branch === 'string' ? r.head_branch : null, pr_number: prs.length === 1 ? prs[0].number : null,
+  return { id: r.id, workflow, event: String(r.event ?? ''), head_sha: r.head_sha, head_branch: typeof r.head_branch === 'string' ? r.head_branch : null, head_repository: typeof r.head_repository?.full_name === 'string' ? r.head_repository.full_name : null, pr_number: prs.length === 1 ? prs[0].number : null,
     attempt: r.run_attempt, status: String(r.status ?? ''), conclusion: r.conclusion ?? null, created_at: created, ...(started !== null ? { started_at: started } : {}), check_suite_id: r.check_suite_id,
     display_title: typeof r.display_title === 'string' ? r.display_title.slice(0, 300) : '' }
 }
@@ -174,17 +175,18 @@ export function createReaderHandlers({ client, clock = Date.now, windowMs = READ
     const refs = {}; for (const r of refsJson) { const b = String(r?.ref ?? '').replace(/^refs\/heads\//, ''); if (BRANCH.test(b) && SHA.test(r?.object?.sha ?? '')) refs[b] = r.object.sha }
     const prs = (await client.paginate({ path: p('pulls'), query: { state: 'all', base: 'main', sort: 'created', direction: 'desc' }, signal, pages: 10 })).items.filter((x) => BRANCH.test(x?.head?.ref ?? '') && x?.head?.repo?.full_name === R).map(normalizePull)
     const all = (await mapBounded(Object.values(READER_WORKFLOWS), (wf) => runsOf(wf, { signal }))).flat()
-    const runs = all.filter((r) => r.workflow === READER_WORKFLOWS.staging || BRANCH.test(r.head_branch ?? '')) // the delivery reads V3 candidate runs (dh3/*) and the shared Staging Candidate group
+    const candidate = (r) => BRANCH.test(r.head_branch ?? '') && r.head_repository === R // a branch NAME proves nothing: only a dh3/* branch of this repository is a V3 candidate
+    const runs = all.filter((r) => r.workflow === READER_WORKFLOWS.staging || candidate(r)) // the delivery reads V3 candidate runs and the WHOLE shared Staging Candidate group (busy is busy, whoever started it)
     const trusted_workflow_blobs = {}; const trusted = await mapBounded(Object.values(READER_WORKFLOWS), (wf) => blobAt(wf, main, signal)); Object.values(READER_WORKFLOWS).forEach((wf, i) => { trusted_workflow_blobs[wf] = trusted[i] })
     // Doc 89 §3: jobs and checks are read only for the runs a V3 candidate can have: those at the head of a dh3/* ref, of a V3 pull or of a dh3/* run. On GitHub a Staging Candidate run carries MAIN's commit
     // (R-35): it stays in `runs` (is the shared staging group busy?) and costs no further request.
-    const heads = new Set([...Object.values(refs), ...prs.map((x) => x.head_sha), ...runs.filter((r) => BRANCH.test(r.head_branch ?? '')).map((r) => r.head_sha)])
+    const heads = new Set([...Object.values(refs), ...prs.map((x) => x.head_sha), ...runs.filter(candidate).map((r) => r.head_sha)])
     const read = runs.filter((r) => heads.has(r.head_sha)); const attempts = read.flatMap((r) => Array.from({ length: Math.min(r.attempt, READER_DEFAULTS.maxAttempts) }, (_, i) => [r.id, i + 1]))
     // Gamma C-8 (E-2 release ancestry): the CI Gate of the commits main was pushed to — the release reader admits a release target only with it — read for the newest `maxMainHeads` CI push runs on main and
     // bound to a run ONLY through that run's own COMPLETE jobs listing of its latest attempt (R-38: an API-created check run binds to no job and is not included at all)
     const mainRuns = all.filter((r) => r.workflow === READER_WORKFLOWS.ci && r.head_branch === 'main' && r.event === 'push').sort((a, b) => b.created_at - a.created_at || b.id - a.id).slice(0, READER_DEFAULTS.maxMainHeads)
     const listings = await mapBounded([...attempts, ...mainRuns.map((r) => [r.id, r.attempt])], ([id, attempt]) => jobsOf(id, attempt, signal))
-    const mainRead = mainRuns.map((r, i) => ({ r, l: listings[attempts.length + i] })).filter((x) => x.l.ok)
+    const mainRead = mainRuns.map((r, i) => ({ r, l: listings[attempts.length + i] })) // a run whose jobs could not be read stays in the view with its incomplete listing: leaving it out would let an older run speak for the commit
     // Gamma S8 (D1, R-38): the run, the definition that ran (its workflow blob at its head) and its COMPLETE jobs listing join the view, so the release admission judges the CI Gate exactly like a delivery
     // check (required-checks.mjs checkState: the github-actions app, a job's own check run of this run attempt, the trusted ci.yml definition, a push on main of the exact target)
     runs.push(...mainRead.map((x) => x.r))
@@ -198,7 +200,7 @@ export function createReaderHandlers({ client, clock = Date.now, windowMs = READ
       run_id: j ? j.run_id : null, attempt: j ? j.run_attempt : null, completed_at: ms(c.completed_at) }) }
     const wellFormed = (c) => { if (!plain(c) || !posInt(c.id)) throw githubError('READER.CHECK_MALFORMED') }
     for (const c of (await mapBounded([...new Set(read.map((r) => r.head_sha))], (sha) => checksOf(sha, signal))).flat()) { wellFormed(c); add(c, byCheckRun.get(c.id)) } // R-38: a check run is attributable ONLY through the job whose check run it is; otherwise it binds to no run (run_id null) and never counts
-    const suites = await mapBounded(mainRead, (x) => suiteChecksOf(x.r.check_suite_id, signal))
+    const suites = await mapBounded(mainRead, (x) => (x.l.ok ? suiteChecksOf(x.r.check_suite_id, signal) : [])) // no complete listing, no check of that run
     for (const [i, { r, l }] of mainRead.entries()) {
       const own = new Map(l.jobs.map((j) => [j.check_run_id, j]))
       for (const c of suites[i]) { wellFormed(c); const j = own.get(c.id); if (!j || seen.has(c.id) || c.head_sha !== r.head_sha) continue; add(c, j) }
@@ -304,10 +306,10 @@ export function createReaderHandlers({ client, clock = Date.now, windowMs = READ
         const identities = {}
         for (const e of endpoints) {
           const at = (x) => { identities[e.name] = { url: e.url, ...x } } // every answer names the address it came from
-          let res; try { res = await fetchImpl(e.url, { method: 'GET', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), headers: { accept: 'application/json' } }) } catch { at({ reachable: false }); continue }
+          let res; try { res = await fetchImpl(e.url, { method: 'GET', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), headers: { accept: identityAccept(e.name) } }) } catch { at({ reachable: false }); continue }
           if (res.status !== 200) { at({ reachable: false, status: res.status }); continue }
-          let j = null; try { j = JSON.parse(await readBounded(res, READER_DEFAULTS.maxRuntimeBytes)) } catch { j = null }
-          at(plain(j) ? { reachable: true, identity: j } : { reachable: false })
+          const j = await identityDocument(e.name, res)
+          at(j !== null ? { reachable: true, identity: j } : { reachable: false })
         }
         return { identities }
       }),

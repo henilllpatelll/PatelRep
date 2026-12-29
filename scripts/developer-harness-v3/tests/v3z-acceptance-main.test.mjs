@@ -119,7 +119,7 @@ SCENARIOS.run = async () => {
   for (const x of r.out.results) {
     const envelope = read(P.grant(x.gate)); assert.equal(x.folder, P.run(x.gate, digestOf(envelope))); assert.deepEqual(readdirSync(x.folder).sort(), ['bodies.json', 'grant.json', 'record.json', 'request.json'])
     const [grant, record, bodies, request] = ['grant', 'record', 'bodies', 'request'].map((n) => read(path.join(x.folder, `${n}.json`))); assert.deepEqual(grant, envelope); assert.equal(digestOf(record), x.record_digest); assert.deepEqual(request.calls, EXPECTED[x.gate]); assert.equal(acceptanceRequestProblem(request), null)
-    assert.equal(record.service.measured_sid, RUN); const own = rows.filter((y) => y.grant_id === x.grant_id); const c = (o) => checkAcceptanceEvidence({ envelope: grant, record, bodies, serviceRows: own, trustRoot: f.signed.plainRoot, ...o })
+    assert.equal(record.service.measured_sid, RUN); const own = rows.filter((y) => y.grant_id === x.grant_id); const c = (o) => checkAcceptanceEvidence({ envelope: grant, record, bodies, serviceRows: own, trustRoot: f.signed.plainRoot, serviceSid: RUN, ...o })
     assert.deepEqual([c().ok, c().status, c().closes_gate], [true, 'SERVICE_EVIDENCE_CONSISTENT', false], `${x.gate}: ${c().code}`); assert.equal(c({ serviceRows: rows.filter((y) => y.grant_id !== x.grant_id) }).ok, false, 'the rows of the other grants are not its rows'); all[x.gate] = bodies
   }
   assert.deepEqual(all['G-PRODUCTION-READER'][1].identities, Object.fromEntries(['api', 'ready', 'web'].map((n) => [n, { url: f.config.production_urls[n], reachable: false, status: 404 }])), 'each answer names the address it came from')

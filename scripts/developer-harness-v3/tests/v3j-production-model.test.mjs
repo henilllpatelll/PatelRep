@@ -6,7 +6,9 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { crc32 } from 'node:zlib'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
-import { createProductionModel, memoryHealthStore, singleJsonArchive } from '../transports/github/production-view.mjs'
+import { MODEL_LIMITS, createProductionModel, memoryHealthStore, singleJsonArchive, webIdentityOf } from '../transports/github/production-view.mjs'
+import { createReaderHandlers } from '../transports/github/reader-handlers.mjs'
+import { webPage } from './support/fake-github-world.mjs'
 import { WORKFLOWS } from '../orchestrator/release/release-contract.mjs'
 
 const REPO = 'henilllpatelll/PatelRep'; const S = (c) => c.repeat(40); const REQ = `v3-rel-${'a'.repeat(24)}`
@@ -19,7 +21,7 @@ function zip(name, obj) {
   return Buffer.concat([lh, n, data, cd, n, eo])
 }
 const reply = (status, body, headers = {}) => new Response(body === null ? null : Buffer.isBuffer(body) ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } })
-function world({ tamperDigest = false, renamed = false } = {}) {
+function world({ tamperDigest = false, renamed = false, web = null } = {}) {
   const evidence = { schema: 'patelrep.production-release-evidence.v1', source: { automation_source_run_id: REQ }, candidate: { release_sha: S('b'), version: 'v1.0.1' }, disposition: 'released', production_verified: true, mutations: {} }
   const stab = { schema: 'patelrep.production-release-stabilization.v1', source_release: { run_id: '501' }, classification: 'post_release_regression' }
   const incident = { schema: 'patelrep.production-incident.v1', source_release: { run_id: '501' }, classification: 'post_release_regression', candidate: { release_sha: S('b') } }
@@ -29,7 +31,7 @@ function world({ tamperDigest = false, renamed = false } = {}) {
   for (const [run, set] of Object.entries(arts)) meta[run] = Object.entries(set).map(([name, bytes]) => { const id = (n += 1); ids.set(id, bytes); return { id, name, expired: false, digest: `sha256:${tamperDigest && name === 'production-release-incident' ? '0'.repeat(64) : createHash('sha256').update(bytes).digest('hex')}` } })
   const identity = { 'https://api.example.invalid/identity': { status: 'ok', db: 'ok', environment: 'production', release_sha: S('c'), release_version: 'v1.0.0' }, 'https://api.example.invalid/ready': { status: 'ready', database: 'compatible', release_sha: S('c') }, 'https://web.example.invalid/identity': { release_sha: S('c'), release_version: 'v1.0.0', api_url: 'https://noble-cooperation-production.up.railway.app' } }
   const fetchImpl = async (url) => {
-    const u = new URL(url); if (identity[url]) return reply(200, identity[url])
+    const u = new URL(url); if (u.host === 'web.example.invalid') return web ? web() : webPage(identity[url]); if (identity[url]) return reply(200, identity[url])
     if (u.hostname.endsWith('.blob.core.windows.net')) return reply(200, ids.get(Number(u.pathname.slice(2))), { 'content-type': 'application/zip' })
     const path = u.pathname.replace(`/repos/${REPO}`, '')
     let m
@@ -69,4 +71,28 @@ test('Gamma E-2 production model refuses whole: an artifact whose bytes are not 
   const good = zip('a.json', { x: 1 }); assert.deepEqual(singleJsonArchive(good), { x: 1 })
   const bad = Buffer.from(good); bad[30 + 'a.json'.length + 5] = 0x32; assert.equal(singleJsonArchive(bad), null, 'a CRC mismatch is no document (the member is still valid JSON: {"x":2})')
   assert.equal(singleJsonArchive(Buffer.concat([good.subarray(0, -22), Buffer.from(good.subarray(-22)).fill(0, 8, 12)])), null, 'not exactly one member')
+})
+
+test('doc 93 the web app states its release in two meta tags of a page: exactly one of each, in the form it renders; any other page is no identity and refuses the model', async () => {
+  const id = { release_sha: S('c'), release_version: 'v1.0.0' }; const page = await webPage(id).text(); const tag = (n, v) => `<meta name="patelrep-release-${n}" content="${v}"/>`; const SHA_TAG = tag('sha', S('c')); const VERSION_TAG = tag('version', 'v1.0.0')
+  assert.ok(page.includes(SHA_TAG) && page.includes(VERSION_TAG)); assert.deepEqual(webIdentityOf(page), id, 'without an API address in the page there is none in the identity')
+  assert.deepEqual(webIdentityOf(await webPage({ ...id, api_url: 'https://api.example.invalid' }).text()), { ...id, api_url: 'https://api.example.invalid' })
+  for (const [why, html] of Object.entries({
+    'no tag of the version': page.replace(VERSION_TAG, ''), 'no tag at all': '<html><head></head></html>', 'the same tag twice': page.replace(SHA_TAG, SHA_TAG + SHA_TAG), 'a second tag with another value': page.replace('</head>', `${tag('sha', S('d'))}</head>`),
+    'a second tag in another form': page.replace('</head>', `<META content='${S('d')}' name='patelrep-release-sha'></head>`), 'another order of the attributes': page.replace(SHA_TAG, `<meta content="${S('c')}" name="patelrep-release-sha"/>`),
+    'a longer name': page.replace(SHA_TAG, `<meta name="patelrep-release-sha-old" content="${S('c')}"/>`), 'a further attribute': page.replace(SHA_TAG, `<meta name="patelrep-release-sha" data-x="1" content="${S('c')}"/>`), 'an entity in the value': page.replace(VERSION_TAG, tag('version', 'v1.0.0&#32;')),
+    'two tags of the API address': page.replace('</head>', '<meta name="patelrep-api-url" content="https://a.invalid"/><meta name="patelrep-api-url" content="https://b.invalid"/></head>'), 'the JSON of the time before': JSON.stringify(id) })) assert.equal(webIdentityOf(html), null, why)
+  const read = async (web) => { const w = world({ web }); return w.model.read({ productionRuns: w.runs, since: 0 }) }; const html = (text, status = 200) => () => new Response(text, { status, headers: { 'content-type': 'text/html' } })
+  const good = await read(html(page)); assert.equal(good.ok, true, JSON.stringify(good)); assert.deepEqual(good.production.runtime.web, id)
+  for (const text of ['<html></html>', page.replaceAll(S('c'), 'unknown'), page.replace('v1.0.0', 'dev'), page + ' '.repeat(MODEL_LIMITS.maxPageBytes)]) assert.deepEqual(await read(html(text)), { ok: false, code: 'PRODUCTION.RUNTIME_IDENTITY_MALFORMED' })
+  assert.deepEqual(await read(html(page, 503)), { ok: false, code: 'PRODUCTION.RUNTIME_UNREACHABLE' })
+})
+
+test('doc 93 read_runtime reads the page of the web app and the JSON of the others by the same rules, and asks each for its own form', async () => {
+  const id = { release_sha: S('c'), release_version: 'v1.0.0' }; const asked = {}; const E = { api: 'https://api.example.invalid/health', web: 'https://web.example.invalid/login' }
+  const runtime = async (web) => { const fetchImpl = async (url, o) => { asked[url] = [o.headers.accept, o.redirect, o.headers.authorization]; return url === E.web ? web() : reply(200, { status: 'ok' }) }
+    const client = createGitHubClient({ repository: REPO, token: async () => 'tkn', fetchImpl }); return (await createReaderHandlers({ client, fetchImpl, runtimeEndpoints: Object.entries(E).map(([name, url]) => ({ name, url })) }).handlers.production_reader.read_runtime({}, {})).body.identities }
+  assert.deepEqual(await runtime(() => webPage(id)), { api: { url: E.api, reachable: true, identity: { status: 'ok' } }, web: { url: E.web, reachable: true, identity: id } })
+  assert.deepEqual(asked, { [E.api]: ['application/json', 'error', undefined], [E.web]: ['text/html', 'error', undefined] })
+  assert.deepEqual((await runtime(() => reply(200, id))).web, { url: E.web, reachable: false }, 'a page without the tags states no release')
 })

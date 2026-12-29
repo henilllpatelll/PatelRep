@@ -191,8 +191,8 @@ test('releaser / recovery: the exact P10 V3 intent is validated (own workflow, m
 // ---------------------------------------------------------------- reader
 function readerWorld({ jobsTotalLie = false, runsTotalShift = false, production = {} } = {}) {
   const main = SHA('a'); const head = SHA('b'); const blob = SHA('f')
-  const ci = { id: 101, path: READER_WORKFLOWS.ci, event: 'pull_request', head_sha: head, head_branch: 'dh3/task-1', pull_requests: [{ number: 7 }], run_attempt: 2, status: 'completed', conclusion: 'success', created_at: '2030-01-01T00:00:00Z', run_started_at: '2030-01-01T00:05:00Z', check_suite_id: 9001 }
-  const mainCi = { ...ci, id: 99, head_branch: 'main', event: 'push', pull_requests: [], run_attempt: 1 } // a main push run: not a V3 candidate run, not read further
+  const ci = { id: 101, path: READER_WORKFLOWS.ci, event: 'pull_request', head_sha: head, head_branch: 'dh3/task-1', head_repository: { full_name: REPO }, pull_requests: [{ number: 7 }], run_attempt: 2, status: 'completed', conclusion: 'success', created_at: '2030-01-01T00:00:00Z', run_started_at: '2030-01-01T00:05:00Z', check_suite_id: 9001 }
+  const mainCi = { ...ci, id: 99, head_branch: 'main', event: 'push', pull_requests: [], run_attempt: 1 } // a main push run: not a V3 candidate run; its jobs are not readable here
   const job = (id, attempt, name, conclusion) => ({ id, run_id: 101, run_attempt: attempt, head_sha: head, name, status: 'completed', conclusion, check_run_url: `https://api.github.com/repos/${REPO}/check-runs/${id + 5000}` })
   let runsCalls = 0
   return async (r) => {
@@ -228,7 +228,7 @@ test('reader view: built by the reader itself — this repository, dh3/* refs an
   const rd = createReaderHandlers({ client: c, clock: () => Date.UTC(2030, 0, 1, 1) })
   const { observed_at, view } = (await rd.handlers.remote_reader.read_view({}, {})).body
   assert.equal(view.repository, REPO); assert.deepEqual(view.refs, { 'dh3/task-1': SHA('b') }, 'a traversal-shaped ref name is dropped'); assert.deepEqual(view.prs.map((p) => p.number), [7], 'only V3 pull requests')
-  assert.deepEqual(view.runs.map((r) => r.id), [101], 'the main push run is not a candidate run'); assert.equal(view.runs[0].workflow_blob_sha, SHA('f')); assert.equal(view.runs[0].pr_number, 7); assert.equal(view.runs[0].attempt, 2)
+  assert.deepEqual(view.runs.map((r) => r.id), [101, 99], 'the candidate\'s run, then main\'s CI push run'); assert.equal(view.job_listings.find((l) => l.run_id === 99).complete, false, 'this world does not show the jobs of main\'s run: its listing says so'); assert.equal(view.runs[0].workflow_blob_sha, SHA('f')); assert.equal(view.runs[0].pr_number, 7); assert.equal(view.runs[0].attempt, 2)
   assert.equal(view.trusted_workflow_blobs[READER_WORKFLOWS.ci], SHA('f')); assert.deepEqual(jobFactsProblems(view), [])
   assert.ok(completeListing(view, 101, 1) && completeListing(view, 101, 2), 'both attempts listed, complete')
   const bound = Object.fromEntries(view.checks.map((x) => [x.id, [x.run_id, x.attempt]])); assert.deepEqual(bound, { 5001: [101, 1], 5002: [101, 2], 7777: [null, null] }, 'R-38: the API-created check run binds to no run')
@@ -245,20 +245,22 @@ test('reader view: built by the reader itself — this repository, dh3/* refs an
 
 test('reader view on the shape of real GitHub (doc 89 §3): Staging Candidate runs carry main\'s commit and cost no job or check read; main\'s CI Gate stays bound to its own run, also when a candidate starts at main\'s commit; at most six requests at once', async () => {
   const main = SHA('a'); const at = Date.UTC(2030, 0, 1, 1)
-  const run = (id, workflow, event, suite) => ({ id, path: workflow, event, head_sha: main, head_branch: 'main', pull_requests: [], run_attempt: 1, status: 'completed', conclusion: 'success', created_at: '2030-01-01T00:00:00Z', run_started_at: '2030-01-01T00:00:00Z', check_suite_id: suite })
+  const run = (id, workflow, event, suite) => ({ id, path: workflow, event, head_sha: main, head_branch: 'main', head_repository: { full_name: REPO }, pull_requests: [], run_attempt: 1, status: 'completed', conclusion: 'success', created_at: '2030-01-01T00:00:00Z', run_started_at: '2030-01-01T00:00:00Z', check_suite_id: suite })
   const staging = Array.from({ length: 30 }, (_, i) => run(300 + i, READER_WORKFLOWS.staging, 'workflow_run', 9300 + i)); const push = run(99, READER_WORKFLOWS.ci, 'push', 9099)
   const jobs = (id, check, name) => ({ total_count: 1, jobs: [{ id: check, run_id: id, run_attempt: 1, head_sha: main, name, status: 'completed', conclusion: 'success', check_run_url: `https://api.github.com/repos/${REPO}/check-runs/${check}` }] })
   const check = (id, name, suite) => ({ id, name, head_sha: main, app: { id: 15368 }, status: 'completed', conclusion: 'success', check_suite: { id: suite } })
-  const read = async (refs, { pulls = [], cut = false } = {}) => {
+  const read = async (refs, { pulls = [], cut = false, ci = [push], also = [] } = {}) => {
     const base = readerWorld(); let running = 0; let most = 0
     const routes = (r) => {
       const q = r.path.replace(`/repos/${REPO}/`, ''); const attempt = /^actions\/runs\/(\d+)\/attempts\/1\/jobs$/.exec(q)
-      if (q === 'actions/workflows/ci.yml/runs') return reply(200, { total_count: 1, workflow_runs: [push] })
-      if (q === 'actions/workflows/staging-candidate.yml/runs') return reply(200, { total_count: staging.length, workflow_runs: staging })
+      if (q === 'actions/workflows/ci.yml/runs') return reply(200, { total_count: ci.length, workflow_runs: ci })
+      if (q === 'actions/workflows/staging-candidate.yml/runs') return reply(200, { total_count: staging.length + also.length, workflow_runs: [...staging, ...also] })
       if (q === 'git/matching-refs/heads/dh3') return reply(200, refs)
       if (q === 'pulls') return reply(200, pulls)
-      if (attempt) return reply(200, attempt[1] === '99' ? { ...jobs(99, 5001, 'CI Gate'), total_count: cut ? 2 : 1 } : jobs(Number(attempt[1]), 6000 + Number(attempt[1]), 'Staging Gate'))
+      if (attempt) return reply(200, attempt[1] === '99' ? { ...jobs(99, 5001, 'CI Gate'), total_count: cut ? 2 : 1 } : attempt[1] === '98' ? jobs(98, 5098, 'CI Gate') : jobs(Number(attempt[1]), 6000 + Number(attempt[1]), 'Staging Gate'))
       if (q === 'check-suites/9099/check-runs') return reply(200, { total_count: 1, check_runs: [check(5001, 'CI Gate', 9099)] })
+      if (q === 'check-suites/9098/check-runs') return reply(200, { total_count: 1, check_runs: [check(5098, 'CI Gate', 9098)] })
+      if (q === `commits/${SHA('d')}/check-runs`) return reply(200, { total_count: 0, check_runs: [] }) // asked only when a run of a fork is taken for a candidate's
       if (q === `commits/${main}/check-runs`) return reply(200, { total_count: 2, check_runs: [check(6300, 'Staging Gate', 9300), check(5001, 'CI Gate', 9099)] })
       return base(r)
     }
@@ -278,7 +280,16 @@ test('reader view on the shape of real GitHub (doc 89 §3): Staging Candidate ru
   const gone = await read([], { pulls: [pull(8, { head: { ref: 'dh3/task-2', sha: main, repo: { full_name: REPO } } })] })
   assert.equal(gone.jobReads, 31, 'the head of a V3 pull request is read also when its branch is gone'); assert.equal(gone.gate, 'success')
   const cut = await read([], { cut: true })
-  assert.deepEqual([cut.view.runs.some((r) => r.id === 99), cut.checkReads, cut.bound, cut.gate], [false, [], [], 'missing'], 'a CI run on main without a complete listing of its jobs is left out: no CI Gate, never a partial one')
+  assert.deepEqual([cut.view.runs.some((r) => r.id === 99), cut.view.job_listings.map((l) => [l.run_id, l.complete]), cut.checkReads, cut.bound, cut.gate], [true, [[99, false]], [], [], 'missing'], 'a CI run on main without a complete listing of its jobs is named with that listing: no CI Gate, never a partial one')
+  assert.deepEqual(jobFactsProblems(cut.view), [])
+  const older = { ...push, id: 98, check_suite_id: 9098, created_at: '2029-12-31T00:00:00Z', run_started_at: '2029-12-31T00:00:00Z' }; const both = await read([], { cut: true, ci: [push, older] })
+  assert.deepEqual([both.bound, both.gate], [[[5098, 98, 1]], 'missing'], 'doc 93: an older run of the same commit never answers for the newest one, whose jobs could not be read')
+  // doc 93: the NAME of a branch proves nothing. A run of a fork whose branch is called dh3/* is no candidate; a Staging Candidate run stays, whoever started it, and costs no further read
+  const fork = (o) => ({ ...push, event: 'pull_request', head_sha: SHA('d'), head_branch: 'dh3/task-9', head_repository: { full_name: 'someone/PatelRep' }, ...o })
+  for (const head_repository of [{ full_name: 'someone/PatelRep' }, null, undefined]) {
+    const x = await read([], { ci: [push, fork({ id: 97, head_repository })], also: [fork({ id: 399, path: READER_WORKFLOWS.staging, head_repository })] })
+    assert.deepEqual([x.view.runs.some((r) => r.id === 97), x.view.runs.some((r) => r.id === 399), x.jobReads, x.checkReads, x.gate], [false, true, 1, ['check-suites/9099/check-runs'], 'success'])
+  }
 })
 
 test('bounded parallel reads (doc 89 §3): results in the order of the items, never more than the limit at once, nothing to do for an empty list; the first failure refuses the whole and starts nothing more', async () => {
@@ -338,7 +349,7 @@ test('Gamma E-2 reader: one view carries both production workflows\' runs (reque
   const view = (await createReaderHandlers({ client: c, clock: () => at, claimRequestIds: () => ids }).handlers.remote_reader.read_view({}, {})).body.view
   const r = view.runs.find((x) => x.id === 501); assert.equal(r.request_id, REQ); assert.equal(r.title_target, TARGET); assert.equal(r.actor, 'patelrep-v3-releaser[bot]'); assert.equal(r.inputs, undefined, 'a live run has no inputs'); assert.equal(r.workflow_blob_sha, PINNED[0], 'the definition that ran')
   const s = view.runs.find((x) => x.id === 777); assert.equal(s.request_id, REC, 'the name parses'); assert.equal(s.actor, 'someone', 'and the actor that dispatched it is kept, so the rule can refuse it')
-  assert.deepEqual(view.runs.map((x) => x.id), [101, 501, 777], 'delivery runs first, then the production runs')
+  assert.deepEqual(view.runs.map((x) => x.id), [101, 99, 501, 777], 'delivery runs first, then the production runs')
   assert.ok(!f.calls.some((x) => /actions\/runs\/(501|777)\//.test(x.path)) && !f.calls.some((x) => x.path.includes(`commits/${SHA('a')}/check-runs`)), 'production runs get no job, log or check reads')
   assert.ok(!f.calls.some((x) => x.path.includes('matching-refs/tags')), 'Gamma C-4: no claim LISTING (no paging semantics assumed)')
   assert.match(view.acquisition.id, /^acq-[0-9a-f]{32}$/); assert.equal(view.acquisition.acquired_at, at, 'Gamma C-5: the view states the read it is')

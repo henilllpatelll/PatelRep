@@ -14,6 +14,8 @@ import { bodyForDigest } from '../../transports/github/broker-handlers.mjs'
 
 export const RUNTIME_ENDPOINTS = Object.freeze([Object.freeze({ name: 'api', url: 'https://api.sim.invalid/identity' }), Object.freeze({ name: 'ready', url: 'https://api.sim.invalid/ready' }), Object.freeze({ name: 'web', url: 'https://web.sim.invalid/identity' })])
 const BLOB_HOST = 'https://pipelines.blob.core.windows.net'
+/** A page of the web app as Next.js renders it: the release in meta tags, and the same names once more inside the page data (which is no tag). */
+export const webPage = (w) => new Response(`<!DOCTYPE html><html lang="en"><head><meta charSet="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>${[['patelrep-release-sha', w.release_sha], ['patelrep-release-version', w.release_version], ['patelrep-api-url', w.api_url]].filter(([, v]) => v !== undefined).map(([k, v]) => `<meta name="${k}" content="${v}"/>`).join('')}</head><body><script>self.__next_f.push([1,"[\\"$\\",\\"meta\\",\\"3\\",{\\"name\\":\\"patelrep-release-sha\\",\\"content\\":\\"${w.release_sha}\\"}]"])</script></body></html>`, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } })
 const json = (status, body, headers = {}) => new Response(body === null ? null : Buffer.isBuffer(body) ? body : JSON.stringify(body), { status, headers: { 'content-type': Buffer.isBuffer(body) ? 'application/zip' : 'application/json', ...headers } })
 const iso = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z') // GitHub's whole-second timestamps
 export const gitId = (type, bytes) => createHash('sha1').update(Buffer.concat([Buffer.from(`${type} ${bytes.length}\0`, 'utf8'), bytes])).digest('hex')
@@ -51,7 +53,7 @@ export function createFakeGitHubWorld({ github, production, clock, faults = {} }
   const mainBlob = (wf) => sha1(`workflow:${wf}:v${github.s.workflow_versions?.[wf] ?? 1}`)
   const prodBlob = (which) => (typeof production.sc.workflowBlobs?.[which] === 'string' ? production.sc.workflowBlobs[which] : SIM_P10_BLOB)
   const prodTitle = (r) => { const i = r.inputs ?? {}; const src = i.automation_source_run_id ? ` (automated request from run ${i.automation_source_run_id})` : ''; return r.workflow === WORKFLOWS.release ? `Production Release ${i.release_sha || 'main-tip'}${src}` : `Production Rollback ${i.target_version}${src}` }
-  const runOut = (r) => ({ id: r.id, path: r.workflow, event: r.event, head_sha: r.head_sha, head_branch: r.head_branch ?? null, pull_requests: r.pr_number ? [{ number: r.pr_number }] : [], run_attempt: r.attempt ?? 1, status: r.status, conclusion: r.conclusion ?? null,
+  const runOut = (r) => ({ id: r.id, path: r.workflow, event: r.event, head_sha: r.head_sha, head_branch: r.head_branch ?? null, head_repository: { full_name: R }, pull_requests: r.pr_number ? [{ number: r.pr_number }] : [], run_attempt: r.attempt ?? 1, status: r.status, conclusion: r.conclusion ?? null,
     created_at: iso(r.created_at), ...(r.started_at ? { run_started_at: iso(r.started_at) } : {}), updated_at: iso(r.completed_at ?? r.started_at ?? r.created_at), check_suite_id: r.check_suite_id ?? 70_000_000 + r.id })
   const prodRunOut = (r) => ({ ...runOut({ ...r, head_branch: 'main', check_suite_id: 80_000_000 + r.id }), display_title: prodTitle(r), actor: { login: r.actor }, triggering_actor: { login: r.actor } })
   const visibleProd = (r) => r.deleted !== true && !(faults.hideRuns?.has?.(r.id))
@@ -83,7 +85,7 @@ export function createFakeGitHubWorld({ github, production, clock, faults = {} }
     if ((o.method ?? 'GET') !== 'GET') return json(405, { message: 'read-only fake' })
     if (Number.isSafeInteger(faults.readsFailUntil) && clock() < faults.readsFailUntil) return json(502, { message: 'Server Error' })
     const ep = RUNTIME_ENDPOINTS.find((e) => e.url === url)
-    if (ep) { if (production.s.down) throw new TypeError('fetch failed'); return json(200, runtime()[ep.name]) }
+    if (ep) { if (production.s.down) throw new TypeError('fetch failed'); return ep.name === 'web' ? webPage(runtime().web) : json(200, runtime()[ep.name]) }
     if (u.origin === BLOB_HOST) { const b = artifactBytes.get(Number(u.pathname.split('/').pop())); return b ? json(200, b) : json(404, { message: 'gone' }) }
     if (u.host === 'api.github.com' && u.pathname === `/repos/${R}`) { const m = SIMULATED_COMPLIANT_SETTINGS.repository; return json(200, { full_name: R, default_branch: 'main', ...m, ...(faults.repositorySettings ?? {}) }) } // Gamma E-13: merge settings
     if (u.host !== 'api.github.com' || !u.pathname.startsWith(`/repos/${R}/`)) return json(404, { message: 'Not Found' })

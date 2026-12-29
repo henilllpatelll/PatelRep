@@ -783,7 +783,7 @@ export const GAMMA_MUTATIONS = [
   ["M1032 GitHub reads: every read starts at once","transports/github/github-client.mjs","Math.min(limit, items.length)","items.length","v3e2-github-services"],
   ["M1033 GitHub reads: reads go on after the first failure","transports/github/github-client.mjs","while (!failed && next < items.length)","while (next < items.length)","v3e2-github-services"],
   ["M1034 GitHub reads: the head of a V3 pull request is no candidate's head","transports/github/reader-handlers.mjs","...prs.map((x) => x.head_sha), ","","v3e2-github-services"],
-  ["M1035 GitHub reads: a CI run on main joins the view without a complete listing of its jobs","transports/github/reader-handlers.mjs",".filter((x) => x.l.ok)","","v3e2-github-services"],
+  ["M1035 GitHub reads: a CI run on main whose jobs could not be read is left out of the view","transports/github/reader-handlers.mjs","l: listings[attempts.length + i] })) //","l: listings[attempts.length + i] })).filter((x) => x.l.ok) //","v3e2-github-services"],
   // ---- doc 92: the client proves the account of the server from the pipe object
   ["M1036 doc 92: an access list that is not protected is accepted", "native/dh3-pipe-helper.cs", "(actual.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 || ", "", "v3h-pipe-peer-authentication"],
   ["M1037 doc 92: extra entries in the access list are accepted", "native/dh3-pipe-helper.cs", "        if (found.Count != want.Count) throw new Refusal(\"PIPE.SERVER_DACL_NOT_EXPECTED\");\n", "", "v3h-pipe-peer-authentication"],
@@ -796,6 +796,12 @@ export const GAMMA_MUTATIONS = [
   ["M1044 doc 92: evidence that does not say how the service was proven is called consistent", "ops/acceptance/acceptance-evidence.mjs", "record.service?.measured_by !== MEASURED_BY || ", "", "v3l-acceptance-client"],
   ["M1045 doc 92: a pipe that refuses the client is reported as a missing service", "native/dh3-pipe-helper.cs", "e == ERROR_ACCESS_DENIED ? \"PIPE.SERVER_ACCESS_DENIED\" : ", "", "v3h-pipe-peer-authentication"],
   ["M1046 doc 92: the client writes the hello before the proof", "native/dh3-pipe-helper.cs", "            string ownerSid; // ProvenServerSid", "            stream.Write(new byte[] { 0x01 }, 0, 1); string ownerSid; // ProvenServerSid", "v3h-pipe-peer-authentication"],
+  // ---- doc 93: the reader's view of the real web page and of forks; the reviewer's account of the service
+  ["M1047 doc 93: a run of a fork whose branch is called dh3/* is a candidate's run","transports/github/reader-handlers.mjs"," && r.head_repository === R // a branch NAME"," // a branch NAME","v3e2-github-services"],
+  ["M1048 doc 93: checks are read for a main run without a complete listing of its jobs","transports/github/reader-handlers.mjs","(x.l.ok ? suiteChecksOf(x.r.check_suite_id, signal) : [])","suiteChecksOf(x.r.check_suite_id, signal)","v3e2-github-services"],
+  ["M1049 doc 93: the first of several release tags of the web page is taken","transports/github/production-view.mjs","named.length === 1 ? /^<meta","named.length > 0 ? /^<meta","v3j-production-model"],
+  ["M1050 doc 93: a longer tag name counts as the release tag","transports/github/production-view.mjs","if (!m || m[1] !== name) return null","if (!m) return null","v3j-production-model"],
+  ["M1051 doc 93: the evidence check trusts the account the client expected","ops/acceptance/acceptance-evidence.mjs"," || record.service.measured_sid !== serviceSid","","v3l-acceptance-client"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1329,4 +1335,5 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1043: S("E-13 transport: the acceptance surface served by the pinned pipe helper"),
   M1044: S("E-13 evidence: the client's UNSIGNED record"),
   M1045: S("doc 92 static"), M1046: S("doc 92 static"),
+  M1047: S("reader view on the shape of real GitHub"), M1048: S("reader view on the shape of real GitHub"), M1049: S("doc 93 the web app states"), M1050: S("doc 93 the web app states"), M1051: S("E-13 evidence: the client's UNSIGNED record"),
 })
