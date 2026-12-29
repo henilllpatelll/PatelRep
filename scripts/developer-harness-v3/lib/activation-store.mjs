@@ -1,0 +1,105 @@
+// Developer Harness V3 (Milestone 1 package 1, doc 94 D4) — WHERE THE ACTIVATION RECORD LIES and which one is the newest. The only module that reads the record file; it judges the PLACE and the ORDER, never the content
+// (signature, deployment and window: orchestrator/live/activation-record.mjs, which gets this store as a branded object).
+//   * place: %ProgramFiles%\PatelRep\dh3-trust\activation\<milestone>.json, beside owner-root.json and under the same rules as authority/trust-root.mjs readInstalledTrustRoot: Windows only, one fixed local path that no
+//     caller chooses, no reparse point, file and every directory up to PatelRep owned by an administrative principal with no write-capable right for anyone else, one bounded read;
+//   * age: a text is served for at most STORE_MAX_AGE_MS (30 s), then place and content are checked again, so a deleted record stops every consumer within that time. A refusal is kept for the same time (each check starts
+//     PowerShell for the rights, about 0.8 s on the owner's PC). The age is measured on the monotonic clock AND the wall clock: turning the wall clock back never keeps a text alive;
+//   * order: the highest sequence this account accepted, per root fingerprint and milestone, in the account's own state file. A lower sequence is refused, the same sequence with another content too. Only a record that
+//     passed the full verification reaches accept(), so an unsigned file can never raise the number. A missing state is a first start; an unreadable or corrupt one refuses.
+// Residual (stated, doc 94 D4): an administrator can put an old file back where no consumer has seen a newer one; administrators are trusted throughout V3.
+import { closeSync, fstatSync, openSync, readSync, realpathSync } from 'node:fs'
+import path from 'node:path'
+import { DRIVE_PATH, aclProblems, collectAcl, installedTrustRootPath } from '../authority/trust-root.mjs'
+import { ACTIVATION_STORE_BRAND } from '../orchestrator/effects/brands.mjs'
+import { MILESTONES } from '../orchestrator/milestones.mjs'
+import { acquireLock, atomicWriteJson, readJsonState, releaseLock } from './atomic.mjs'
+
+export const STORE_MAX_AGE_MS = 30_000
+const MAX_BYTES = 32 * 1024 // the record module refuses the same size again (a test compares the two)
+const MAX_ENTRIES = 64
+const HEX64 = /^[0-9a-f]{64}$/
+const WALL = Date.now
+const MONO = performance.now.bind(performance)
+const no = (code) => Object.freeze({ ok: false, code })
+
+/** Where the owner installs the record of `milestone`; null for anything but a milestone. */
+export const activationRecordPath = (milestone) => (MILESTONES.includes(milestone) ? path.win32.join(path.win32.dirname(installedTrustRootPath()), 'activation', `${milestone}.json`) : null)
+
+/** The text of one administrator-only file, or a fixed refusal. Its chain = the file and three directories (activation, dh3-trust, PatelRep). ONLY the store below calls it; the tests hand in their own rights reader. */
+export function readRecordFile(file, collect = collectAcl) {
+  if (process.platform !== 'win32') return no('ACTIVATION.UNSUPPORTED_PLATFORM')
+  if (typeof file !== 'string' || !DRIVE_PATH.test(file) || file.split('\\').some((s) => s === '.' || s === '..')) return no('ACTIVATION.PATH_INVALID')
+  const up = (n) => { let p = file; for (let i = 0; i < n; i += 1) p = path.win32.dirname(p); return p }
+  let real; try { real = realpathSync.native(file) } catch (e) { return no(e?.code === 'ENOENT' ? 'ACTIVATION.NOT_INSTALLED' : 'ACTIVATION.UNREADABLE') }
+  if (real.toLowerCase() !== path.win32.resolve(file).toLowerCase()) return no('ACTIVATION.REPARSE_POINT')
+  const acl = collect([file, up(1), up(2), up(3)]); if (acl === null) return no('ACTIVATION.ACL_UNREADABLE')
+  const problems = aclProblems(acl.items); if (problems.length) return no(`ACTIVATION.ACL:${problems[0]}`.slice(0, 200))
+  let fd; try { fd = openSync(file, 'r') } catch (e) { return no(e?.code === 'ENOENT' ? 'ACTIVATION.NOT_INSTALLED' : 'ACTIVATION.UNREADABLE') }
+  try {
+    if (!fstatSync(fd).isFile()) return no('ACTIVATION.NOT_A_FILE')
+    const buf = Buffer.alloc(MAX_BYTES + 1); let n = 0
+    for (;;) { const k = readSync(fd, buf, n, buf.length - n, n); if (k === 0) break; n += k; if (n > MAX_BYTES) return no('ACTIVATION.TOO_LARGE') }
+    return Object.freeze({ ok: true, text: buf.subarray(0, n).toString('utf8') })
+  } catch { return no('ACTIVATION.UNREADABLE') } finally { closeSync(fd) }
+}
+
+const entryShape = (e) => e !== null && typeof e === 'object' && Object.keys(e).sort().join() === 'accepted_at,digest,milestone,root_fingerprint,sequence' && HEX64.test(e.digest) && HEX64.test(e.root_fingerprint) &&
+  MILESTONES.includes(e.milestone) && Number.isSafeInteger(e.sequence) && e.sequence >= 1 && Number.isSafeInteger(e.accepted_at)
+const keyOf = (e) => `${e.root_fingerprint}:${e.milestone}`
+const stateShape = (s) => s !== null && typeof s === 'object' && Object.keys(s).sort().join() === 'entries,version' && s.version === 1 && Array.isArray(s.entries) && s.entries.length <= MAX_ENTRIES && s.entries.every(entryShape) &&
+  new Set(s.entries.map(keyOf)).size === s.entries.length
+/** @returns {{ok:true, entries:object[]}|{ok:false, code:string}} no file = a first start; anything else that cannot be read as the exact shape refuses */
+function readEntries(stateFile) {
+  const st = readJsonState(stateFile, stateShape, { strict: true })
+  if (st.ok) return { ok: true, entries: st.value.entries }
+  return st.code === 'STATE.ABSENT' ? { ok: true, entries: [] } : no(st.code === 'STATE.UNREADABLE' ? 'ACTIVATION.STATE_UNREADABLE' : 'ACTIVATION.STATE_CORRUPT')
+}
+/** `next` against the stored entry: null = it is newer and must be stored, otherwise the answer. */
+function orderAnswer(stored, next) {
+  if (stored === undefined || next.sequence > stored.sequence) return null
+  if (next.sequence < stored.sequence) return no('ACTIVATION.SEQUENCE_ROLLBACK')
+  return next.digest === stored.digest ? Object.freeze({ ok: true }) : no('ACTIVATION.SEQUENCE_REUSED')
+}
+const holderAlive = (rec) => { if (!Number.isSafeInteger(rec?.pid)) return null; try { process.kill(rec.pid, 0); return true } catch (e) { return e?.code === 'ESRCH' ? false : null } } // unknown liveness never breaks a lock
+
+/** Store `next` as the newest accepted record of its root and milestone: decided again under the lock, never a lower or changed sequence. */
+function commit(stateFile, next) {
+  const lockFile = `${stateFile}.lock`; let lock
+  try { lock = acquireLock(lockFile, { execution_id: 'activation-state', acquired_at: new Date(WALL()).toISOString() }, { isHolderAlive: holderAlive, strict: true }) } catch { return no('ACTIVATION.STATE_UNWRITABLE') }
+  if (!lock.ok) return no(lock.code === 'LOCK.HELD' ? 'ACTIVATION.STATE_BUSY' : lock.code === 'LOCK.IO_ERROR' ? 'ACTIVATION.STATE_UNWRITABLE' : 'ACTIVATION.STATE_LOCK_STALE')
+  try {
+    const st = readEntries(stateFile); if (!st.ok) return st
+    const answer = orderAnswer(st.entries.find((e) => keyOf(e) === keyOf(next)), next); if (answer) return answer
+    const entries = [...st.entries.filter((e) => keyOf(e) !== keyOf(next)), { ...next, accepted_at: WALL() }]; if (entries.length > MAX_ENTRIES) return no('ACTIVATION.STATE_FULL')
+    atomicWriteJson(stateFile, { version: 1, entries }); return Object.freeze({ ok: true })
+  } catch { return no('ACTIVATION.STATE_UNWRITABLE') } finally { try { releaseLock(lockFile, { execution_id: 'activation-state', nonce: lock.nonce }) } catch { /* a leftover lock names this process; the next start takes it over once it is gone */ } }
+}
+
+/** The store over any reader. ONLY openActivationStore (the installed place) and the tests call it: a static test refuses any other caller. `clocks` exists for the tests alone. */
+export function activationStoreOver(stateFile, readText, { mono = MONO, wall = WALL } = {}) {
+  if (typeof stateFile !== 'string' || !path.isAbsolute(stateFile)) throw Object.assign(new Error('ACTIVATION.STATE_NOT_CONFIGURED'), { code: 'ACTIVATION.STATE_NOT_CONFIGURED' })
+  const fresh = (x) => { if (x === undefined) return false; const m = mono() - x.mono; const w = wall() - x.wall; return m >= 0 && m < STORE_MAX_AGE_MS && w >= 0 && w < STORE_MAX_AGE_MS }
+  const stamp = () => ({ mono: mono(), wall: wall() })
+  const texts = new Map(); const accepted = new Map()
+  const store = Object.freeze({
+    /** The installed text, at most 30 s old: the age counts from BEFORE the read. */
+    read(milestone) {
+      if (!MILESTONES.includes(milestone)) return no('ACTIVATION.MILESTONE_UNKNOWN')
+      const known = texts.get(milestone); if (fresh(known)) return known.result
+      const at = stamp(); let result; try { result = readText(milestone) } catch { result = no('ACTIVATION.UNREADABLE') }
+      texts.set(milestone, { ...at, result }); return result
+    },
+    /** May this VERIFIED record count, given everything this account accepted before? Records it when it is the newest. */
+    accept({ root_fingerprint, milestone, sequence, digest } = {}) {
+      const next = { root_fingerprint, milestone, sequence, digest }; if (!entryShape({ ...next, accepted_at: 0 })) return no('ACTIVATION.ORDER_MALFORMED')
+      const known = accepted.get(keyOf(next)); if (fresh(known) && known.sequence === sequence && known.digest === digest) return known.result
+      const at = stamp(); const st = readEntries(stateFile); if (!st.ok) return st
+      const result = orderAnswer(st.entries.find((e) => keyOf(e) === keyOf(next)), next) ?? commit(stateFile, next)
+      if (result.ok) accepted.set(keyOf(next), { ...at, sequence, digest, result }); return result
+    },
+  })
+  ACTIVATION_STORE_BRAND.add(store); return store
+}
+
+/** The store of one consumer: the installed records, and this account's own state file (an absolute path from its owner-controlled configuration, like the policy state). */
+export const openActivationStore = ({ stateFile } = {}) => activationStoreOver(stateFile, (milestone) => readRecordFile(activationRecordPath(milestone)))

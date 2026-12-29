@@ -4,3 +4,5 @@ export const CONTAINMENT_BRAND = new WeakSet()
 export const EFFECT_GATE_BRAND = new WeakSet()
 /** Milestone activation sources (doc 94 D5): only the module that verified an owner-signed activation record adds one. */
 export const ACTIVATION_SOURCE_BRAND = new WeakSet()
+/** Activation record stores (doc 94 D4): only lib/activation-store.mjs, which reads the administrator-only file and keeps the order of the records, adds one. */
+export const ACTIVATION_STORE_BRAND = new WeakSet()

@@ -175,7 +175,7 @@ test('milestone-state.mjs: pure, frozen answers, and nobody but the tests names 
   const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'); const rel = (f) => path.relative(V3, f).split(path.sep).join('/')
   const files = readdirSync(V3, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => path.join(e.parentPath, e.name)).filter((f) => !/^(tests|node_modules)\//.test(rel(f)))
   assert.ok(files.length > 150); const users = (word) => files.filter((f) => readFileSync(f, 'utf8').includes(word)).map(rel).filter((f) => !f.startsWith('ops/sim/')).sort()
-  assert.deepEqual(users('evaluateMilestone'), ['orchestrator/milestone-state.mjs']); assert.deepEqual(users('ACTIVATION_SOURCE_BRAND'), ['orchestrator/effects/brands.mjs', 'orchestrator/milestone-state.mjs'], 'today no module can make an activation source')
+  assert.deepEqual(users('evaluateMilestone'), ['orchestrator/milestone-state.mjs']); assert.deepEqual(users('ACTIVATION_SOURCE_BRAND'), ['orchestrator/effects/brands.mjs', 'orchestrator/live/activation-record.mjs', 'orchestrator/milestone-state.mjs'], 'only the record module makes an activation source')
   const src = readFileSync(path.join(V3, 'orchestrator/milestone-state.mjs'), 'utf8').replace(/\/\/.*$/gm, '')
   assert.doesNotMatch(src, /\bimport\s*\(|process\.|Date\.|Math\.|globalThis|node:/); assert.doesNotMatch(src, /BRAND\.add/)
   const s = S.milestoneState('M1'); for (const x of [s, s.open, s.problems]) assert.ok(Object.isFrozen(x))

@@ -1,0 +1,228 @@
+// Milestone 1 package 1 (doc 94 D4, D5 and §7 test 4): the owner-signed activation record, the branded source over it and the store that reads the administrator-only file and keeps the order. Synthetic keys, policies and
+// records only; nothing here is, or can stand for, a real owner signature. Records of the source tests are made around the real time, because the clock of a source cannot be handed in.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { sign } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+import { ADMIN_SIDS, installedTrustRootPath, testTrustRoot } from '../authority/trust-root.mjs'
+import { canonicalize, digestOf } from '../lib/canonical.mjs'
+import * as Store from '../lib/activation-store.mjs'
+import { GATES } from '../orchestrator/activation-gates.mjs'
+import { ACTIVATION_SOURCE_BRAND, ACTIVATION_STORE_BRAND } from '../orchestrator/effects/brands.mjs'
+import * as R from '../orchestrator/live/activation-record.mjs'
+import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
+import * as S from '../orchestrator/milestone-state.mjs'
+import * as M from '../orchestrator/milestones.mjs'
+import { ACCEPTANCE_GATES, ACCEPTANCE_GRANT_DOMAIN, deploymentIdentity } from '../transports/acceptance-scope.mjs'
+import { keyPair, makeSignedPolicy } from './support/signed-policy.mjs'
+
+const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const START = Date.now(); const HOUR = 3600_000
+/** A policy issued a minute ago: the source tests run on the real clock. */
+const world = (o = {}) => { const p = makeSignedPolicy({ issuedAt: START - 60_000, ...o }); assert.ok(p.policy, p.problems?.join()); const a = liveAuthorityFromPolicy(p.policy); assert.ok(a.ok, a.problems?.join()); return { ...p, authority: a.authority } }
+const W = world()
+const tmp = (t) => { const d = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'v4b-'))); t.after(() => rmSync(d, { recursive: true, force: true })); return d }
+const hex = (c) => c.repeat(64)
+const entry = (gate, over = {}) => ({ gate, evidence_kind: R.ACCEPTANCE_RUN_GATES.includes(gate) ? 'acceptance_run' : 'review', evidence_digest: hex('a'), review_digest: hex('b'), ...over })
+const record = (over = {}, w = W) => ({ schema: R.ACTIVATION_RECORD_SCHEMA, version: 1, record_id: 'm1-activation-1', sequence: 1, effect: 'activate', milestone: 'M1', ...R.activationIdentity(w.authority), gates: [], not_before: START - 1000, not_after: START + HOUR, ...over })
+const signed = (r, { key = W.root, keyId = W.trustRoot.key_id, domain = R.ACTIVATION_RECORD_DOMAIN } = {}) => R.activationRecordText({ record: r, signature: { alg: 'ed25519', key_id: keyId, value: sign(null, Buffer.from(`${domain}${canonicalize(r)}`, 'utf8'), key.privateKey).toString('base64') } })
+const ctx = (over = {}) => ({ policy: W.policy, authority: W.authority, trustRoot: W.trustRoot, milestone: 'M1', now: START, ...over })
+const code = (text, over) => { const r = R.verifyActivationRecord(text, ctx(over)); return r.ok ? 'OK' : r.code }
+
+// ---- the record
+test('a record signed by the owner root for exactly this deployment is accepted, frozen, and names what the acceptance grant names', () => {
+  const r = record({ gates: [entry('G-REMOTE-READER'), entry('G-ISSUER-KEYS')] }); const v = R.verifyActivationRecord(signed(r), ctx())
+  assert.equal(v.ok, true, v.code); assert.deepEqual(v.record, r); assert.equal(v.digest, digestOf(r)); for (const x of [v, v.record, v.record.gates, v.record.gates[0]]) assert.ok(Object.isFrozen(x))
+  const { root_fingerprint, policy_sequence, ...rest } = R.activationIdentity(W.authority); assert.deepEqual(rest, { ...deploymentIdentity(W.authority) }); assert.equal(root_fingerprint, W.trustRoot.fingerprint); assert.equal(policy_sequence, 1)
+  assert.deepEqual([...R.ACCEPTANCE_RUN_GATES].sort(), Object.keys(ACCEPTANCE_GATES).sort()); assert.equal(code(signed(record({ effect: 'deactivate' }))), 'OK')
+  assert.equal(M.documentClassOfDomain(R.ACTIVATION_RECORD_DOMAIN), null, 'no issuer may ever sign this domain: it is no release document')
+})
+
+test('every field is checked: another deployment, milestone, shape or gate entry refuses with its own code', () => {
+  const other = world({ sequence: 2, parent: null, root: W.root }).authority; const cases = {
+    'ACTIVATION.RECORD_MALFORMED': [{ schema: 'x' }, { version: 2 }, { version: '1' }, { record_id: 'short' }, { record_id: 'With-Capital-1' }, { record_id: 7 }, { sequence: 0 }, { sequence: -1 }, { sequence: 1.5 }, { sequence: '1' }, { effect: 'Activate' }, { effect: null }, { milestone: 'M4' }, { milestone: 'm1' }, { gates: {} }, { gates: null }, { extra: 1 }],
+    'ACTIVATION.MILESTONE_MISMATCH': [{ milestone: 'M2' }, { milestone: 'M3' }],
+    'ACTIVATION.ROOT_MISMATCH': [{ root_fingerprint: hex('0') }, { root_fingerprint: null }],
+    'ACTIVATION.POLICY_MISMATCH': [{ policy_revision: hex('0') }, { policy_sequence: 2 }, { policy_sequence: '1' }, { policy_revision: other.revision, policy_sequence: other.sequence }],
+    'ACTIVATION.RUNTIME_MISMATCH': [{ runtime_closure: hex('0') }, { runtime_closure: null }],
+    'ACTIVATION.PINS_MISMATCH': [{ transport_pins_digest: hex('0') }, { helper_pins_digest: hex('0') }],
+    'ACTIVATION.WINDOW_INVALID': [{ not_before: 0 }, { not_before: START + HOUR }, { not_after: START - 1000 }, { not_after: 1.5 }, { not_before: '1' }, { not_after: null }],
+    'ACTIVATION.OUTLIVES_POLICY': [{ not_after: W.policy.signed.expires_at + 1 }],
+    'ACTIVATION.GATE_ENTRY_MALFORMED': [...[{ gate: 7 }, { evidence_kind: 'chat' }, { evidence_digest: 'x' }, { review_digest: hex('A') }, { more: 1 }].map((x) => ({ gates: [entry('G-ISSUER-KEYS', x)] })), { gates: ['G-ISSUER-KEYS'] }, { gates: [null] }],
+    'ACTIVATION.GATE_NOT_OF_MILESTONE': [...['G-MERGER-CREDENTIAL', 'G-PRODUCTION-READER', 'G-UNATTENDED-LONG-WAIT', 'G-NEW', 'constructor'].map((g) => ({ gates: [entry(g)] }))],
+    'ACTIVATION.EVIDENCE_KIND_MISMATCH': [{ gates: [entry('G-TELEGRAM-LIVE', { evidence_kind: 'review' })] }, { gates: [entry('G-TELEGRAM-LIVE', { evidence_kind: 'owner_ceremony' })] }, { gates: [entry('G-ISSUER-KEYS', { evidence_kind: 'acceptance_run' })] }],
+    'ACTIVATION.DUPLICATE_GATE': [{ gates: [entry('G-ISSUER-KEYS'), entry('G-ISSUER-KEYS', { evidence_digest: hex('c') })] }],
+    'ACTIVATION.DEACTIVATION_NAMES_GATES': [{ effect: 'deactivate', gates: [entry('G-ISSUER-KEYS')] }],
+  }
+  for (const [want, list] of Object.entries(cases)) for (const over of list) assert.equal(code(signed(record(over))), want, `${want}: ${JSON.stringify(over)}`)
+  for (const k of Object.keys(record())) { const r = record(); delete r[k]; assert.equal(code(signed(r)), 'ACTIVATION.RECORD_MALFORMED', `without ${k}`) }
+  assert.equal(code(signed(record({ not_after: W.policy.signed.expires_at }))), 'OK', 'exactly as long as the policy')
+})
+
+test('a record of a milestone above the ceiling is refused even when it is asked for by its own name', () => {
+  for (const milestone of ['M2', 'M3']) assert.equal(code(signed(record({ milestone })), { milestone }), 'ACTIVATION.ABOVE_CEILING', milestone)
+})
+
+test('only the owner root counts: another key, another key id, another signing domain, a changed record, a malformed signature', () => {
+  const r = record(); const text = signed(r); const e = JSON.parse(text); const with_ = (signature) => R.activationRecordText({ record: r, signature: { ...e.signature, ...signature } })
+  assert.equal(code(signed(r, { key: keyPair() })), 'ACTIVATION.SIGNATURE_INVALID'); assert.equal(code(signed(r, { keyId: 'test-owner-root-2' })), 'ACTIVATION.NOT_OWNER_SIGNED')
+  for (const domain of [ACCEPTANCE_GRANT_DOMAIN, 'patelrep-developer-harness-v3-signed-policy\n', '', R.ACTIVATION_RECORD_DOMAIN.trim()]) assert.equal(code(signed(r, { domain })), 'ACTIVATION.SIGNATURE_INVALID', JSON.stringify(domain))
+  assert.equal(code(R.activationRecordText({ record: { ...r, sequence: 2 }, signature: e.signature })), 'ACTIVATION.SIGNATURE_INVALID', 'a changed record under the old signature')
+  for (const s of [{ alg: 'rsa' }, { value: 'AAAA' }, { value: null }, { value: `${e.signature.value.slice(0, -2)}` }, { more: 1 }]) assert.equal(code(with_(s)), 'ACTIVATION.RECORD_MALFORMED', JSON.stringify(s))
+  assert.equal(code(with_({ value: `${'A'.repeat(86)}==` })), 'ACTIVATION.SIGNATURE_INVALID')
+})
+
+test('one canonical text: a duplicate key, BOM, other order, other whitespace, trailing data or a too long text is refused', () => {
+  const text = signed(record()); assert.equal(code(text), 'OK')
+  assert.equal(code(text.replace('"sequence":1', '"sequence":1,"sequence":1')), 'ACTIVATION.NOT_CANONICAL', 'a duplicate key'); assert.equal(code(text.trimEnd()), 'ACTIVATION.NOT_CANONICAL'); assert.equal(code(`${text}\n`), 'ACTIVATION.NOT_CANONICAL')
+  assert.equal(code(text.replace('\n', '\r\n')), 'ACTIVATION.NOT_CANONICAL'); assert.equal(code(`${JSON.stringify(JSON.parse(text), null, 2)}\n`), 'ACTIVATION.NOT_CANONICAL'); const o = JSON.parse(text)
+  assert.equal(code(`{"signature":${canonicalize(o.signature)},"record":${canonicalize(o.record)}}\n`), 'ACTIVATION.NOT_CANONICAL', 'the other order')
+  for (const bad of [`\uFEFF${text}`, `${text}x`, '', 'null', '[]', '"x"', '{}', '{"record":{}}', null, undefined, 7, {}, Buffer.from(text), `${text}${' '.repeat(R.ACTIVATION_RECORD_MAX_BYTES)}`]) assert.equal(code(bad), 'ACTIVATION.RECORD_MALFORMED', String(bad).slice(0, 40))
+})
+
+test('the window: from not_before until just before not_after, and never without a readable time', () => {
+  const text = signed(record({ not_before: START, not_after: START + 1000 }))
+  for (const [now, want] of [[START - 1, 'ACTIVATION.NOT_YET_VALID'], [START, 'OK'], [START + 999, 'OK'], [START + 1000, 'ACTIVATION.EXPIRED'], [START + HOUR, 'ACTIVATION.EXPIRED'], [undefined, 'ACTIVATION.NOT_YET_VALID'], [NaN, 'ACTIVATION.NOT_YET_VALID'], [`${START}`, 'ACTIVATION.NOT_YET_VALID']]) assert.equal(code(text, { now }), want, String(now))
+})
+
+test('policy, authority and root must belong together, and each must be the real branded object', () => {
+  const text = signed(record()); const X = world(); const next = world({ sequence: 2, root: W.root }); const twin = world({ root: W.root })
+  for (const policy of [undefined, null, structuredClone(W.policy), { ...W.policy }]) assert.equal(code(text, { policy }), 'ACTIVATION.POLICY_NOT_SIGNED')
+  for (const authority of [undefined, structuredClone(W.authority), { ...W.authority }, X.authority, next.authority, twin.authority]) assert.equal(code(text, { authority }), 'ACTIVATION.AUTHORITY_MISMATCH')
+  for (const trustRoot of [undefined, { ...W.trustRoot }, X.trustRoot, testTrustRoot({ key_id: 'test-owner-root-2', public_key: W.trustRoot.public_key })]) assert.equal(code(text, { trustRoot }), 'ACTIVATION.TRUST_ROOT_MISMATCH')
+  assert.equal(code(text, { policy: next.policy, authority: next.authority, trustRoot: next.trustRoot }), 'ACTIVATION.POLICY_MISMATCH', 'the next policy of the same owner voids the record'); assert.equal(R.verifyActivationRecord(text).code, 'ACTIVATION.POLICY_NOT_SIGNED')
+})
+
+// ---- the source
+/** A store over texts in memory, with the real order rule and a real state file. */
+const memory = (t, texts, clocks) => Store.activationStoreOver(path.join(tmp(t), 'activation-state.json'), (m) => (typeof texts[m] === 'string' ? { ok: true, text: texts[m] } : { ok: false, code: 'ACTIVATION.NOT_INSTALLED' }), clocks)
+/** clocks that make every text old at once, so each call reads again */
+const always = () => { let n = 0; return { mono: () => (n += Store.STORE_MAX_AGE_MS), wall: () => START } }
+const sourceOf = (store, over = {}) => { const r = R.createActivationSource({ policy: W.policy, authority: W.authority, trustRoot: W.trustRoot, store, ...over }); assert.ok(r.ok, r.code); return r.source }
+
+test('a source over a valid record makes M1 active in a register whose awaiting gates the record names, and only there', (t) => {
+  const two = ['G-REMOTE-READER', 'G-ISSUER-KEYS']; const texts = { M1: signed(record({ gates: two.map((g) => entry(g)) })) }; const s = sourceOf(memory(t, texts))
+  const register = GATES.map((g) => ({ ...g, status: two.includes(g.id) ? S.AWAITING_ACCEPTANCE : 'closed' }))
+  assert.equal(S.milestoneActive('M1', s, register), true, S.milestoneState('M1', s, register).problems.join()); assert.equal(S.milestoneActive('M1', s), false, 'the real register has open gates')
+  assert.equal(S.milestoneActive('M1', s, GATES.map((g) => ({ ...g, status: 'closed' }))), false, 'the record names gates that do not wait'); assert.equal(S.milestoneActive('M2', s, register), false)
+  assert.deepEqual([ACTIVATION_SOURCE_BRAND.has(s), Object.isFrozen(s), s.current('M2'), s.state('M2').code, s.state('M9').code, s.state().code], [true, true, null, 'ACTIVATION.NOT_INSTALLED', 'ACTIVATION.MILESTONE_UNKNOWN', 'ACTIVATION.MILESTONE_UNKNOWN'])
+})
+
+test('a source under a test root is never an installed one, and it belongs to one policy revision', (t) => {
+  const s = sourceOf(memory(t, {})); assert.equal(R.isInstalledActivationSource(s), false); assert.equal(R.isActivationSourceFor(s, W.authority), true); assert.equal(R.isActivationSourceFor(s, world({ sequence: 2, root: W.root }).authority), false)
+  assert.equal(R.isActivationSourceFor(s, { ...W.authority }), false); for (const x of [{ ...s }, Object.create(s), null, undefined, 'x', {}]) { assert.equal(R.isInstalledActivationSource(x), false); assert.equal(R.isActivationSourceFor(x, W.authority), false) }
+})
+
+test('no source without the branded store and a matching context', (t) => {
+  const store = memory(t, {}); const make = (over) => R.createActivationSource({ policy: W.policy, authority: W.authority, trustRoot: W.trustRoot, store, ...over }).code
+  for (const x of [undefined, null, { ...store }, Object.create(store), { read: store.read, accept: store.accept }, 'x']) assert.equal(make({ store: x }), 'ACTIVATION.STORE_NOT_TRUSTED')
+  assert.equal(make({ trustRoot: { ...W.trustRoot } }), 'ACTIVATION.TRUST_ROOT_MISMATCH'); assert.equal(make({ authority: { ...W.authority } }), 'ACTIVATION.AUTHORITY_MISMATCH'); assert.equal(R.createActivationSource().code, 'ACTIVATION.POLICY_NOT_SIGNED')
+})
+
+test('a deleted, replaced or deactivated record stops counting at the next read; an older one never comes back', (t) => {
+  const texts = { M1: signed(record({ sequence: 5 })) }; const s = sourceOf(memory(t, texts, always())); assert.equal(s.current('M1').sequence, 5)
+  delete texts.M1; assert.equal(s.current('M1'), null); assert.equal(s.state('M1').code, 'ACTIVATION.NOT_INSTALLED')
+  texts.M1 = signed(record({ sequence: 6, effect: 'deactivate' })); assert.equal(s.current('M1'), null); assert.equal(s.state('M1').record.effect, 'deactivate', 'the display can say why')
+  texts.M1 = signed(record({ sequence: 5 })); assert.equal(s.state('M1').code, 'ACTIVATION.SEQUENCE_ROLLBACK', 'the old activation put back after the deactivation'); texts.M1 = signed(record({ sequence: 6 })); assert.equal(s.state('M1').code, 'ACTIVATION.SEQUENCE_REUSED')
+  texts.M1 = signed(record({ sequence: 7 })); assert.equal(s.current('M1').sequence, 7); texts.M1 = 'x'; assert.equal(s.state('M1').code, 'ACTIVATION.RECORD_MALFORMED')
+})
+
+test('a record that does not verify never moves the order: not a forged, an expired or a foreign one', (t) => {
+  const texts = {}; const s = sourceOf(memory(t, texts, always())); const high = Number.MAX_SAFE_INTEGER
+  for (const [text, want] of [[signed(record({ sequence: high }), { key: keyPair() }), 'ACTIVATION.SIGNATURE_INVALID'], [signed(record({ sequence: high, not_before: START - 2000, not_after: START - 1000 })), 'ACTIVATION.EXPIRED'], [signed(record({ sequence: high, not_before: START + HOUR / 2 })), 'ACTIVATION.NOT_YET_VALID'], [signed(record({ sequence: high, policy_revision: hex('0') })), 'ACTIVATION.POLICY_MISMATCH']]) {
+    texts.M1 = text; assert.equal(s.state('M1').code, want) }
+  texts.M1 = signed(record({ sequence: 1 })); assert.equal(s.current('M1').sequence, 1)
+})
+
+test('the clock of a source is the real one, asked on every call: a record ends during use, and a replaced Date.now changes nothing', async (t) => {
+  const end = Date.now() + 700; const s = sourceOf(memory(t, { M1: signed(record({ not_after: end })) })); assert.equal(s.current('M1').not_after, end)
+  await sleep(Math.max(0, end - Date.now()) + 30); assert.equal(s.current('M1'), null, 'the text is still the remembered one'); assert.equal(s.state('M1').code, 'ACTIVATION.EXPIRED')
+  const real = Date.now; try { Date.now = () => START; assert.equal(s.state('M1').code, 'ACTIVATION.EXPIRED') } finally { Date.now = real }
+})
+
+test('whatever a store answers, a source refuses with a code of its own and never throws', () => {
+  const odd = (read, accept = () => ({ ok: true })) => { const store = { read, accept }; ACTIVATION_STORE_BRAND.add(store); return sourceOf(store) }; const good = () => ({ ok: true, text: signed(record()) })
+  for (const read of [() => null, () => undefined, () => ({ ok: 'yes', text: signed(record()) }), () => ({ ok: false, code: 'OTHER.CODE' }), () => { throw new Error('ACTIVATION.TEXT') }]) assert.deepEqual(odd(read).state('M1'), { ok: false, code: 'ACTIVATION.UNAVAILABLE' })
+  for (const accept of [() => null, () => ({ ok: 1 }), () => { throw new Error('x') }]) { const s = odd(good, accept); assert.equal(s.state('M1').code, 'ACTIVATION.UNAVAILABLE'); assert.equal(s.current('M1'), null) }
+  assert.equal(odd(good, () => ({ ok: false, code: 'ACTIVATION.STATE_BUSY' })).state('M1').code, 'ACTIVATION.STATE_BUSY'); assert.equal(odd(good).current('M1').sequence, 1)
+})
+
+// ---- the store
+test('a text is served for at most 30 seconds, counted from before the read, on both clocks; a refusal too', (t) => {
+  let mono = 1000; let wall = START; let reads = 0; let answer = { ok: true, text: 'a' }; const s = Store.activationStoreOver(path.join(tmp(t), 's.json'), () => { reads += 1; return answer }, { mono: () => mono, wall: () => wall }); const age = Store.STORE_MAX_AGE_MS
+  assert.equal(age, 30_000); assert.equal(s.read('M1').text, 'a'); mono += age - 1; wall += age - 1; answer = { ok: false, code: 'ACTIVATION.NOT_INSTALLED' }; assert.equal(s.read('M1').text, 'a'); assert.equal(reads, 1)
+  mono += 1; wall += 1; assert.equal(s.read('M1').ok, false); assert.equal(reads, 2); answer = { ok: true, text: 'b' }; assert.equal(s.read('M1').ok, false, 'the refusal is kept'); assert.equal(reads, 2)
+  wall -= 1; assert.equal(s.read('M1').text, 'b', 'the wall clock went back: read again'); wall += age; assert.equal(reads, 3); s.read('M1'); assert.equal(reads, 4, 'only the wall clock moved'); mono += age; s.read('M1'); assert.equal(reads, 5, 'only the monotonic clock moved')
+  s.read('M2'); assert.equal(reads, 6, 'each milestone has its own text'); for (const m of ['M4', '', undefined, '../M1', null]) assert.equal(s.read(m).code, 'ACTIVATION.MILESTONE_UNKNOWN'); assert.equal(reads, 6)
+  const slow = Store.activationStoreOver(path.join(tmp(t), 's.json'), () => { reads += 1; mono += age; return answer }, { mono: () => mono, wall: () => wall }); slow.read('M1'); slow.read('M1'); assert.equal(reads, 8, 'a read that took 30 seconds is already old')
+  const broken = Store.activationStoreOver(path.join(tmp(t), 's.json'), () => { throw new Error('x') }); assert.equal(broken.read('M1').code, 'ACTIVATION.UNREADABLE')
+})
+
+const ord = (over = {}) => ({ root_fingerprint: hex('1'), milestone: 'M1', sequence: 3, digest: hex('d'), ...over })
+const fileStore = (file, clocks = always()) => Store.activationStoreOver(file, () => ({ ok: false, code: 'ACTIVATION.NOT_INSTALLED' }), clocks)
+
+test('the order is kept per root and milestone, survives a restart, and holds between two stores over one state file', (t) => {
+  const file = path.join(tmp(t), 'state', 'activation.json'); const a = fileStore(file); assert.equal(a.accept(ord()).ok, true); assert.equal(a.accept(ord()).ok, true, 'the same record again')
+  assert.equal(a.accept(ord({ digest: hex('e') })).code, 'ACTIVATION.SEQUENCE_REUSED'); assert.equal(a.accept(ord({ sequence: 2 })).code, 'ACTIVATION.SEQUENCE_ROLLBACK')
+  assert.equal(a.accept(ord({ sequence: 1, milestone: 'M2' })).ok, true, 'another milestone counts for itself'); assert.equal(a.accept(ord({ sequence: 1, root_fingerprint: hex('2') })).ok, true, 'another root counts for itself')
+  const b = fileStore(file); assert.equal(b.accept(ord({ sequence: 2 })).code, 'ACTIVATION.SEQUENCE_ROLLBACK', 'after a restart'); assert.equal(b.accept(ord({ sequence: 9 })).ok, true); assert.equal(a.accept(ord({ sequence: 8 })).code, 'ACTIVATION.SEQUENCE_ROLLBACK', 'the other process went ahead')
+  const kept = JSON.parse(readFileSync(file, 'utf8')); assert.equal(kept.entries.length, 3); assert.equal(kept.entries.find((e) => e.root_fingerprint === hex('1') && e.milestone === 'M1').sequence, 9); assert.deepEqual(readdirSync(path.dirname(file)), ['activation.json'], 'no lock or temporary file is left')
+  for (const bad of [{ sequence: 0 }, { sequence: 1.5 }, { sequence: '4' }, { digest: 'x' }, { root_fingerprint: undefined }, { milestone: 'M4' }]) assert.equal(a.accept(ord(bad)).code, 'ACTIVATION.ORDER_MALFORMED', JSON.stringify(bad)); assert.equal(a.accept().code, 'ACTIVATION.ORDER_MALFORMED')
+})
+
+test('a remembered order is asked again after 30 seconds, so a second process is noticed', (t) => {
+  let now = 1000; const clocks = { mono: () => now, wall: () => now }; const file = path.join(tmp(t), 'activation.json'); const a = fileStore(file, clocks); assert.equal(a.accept(ord()).ok, true); assert.equal(fileStore(file).accept(ord({ sequence: 4 })).ok, true)
+  assert.equal(a.accept(ord()).ok, true, 'remembered'); assert.equal(a.accept(ord({ digest: hex('e') })).code, 'ACTIVATION.SEQUENCE_ROLLBACK', 'another content is never answered from memory'); now += Store.STORE_MAX_AGE_MS; assert.equal(a.accept(ord()).code, 'ACTIVATION.SEQUENCE_ROLLBACK')
+})
+
+test('an unreadable, corrupt or locked state refuses; only a missing one is a first start', (t) => {
+  const dir = tmp(t); const file = path.join(dir, 'activation.json'); const s = fileStore(file); const e = { ...ord(), accepted_at: 1 }
+  for (const bad of ['', '{', 'null', '[]', '{"version":1}', JSON.stringify({ version: 2, entries: [] }), JSON.stringify({ version: 1, entries: [], more: 1 }), JSON.stringify({ version: 1, entries: [{ ...e, sequence: 0 }] }), JSON.stringify({ version: 1, entries: [{ ...e, more: 1 }] }), JSON.stringify({ version: 1, entries: [e, { ...e, sequence: 1 }] })]) {
+    writeFileSync(file, bad); assert.equal(s.accept(ord()).code, 'ACTIVATION.STATE_CORRUPT', bad); assert.equal(readFileSync(file, 'utf8'), bad, 'a corrupt state is never overwritten') }
+  rmSync(file); mkdirSync(file); assert.equal(s.accept(ord()).code, 'ACTIVATION.STATE_UNREADABLE'); rmSync(file, { recursive: true })
+  writeFileSync(`${file}.lock`, JSON.stringify({ execution_id: 'activation-state', pid: process.pid, acquired_at: new Date().toISOString(), nonce: 'n' })); assert.equal(s.accept(ord()).code, 'ACTIVATION.STATE_BUSY'); rmSync(`${file}.lock`)
+  writeFileSync(`${file}.lock`, 'x'); assert.equal(s.accept(ord()).code, 'ACTIVATION.STATE_LOCK_STALE'); rmSync(`${file}.lock`); assert.equal(s.accept(ord()).ok, true)
+  const full = Array.from({ length: 64 }, (_, i) => ({ ...e, root_fingerprint: String(i).padStart(64, '0') })); writeFileSync(file, JSON.stringify({ version: 1, entries: full })); assert.equal(s.accept(ord({ root_fingerprint: hex('f') })).code, 'ACTIVATION.STATE_FULL')
+  writeFileSync(path.join(dir, 'plain'), 'x'); assert.equal(fileStore(path.join(dir, 'plain', 'x.json')).accept(ord()).ok, false, 'a state that cannot be written'); for (const bad of [undefined, '', 'relative.json', 7, null]) assert.throws(() => fileStore(bad), { code: 'ACTIVATION.STATE_NOT_CONFIGURED' })
+})
+
+// ---- the file
+test('the record lies beside the owner root under its milestone name, and nobody chooses the place', () => {
+  assert.equal(Store.activationRecordPath('M1'), path.win32.join(path.win32.dirname(installedTrustRootPath()), 'activation', 'M1.json')); for (const m of ['M4', '../M1', '', undefined, 'constructor']) assert.equal(Store.activationRecordPath(m), null)
+  assert.throws(() => Store.openActivationStore(), { code: 'ACTIVATION.STATE_NOT_CONFIGURED' })
+})
+
+test('the file is read only from an administrator-only chain without a reparse point, in one bounded read', (t) => {
+  const dir = tmp(t); const folder = path.join(dir, 'PatelRep', 'dh3-trust', 'activation'); mkdirSync(folder, { recursive: true }); const file = path.join(folder, 'M1.json'); writeFileSync(file, 'text\n'); const seen = []
+  const item = (p, over = {}) => ({ path: p, reparse: false, owner: ADMIN_SIDS[0], aces: [{ sid: 'S-1-5-32-545', allow: true, rights: 0x1200a9, inherit_only: false }], ...over })
+  const rights = (over = () => ({})) => (paths) => { seen.push(paths); return { user_sid: 'S-1-5-21-1-2-3-4', items: paths.map((p) => item(p, over(p))) } }
+  if (process.platform !== 'win32') { assert.equal(Store.readRecordFile(file, rights()).code, 'ACTIVATION.UNSUPPORTED_PLATFORM'); return }
+  assert.deepEqual(Store.readRecordFile(file, rights()), { ok: true, text: 'text\n' }); assert.deepEqual(seen[0], [file, folder, path.join(dir, 'PatelRep', 'dh3-trust'), path.join(dir, 'PatelRep')], 'the whole chain up to PatelRep is judged')
+  for (const p of seen[0]) { assert.match(Store.readRecordFile(file, rights((q) => (q === p ? { owner: 'S-1-5-21-1-2-3-4' } : {}))).code, /^ACTIVATION\.ACL:ACL\.OWNER_NOT_ADMIN/, p)
+    assert.match(Store.readRecordFile(file, rights((q) => (q === p ? { aces: [{ sid: 'S-1-5-32-545', allow: true, rights: 0x2, inherit_only: false }] } : {}))).code, /^ACTIVATION\.ACL:ACL\.NON_ADMIN_WRITE/, p)
+    assert.match(Store.readRecordFile(file, rights((q) => (q === p ? { reparse: true } : {}))).code, /^ACTIVATION\.ACL:ACL\.REPARSE_POINT/, p) }
+  assert.equal(Store.readRecordFile(file, () => null).code, 'ACTIVATION.ACL_UNREADABLE'); assert.equal(Store.readRecordFile(path.join(folder, 'M2.json'), rights()).code, 'ACTIVATION.NOT_INSTALLED'); assert.equal(Store.readRecordFile(folder, rights()).code === undefined, false, 'a directory is no record')
+  writeFileSync(file, 'x'.repeat(R.ACTIVATION_RECORD_MAX_BYTES)); assert.equal(Store.readRecordFile(file, rights()).text.length, R.ACTIVATION_RECORD_MAX_BYTES, 'both modules know the same size'); writeFileSync(file, 'x'.repeat(R.ACTIVATION_RECORD_MAX_BYTES + 1)); assert.equal(Store.readRecordFile(file, rights()).code, 'ACTIVATION.TOO_LARGE')
+  symlinkSync(folder, path.join(dir, 'PatelRep', 'dh3-trust', 'link'), 'junction'); assert.equal(Store.readRecordFile(path.join(dir, 'PatelRep', 'dh3-trust', 'link', 'M1.json'), rights()).code, 'ACTIVATION.REPARSE_POINT')
+  for (const bad of ['relative.json', '\\\\server\\share\\M1.json', `${dir}\\..\\M1.json`, null, undefined, 7]) assert.equal(Store.readRecordFile(bad, rights()).code, 'ACTIVATION.PATH_INVALID', String(bad))
+  const real = Store.readRecordFile(file); assert.match(real.code, /^ACTIVATION\.ACL:/, 'with the real rights reader a file of this account is refused')
+})
+
+test('today: no record is installed, so the installed store refuses and M1 is not active', (t) => {
+  const s = sourceOf(Store.openActivationStore({ stateFile: path.join(tmp(t), 'activation.json') })); assert.equal(s.current('M1'), null)
+  assert.match(s.state('M1').code, process.platform === 'win32' ? /^ACTIVATION\.(NOT_INSTALLED|ACL|SIGNATURE_INVALID|NOT_OWNER_SIGNED)/ : /^ACTIVATION\.UNSUPPORTED_PLATFORM$/); assert.equal(S.milestoneActive('M1', s), false)
+})
+
+test('STATIC: who may make a store or a source, read the file, or name a time', () => {
+  const rel = (f) => path.relative(V3, f).split(path.sep).join('/')
+  const files = readdirSync(V3, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => path.join(e.parentPath, e.name)).filter((f) => !/^(tests|node_modules|ops\/sim)\//.test(rel(f))); assert.ok(files.length > 150)
+  const users = (word) => files.filter((f) => new RegExp(`\\b${word}\\b`).test(readFileSync(f, 'utf8').replace(/^\s*\/\/.*$/gm, ''))).map(rel).sort()
+  assert.deepEqual(users('ACTIVATION_STORE_BRAND'), ['lib/activation-store.mjs', 'orchestrator/effects/brands.mjs', 'orchestrator/live/activation-record.mjs'])
+  for (const own of ['activationStoreOver', 'readRecordFile']) assert.deepEqual(users(own), ['lib/activation-store.mjs'], own); assert.deepEqual(users('verifyActivationRecord'), ['orchestrator/live/activation-record.mjs'], 'today not even the signing tool')
+  const code_ = (f) => readFileSync(path.join(V3, f), 'utf8').replace(/\/\/.*$/gm, ''); const rec = code_('orchestrator/live/activation-record.mjs'); assert.equal(rec.match(/Date\./g).length, 1, 'one clock, taken at load'); assert.doesNotMatch(rec, /activation-gates|process\.|node:fs|STORE_BRAND\.add/)
+  assert.equal(code_('lib/activation-store.mjs').match(/Date\./g).length, 1); assert.match(code_('lib/activation-store.mjs'), /openActivationStore = \(\{ stateFile \} = \{\}\) => activationStoreOver\(stateFile, \(milestone\) => readRecordFile\(activationRecordPath\(milestone\)\)\)/, 'the installed store hands in no clock and no rights reader')
+})
