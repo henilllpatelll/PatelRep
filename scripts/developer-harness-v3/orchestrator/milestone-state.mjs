@@ -50,3 +50,11 @@ export const gateSatisfiedUnder = (gate, source = null) => satisfiedAt(gate, sou
 export const milestoneState = (milestone, source = null, gates = GATES) => evaluateMilestone(milestone, source, gates, MILESTONE_CEILING)
 /** THE decision, a plain boolean: an `if` around it can never be true by accident. */
 export const milestoneActive = (milestone, source = null, gates = GATES) => milestoneState(milestone, source, gates).active
+/** The milestone a live controller needs to exist at all (assembly, launcher, engine). What it may do beyond that is decided again for every single operation (adapter-ports.mjs). */
+export const START_MILESTONE = MILESTONES[0]
+/** The refusal codes of a milestone state: [] ONLY for an active one, never empty for anything else (a missing or malformed state included). */
+export function refusalsOf(state) {
+  if (state?.active === true) return []
+  const out = [...(state?.open?.length ? [`ACTIVATION.GATES_OPEN:${state.open.length}`] : []), ...(Array.isArray(state?.problems) ? state.problems : [])]
+  return out.length ? out : ['ACTIVATION.NOT_ACTIVE']
+}

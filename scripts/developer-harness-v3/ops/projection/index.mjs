@@ -21,7 +21,7 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
       return S.read(() => {
         const n = now(); const by = Object.fromEntries(L.db.prepare('SELECT state, COUNT(*) c FROM tasks GROUP BY state').all().map((x) => [x.state, x.c]))
         const active = L.db.prepare("SELECT task_id, state, priority, risk_class, cancelled, handoff_ready, head_sha, created_at, updated_at, state_revision FROM tasks WHERE state NOT IN ('completed','cancelled') ORDER BY priority, created_at, task_id LIMIT 12").all().map(taskSummaryRow)
-        return { view: 'overview', activation: activationOf(), tasks: { total: L.db.prepare('SELECT COUNT(*) c FROM tasks').get().c, by_state: by, active },
+        return { view: 'overview', activation: activationOf(cfg.activation), tasks: { total: L.db.prepare('SELECT COUNT(*) c FROM tasks').get().c, by_state: by, active },
           health: healthOf(L, n, cfg), blockers: blockersOf(L, n).summary, recovery: recoverySystem(L, n).summary, governors: (({ subscription, resources }) => ({ subscription: { state: subscription.state, extra_usage: subscription.extra_usage }, resources: { pressure: resources.pressure } }))(governorsOf(L, n, cfg)) }
       })
     },
@@ -67,7 +67,7 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
     /** NF-1: every outstanding (undelivered / possibly delivered) important notice, bounded and paginated; the phone (/notices) and the dashboard show this same list. */
     notices({ cursor = null, limit = null, scope = 'important' } = {}) { return S.read(() => ({ view: 'notices', transport: transportOf(L, now()), ...noticesPage(L, now(), { cursor, limit: limit ?? 8, scope }) })) },
     notifications(opts = {}) { return S.read(() => ({ view: 'notifications', ...notificationsView(L, now(), opts) })) },
-    health() { return S.read(() => ({ view: 'health', activation: activationOf(), ...healthOf(L, now(), cfg) })) },
+    health() { return S.read(() => ({ view: 'health', activation: activationOf(cfg.activation), ...healthOf(L, now(), cfg) })) },
     /** Open challenges and the tasks they are for (the data a signer needs; never the signing material). */
     decisions() { return S.read(() => ({ view: 'decisions', ...blockersOf(L, now()) })) },
     limits: Object.freeze({ page: PAGE }),

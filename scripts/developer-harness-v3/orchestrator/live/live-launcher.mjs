@@ -2,7 +2,7 @@
 //
 // Residual R-56 / F-6: the controllers accept injected `evaluateFn`, `View`, `validateEvidence`, a proposal reducer, an owner-action verifier, test activations and a configuration-supplied exclusion; those
 // exist for the labelled simulation and proposal configurations. A LIVE assembly must refuse every one of them and take its exclusion only from trusted OS-lock code. This module states that rule as code:
-//   * every activation gate must be closed (activation-gates.mjs is data the owner changes by reviewed commit; nothing here can supply another register);
+//   * the start milestone must be active (doc 94): its gates satisfied (activation-gates.mjs is data the owner changes by reviewed commit; nothing here can supply another register) and a current owner-signed record;
 //   * no injection point may be supplied at all (FORBIDDEN_INJECTION) — not even `undefined`-valued keys are trusted to mean "not supplied" — and every option outside LIVE_OPTION_KEYS is refused (deny by default);
 //   * no fixture configuration crosses into operational startup: an in-memory ledger, any path under the OS temp directory, a `simulated` mode or adapter, or a fixture opt-out is refused;
 //   * the exclusion comes only from acquireOsExclusion() (trusted-exclusion.mjs), which returns ONLY the os_lock this process armed from the reviewed native helper under the signed policy, while it still
@@ -13,8 +13,8 @@
 // exclusion is never taken from the options (FORBIDDEN_INJECTION): only acquireOsExclusion() can supply it.
 import os from 'node:os'
 import path from 'node:path'
-import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
 import { acquireOsExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { START_MILESTONE, milestoneState, refusalsOf } from '../milestone-state.mjs'
 import { assembleLive } from './live-assembly.mjs'
 
 export const FORBIDDEN_INJECTION = Object.freeze(['evaluateFn', 'View', 'validateEvidence', 'exclusion', 'proposalReducer', 'ownerActionVerifier', 'testActivation', 'activate', 'authority', 'extraKeys', 'gates', 'clock'])
@@ -22,14 +22,14 @@ const FIXTURE_PATH_KEYS = Object.freeze(['ledgerFile', 'root', 'stateDir', 'keyD
 /** the owner-supplied assembly inputs (each validated by the assembly itself; none of them can supply an exclusion, a register, an evaluator or a fixture) */
 // Gamma E-3 (AC-4): `policy` (a SIGNED policy) is the only source of the runtime pin, worker pin, provisioning record and transport pins; naming one of those directly is constructor-selected authority and is
 // refused by the assembly (ASSEMBLY.CONSTRUCTOR_AUTHORITY_REFUSED:<k>), so they stay deliberately accepted option NAMES here and are passed through to be refused there.
-const ASSEMBLY_INPUT_KEYS = Object.freeze(['policy', 'runtime', 'effectGate', 'transports', 'fence', 'containment', 'provisioning', 'workerPin', 'services'])
+const ASSEMBLY_INPUT_KEYS = Object.freeze(['policy', 'runtime', 'effectGate', 'transports', 'fence', 'containment', 'activation', 'provisioning', 'workerPin', 'services'])
 /** DENY BY DEFAULT: the only option names a live configuration may carry. Anything else — including every fixture / test opt-out of the ledger or the harness — is LIVE.UNKNOWN_OPTION (never named here). */
 export const LIVE_OPTION_KEYS = Object.freeze(['mode', 'simulated', 'adapters', ...FIXTURE_PATH_KEYS, ...ASSEMBLY_INPUT_KEYS])
 
 /** @param {object} options  the requested live configuration  @returns {{ok:false, problems:string[]}|{ok:true, assembly:object}}  never ok while any real condition is unmet (today: always refused) */
 export function composeLive(options = {}) {
   const problems = []; const o = options && typeof options === 'object' ? options : {}
-  const g = liveExecutionAllowed(GATES); if (!g.allowed) problems.push(`ACTIVATION.GATES_OPEN:${g.open.length}`)
+  problems.push(...refusalsOf(milestoneState(START_MILESTONE, o.activation)))
   for (const k of FORBIDDEN_INJECTION) if (Object.hasOwn(o, k)) problems.push(`LIVE.INJECTION_REFUSED:${k}`)
   for (const k of Object.keys(o)) if (!LIVE_OPTION_KEYS.includes(k) && !FORBIDDEN_INJECTION.includes(k)) problems.push(`LIVE.UNKNOWN_OPTION:${String(k).slice(0, 40)}`)
   if (o.simulated === true || o.mode === 'simulated' || o.mode === undefined) problems.push('LIVE.MODE_NOT_LIVE')

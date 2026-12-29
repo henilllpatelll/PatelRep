@@ -9,7 +9,7 @@ import { createPublicKey, verify as edVerify } from 'node:crypto'
 import { isSignedPolicy } from '../../authority/contract.mjs'
 import { isInstalledTrustRoot, isTrustRoot } from '../../authority/trust-root.mjs'
 import { canonicalize, digestOf } from '../../lib/canonical.mjs'
-import { ACTIVATION_SOURCE_BRAND, ACTIVATION_STORE_BRAND } from '../effects/brands.mjs'
+import { ACTIVATION_SOURCE_BRAND, ACTIVATION_STORE_BRAND, INSTALLED_ACTIVATION_BRAND } from '../effects/brands.mjs'
 import { MILESTONES, MILESTONE_CEILING, classOf, withinCeiling } from '../milestones.mjs'
 import { isPolicyAuthority } from './policy-authority.mjs'
 
@@ -104,10 +104,10 @@ export function verifyActivationRecord(text, { policy, authority, trustRoot, mil
   const w = windowProblem(r.record, now); return w ? { ok: false, code: w } : r
 }
 
-/** source -> {revision, installed}: what a consumer may ask about a source without trusting the object itself. */
+/** source -> {revision}: what a consumer may ask about a source without trusting the object itself. */
 const SOURCES = new WeakMap()
 /** Was this source made under the root the OWNER installed (never under a test root)? A real port, service or start accepts no other. */
-export const isInstalledActivationSource = (s) => typeof s === 'object' && s !== null && SOURCES.get(s)?.installed === true
+export const isInstalledActivationSource = (s) => INSTALLED_ACTIVATION_BRAND.has(s)
 /** Was this source made for exactly this policy authority (the same policy revision)? A source of an earlier policy never serves a later one. */
 export const isActivationSourceFor = (s, authority) => typeof s === 'object' && s !== null && isPolicyAuthority(authority) && SOURCES.get(s)?.revision === authority.revision
 
@@ -136,6 +136,6 @@ export function createActivationSource({ policy, authority, trustRoot, store } =
     } catch { return refuse('ACTIVATION.UNAVAILABLE') }
   }
   const source = Object.freeze({ state, current: (milestone) => { const s = state(milestone); return s.ok && s.record.effect === 'activate' ? s.record : null } })
-  SOURCES.set(source, Object.freeze({ revision: authority.revision, installed: isInstalledTrustRoot(trustRoot) })); ACTIVATION_SOURCE_BRAND.add(source)
+  SOURCES.set(source, Object.freeze({ revision: authority.revision })); ACTIVATION_SOURCE_BRAND.add(source); if (isInstalledTrustRoot(trustRoot)) INSTALLED_ACTIVATION_BRAND.add(source)
   return { ok: true, source }
 }

@@ -4,14 +4,14 @@
 // recovery management, notification — is plain code with injected clocks and adapters. A finished session NEVER completes a task; D3.4 ends at a verified
 // delivery HANDOFF (`handoff_ready`), because publishing, CI, staging and merging belong to D3.6+.
 //
-// MODE: only `simulated` exists in D3.4. `live` refuses to construct until every activation gate in activation-gates.mjs is closed.
+// MODE: only `simulated` exists in D3.4. `live` refuses to construct until the first milestone is active (milestone-state.mjs: its gates and a current owner-signed record).
 import { admit } from '../runtime/resource-governor.mjs'
 import { GOVERNOR_DEFAULTS, admitAiWork, lifecycleFor } from '../runtime/subscription-governor.mjs'
 import { enqueueOutbox, claimOutbox, ackOutbox, retryEligible } from './ledger/intents.mjs'
 import { routeStage } from './routing.mjs'
 import { RENEWAL_DEFAULTS } from './context-renewal.mjs'
 import { RETRY_DEFAULTS } from './ledger/intents.mjs'
-import { liveExecutionAllowed } from './activation-gates.mjs'
+import { START_MILESTONE, milestoneState, refusalsOf } from './milestone-state.mjs'
 import path from 'node:path'
 import { Ledger } from './ledger/ledger.mjs'
 import { liveAssemblyAttestation } from './live/live-assembly.mjs'
@@ -38,9 +38,9 @@ export function extraUsageStaleButOff(gov, now, ttl = GOVERNOR_DEFAULTS.extra_us
 
 /** The real live admission (module-private: nothing outside this module can replace it). */
 function admitRealLive({ adapters, ledger, mode }) {
-  const g = liveExecutionAllowed()
-  if (mode !== 'live' || !g.allowed) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${g.open.length} activation gates open`)
-  const att = liveAssemblyAttestation(adapters)
+  const att = liveAssemblyAttestation(adapters) // null for anything but a real assembly: then no activation source exists and the real register refuses first
+  const refusals = refusalsOf(milestoneState(START_MILESTONE, att?.activation))
+  if (mode !== 'live' || refusals.length) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${refusals.join() || 'MODE_NOT_LIVE'}`)
   if (!att || !isLiveEngineAdapters(adapters) || adapters.simulated !== false) throw new Error('ENGINE.LIVE_ADAPTERS_NOT_ASSEMBLED')
   const lf = ledger?.file ?? null
   if (Ledger.isTempLedgerPath(lf)) throw new Error('ENGINE.LIVE_LEDGER_IS_FIXTURE')

@@ -160,6 +160,6 @@ test('grant tool imports: the policy signer does not load the acceptance code; t
     return [...seen].sort() }
   const signer = closure('ops/owner-signer/policy-cli.mjs')
   assert.deepEqual(signer, ['authority/contract.mjs', 'authority/policy-version.mjs', 'authority/trust-root.mjs', 'lib/canonical.mjs', 'lib/paths.mjs', 'lib/policy-summary.mjs', 'lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs'])
-  assert.deepEqual(closure('ops/owner-signer/grant-cli.mjs').filter((f) => !signer.includes(f)), ['ops/owner-signer/grant-cli.mjs', 'orchestrator/activation-gates.mjs', 'orchestrator/effects/brands.mjs', 'orchestrator/live/adapter-ports.mjs', 'orchestrator/live/custody.mjs', 'orchestrator/live/escalation.mjs', 'orchestrator/live/trusted-runtime.mjs', 'transports/acceptance-scope.mjs'],
+  assert.deepEqual(closure('ops/owner-signer/grant-cli.mjs').filter((f) => !signer.includes(f)), ['ops/owner-signer/grant-cli.mjs', 'orchestrator/activation-gates.mjs', 'orchestrator/effects/brands.mjs', 'orchestrator/live/adapter-ports.mjs', 'orchestrator/live/custody.mjs', 'orchestrator/live/escalation.mjs', 'orchestrator/live/trusted-runtime.mjs', 'orchestrator/milestone-state.mjs', 'orchestrator/milestones.mjs', 'transports/acceptance-scope.mjs'],
     'a new file here must also go into the signing kit')
 })

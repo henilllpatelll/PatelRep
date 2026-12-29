@@ -176,6 +176,8 @@ test('milestone-state.mjs: pure, frozen answers, and nobody but the tests names 
   const files = readdirSync(V3, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => path.join(e.parentPath, e.name)).filter((f) => !/^(tests|node_modules)\//.test(rel(f)))
   assert.ok(files.length > 150); const users = (word) => files.filter((f) => readFileSync(f, 'utf8').includes(word)).map(rel).filter((f) => !f.startsWith('ops/sim/')).sort()
   assert.deepEqual(users('evaluateMilestone'), ['orchestrator/milestone-state.mjs']); assert.deepEqual(users('ACTIVATION_SOURCE_BRAND'), ['orchestrator/effects/brands.mjs', 'orchestrator/live/activation-record.mjs', 'orchestrator/milestone-state.mjs'], 'only the record module makes an activation source')
+  assert.deepEqual(users('INSTALLED_ACTIVATION_BRAND'), ['orchestrator/effects/brands.mjs', 'orchestrator/live/activation-record.mjs', 'orchestrator/live/adapter-ports.mjs'], 'the mark of an installed source: made by the record module, read by the ports')
+  assert.deepEqual(users('liveExecutionAllowed'), ['orchestrator/activation-gates.mjs', 'transports/acceptance-scope.mjs'], 'doc 94 D3: the old rule (every gate) decides nothing any more; the second file names it in a comment only')
   const src = readFileSync(path.join(V3, 'orchestrator/milestone-state.mjs'), 'utf8').replace(/\/\/.*$/gm, '')
   assert.doesNotMatch(src, /\bimport\s*\(|process\.|Date\.|Math\.|globalThis|node:/); assert.doesNotMatch(src, /BRAND\.add/)
   const s = S.milestoneState('M1'); for (const x of [s, s.open, s.problems]) assert.ok(Object.isFrozen(x))

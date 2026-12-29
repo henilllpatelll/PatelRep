@@ -22,7 +22,7 @@ import { createAccountService } from '../transports/account-service.mjs'
 import { createPortTransport } from '../transports/account-port-transport.mjs'
 import { PORT_TRANSPORT_TABLE, SUPERVISOR_HANDLER_PLAN } from '../transports/port-table.mjs'
 import { V3_ROOT, mintReviewedTransports } from '../transports/registry.mjs'
-import { RegisterBoundPortRuntime } from './support/inert-live-assembly.mjs'
+import { RegisterBoundPortRuntime, testActivation } from './support/inert-live-assembly.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CLOSED = GATES.map((g) => ({ ...g, status: 'closed' }))
@@ -183,7 +183,7 @@ test('registry: synthetic owner pins over a fixture module mint one branded tran
   assert.deepEqual(reviewedTransportProblems({ ...T, releaser: async () => ({ status: 200 }) }), ['LIVE.TRANSPORT_NOT_REVIEWED:releaser'], 'a caller function next to minted ones')
   // the REAL assembly (REAL_ENV.transportProblems): the minted set raises no transport problem — and the assembly STILL refuses on everything else (gates, exclusion, runtime ...)
   const real = assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: T, provisioning: PROVISIONING })
-  assert.equal(real.ok, false); assert.ok(!real.problems.some((p) => p.startsWith('LIVE.TRANSPORT_NOT_REVIEWED')), real.problems.join()); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:31'))
+  assert.equal(real.ok, false); assert.ok(!real.problems.some((p) => p.startsWith('LIVE.TRANSPORT_NOT_REVIEWED')), real.problems.join()); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:17'))
   // admission: a direct call, a forged admission, a synthetic-register (test) runtime and the real register (gates open) all fail to reach the implementation
   await assert.rejects(T.merger('merge_pull', {}, {}), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED')); await assert.rejects(T.merger('merge_pull', {}, { admission: Object.freeze({ kind: 'real_port_admission' }) }), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED'))
   await assert.rejects(new RegisterBoundPortRuntime('production_reader', { transport: T.production_reader, gates: CLOSED }).call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.TRANSPORT_FAILED'), 'test authority never drives a reviewed transport')
@@ -252,28 +252,30 @@ async function closedRegisterCopy(t) {
   const closed = src.replace(/status: '(open|prepared)'/g, "status: 'closed'"); assert.notEqual(closed, src, 'the copy really changed'); writeFileSync(reg, closed)
   writeFileSync(path.join(copy, 'ops/gamma-probe-transport.mjs'), PROBE_MODULE) // a pinned test module (copy only) whose implementation reports what it was handed
   const imp = (rel) => import(pathToFileURL(path.join(copy, rel)).href)
+  // doc 94: the copy's exact runtime also needs an activation source of the installed root; only this copy's own brand module can mark one
+  const brands = await imp('orchestrator/effects/brands.mjs'); const activation = Object.freeze({ current: (m) => (m === 'M1' ? { milestone: 'M1', effect: 'activate', gates: [] } : null) }); brands.ACTIVATION_SOURCE_BRAND.add(activation); brands.INSTALLED_ACTIVATION_BRAND.add(activation)
   const [ports, reviewed, gates, maint, recov, cont, gen, fenceMod, registry, probe] = await Promise.all(['orchestrator/live/adapter-ports.mjs', 'orchestrator/live/reviewed-transports.mjs', 'orchestrator/activation-gates.mjs', 'ops/live-maintenance-transport.mjs',
     'ops/live-recovery-transport.mjs', 'orchestrator/containment/containment.mjs', 'orchestrator/issuer/generation-issuer.mjs', 'orchestrator/exclusion/generation.mjs', 'transports/registry.mjs', 'ops/gamma-probe-transport.mjs'].map(imp))
   assert.equal(gates.liveExecutionAllowed().allowed, true, 'the COPY register is all-closed'); assert.equal(GATES.some((g) => g.status !== 'closed'), true, 'the REPOSITORY register is untouched (gates still open)')
   const id = cont.containmentIdentity(d, { ledgerIdentity: 'led-g', authority: 'a'.repeat(64) }); cont.EmergencyContainment.initialize(d, id)
   const containment = new cont.EmergencyContainment({ file: path.join(d, 'kill-switch'), expected: id })
   const iss = new gen.GenerationIssuer(); const generation = iss.issue({ ledgerIdentity: 'led-g', holder: 'controller' }); const fence = new fenceMod.BrokerFence(null, { authority: iss.authority, ledgerIdentity: 'led-g' })
-  return { copy, ports, reviewed, maint, recov, registry, containment, generation, fence, iss, probe }
+  return { copy, ports, reviewed, maint, recov, registry, containment, generation, fence, iss, probe, activation, brands }
 }
 const pinOf = (copy, rel) => { const source = readFileSync(path.join(copy, rel)); return { pin: { module: rel, sha256: sha(source) }, source } }
 const PROBE_MODULE = 'export function createProbeTransport(probe) { const t = async (op, args, o) => probe(t, op, args, o); return t }\n'
 
 test('Gamma C-2 composed admission (disposable all-closed copy): exact PortRuntime -> reviewed transport minted from the pinned module NAMESPACE -> controller-local maintenance transport acts once; a relaying (wrong) receiver, an expired admission, look-alikes, overrides and a subclass reach nothing', async (t) => {
-  const { copy, ports, reviewed, maint, containment, generation, fence } = await closedRegisterCopy(t)
+  const { copy, ports, reviewed, maint, containment, generation, fence, activation } = await closedRegisterCopy(t)
   let ticks = 0; const deps = { maintenance: { tick: async () => { ticks += 1; return { ran: [{ job: 'observe' }] } } }, driver: { shutdown: async () => ({ stopped: true, exclusion_retained: false }) } }
   const { pin, source } = pinOf(copy, 'ops/live-maintenance-transport.mjs')
   const m = reviewed.mintReviewedTransport({ portId: 'maintenance_shutdown', pin, source, module: maint, exportName: 'createMaintenanceShutdownTransport', factoryArg: deps }); assert.equal(m.ok, true, m.code)
-  const opts = { credential: { scope: 'controller' }, generation }; const port = new ports.PortRuntime('maintenance_shutdown', { transport: m.transport, fence, containment })
+  const opts = { credential: { scope: 'controller' }, generation }; const port = new ports.PortRuntime('maintenance_shutdown', { activation, transport: m.transport, fence, containment })
   // (1) the composed authorized call reaches the operation once
   assert.deepEqual(await port.call('maintenance_tick', {}, opts), { status: 200, body: { ran: true, jobs: ['observe'] } }); assert.equal(ticks, 1)
   // (2) a transport that RELAYS its admission to the reviewed transport is not the receiver the admission was handed to: refused, nothing runs; the captured admission is dead once that call ended
   const seen = []; const relay = async (op, args, o) => { seen.push(o.admission); return m.transport(op, args, o) }
-  await assert.rejects(new ports.PortRuntime('maintenance_shutdown', { transport: relay, fence, containment }).call('maintenance_tick', {}, opts), code('ADAPTER.TRANSPORT_FAILED')); assert.equal(ticks, 1)
+  await assert.rejects(new ports.PortRuntime('maintenance_shutdown', { activation, transport: relay, fence, containment }).call('maintenance_tick', {}, opts), code('ADAPTER.TRANSPORT_FAILED')); assert.equal(ticks, 1)
   assert.equal(seen.length, 1); assert.equal(ports.consumeRealPortAdmission(seen[0], 'maintenance_shutdown', 'maintenance_tick', { args: {}, generation, receiver: relay }), false, 'expired with its call, even at its own receiver')
   await assert.rejects(m.transport('maintenance_tick', {}, { admission: seen[0], generation }), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED'))
   // (3) look-alikes and direct calls of the local transport; an admission object is never a dispatch
@@ -283,12 +285,34 @@ test('Gamma C-2 composed admission (disposable all-closed copy): exact PortRunti
   // (4) non-overridable: the exact runtime is frozen and its prototype too; a subclass never carries an admission
   assert.throws(() => { port.precheck = () => ({ ok: true }) }, TypeError); assert.throws(() => { port.transport = relay }, TypeError); assert.throws(() => { ports.PortRuntime.prototype.precheck = () => ({ ok: true }) }, TypeError)
   class Sub extends ports.PortRuntime {}
-  const subSeen = []; await assert.rejects(new Sub('maintenance_shutdown', { transport: async (op, a, o) => { subSeen.push(o.admission); return m.transport(op, a, o) }, fence, containment }).call('maintenance_tick', {}, opts), code('ADAPTER.TRANSPORT_FAILED'))
+  const subSeen = []; await assert.rejects(new Sub('maintenance_shutdown', { activation, transport: async (op, a, o) => { subSeen.push(o.admission); return m.transport(op, a, o) }, fence, containment }).call('maintenance_tick', {}, opts), code('ADAPTER.TRANSPORT_FAILED'))
   assert.deepEqual(subSeen, [null], 'the subclass passed NO admission'); assert.equal(ticks, 1)
 })
 
+test('doc 94 D5, D6 (disposable all-closed copy): with every gate closed the exact runtime still needs a current record, never runs an M2 or M3 operation, and gives an admission only under an INSTALLED source; engine, launcher and displays ask the same rule', async (t) => {
+  const { copy, ports, brands, activation, containment, generation, fence } = await closedRegisterCopy(t); const imp = (rel) => import(pathToFileURL(path.join(copy, rel)).href)
+  const seen = []; const transport = async (op, a, o) => { seen.push(o.admission); return { status: 200, body: {} } }; const read = { credential: { scope: 'controller' } }
+  const source = (ms, installed) => { const s = Object.freeze({ current: (m) => (ms.includes(m) ? { milestone: m, effect: 'activate', gates: [] } : null) }); brands.ACTIVATION_SOURCE_BRAND.add(s); if (installed) brands.INSTALLED_ACTIVATION_BRAND.add(s); return s }
+  const port = (id, a) => ports.createLivePort(id, { transport, fence, containment, activation: a })
+  await assert.rejects(port('backup_restore').call('verify_backup', {}, read), code('ADAPTER.INACTIVE'), 'closed gates alone are not enough'); await assert.rejects(port('backup_restore', source([], true)).call('verify_backup', {}, read), code('ADAPTER.INACTIVE')); assert.equal(seen.length, 0)
+  await port('backup_restore', activation).call('verify_backup', {}, read); assert.equal(seen.length, 1); assert.notEqual(seen[0], null, 'an installed source: a real admission')
+  await port('backup_restore', source(['M1'], false)).call('verify_backup', {}, read); assert.deepEqual(seen.slice(1), [null], 'a source of a test root: NO admission, a reviewed transport refuses it')
+  const all = source(['M1', 'M2', 'M3'], true)
+  for (const [id, op, scope] of [['merger', 'merge_pull', 'merge'], ['releaser', 'dispatch_workflow', 'production_release'], ['recovery', 'dispatch_workflow', 'production_recovery'], ['production_reader', 'read_runs', 'delivery_verifier'], ['release_range', 'read_commits', 'delivery_verifier']]) await assert.rejects(port(id, all).call(op, {}, { credential: { scope }, generation }), code('ADAPTER.INACTIVE'), `${id}.${op} above the ceiling`)
+  await port('release_range', all).call('read_main', {}, { credential: { scope: 'delivery_verifier' } }); assert.equal(seen.length, 3)
+  // engine, launcher, displays of the copy
+  const [{ Engine }, { composeLive }, { activationOf }, { trustControlsOf }] = await Promise.all(['orchestrator/engine.mjs', 'orchestrator/live/live-launcher.mjs', 'ops/projection/system.mjs', 'ops/projection/trust.mjs'].map(imp))
+  assert.throws(() => new Engine({ ledger: { file: 'C:/dh3/l.sqlite' }, policy: null, adapters: { simulated: false }, mode: 'live' }), /^Error: ENGINE\.LIVE_EXECUTION_DISABLED:MILESTONE\.NO_CURRENT_RECORD:M1$/)
+  const refused = (o) => composeLive({ mode: 'live', ...o }).problems.filter((p) => /^(ACTIVATION|MILESTONE)\./.test(p)); assert.deepEqual(refused({}), ['MILESTONE.NO_CURRENT_RECORD:M1']); assert.deepEqual(refused({ activation }), [])
+  const on = activationOf(all); assert.deepEqual([on.mode, on.v3_active, on.live_execution_allowed, on.milestones.M2.active, on.milestones.M3.active], ['LIVE', true, true, false, false]); assert.match(on.banner, /milestone 1 ACTIVE, milestone 2 not active, milestone 3 not active/); assert.equal(activationOf().v3_active, false)
+  const { createHarness } = await import('../orchestrator/sim/harness.mjs'); const { recordObservation } = await import('../ops/observer.mjs'); const { TRUST_KIND, TRUST_SUBJECTS } = await import('../ops/trust-observer.mjs'); const h = createHarness({ root: path.join(copy, 'h') })
+  try { const now = h.clock.now(); recordObservation(h.ledger, { kind: TRUST_KIND, subject: TRUST_SUBJECTS.containment, observedAt: now, freshUntil: now + 60_000, payload: { state: 'clear', checked_at: now } })
+    assert.equal(trustControlsOf(h.ledger, now).containment.trust, 'simulated'); assert.equal(trustControlsOf(h.ledger, now, { activation }).containment.trust, 'reported', 'reported by an active controller, still not independently verified')
+    const { createProjection } = await imp('ops/projection/index.mjs'); const view = (cfg) => { const p = createProjection({ ledger: h.ledger, clock: h.clock.now, cfg }); return [p.overview().activation.v3_active, p.health().activation.v3_active] }; assert.deepEqual(view({ activation }), [true, true]); assert.deepEqual(view({}), [false, false]) } finally { h.close() }
+})
+
 test('Gamma C-2 admission binding (disposable all-closed copy): consumed only for EXACTLY the admitted call — port, operation, arguments (subject), scope and generation — at the receiver it was handed to, once; a failed or cancelled call leaves nothing usable', async (t) => {
-  const { ports, containment, generation, fence, iss } = await closedRegisterCopy(t)
+  const { ports, containment, generation, fence, iss, activation } = await closedRegisterCopy(t)
   const other = iss.issue({ ledgerIdentity: 'led-g', holder: 'controller' }); const opts = { credential: { scope: 'controller' }, generation }; const args = { reason: 'OWNER_STOP' }
   const out = []; const C = async (op, a, o) => {
     const k = (portId, opn, call) => ports.consumeRealPortAdmission(o.admission, portId, opn, call)
@@ -297,19 +321,19 @@ test('Gamma C-2 admission binding (disposable all-closed copy): consumed only fo
       k('maintenance_shutdown', op, { args: a, generation: o.generation, receiver: C }), k('maintenance_shutdown', op, { args: a, generation: o.generation, receiver: C }))
     return { status: 200, body: {} }
   }
-  await new ports.PortRuntime('maintenance_shutdown', { transport: C, fence, containment }).call('shutdown', args, opts)
+  await new ports.PortRuntime('maintenance_shutdown', { activation, transport: C, fence, containment }).call('shutdown', args, opts)
   assert.deepEqual(out, [false, false, false, false, false, false, true, false], 'another subject, another generation, no generation, another operation, another port, another receiver: refused (none uses it up); the exact call works ONCE')
   // failure and cancellation: the admission is expired on every exit path
   let held = null; const F = async (op, a, o) => { held = o.admission; throw Object.assign(new Error('x'), { code: 'X.FAILED' }) }
-  await assert.rejects(new ports.PortRuntime('maintenance_shutdown', { transport: F, fence, containment }).call('shutdown', args, opts), code('ADAPTER.TRANSPORT_FAILED'))
+  await assert.rejects(new ports.PortRuntime('maintenance_shutdown', { activation, transport: F, fence, containment }).call('shutdown', args, opts), code('ADAPTER.TRANSPORT_FAILED'))
   assert.equal(ports.consumeRealPortAdmission(held, 'maintenance_shutdown', 'shutdown', { args, generation, receiver: F }), false, 'a failed call leaves no usable admission')
   const ac = new AbortController(); let heldA = null; const A = (op, a, o) => new Promise((resolve, reject) => { heldA = o.admission; o.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { code: 'X.ABORTED' }))) })
-  const p = new ports.PortRuntime('maintenance_shutdown', { transport: A, fence, containment }).call('shutdown', args, { ...opts, signal: ac.signal }); await until(() => heldA !== null); ac.abort()
+  const p = new ports.PortRuntime('maintenance_shutdown', { activation, transport: A, fence, containment }).call('shutdown', args, { ...opts, signal: ac.signal }); await until(() => heldA !== null); ac.abort()
   await assert.rejects(p, code('ADAPTER.ABORTED_IN_FLIGHT')); assert.equal(ports.consumeRealPortAdmission(heldA, 'maintenance_shutdown', 'shutdown', { args, generation, receiver: A }), false, 'a cancelled call leaves no usable admission')
 })
 
 test('Gamma C-2 dispatch binding (disposable all-closed copy): the reviewed dispatch an implementation receives works only for exactly its call and that implementation, once; it is dead after a return or a failure; the repository module never honours it', async (t) => {
-  const { copy, ports, reviewed, containment, generation, fence, iss, probe } = await closedRegisterCopy(t)
+  const { copy, ports, reviewed, containment, generation, fence, iss, probe, activation } = await closedRegisterCopy(t)
   const other = iss.issue({ ledgerIdentity: 'led-g', holder: 'controller' }); const opts = { credential: { scope: 'controller' }, generation }; const args = { reason: 'OWNER_STOP' }
   let mode = 'probe'; const tokens = []; const inCall = []
   const fn = async (self, op, a, o) => {
@@ -321,7 +345,7 @@ test('Gamma C-2 dispatch binding (disposable all-closed copy): the reviewed disp
     return { status: 200, body: {} }
   }
   const { pin, source } = pinOf(copy, 'ops/gamma-probe-transport.mjs'); const m = reviewed.mintReviewedTransport({ portId: 'maintenance_shutdown', pin, source, module: probe, exportName: 'createProbeTransport', factoryArg: fn }); assert.equal(m.ok, true, m.code)
-  const port = new ports.PortRuntime('maintenance_shutdown', { transport: m.transport, fence, containment })
+  const port = new ports.PortRuntime('maintenance_shutdown', { activation, transport: m.transport, fence, containment })
   await port.call('shutdown', args, opts)
   assert.deepEqual(inCall, [false, false, false, false, false, false, true, false], "another subject, generation, operation, port or receiver, or the repository module's registry: refused; the exact use works ONCE")
   const impl = reviewedTransportIdentity(m.transport) // null: the repository module never minted this one
@@ -332,13 +356,13 @@ test('Gamma C-2 dispatch binding (disposable all-closed copy): the reviewed disp
 })
 
 test('Gamma C-2 recovery WRITES compose on an inert fixture ledger (disposable all-closed copy): create_backup and verify_backup reach the recovery operations exactly through the bound admission; a stale generation is refused before any transport; the repository register still refuses the real ports', async (t) => {
-  const { copy, ports, reviewed, recov, containment, generation, fence, iss } = await closedRegisterCopy(t)
+  const { copy, ports, reviewed, recov, containment, generation, fence, iss, activation } = await closedRegisterCopy(t)
   const dir = mkdtempSync(path.join(os.tmpdir(), 'dh3g-rec-'))
   const { Ledger } = await import('../orchestrator/ledger/ledger.mjs') // the inert fixture ledger (repository module: the copy has no docs/ tree)
   const L = Ledger.openFixture(path.join(dir, 'ledger.sqlite')); t.after(() => { try { L.close() } catch {} rmSync(dir, { recursive: true, force: true }) }) // close before removing (Windows)
   const deps = { simulated: true, L, liveFile: path.join(dir, 'ledger.sqlite'), backupDir: path.join(dir, 'b'), candidateDir: path.join(dir, 'c'), quarantineDir: path.join(dir, 'q'), lockFile: path.join(dir, 'l'), witness: { read: () => null, highest: () => null }, isHolderAlive: () => false }
   const { pin, source } = pinOf(copy, 'ops/live-recovery-transport.mjs'); const m = reviewed.mintReviewedTransport({ portId: 'backup_restore', pin, source, module: recov, exportName: 'createLedgerRecoveryTransport', factoryArg: deps }); assert.equal(m.ok, true, m.code)
-  const port = new ports.PortRuntime('backup_restore', { transport: m.transport, fence, containment }); const cred = { credential: { scope: 'controller' } }
+  const port = new ports.PortRuntime('backup_restore', { activation, transport: m.transport, fence, containment }); const cred = { credential: { scope: 'controller' } }
   const b = await port.call('create_backup', {}, { ...cred, generation }); assert.equal(b.status, 200); assert.match(b.body.manifest?.sha256 ?? '', /^[0-9a-f]{64}$/, JSON.stringify(b.body))
   assert.deepEqual(await port.call('verify_backup', { file: b.body.manifest.file, sha256: b.body.manifest.sha256 }, cred), { status: 200, body: { ok: true } })
   assert.deepEqual(await port.call('verify_backup', { file: b.body.manifest.file, sha256: 'f'.repeat(64) }, cred), { status: 200, body: { ok: false, code: 'BACKUP.NOT_FOUND' } }, 'another subject digest is another subject')
@@ -353,7 +377,7 @@ test('Gamma C-2 recovery WRITES compose on an inert fixture ledger (disposable a
 })
 
 test('Gamma pre-review L3 (disposable all-closed copy): the PRODUCTION mint path (transports/registry.mjs: pinned bytes, ?sha256 import, local dependencies) yields controller-local transports that compose with the exact PortRuntime', async (t) => {
-  const { copy, ports, registry, containment, generation, fence } = await closedRegisterCopy(t)
+  const { copy, ports, registry, containment, generation, fence, activation } = await closedRegisterCopy(t)
   writeFileSync(path.join(copy, 'transports/fixture-port.mjs'), FIXTURE); const pinAt = (rel) => ({ module: rel, sha256: sha(readFileSync(path.join(copy, rel))) })
   const pins = { ports: Object.fromEntries(Object.keys(LIVE_PORTS).map((id) => [id, pinAt('transports/fixture-port.mjs')])), shared: Object.fromEntries(SHARED_TRANSPORT_MODULES.map((f) => [f, pinAt(f).sha256])) }
   pins.ports.maintenance_shutdown = pinAt('ops/live-maintenance-transport.mjs'); pins.ports.backup_restore = pinAt('ops/live-recovery-transport.mjs') // the two REAL controller-local modules
@@ -362,15 +386,15 @@ test('Gamma pre-review L3 (disposable all-closed copy): the PRODUCTION mint path
     maintenance_shutdown: { maintenance: { tick: async () => { ticks += 1; return { ran: [{ job: 'observe' }] } } }, driver: { shutdown: async () => ({ stopped: true, exclusion_retained: false }) } },
     backup_restore: { simulated: true, L: null, liveFile: path.join(dir, 'l.sqlite'), backupDir: path.join(dir, 'b'), candidateDir: path.join(dir, 'c'), quarantineDir: path.join(dir, 'q'), lockFile: path.join(dir, 'lock'), witness: { read: () => null, highest: () => null }, isHolderAlive: () => false } } })
   assert.equal(r.ok, true, JSON.stringify(r.problems))
-  assert.deepEqual(await new ports.PortRuntime('maintenance_shutdown', { transport: r.transports.maintenance_shutdown, fence, containment }).call('maintenance_tick', {}, { credential: { scope: 'controller' }, generation }), { status: 200, body: { ran: true, jobs: ['observe'] } }); assert.equal(ticks, 1)
-  assert.deepEqual(await new ports.PortRuntime('backup_restore', { transport: r.transports.backup_restore }).call('verify_backup', { file: 'x.manifest.json', sha256: 'f'.repeat(64) }, { credential: { scope: 'controller' } }), { status: 200, body: { ok: false, code: 'BACKUP.NOT_FOUND' } })
+  assert.deepEqual(await new ports.PortRuntime('maintenance_shutdown', { activation, transport: r.transports.maintenance_shutdown, fence, containment }).call('maintenance_tick', {}, { credential: { scope: 'controller' }, generation }), { status: 200, body: { ran: true, jobs: ['observe'] } }); assert.equal(ticks, 1)
+  assert.deepEqual(await new ports.PortRuntime('backup_restore', { activation, transport: r.transports.backup_restore }).call('verify_backup', { file: 'x.manifest.json', sha256: 'f'.repeat(64) }, { credential: { scope: 'controller' } }), { status: 200, body: { ok: false, code: 'BACKUP.NOT_FOUND' } })
 })
 
 test('Gamma pre-review L1 + C-2: an instance-level override is impossible on the exact runtime (frozen); a subclass whose register answers "closed" passes its own precheck but never gets a real-port admission; the register is read ONCE per call', async () => {
   const seen = []; const transport = async (op, a, o) => { seen.push(o.admission); return { status: 200, body: {} } }
   const rt = new PortRuntime('backup_restore', { transport }); assert.throws(() => { rt.register = () => CLOSED }, TypeError); assert.throws(() => { rt.port = LIVE_PORTS.merger }, TypeError)
   let reads = 0; class Flip extends PortRuntime { register() { return reads++ === 0 ? CLOSED : GATES } }
-  assert.equal((await new Flip('backup_restore', { transport }).call('verify_backup', {}, { credential: { scope: 'controller' } })).status, 200, 'the precheck saw the subclass (closed) register')
+  assert.equal((await new Flip('backup_restore', { transport, activation: testActivation(['M1']) }).call('verify_backup', {}, { credential: { scope: 'controller' } })).status, 200, 'the precheck saw the subclass (closed) register')
   assert.deepEqual(seen, [null], 'but no real-port admission was minted'); assert.equal(reads, 1, 'one read per call')
   await assert.rejects(rt.call('verify_backup', {}, { credential: { scope: 'controller' } }), code('ADAPTER.INACTIVE'), 'the exact runtime on the real register is refused while gates are open'); assert.equal(seen.length, 1)
 })

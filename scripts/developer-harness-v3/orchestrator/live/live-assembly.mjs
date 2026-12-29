@@ -1,7 +1,8 @@
 // Developer Harness V3 (V3 activation, Track C) — the LIVE ASSEMBLY. It is the one place a live controller is put together, and it is complete: it mints every port, provisions custody, admits the worker pin, builds
 // the engine adapter set (live session adapter, independent review sessions, trusted worker admission), the durable-effect transport (brokers), the owner notifier, and binds them to ONE ledger with an attestation the
 // engine re-checks. What it can NOT do is succeed against the real environment today, and that refusal now comes from the real conditions themselves, each reported:
-//   * ACTIVATION.GATES_OPEN:<n>          the activation register (activation-gates.mjs) — owner data, changed only by reviewed commit;
+//   * ACTIVATION.GATES_OPEN:<n>          the gates of the start milestone (activation-gates.mjs, milestones.mjs) — owner data, changed only by reviewed commit;
+//   * MILESTONE.NO_CURRENT_RECORD:<m>    no current owner-signed activation record (live/activation-record.mjs, doc 94); ASSEMBLY.ACTIVATION_NOT_POLICY_BOUND: a source of a test root or of another policy;
 //   * EXCLUSION.OS_LOCK_NOT_HELD / _LOST the controller's process-lifetime os_lock, minted only from the reviewed native helper under the SIGNED policy's pin, controller account and generation authority
 //                                        (trusted-exclusion.mjs acquirePolicyExclusionLock + armHeldExclusion; Gamma E-3) — no owner-built, owner-pinned helper exists yet;
 //   * RUNTIME.NOT_VALIDATED / ...        the owner runtime + closure pin (trusted-runtime.mjs);
@@ -14,9 +15,11 @@
 // tests/support/inert-live-assembly.mjs and run a test-only engine subclass there; nothing in this module recognizes a test environment, a synthetic register or an injected transport.
 import os from 'node:os'
 import path from 'node:path'
-import { GATES, liveExecutionAllowed } from '../activation-gates.mjs'
+import { GATES } from '../activation-gates.mjs'
 import { EFFECT_GATE_BRAND } from '../effects/brands.mjs'
 import { acquireOsExclusion, checkExclusion } from '../exclusion/trusted-exclusion.mjs'
+import { START_MILESTONE, milestoneState } from '../milestone-state.mjs'
+import { isActivationSourceFor, isInstalledActivationSource } from './activation-record.mjs'
 import { LIVE_PORTS, createLivePort, evaluateAssembly, isLivePort } from './adapter-ports.mjs'
 import { CredentialCustody, ISSUER_CUSTODY_ROLES, provisioningProblems, secretMaterialProblems } from './custody.mjs'
 import { createEffectTransport } from './effect-transport.mjs'
@@ -29,7 +32,7 @@ import { validateRuntime } from './trusted-runtime.mjs'
 import { workerPinProblem } from './worker-admission.mjs'
 
 /** The only option names an assembly accepts (deny by default; the launcher's FORBIDDEN_INJECTION names are refused by composeLive before this module is reached). */
-export const ASSEMBLY_PART_KEYS = Object.freeze(['mode', 'ledgerFile', 'exclusion', 'runtime', 'effectGate', 'transports', 'fence', 'containment', 'provisioning', 'workerPin', 'services'])
+export const ASSEMBLY_PART_KEYS = Object.freeze(['mode', 'ledgerFile', 'exclusion', 'runtime', 'effectGate', 'transports', 'fence', 'containment', 'activation', 'provisioning', 'workerPin', 'services'])
 const SERVICE_KEYS = Object.freeze(['hostSampler', 'subscriptionStore', 'contextPack', 'issuer', 'clock'])
 export const ASSEMBLY_ROLES = Object.freeze([...new Set(Object.values(LIVE_PORTS).map((p) => p.role))])
 const ENV_FUNCTIONS = Object.freeze(['makePort', 'transportProblems', 'ledgerProblem'])
@@ -45,7 +48,7 @@ const REAL_ENV = Object.freeze({
   transportProblems: (transports) => reviewedTransportProblems(transports),
   ledgerProblem: (f) => (typeof f !== 'string' || !path.isAbsolute(f) || f === ':memory:' || underTmp(f) ? 'LIVE.FIXTURE_PATH:ledgerFile' : null),
   assemblyEnv: Object.freeze({
-    gates: () => liveExecutionAllowed(GATES),
+    milestone: (activation) => milestoneState(START_MILESTONE, activation, GATES),
     // only a minted os_lock (from the reviewed native helper under the signed policy) is accepted; without one the refusal names why (not held / lost)
     exclusion: (x) => { const c = checkExclusion(x, { simulated: false, prefix: 'ASSEMBLY' }); if (c.ok) return { ok: true }; const a = acquireOsExclusion(); return a.ok ? c : a },
     runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: V3_ROOT }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
@@ -73,8 +76,8 @@ export function composeAssembly(parts, env) {
   const wp = workerPinProblem(p.workerPin); if (wp) problems.push(wp)
   problems.push(...env.transportProblems(p.transports))
   // the ports are minted with the env's factory; minting touches no transport (PortRuntime is constructed per call, after every check)
-  const ports = Object.fromEntries(Object.keys(LIVE_PORTS).map((id) => [id, env.makePort(id, { transport: typeof p.transports?.[id] === 'function' ? p.transports[id] : null, fence: p.fence ?? null, containment: p.containment ?? null })]))
-  const ev = evaluateAssembly({ exclusion: p.exclusion, runtime: p.runtime, ports, effectGate: p.effectGate }, env.assemblyEnv); problems.push(...ev.problems)
+  const ports = Object.fromEntries(Object.keys(LIVE_PORTS).map((id) => [id, env.makePort(id, { transport: typeof p.transports?.[id] === 'function' ? p.transports[id] : null, fence: p.fence ?? null, containment: p.containment ?? null, activation: p.activation ?? null })]))
+  const ev = evaluateAssembly({ exclusion: p.exclusion, runtime: p.runtime, ports, effectGate: p.effectGate, activation: p.activation }, env.assemblyEnv); problems.push(...ev.problems)
   if (problems.length) return { ok: false, problems: [...new Set(problems)] }
 
   const custody = new CredentialCustody({ record: p.provisioning, needed: ASSEMBLY_ROLES })
@@ -103,6 +106,8 @@ function policyBindingProblems(auth, p) {
   if (!e || p.containment.identityBound !== true || e.location !== auth.containment.location || e.ledger_identity !== auth.containment.ledger_identity || e.authority !== auth.containment.authority) out.push('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND')
   // Gamma E-3 (P12.2): a supplied exclusion must be the os_lock minted under THIS signed policy (its helper pin, controller account and generation authority); an absent one is already refused by the assembly decision
   if (p.exclusion !== undefined && p.exclusion?.policy_revision !== auth.revision) out.push('ASSEMBLY.EXCLUSION_NOT_POLICY_BOUND')
+  // doc 94 D5: a supplied activation source must come from the INSTALLED owner root and from exactly this signed policy; an absent one is already refused by the assembly decision (no current record)
+  if (p.activation !== undefined && !(isInstalledActivationSource(p.activation) && isActivationSourceFor(p.activation, auth))) out.push('ASSEMBLY.ACTIVATION_NOT_POLICY_BOUND')
   return out
 }
 
@@ -121,7 +126,7 @@ export function assembleLive(parts) {
   const c = composeAssembly({ ...rest, ...(auth ? { runtime: auth.runtimePin, workerPin: auth.workerPin, provisioning: auth.provisioning } : {}) }, REAL_ENV)
   if (auth) problems.push(...policyBindingProblems(auth, rest))
   if (!c.ok || problems.length) return { ok: false, problems: [...new Set([...problems, ...(c.ok ? [] : c.problems)])] }
-  const attestation = Object.freeze({ register: GATES, ledgerFile: c.assembly.ledgerFile, plan: c.assembly.plan, exclusion: parts.exclusion, policy_revision: auth.revision })
+  const attestation = Object.freeze({ register: GATES, ledgerFile: c.assembly.ledgerFile, plan: c.assembly.plan, exclusion: parts.exclusion, activation: parts.activation, policy_revision: auth.revision })
   ATTESTATIONS.set(c.assembly.adapters, attestation)
   return { ok: true, assembly: Object.freeze({ ...c.assembly, attestation, authority: auth }) }
 }

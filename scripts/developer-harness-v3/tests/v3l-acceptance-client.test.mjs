@@ -345,7 +345,7 @@ test('E-13 live entry: the worker supervisors\' REAL live entry (runtime validat
 test('E-13 inactive production layer (separately): the register still forbids live execution, every live port refuses before its transport, the live launcher refuses, and acceptance runs change none of it', async () => {
   const snapshot = GATES.map((g) => `${g.id}:${g.status}`).join()
   const g = liveExecutionAllowed(); assert.equal(g.allowed, false, 'correction 1: the register still forbids live execution'); for (const gate of Object.keys(ACCEPTANCE_GATES)) assert.ok(g.open.includes(gate), gate)
-  assert.ok(composeLive({ mode: 'live' }).problems.includes(`ACTIVATION.GATES_OPEN:${g.open.length}`), 'the live launcher refuses while any gate is open')
+  assert.ok(composeLive({ mode: 'live' }).problems.includes('ACTIVATION.GATES_OPEN:17'), 'the live launcher refuses while a gate of the first milestone is open')
   let touched = 0
   for (const [id, p] of Object.entries(LIVE_PORTS)) { const port = createLivePort(id, { transport: { call: async () => { touched += 1 } } }); await assert.rejects(async () => port.call(Object.keys(p.ops)[0], {}, {}), (e) => e.code === 'ADAPTER.INACTIVE', id) }
   assert.equal(touched, 0, 'no transport was reached')

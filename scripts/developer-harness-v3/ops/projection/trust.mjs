@@ -15,7 +15,8 @@
 // A POSITIVE claim (clear / held / sealed) is surfaced as the control's value ONLY while its trust state is simulated / reported / independently_verified; otherwise the value is `unverified` and the claim is kept as
 // `last_reported`. A RESTRICTIVE state (engaged, lost, refused, untrusted) is always surfaced: showing a restriction can never grant anything. Nothing here is ever "healthy" because a field is absent, a fixture says so,
 // the controller says so, or a reader failed.
-import { GATES, liveExecutionAllowed } from '../../orchestrator/activation-gates.mjs'
+import { GATES } from '../../orchestrator/activation-gates.mjs'
+import { START_MILESTONE, milestoneActive } from '../../orchestrator/milestone-state.mjs'
 import { restoreHistory } from '../../orchestrator/restore/restore-seal.mjs'
 import { readGenerationLog } from '../../orchestrator/exclusion/generation.mjs'
 import { fact, latestObservation } from './core.mjs'
@@ -69,7 +70,7 @@ const parsePayload = (obs, now, states, extra = () => true) => {
 export const TRUST_FRESH_MAX_MS = 10 * 60_000
 const viewerBound = (cfg) => Math.min(Number.isSafeInteger(cfg?.trustFreshMs) && cfg.trustFreshMs > 0 ? cfg.trustFreshMs : TRUST_FRESH_MS, TRUST_FRESH_MAX_MS)
 const freshOf = (obs, p, now, cfg = {}) => Number.isFinite(p.checked_at) && p.checked_at <= now + 60_000 && now - p.checked_at <= viewerBound(cfg) && (!Number.isFinite(obs.fresh_until) || now < obs.fresh_until)
-const simulatedNow = () => liveExecutionAllowed().allowed !== true
+const simulatedNow = (cfg) => milestoneActive(START_MILESTONE, cfg?.activation) !== true
 
 export function containmentOf(L, now, cfg = {}) {
   const obs = latestObservation(L, TRUST_KIND, TRUST_SUBJECTS.containment); const recorded = L.meta('containment_state') // the controller's own durable state, written when it saw the switch change
@@ -84,7 +85,7 @@ export function containmentOf(L, now, cfg = {}) {
   // the durable record and the report must agree about a RELEASE: a report of "clear" while the controller's own record still says engaged is a contradiction (and the engaged side wins)
   const conflict = pr.ok && pr.p.state === 'clear' && recordedEngaged
   const valid = pr.ok && !conflict
-  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(), component: 'containment' })
+  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(cfg), component: 'containment' })
   const engaged = reportedEngaged || recordedEngaged
   const value = engaged ? 'engaged' : pr.ok && pr.p.state === 'clear' ? 'clear' : 'unknown'
   const r = shape('containment', { obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: value === 'clear' ? 'clear' : null, restrictive: engaged, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
@@ -101,7 +102,7 @@ export function restoreSealOf(L, now, cfg = {}) {
   // the ledger's own history is authoritative about WHETHER it was restored and in WHICH epoch: a report that disagrees about that is invalid, a report about an older epoch is stale
   const contradicts = pr.ok && ((pr.p.state === 'verified' && !rs.restored) || (pr.p.state === 'unrestored' && rs.restored))
   const superseded = pr.ok && !contradicts && (pr.p.state === 'verified' || pr.p.state === 'refused') && pr.p.epoch !== rs.epoch
-  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid: pr.ok && !contradicts, fresh: pr.ok && !superseded && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(), component: 'restore_seal' })
+  const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid: pr.ok && !contradicts, fresh: pr.ok && !superseded && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(cfg), component: 'restore_seal' })
   // a durable refusal (the gate recorded `restore_seal_refused` and has not cleared it by a later verified pass) is restrictive and always surfaced
   const refusedNow = rs.restored && !!refused || (pr.ok && !contradicts && !superseded && pr.p.state === 'refused')
   const reportedPositive = pr.ok && pr.p.state === 'verified' && !contradicts && !superseded && rs.restored
@@ -119,7 +120,7 @@ export function exclusionOf(L, now, cfg = {}) {
   // a report that says "held at generation g" while the ledger already records a NEWER generation is contradicted: another holder took over (or the report is old). A corrupt log contradicts every "held".
   const takenOver = pr.ok && pr.p.state === 'held' && (gen === null || (Number.isSafeInteger(pr.p.generation) && gen > pr.p.generation))
   const untrusted = pr.ok && pr.p.state === 'untrusted'
-  const t = trustState({ present: !!obs, valid: pr.ok && !takenOver && !untrusted, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && (pr.p.state === 'none' || pr.p.state === 'unavailable'), simulated: simulatedNow() || (pr.ok && pr.p.kind !== 'os_lock'), component: 'exclusion' })
+  const t = trustState({ present: !!obs, valid: pr.ok && !takenOver && !untrusted, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && (pr.p.state === 'none' || pr.p.state === 'unavailable'), simulated: simulatedNow(cfg) || (pr.ok && pr.p.kind !== 'os_lock'), component: 'exclusion' })
   // D3.9-R A7 (OPS): a LOST report stays restrictive until an AUTHORITATIVE clear — a newer generation recorded after it (a new acquisition); a later unavailable / unknown report does not clear it
   const stickyLost = (() => { try { const l = L.db.prepare("SELECT obs_id, observed_at FROM controller_observations WHERE kind=? AND subject=? AND json_extract(payload_json,'$.state')='lost' ORDER BY obs_id DESC LIMIT 1").get(TRUST_KIND, TRUST_SUBJECTS.exclusion); if (!l) return false; const g = L.db.prepare("SELECT MAX(at) a FROM recovery_history WHERE kind='controller_generation' AND task_id IS NULL").get().a; return !(Number.isFinite(g) && g > l.observed_at) && !(pr.ok && pr.p.state === 'held') } catch { return true } })() && (!pr.ok || ['unavailable', 'unknown'].includes(pr.p.state)) // sticky only while the LATER report says nothing definite
   // D3.9-R2 (OPS-3): a loss WITHOUT a successor is recorded in the observer's append-only sidecar (the closed handle can write nothing). Read-only, bounded, RESTRICTIVE only: it stays lost until a held report of a NEWER
