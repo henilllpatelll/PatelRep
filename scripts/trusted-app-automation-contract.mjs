@@ -13,7 +13,9 @@
 //   * no checkout in a consumer job persists credentials or receives a token; non-candidate checkouts use a trusted ref; candidate
 //     worktrees are data only (only the trusted publisher runs there) and no package manager runs in a consumer job;
 //   * nothing else binds `trusted-app-automation`; the Release Recorder credential stays exactly where it is (untouched);
-//   * a manual production release/rollback requires the repository owner in the first, unprivileged job.
+//   * a manual production release/rollback requires the repository owner in the first, unprivileged job;
+//   * the operator-only workflows are started and re-run by the repository owner alone; the Dependency Orchestrator additionally keeps its
+//     event-driven continuations (first attempt of an upstream completion or a scheduled tick), checked again in every one of its jobs.
 
 export const TRUSTED_APP_ENVIRONMENT = 'trusted-app-automation'
 export const APP_KEY_SECRET = 'RELEASE_ENGINEER_APP_PRIVATE_KEY'
@@ -143,8 +145,14 @@ const environmentOf = (body) => {
 // GitHub resolves secret names and expression functions case-insensitively.
 const secretRefs = (text, name) => (raw(text).match(new RegExp(`secrets\\s*\\.\\s*${name}\\b`, 'gi')) ?? []).length
 const DYNAMIC_SECRETS = /secrets\s*\[|tojson\(\s*secrets\s*\)/i
-/** Jobs without a credential environment that still create a human authorization record: owner-only first step. */
-export const OWNER_ONLY_FIRST_STEP = Object.freeze({ 'production-incident-reentry.yml': ['authorize'] })
+/** Operator-only workflows outside INITIATOR_GUARDED: file -> ALL of its jobs, each with the owner-only guard as its first step. */
+export const OWNER_ONLY_FIRST_STEP = Object.freeze({
+  'production-incident-reentry.yml': ['authorize'],
+  'claude-feature-orchestrator.yml': ['dispatch'],
+  'staging-db-migrate.yml': ['migrate-staging'],
+})
+/** Workflows a person starts and events continue: file -> ALL of its jobs -> the position of the guard (1 = right after the trusted proof). */
+export const CONTINUATION_GUARDED = Object.freeze({ 'dependency-orchestrator.yml': { resolve: 0, research: 0, execute: 1, merge: 1 } })
 
 /** Credential-bearing environments: a job binding one of these (or a computed environment) must start with an initiator guard. */
 const CREDENTIAL_ENVIRONMENTS = new Set(['production', 'release-recording'])
@@ -195,6 +203,21 @@ const OWNER_ONLY_GUARD = guardStep('Require the repository owner for this attemp
   '            echo "::error::Only the repository owner may start or re-run this workflow."',
   '            exit 1',
   '          fi',
+].join('\n'))
+/** Owner for a manual start and for every re-run; the first attempt of a listed event continues without one. Unknown events are refused. */
+const CONTINUATION_GUARD = guardStep('Require the repository owner for a manual start or a re-run', [
+  '          EVENT_NAME: ${{ github.event_name }}',
+  '          RUN_ATTEMPT: ${{ github.run_attempt }}',
+  '          TRIGGERING_ACTOR: ${{ github.triggering_actor }}',
+  '          OWNER: ${{ github.repository_owner }}',
+  '        run: |',
+  '          test -n "$OWNER"',
+  '          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi',
+  '          case "$EVENT_NAME" in',
+  '            workflow_run|schedule) if [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi ;;',
+  '          esac',
+  '          echo "::error::Only the repository owner may start this workflow by hand or re-run any of its jobs."',
+  '          exit 1',
 ].join('\n'))
 /** file -> number of credential-bearing jobs (reviewed inventory) and whether the automated-capable guard is allowed there. */
 export const INITIATOR_GUARDED = Object.freeze({
@@ -329,10 +352,22 @@ export function checkTrustedAppAutomation(workflows) {
     if (guarded > 0 && /^defaults\s*:/m.test(raw(text))) add(`INITIATOR_GUARD_DEFAULTS:${file}`)
     if (guarded !== (INITIATOR_GUARDED[file]?.jobs ?? 0)) add(`INITIATOR_GUARD_INVENTORY:${file}`)
   }
-  for (const [file, jobNames] of Object.entries(OWNER_ONLY_FIRST_STEP)) {
-    for (const jobName of jobNames) {
-      const job = splitJobs(workflows[file] ?? '').find((j) => j.name === jobName)
-      if (!job || splitSteps(job.body)[0] !== OWNER_ONLY_GUARD) add(`INITIATOR_GUARD:${file}/${jobName}`)
+  const guardedWorkflows = [
+    ...Object.entries(OWNER_ONLY_FIRST_STEP).map(([file, names]) => [file, Object.fromEntries(names.map((n) => [n, 0])), OWNER_ONLY_GUARD]),
+    ...Object.entries(CONTINUATION_GUARDED).map(([file, positions]) => [file, positions, CONTINUATION_GUARD]),
+  ]
+  for (const [file, positions, guard] of guardedWorkflows) {
+    const text = workflows[file] ?? ''
+    const jobs = splitJobs(text)
+    // A new job in one of these workflows needs the guard too, so the job list is exact.
+    if (JSON.stringify(jobs.map((j) => j.name).sort()) !== JSON.stringify(Object.keys(positions).sort())) add(`INITIATOR_GUARD_INVENTORY:${file}`)
+    if (/^defaults\s*:/m.test(raw(text))) add(`INITIATOR_GUARD_DEFAULTS:${file}`)
+    for (const [jobName, position] of Object.entries(positions)) {
+      const job = jobs.find((j) => j.name === jobName)
+      if (!job || splitSteps(job.body)[position] !== guard) add(`INITIATOR_GUARD:${file}/${jobName}`)
+      if (job && jobField(job.body, 'defaults') !== null) add(`INITIATOR_GUARD_DEFAULTS:${file}/${jobName}`)
+      // A job that may fail without failing the run would let its dependents continue after a refusal.
+      if (job && jobField(job.body, 'continue-on-error') !== null) add(`INITIATOR_GUARD:${file}/${jobName}`)
     }
   }
 
