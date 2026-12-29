@@ -817,10 +817,11 @@ export const GAMMA_MUTATIONS = [
   ["M1064 doc 93: a right given to the group None of the machine is not reported","infra/accounts.mjs","machineGroup(accountSid), ...list(groups)","...list(groups)","v3z-accounts"],
   ["M1065 doc 93: the group None of the machine may be a member of a privileged group","infra/accounts.mjs","if (own !== null && g.sids.includes(own))","if (false)","v3z-accounts"],
   ["M1066 doc 93: a reading without the group Administrators is accepted","infra/accounts.mjs","{ if (name === 'administrators') p.push(`ACCOUNT.MEMBERSHIP_UNREADABLE:${name}`); continue }","continue","v3z-accounts"],
-  ["M1067 doc 93: the plan uses an existing task folder without a look at its rights","infra/service-task.mjs","    '  if ($ok -cnotcontains $sd) { throw \"rights of the folder: $sd\" }',\n","","v3z-service-task"],
+  ["M1067 doc 93: the plan uses an existing task folder without a look at its rights","infra/service-task.mjs","    '  if ($ok -cnotcontains $sd) { throw \"folder of others: $sd\" }',\n","","v3z-service-task"],
   ["M1068 doc 93: a web page that does not name its API counts as right","orchestrator/issuer/release-reader.mjs","api_url_ok: w.api_url === EXPECTED_API_URL","api_url_ok: (w.api_url ?? EXPECTED_API_URL) === EXPECTED_API_URL","d37-recovery"],
   ["M1069 doc 93: a page that does not name its API is a reason for a rollback","orchestrator/issuer/release-reader.mjs","typeof p.runtime.web.api_url === 'string' ? 'ISSUER.API_URL_DRIFT' : 'ISSUER.API_URL_UNVERIFIED'","'ISSUER.API_URL_DRIFT'","d37-recovery"],
   ["M1070 doc 93: an API address nobody could prove hides an open incident","orchestrator/issuer/release-reader.mjs","if (openIncident(p)) return refuse('ISSUER.INCIDENT_OPEN') // before","if (rt.api_url_ok && openIncident(p)) return refuse('ISSUER.INCIDENT_OPEN') // before","d37-recovery"],
+  ["M1071 doc 93: the plan reads the rights of a task folder but not its owner","infra/service-task.mjs","GetSecurityDescriptor(5)","GetSecurityDescriptor(4)","v3z-service-task"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1361,4 +1362,5 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1058: S("accounts check-roles (doc 93): every account"), M1059: S("accounts check-roles (doc 93): every account"), M1060: S("accounts check-roles (doc 93): every account"), M1061: S("accounts check-roles (doc 93): every account"),
   M1062: S("accounts check-roles (doc 93): every account"), M1063: S("accounts check (M4): privileged-group members"), M1064: S("accounts check (M4): privileged-group members"), M1065: S("accounts check (M4): privileged-group members"), M1066: S("accounts check (M4): privileged-group members"),
   M1067: S("task plan (doc 93): the password of the account"), M1068: S("doc 93: a web page that does not name its API"), M1069: S("doc 93: a web page that does not name its API"), M1070: S("doc 93: a web page that does not name its API"),
+  M1071: S("task plan (doc 93): the password of the account"),
 })

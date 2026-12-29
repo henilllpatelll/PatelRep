@@ -26,8 +26,8 @@ Measured with the tasks of `dh3-reader` on 2026-12-27 and 2026-12-28:
   setting must be written out, because the default of most of them is another value. The export of the real task is a test now.
 - **The printed plan could not register the task.** Windows registers an S4U task of another account only with the password of that account. The plan now gives the account a random password, registers, and replaces it by
   a second random one in every case. Nobody sees either. So the owner's own password for the account of the plan (`dh3-worker`, `dh3-reader`) is void afterwards and must be set again. The plan uses the calls that registered the real tasks, never replaces an
-  existing task, and makes a missing task folder with rights for SYSTEM and Administrators only. It reads the rights of the folder back, also of an existing one, and stops before it touches a password when anybody else is in
-  them. It says "the task is registered" directly after the registration, so the owner knows it even when the last change of the password fails. The plan as printed now has been parsed by Windows PowerShell, not run.
+  existing task, and makes a missing task folder with rights for SYSTEM and Administrators only. It reads the owner and the rights of the folder back, also of an existing one, and stops before it touches a password when the
+  owner is not Administrators or anybody else has rights. The owner counts because every signed-in user may make a folder at the top of the task library (read on this host on 2026-12-29), and an owner may change the rights later. It says "the task is registered" directly after the registration, so the owner knows it even when the last change of the password fails. The plan as printed now has been parsed by Windows PowerShell, not run.
 - The account needs the right "Log on as a batch job". The plan says so; it does not give or check it.
 
 ## 5. Refused environment names
