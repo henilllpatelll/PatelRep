@@ -228,6 +228,8 @@ export const CLOSURE_SETS = Object.freeze([
     residuals: Object.freeze({ 'G-CRED-ISOLATION': Object.freeze(['R-GUEST-RELAYED-FACTS', 'RESIDUE-SCAN-SCOPE', 'RESIDUE-KEPT-VALUES', 'RESIDUE-RUN-CURRENCY']) }),
     evidence_ids: Object.freeze({ 'G-CRED-ISOLATION': Object.freeze(['owner decision in chat 2026-12-25', 'dh3 verify-isolation', 'scenarios 1-13 PASS', 'ab7fb433107c3d01441bef99d425fae7e99233f596de32d31280af1ade178bcd', 'dh3 verify-login-residue', '13 of 13 plants', 'the only credential the worker can read', 'ee448cb3e85d0be0705d0e3c1c18b42524c30ea189971d9e74ac7db493784a40', '8ac404540bbd18db69313e3705e2c6ebb424ffcfd27cb86f5705f28a87c795c1', '2a2ac33e89dd5adc0a3a06283cc0d7ff187a32939ee1b15e395b7fb7e80f93c8', '169fd8abc7c82fa71d42494e7ad526d2bb4dff53', 'dh3-worker', 'PR #348', 'PT-0025']) }) }),
 ])
+/** Doc 94: the gates ADDED after the historical register, in register order. They never had another status than `open`. */
+export const MILESTONE_ADDED = Object.freeze(['G-RESTORE-SEAL-BOUNDARY', 'G-OWNER-ACCEPTANCE-CHECKPOINT', 'G-RELEASE-RECOVERY-AUTHORITY', 'G-PRODUCTION-AUTHORIZATION-CHECKPOINT'])
 /** The complete approved closed set, in register order. */
 export const APPROVED_CLOSED = Object.freeze(HISTORICAL_REGISTER.rows.map((r) => r[0]).filter((id) => CLOSURE_SETS.some((s) => s.closed.includes(id))))
 export const closureSetOf = (id) => CLOSURE_SETS.find((s) => s.closed.includes(id)) ?? null

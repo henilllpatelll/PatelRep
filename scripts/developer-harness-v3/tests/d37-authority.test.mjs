@@ -105,9 +105,9 @@ test('isolation boundaries: D3.7 code has no network call, no process terminatio
   assert.ok(!/merge_pull_request|production_release|production_recovery/.test(auth.split('ACTION_IDENTITY')[1].split('})')[0]), 'the D3.6 publisher identity map still has no merge / release action')
 })
 
-test('activation accounting: 43 gates (D3.7 +10, D3.8 +2), only the reviewed closure sets closed (of the D3.7 gates only G-LIFECYCLE-P9, doc 85), live execution refused; a SIMULATED controller exclusion is refused outside simulation (R-32); release ownership never released by time', async () => {
+test('activation accounting: 47 gates (D3.7 +10, D3.8 +2, doc 94 +4), only the reviewed closure sets closed (of the D3.7 gates only G-LIFECYCLE-P9, doc 85), live execution refused; a SIMULATED controller exclusion is refused outside simulation (R-32); release ownership never released by time', async () => {
   // D3.6 formal closure (doc 77): before, `0 closed`; now exactly the five reviewed D3.6 gates plus the later reviewed sets; of the D3.7 gates only G-LIFECYCLE-P9 is closed (doc 85 §5.1, with its own record), and every other D3.7 gate below is still unclosed
-  assert.equal(GATES.length, 43) /* D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */; assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED]); assert.equal(liveExecutionAllowed().allowed, false)
+  assert.equal(GATES.length, 47) /* doc 94: +4 (the milestone gates; intentional); D3.8: +2 (G-OWNER-SIGNER-IDENTITY, G-TELEGRAM-LIVE; intentional, doc 52) */; assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED]); assert.equal(liveExecutionAllowed().allowed, false)
   { const p9 = GATES.find((g) => g.id === 'G-LIFECYCLE-P9'); assert.equal(p9.status, 'closed'); assert.equal(closureSetOf('G-LIFECYCLE-P9').record, P9_CLOSURE_RECORD); assert.ok(p9.closure.record.startsWith(`${P9_CLOSURE_RECORD} §`)) }
   for (const id of ['G-MERGE-RELEASE-AUTHORITY', 'G-RELEASE-WORKFLOW-V3-MODE', 'G-MERGER-CREDENTIAL', 'G-RELEASER-CREDENTIAL', 'G-RECOVERY-CREDENTIAL', 'G-PRODUCTION-READER', 'G-CONTROLLER-EXCLUSION', 'G-DERIVED-TASK-AUTHORITY', 'G-MERGE-STRATEGY-VERIFIED']) assert.ok(GATES.some((g) => g.id === id && g.status !== 'closed'), id)
   const h = await rh()

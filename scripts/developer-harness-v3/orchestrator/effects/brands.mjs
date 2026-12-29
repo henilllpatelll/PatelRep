@@ -2,3 +2,5 @@
 // containment switch / an effect gate was constructed by its trusted module without importing that module. A look-alike object is never in these sets.
 export const CONTAINMENT_BRAND = new WeakSet()
 export const EFFECT_GATE_BRAND = new WeakSet()
+/** Milestone activation sources (doc 94 D5): only the module that verified an owner-signed activation record adds one. */
+export const ACTIVATION_SOURCE_BRAND = new WeakSet()
