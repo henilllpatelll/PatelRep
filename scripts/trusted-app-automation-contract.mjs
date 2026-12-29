@@ -219,6 +219,16 @@ const CONTINUATION_GUARD = guardStep('Require the repository owner for a manual 
   '          echo "::error::Only the repository owner may start this workflow by hand or re-run any of its jobs."',
   '          exit 1',
 ].join('\n'))
+/** The only step of the operator workflows below that may run after a failed step: it stores the checkpoint folder, which is empty (and then ignored) when the guard refused. */
+const RUNS_AFTER_FAILURE = [
+  '      - uses: actions/upload-artifact@v7',
+  '        if: always()',
+  '        with:',
+  '          name: dependency-orchestrator-state',
+  '          path: ${{ runner.temp }}/orchestrator-state',
+  '          retention-days: 14',
+  '          if-no-files-found: ignore',
+].join('\n')
 /** file -> number of credential-bearing jobs (reviewed inventory) and whether the automated-capable guard is allowed there. */
 export const INITIATOR_GUARDED = Object.freeze({
   'production-release.yml': { jobs: 8, automated: true, v3App: 'patelrep-v3-releaser[bot]' },
@@ -362,10 +372,15 @@ export function checkTrustedAppAutomation(workflows) {
     // A new job in one of these workflows needs the guard too, so the job list is exact.
     if (JSON.stringify(jobs.map((j) => j.name).sort()) !== JSON.stringify(Object.keys(positions).sort())) add(`INITIATOR_GUARD_INVENTORY:${file}`)
     if (/^defaults\s*:/m.test(raw(text))) add(`INITIATOR_GUARD_DEFAULTS:${file}`)
+    // What the guard's shell loads or finds first is not configurable in these files.
+    if (/\b(BASH_ENV|GITHUB_ENV|GITHUB_PATH)\b|^\s+["']?PATH["']?\s*:/m.test(raw(text))) add(`INITIATOR_GUARD_ENVIRONMENT:${file}`)
     for (const [jobName, position] of Object.entries(positions)) {
       const job = jobs.find((j) => j.name === jobName)
       if (!job || splitSteps(job.body)[position] !== guard) add(`INITIATOR_GUARD:${file}/${jobName}`)
       if (job && jobField(job.body, 'defaults') !== null) add(`INITIATOR_GUARD_DEFAULTS:${file}/${jobName}`)
+      if (job && jobField(job.body, 'container') !== null) add(`INITIATOR_GUARD_ENVIRONMENT:${file}/${jobName}`)
+      // A status function makes a step run although the guard refused. It is searched in the whole step text, so no spelling of `if` hides it.
+      if (job && splitSteps(job.body).some((step) => /\b(always|failure|cancelled)\s*\(/i.test(step) && step.trimEnd() !== RUNS_AFTER_FAILURE)) add(`INITIATOR_GUARD_BYPASS:${file}/${jobName}`)
       // A job that may fail without failing the run would let its dependents continue after a refusal.
       if (job && jobField(job.body, 'continue-on-error') !== null) add(`INITIATOR_GUARD:${file}/${jobName}`)
     }
