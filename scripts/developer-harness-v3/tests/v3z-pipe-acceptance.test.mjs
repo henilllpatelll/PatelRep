@@ -112,10 +112,10 @@ function goodA() {
   return { own_sid: OWN, fake_sid: FAKE, pipes: { main: '\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-main' }, stderr_total: 0, args: argc, pipe_sddl: SDDL,
     unreachable: refused('PIPE.UNREACHABLE'), in_client_account: framed('PIPE.SERVICE_IN_CLIENT_ACCOUNT'), squat_helper: framed('PIPE.NAME_SQUATTED_OR_INVALID'), squat_node: framed('PIPE.NAME_SQUATTED_OR_INVALID'),
     listening: { frame_id: 0, serve_pid: 4242, json: { event: 'listening', helper_sha256: SHA, pipe: '\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-main', self_sid: OWN } },
-    own_server_sid: { ...refused('PIPE.SERVICE_IN_CLIENT_ACCOUNT'), audits_after: 0 }, not_allowed: { bytes: 0, closed: true }, wrong_server_sid: refused('PIPE.SERVER_NOT_EXPECTED_ACCOUNT'),
+    own_server_sid: { ...refused('PIPE.SERVICE_IN_CLIENT_ACCOUNT'), audits_after: 0 }, not_allowed: { connected: true, bytes: 0, closed: true }, wrong_server_sid: refused('PIPE.SERVER_NOT_EXPECTED_ACCOUNT'),
     silent: { elapsed_ms: 5040 }, bad_hello: { elapsed_ms: 40 }, alive_after_unknown_frames: true, other_frames: 0, frames_bad: false,
     audits: ['PIPE.CLIENT_NOT_ALLOWED', 'PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NOT_ALLOWED'], stdin_end: { exit: 3 }, after_exit: refused('PIPE.UNREACHABLE'),
-    cap_full: refused('PIPE.UNREACHABLE'), cap_reuse: { bytes: 0, closed: true, audits: ['PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NOT_ALLOWED'] }, oversize: { x_error: 'PIPE.DOWNLINK_FRAME_TOO_LARGE', exit: 2 } }
+    cap_full: refused('PIPE.UNREACHABLE'), cap_reuse: { connected: true, bytes: 0, closed: true, audits: ['PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NOT_ALLOWED'] }, oversize: { x_error: 'PIPE.DOWNLINK_FRAME_TOO_LARGE', exit: 2 } }
 }
 const failing = (r) => r.checks.filter((c) => !c.ok).map((c) => c.id)
 const A_CTX = { sha: SHA }
@@ -148,7 +148,8 @@ test('pipe acceptance: Phase A passes only a complete good observation set and e
   assert.deepEqual(mut((o) => { o.not_allowed.bytes = 1 }), ['client.not_allowed_receives_no_byte']); assert.deepEqual(mut((o) => { o.not_allowed.closed = false }), ['client.not_allowed_receives_no_byte'])
   const OWN_FIRST = ['client.own_account_as_server_is_refused_before_opening']
   assert.deepEqual(mut((o) => { o.own_server_sid.audits_after = 1 }), OWN_FIRST, 'the pipe was opened first'); assert.deepEqual(mut((o) => { o.own_server_sid.stdout = line('PIPE.SERVER_DACL_NOT_EXPECTED') }), OWN_FIRST)
-  assert.deepEqual(mut((o) => { o.cap_reuse.bytes = 1 }), ['cap.slot_is_reused_after_cut'])
+  assert.deepEqual(mut((o) => { o.cap_reuse.bytes = 1 }), ['cap.slot_is_reused_after_cut']); assert.deepEqual(mut((o) => { o.cap_reuse.connected = false }), ['cap.slot_is_reused_after_cut'])
+  assert.deepEqual(mut((o) => { o.not_allowed.connected = false }), ['client.not_allowed_receives_no_byte'], 'a client that never connected proves nothing')
   assert.deepEqual(mut((o) => { o.audits[0] = 'PIPE.CLIENT_NO_HELLO' }), ['client.not_allowed_is_audited'])
   assert.deepEqual(mut((o) => { o.audits[1] = 'PIPE.CLIENT_NOT_ALLOWED' }), ['client.wrong_expected_server_sid_wrote_nothing'])
   assert.deepEqual(mut((o) => { o.silent.elapsed_ms = 400 }), ['client.silent_is_cut_after_hello_deadline'])
@@ -167,7 +168,7 @@ function goodB() {
   return { pipes: Object.fromEntries(tags.map((t) => [t, `\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-${t}`])), listening: Object.fromEntries(tags.map((t) => [t, { event: 'listening', helper_sha256: SHA, pipe: `\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-${t}`, self_sid: OWN }])),
     peer_copies: { ok: true, problems: [] }, dacl: { frames_after_listening: 0 }, bad: false, refusals: { dacl: [], xfer: [], limit: [], slow: [] },
     xfer: { admitted: true, open: { client_sid: PEER, client_pid: 777 }, serve_pid: 1, up_received: true, up_ok: true, up_ms: 50, total_ms: 120, closed: true, down_expected_sha256: 'd'.repeat(64),
-      result: { down_sha256: 'd'.repeat(64), down_bytes: down.length, report: { event: 'connected', helper_sha256: SHA, server_pid: 1, server_proof: 'pipe-owner-and-access-list', server_sid: OWN }, dacl: { error: 'PIPE.UNREACHABLE' } } },
+      result: { down_sha256: 'd'.repeat(64), down_bytes: down.length, report: { event: 'connected', helper_sha256: SHA, server_pid: 1, server_proof: 'pipe-owner-and-access-list', server_sid: OWN }, dacl: { error: 'PIPE.SERVER_ACCESS_DENIED' } } },
     limit: { admitted_two: true, opens_while_full: 2, peer_report: { third: { code: 'PIPE.UNREACHABLE' } }, reused: true }, slow: { admitted: true, cut: true, frames_sent_at_cut: 72, helper_alive: true } }
 }
 const B_CTX = { sha: SHA, own: OWN, peer: PEER }

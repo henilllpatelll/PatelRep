@@ -25,6 +25,9 @@ Both are NOT MEASURED yet for the real accounts; the block of section 5 measures
 ## 4. Records
 - The report of the helper carries `server_proof` (`pipe-owner-and-access-list`) and the owner that was READ. The driver refuses a report with another proof or none, so an older helper is refused.
 - The acceptance record is version 2: `service.measured_by` names the proof, and a refused connection keeps the transport's own code (`transport_code`). In the first run that code was lost.
+- The evidence check accepts a record only when it names this proof and the measured account is the expected one.
+- A pipe that refuses the client at opening is an identity refusal (`PIPE.SERVER_ACCESS_DENIED`): a genuine one always lets it in.
+- Mutation M369 was changed in place, because the code it broke is gone. Until this change it was "the client no longer re-checks the server pid after holding its handle"; results recorded before mean that one.
 - `acceptance-pipe-windows.mjs`, phase A: one account can never be a genuine client now, so the refusals of the server are measured with raw clients.
 
 ## 5. Two-account test (before the merge)

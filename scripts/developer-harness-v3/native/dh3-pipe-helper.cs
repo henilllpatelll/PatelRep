@@ -42,7 +42,7 @@ static class Dh3PipeHelper
     const uint CLIENT_ACCESS = 0x0012008B; // FILE_GENERIC_READ | FILE_WRITE_DATA (no FILE_APPEND_DATA = FILE_CREATE_PIPE_INSTANCE)
     const uint PIPE_ACCESS_DUPLEX = 3, FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000, PIPE_REJECT_REMOTE_CLIENTS = 8;
     const uint TOKEN_QUERY = 0x8;
-    const int ERROR_PIPE_BUSY = 231, MaxPayload = 65536, HeaderBytes = 9, HelloTimeoutMs = 5000, QueueFrames = 64;
+    const int ERROR_ACCESS_DENIED = 5, ERROR_PIPE_BUSY = 231, MaxPayload = 65536, HeaderBytes = 9, HelloTimeoutMs = 5000, QueueFrames = 64;
     static readonly Regex SidRe = new Regex("^S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}$", RegexOptions.CultureInvariant);
     static readonly Regex PipeRe = new Regex(@"^\\\\\.\\pipe\\patelrep-dh3-[a-z0-9][a-z0-9._-]{2,63}$", RegexOptions.CultureInvariant);
     static readonly IntPtr INVALID = new IntPtr(-1);
@@ -100,12 +100,14 @@ static class Dh3PipeHelper
         if (string.Equals(selfSid, expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVICE_IN_CLIENT_ACCOUNT"); // nothing was opened yet
         if (!WaitNamedPipeW(pipe, (uint)timeoutMs)) throw new Refusal("PIPE.UNREACHABLE");
         IntPtr h = CreateFileW(pipe, CLIENT_ACCESS, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, IntPtr.Zero);
-        if (h == INVALID) throw new Refusal(Marshal.GetLastWin32Error() == ERROR_PIPE_BUSY ? "PIPE.BUSY" : "PIPE.UNREACHABLE");
+        // a genuine pipe always lets this client in (PipeSddl): "access denied" means that somebody else made it, so it is an identity refusal and not a missing service
+        if (h == INVALID) { int e = Marshal.GetLastWin32Error(); throw new Refusal(e == ERROR_PIPE_BUSY ? "PIPE.BUSY" : e == ERROR_ACCESS_DENIED ? "PIPE.SERVER_ACCESS_DENIED" : "PIPE.UNREACHABLE"); }
         var stream = new NamedPipeClientStream(PipeDirection.InOut, true, true, new SafePipeHandle(h, true));
         try
         {
             uint pid; if (!GetNamedPipeServerProcessId(h, out pid) || pid == 0) throw new Refusal("PIPE.SERVER_PID_UNREADABLE"); // reported, never used as proof
-            string ownerSid = ProvenServerSid(h, expectSid, selfSid); // throws unless owner and access list are exactly the expected ones: nothing was written to the pipe
+            string ownerSid; // ProvenServerSid throws unless owner and access list are exactly the expected ones: nothing was written to the pipe
+            try { ownerSid = ProvenServerSid(h, expectSid, selfSid); } catch (Refusal) { throw; } catch (Exception) { throw new Refusal("PIPE.SERVER_SECURITY_UNREADABLE"); }
             stream.Write(new byte[] { 0x01 }, 0, 1); stream.Flush();
             Line("{\"event\":\"connected\",\"helper_sha256\":" + Str(selfSha) + ",\"server_pid\":" + pid + ",\"server_proof\":\"pipe-owner-and-access-list\",\"server_sid\":" + Str(ownerSid) + "}");
             Stream stdin = Console.OpenStandardInput();
@@ -214,7 +216,6 @@ static class Dh3PipeHelper
         if (GetSecurityInfo(pipe, 6, 1 | 4, out owner, out group, out dacl, out sacl, out sd) != 0 || sd == IntPtr.Zero) throw new Refusal("PIPE.SERVER_SECURITY_UNREADABLE");
         RawSecurityDescriptor actual;
         try { byte[] b = new byte[GetSecurityDescriptorLength(sd)]; Marshal.Copy(sd, b, 0, b.Length); actual = new RawSecurityDescriptor(b, 0); }
-        catch (ArgumentException) { throw new Refusal("PIPE.SERVER_SECURITY_UNREADABLE"); }
         finally { LocalFree(sd); }
         if (actual.Owner == null || !string.Equals(actual.Owner.Value, expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVER_NOT_EXPECTED_ACCOUNT");
         if ((actual.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 || actual.DiscretionaryAcl == null) throw new Refusal("PIPE.SERVER_DACL_NOT_EXPECTED");

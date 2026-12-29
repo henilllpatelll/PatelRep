@@ -50,7 +50,7 @@ function pair(service, { clientSid = ACC, serverSid }) {
     const c = new EventEmitter(); const s = new EventEmitter(); let open = true
     c.write = (b) => { if (open) setImmediate(() => s.emit('data', Buffer.from(b))); return true }; c.destroy = () => { if (open) { open = false; setImmediate(() => { s.emit('close'); c.emit('close') }) } }
     s.end = (b) => { if (b && open) setImmediate(() => c.emit('data', Buffer.from(b))); setImmediate(() => c.destroy()) }; s.destroy = () => c.destroy()
-    ids.set(s, { client_sid: clientSid }); servers.set(c, { server_sid: serverSid }); service.handleConnection(s); setImmediate(() => c.emit('connect')); return c
+    ids.set(s, { client_sid: clientSid }); servers.set(c, { server_sid: serverSid, server_proof: 'pipe-owner-and-access-list' }); service.handleConnection(s); setImmediate(() => c.emit('connect')); return c
   }
   return { connect, identify: (s) => ids.get(s) ?? null, identityOf: (c) => servers.get(c) ?? null }
 }
@@ -273,6 +273,8 @@ test('E-13 evidence: the client\'s UNSIGNED record establishes nothing alone —
   const okv = checkAcceptanceEvidence(base); assert.equal(okv.ok, true, okv.code); assert.equal(okv.closes_gate, false); assert.ok(okv.still_required.length === 3)
   assert.equal(checkAcceptanceEvidence({ ...base, serviceRows: undefined }).code, 'ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISSING', 'the unsigned client record alone is never evidence')
   const tamper = (f) => { const x = structuredClone(base); f(x); return checkAcceptanceEvidence(x).code }
+  for (const f of [(s) => { s.measured_by = null }, (s) => { delete s.measured_by }, (s) => { s.measured_by = 'process-token' }, (s) => { s.expected_sid = sid(8) }, (s) => { s.measured_sid = null; s.expected_sid = null }]) assert.equal(tamper((x) => f(x.record.service)), 'ACCEPTANCE_EVIDENCE.SERVICE_NOT_PROVEN', 'a record that does not say how the service was proven, or names another one, is no evidence (doc 92)')
+  assert.equal(tamper((x) => { x.record.version = 1 }), 'ACCEPTANCE_EVIDENCE.RECORD_NOT_THE_GRANT')
   assert.equal(tamper((x) => { x.serviceRows[1].outcome = 'failed' }), 'ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISMATCH')
   assert.equal(tamper((x) => { x.serviceRows[0].body_digest = 'f'.repeat(64) }), 'ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISMATCH')
   assert.equal(tamper((x) => { x.bodies[0] = { view: { n: 2 } } }), 'ACCEPTANCE_EVIDENCE.BODY_NOT_BOUND')

@@ -22,7 +22,7 @@ const HEADER = 9
 const SID = /^S-1-5-21-\d{1,10}-\d{1,10}-\d{1,10}-\d{1,10}$/
 const HEX64 = /^[0-9a-f]{64}$/
 const CODE = /^(PIPE|NATIVE|PROCESS)\.[A-Z0-9_]{1,60}$/
-const PEER_IDENTITY_CODES = Object.freeze(['PIPE.SERVER_NOT_EXPECTED_ACCOUNT', 'PIPE.SERVER_DACL_NOT_EXPECTED', 'PIPE.SERVER_SECURITY_UNREADABLE', 'PIPE.SERVICE_IN_CLIENT_ACCOUNT', 'PIPE.TOKEN_UNREADABLE', 'PIPE.SERVER_PID_UNREADABLE', 'PROCESS.NATIVE_HELPER_NOT_PINNED_IDENTITY', 'PIPE.HELPER_REPORT_INVALID'])
+const PEER_IDENTITY_CODES = Object.freeze(['PIPE.SERVER_NOT_EXPECTED_ACCOUNT', 'PIPE.SERVER_DACL_NOT_EXPECTED', 'PIPE.SERVER_ACCESS_DENIED', 'PIPE.SERVER_SECURITY_UNREADABLE', 'PIPE.SERVICE_IN_CLIENT_ACCOUNT', 'PIPE.TOKEN_UNREADABLE', 'PIPE.SID_UNREADABLE', 'PIPE.SERVER_PID_UNREADABLE', 'PROCESS.NATIVE_HELPER_NOT_PINNED_IDENTITY', 'PIPE.HELPER_REPORT_INVALID'])
 /** What `server_sid` rests on. The report must name it: a helper that proves the server in another way is not the reviewed one. */
 export const SERVER_PROOF = 'pipe-owner-and-access-list'
 const SERVER_AUTH = new WeakMap() // client socket -> { server_sid, server_pid (information only), server_proof }   (only this module adds)

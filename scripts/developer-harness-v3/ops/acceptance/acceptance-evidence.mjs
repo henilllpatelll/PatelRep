@@ -8,6 +8,7 @@ import { grantMessage } from '../../transports/acceptance-scope.mjs'
 import { ACCEPTANCE_EVIDENCE_SCHEMA, ACCEPTANCE_EVIDENCE_VERSION } from './acceptance-client.mjs'
 
 export const STILL_REQUIRED = Object.freeze(['owner attestation of the run', 'independent review of the evidence', 'register-closure PR and human merge'])
+const MEASURED_BY = 'pipe-owner-and-access-list' // the only proof of the service's account this check knows (doc 92); written here on purpose, not taken from the transport it judges
 const RECORD_FIELDS = ['gate', 'baseline', 'policy_revision', 'runtime_closure', 'transport_pins_digest', 'helper_pins_digest', 'grant_id', 'principal_sid']
 
 /**
@@ -23,6 +24,7 @@ export function checkAcceptanceEvidence({ envelope, record, bodies, serviceRows,
     if (!signed) return no('ACCEPTANCE_EVIDENCE.GRANT_NOT_OWNER_SIGNED')
     if (record?.schema !== ACCEPTANCE_EVIDENCE_SCHEMA || record.version !== ACCEPTANCE_EVIDENCE_VERSION || RECORD_FIELDS.some((k) => record[k] !== g[k]) || record.grant_digest !== digestOf(envelope)) return no('ACCEPTANCE_EVIDENCE.RECORD_NOT_THE_GRANT')
     if (record.complete !== true || !Array.isArray(record.calls) || record.calls.length !== g.calls.length) return no('ACCEPTANCE_EVIDENCE.INCOMPLETE')
+    if (record.service?.measured_by !== MEASURED_BY || typeof record.service.measured_sid !== 'string' || record.service.measured_sid !== record.service.expected_sid) return no('ACCEPTANCE_EVIDENCE.SERVICE_NOT_PROVEN')
     // the client's record alone is never enough: the service's own rows are required
     if (!Array.isArray(serviceRows) || serviceRows.length === 0) return no('ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISSING')
     if (serviceRows.length !== g.calls.length) return no('ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISMATCH')

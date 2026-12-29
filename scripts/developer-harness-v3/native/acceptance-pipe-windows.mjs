@@ -10,8 +10,8 @@
 // PHASE B (`--peer-sid`, needs a SECOND account): serves for that account, prints the `runas` command the owner runs for the peer side and measures both directions: the DACL (an account that is not
 //   allowed cannot open the pipe), admission of exactly the allowed SID, a 1 MiB transfer each way with digests, the instance cap and slot reuse, and the BOUNDED write queue (a client that does not
 //   read is disconnected, never buffered without limit). The peer side is native/acceptance-pipe-peer-windows.mjs (node builtins only), copied to <work>\peer and run as the peer account.
-// One account can never be a genuine client (doc 92), so the server's refusals are measured with raw clients that send the hello byte; the accepted `connect` exists only between two accounts: Phase B, and in the real
-//   kinds of sign-in (a scheduled task serves) acceptance-pipe-accounts-windows.mjs, which also covers PIPE.SERVER_DACL_NOT_EXPECTED.
+// One account can never be a genuine client (doc 92), so the server's refusals are measured with raw clients that send the hello byte; the accepted `connect` exists only between two accounts: Phase B. The real kinds of
+//   sign-in (a scheduled task serves) and PIPE.SERVER_DACL_NOT_EXPECTED are PLANNED for a program of their own (doc 92 par. 5) and not covered by any program here.
 // Not covered by either phase (UNVERIFIED here): PIPE.SERVER_PID_UNREADABLE, PIPE.SERVER_SECURITY_UNREADABLE, PIPE.SERVER_DACL_NOT_EXPECTED, PIPE.IMPERSONATION_FAILED, PIPE.CLIENT_TOKEN_UNREADABLE, PIPE.INSTANCE_FAILED,
 //   and PIPE.DOWNLINK_FRAME_UNKNOWN (needs an admitted connection: Phase B cannot reach it either).
 import { spawn, spawnSync } from 'node:child_process'
@@ -184,7 +184,7 @@ async function observePhaseA(exe, ctx, started) {
   o.squat_node = await runToExit(exe, serveArgs(p4, fake, '4'), 10_000, started); holder.close()
   const raws = []; const raw = (onConnect, p = p1) => { const s = net.connect(p); s.on('error', () => {}); s.on('connect', () => onConnect?.(s)); raws.push(s); return s }
   // a raw client of this account with the right hello: the server measures its token and must refuse it without one byte
-  const hello = async (p, h, n) => { const r = { bytes: 0, closed: false }; const s = raw((x) => x.write(Buffer.from([0x01])), p); s.on('data', (d) => { r.bytes += d.length }); s.on('close', () => { r.closed = true }); await until(() => r.closed && audits(h).length >= n, 10_000); return r }
+  const hello = async (p, h, n) => { const r = { connected: false, bytes: 0, closed: false }; const s = raw((x) => { r.connected = true; x.write(Buffer.from([0x01])) }, p); s.on('data', (d) => { r.bytes += d.length }); s.on('close', () => { r.closed = true }); await until(() => r.closed && audits(h).length >= n, 10_000); return r }
   o.own_server_sid = { ...(await runToExit(exe, conn(p1, own, 3000), 10_000, started)), audits_after: audits(s1).length }
   o.not_allowed = await hello(p1, s1, 1)
   o.wrong_server_sid = await runToExit(exe, conn(p1, fake, 3000), 10_000, started); await until(() => audits(s1).length >= 2, 3000)
@@ -226,7 +226,7 @@ export function evaluatePhaseA(o, ctx) {
   add('name.held_by_node_listener_is_refused', o.squat_node.exit === 2 && o.squat_node.stdout === refusalFrame('PIPE.NAME_SQUATTED_OR_INVALID'), o.squat_node)
   const n = o.not_allowed
   add('client.own_account_as_server_is_refused_before_opening', o.own_server_sid.exit === 2 && o.own_server_sid.stdout === refusalLine('PIPE.SERVICE_IN_CLIENT_ACCOUNT') && o.own_server_sid.audits_after === 0, o.own_server_sid)
-  add('client.not_allowed_receives_no_byte', n?.closed === true && n.bytes === 0, n)
+  add('client.not_allowed_receives_no_byte', n?.connected === true && n.closed === true && n.bytes === 0, n)
   add('client.not_allowed_is_audited', a[0] === 'PIPE.CLIENT_NOT_ALLOWED', a[0])
   add('client.wrong_expected_server_sid_refuses', o.wrong_server_sid.exit === 2 && o.wrong_server_sid.stdout === refusalLine('PIPE.SERVER_NOT_EXPECTED_ACCOUNT'), o.wrong_server_sid)
   add('client.wrong_expected_server_sid_wrote_nothing', a[1] === 'PIPE.CLIENT_NO_HELLO', a[1])
@@ -237,7 +237,7 @@ export function evaluatePhaseA(o, ctx) {
   add('serve.stdin_end_exits_3', o.stdin_end?.exit === 3, o.stdin_end)
   add('serve.pipe_is_gone_after_exit', o.after_exit.exit === 2 && o.after_exit.stdout === refusalLine('PIPE.UNREACHABLE'), o.after_exit)
   add('cap.full_instance_set_refuses', o.cap_full.exit === 2 && ['{"error":"PIPE.UNREACHABLE"}\n', '{"error":"PIPE.BUSY"}\n'].includes(o.cap_full.stdout), o.cap_full)
-  add('cap.slot_is_reused_after_cut', o.cap_reuse?.closed === true && o.cap_reuse.bytes === 0 && o.cap_reuse.audits?.[0] === 'PIPE.CLIENT_NO_HELLO' && o.cap_reuse.audits?.[1] === 'PIPE.CLIENT_NOT_ALLOWED', o.cap_reuse)
+  add('cap.slot_is_reused_after_cut', o.cap_reuse?.connected === true && o.cap_reuse.closed === true && o.cap_reuse.bytes === 0 && o.cap_reuse.audits?.[0] === 'PIPE.CLIENT_NO_HELLO' && o.cap_reuse.audits?.[1] === 'PIPE.CLIENT_NOT_ALLOWED', o.cap_reuse)
   add('frames.oversized_downlink_is_fatal', o.oversize?.x_error === 'PIPE.DOWNLINK_FRAME_TOO_LARGE' && o.oversize.exit === 2, o.oversize)
   add('stderr.silent', o.stderr_total === 0, o.stderr_total)
   return { ok: checks.every((c) => c.ok), checks }
@@ -292,7 +292,7 @@ export function evaluatePhaseB(b, ctx) {
   add('peer.copies_verified_before_the_peer_was_started', b.peer_copies?.ok === true && Array.isArray(b.peer_copies.problems) && b.peer_copies.problems.length === 0, b.peer_copies)
   add('listening.all_four_pipes', names.every((k) => b.listening?.[k]?.helper_sha256 === ctx.sha && b.listening[k].self_sid === ctx.own && b.listening[k].pipe === b.pipes?.[k]), b.listening)
   const r = b.xfer?.result
-  add('dacl.account_not_in_dacl_cannot_open', b.dacl?.frames_after_listening === 0 && r?.dacl?.error === 'PIPE.UNREACHABLE', { frames: b.dacl?.frames_after_listening, peer: r?.dacl })
+  add('dacl.account_not_in_dacl_cannot_open', b.dacl?.frames_after_listening === 0 && r?.dacl?.error === 'PIPE.SERVER_ACCESS_DENIED', { frames: b.dacl?.frames_after_listening, peer: r?.dacl })
   add('admission.allowed_sid_admitted', b.xfer?.admitted === true && b.xfer.open?.client_sid === ctx.peer && Number.isSafeInteger(b.xfer.open.client_pid) && b.xfer.open.client_pid > 0, b.xfer?.open)
   add('peer_to_owner.1mib_digest', b.xfer?.up_received === true && b.xfer.up_ok === true, { ms: b.xfer?.up_ms })
   add('owner_to_peer.1mib_digest', r?.down_sha256 === b.xfer?.down_expected_sha256 && r?.down_bytes === XFER_DOWN, { ms: b.xfer?.total_ms })

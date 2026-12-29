@@ -793,6 +793,9 @@ export const GAMMA_MUTATIONS = [
   ["M1041 doc 92: the report names the account that was asked for, not the owner that was read", "native/dh3-pipe-helper.cs", "\\\"server_sid\\\":\" + Str(ownerSid)", "\\\"server_sid\\\":\" + Str(expectSid)", "v3h-pipe-peer-authentication"],
   ["M1042 doc 92: the driver accepts a report that rests on another proof", "transports/pipe-helper.mjs", " || r.server_proof !== SERVER_PROOF", "", "v3h-pipe-peer-authentication"],
   ["M1043 doc 92: the record of a refused connection loses the code of the transport", "ops/acceptance/acceptance-client.mjs", "if (typeof sock.code === 'string' && TRANSPORT_CODE.test(sock.code)) row.transport_code = sock.code; ", "", "v3l-acceptance-client"],
+  ["M1044 doc 92: evidence that does not say how the service was proven is called consistent", "ops/acceptance/acceptance-evidence.mjs", "record.service?.measured_by !== MEASURED_BY || ", "", "v3l-acceptance-client"],
+  ["M1045 doc 92: a pipe that refuses the client is reported as a missing service", "native/dh3-pipe-helper.cs", "e == ERROR_ACCESS_DENIED ? \"PIPE.SERVER_ACCESS_DENIED\" : ", "", "v3h-pipe-peer-authentication"],
+  ["M1046 doc 92: the client writes the hello before the proof", "native/dh3-pipe-helper.cs", "            string ownerSid; // ProvenServerSid", "            stream.Write(new byte[] { 0x01 }, 0, 1); string ownerSid; // ProvenServerSid", "v3h-pipe-peer-authentication"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1324,4 +1327,6 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1041: S("doc 92 static"),
   M1042: S("E-4 client side: a server measured as another account"),
   M1043: S("E-13 transport: the acceptance surface served by the pinned pipe helper"),
+  M1044: S("E-13 evidence: the client's UNSIGNED record"),
+  M1045: S("doc 92 static"), M1046: S("doc 92 static"),
 })
