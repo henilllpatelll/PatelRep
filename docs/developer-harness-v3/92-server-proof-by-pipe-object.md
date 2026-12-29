@@ -1,6 +1,6 @@
 # 92. How a client proves the account of a service: the pipe object, not the process
 
-Status: code and tests on this branch; NOT installed, NOT pinned, V3 stays inactive. The two-account test of section 5 has NOT run yet, and this change must not be merged before it passes.
+Status: code and tests on this branch; NOT installed, NOT pinned, V3 stays inactive. The two-account test of section 5 PASSED on 2026-12-29 (section 7).
 
 ## 1. What went wrong
 The first acceptance run (2026-12-28) ended with STOP: `ACCEPTANCE.SERVER_NOT_AUTHENTICATED` for all three gates, no call was sent, no gate closed. The client side of `native/dh3-pipe-helper.cs` opened the
@@ -20,7 +20,7 @@ can do anything here; they were trusted before too. Rejected: giving the client 
 ## 3. Preconditions
 - No service account may hold a privilege that lets it name a foreign owner or act as another account (SeRestore, SeTakeOwnership, SeImpersonate, SeAssignPrimaryToken, SeDebug, SeTcb, SeCreateToken).
 - **A role must never run as a Windows service**, only as a scheduled task or an owner-started program: service sign-ins bring SeImpersonate.
-Both are NOT MEASURED yet for the real accounts; the block of section 5 measures them.
+Both were measured for the 17 real accounts on 2026-12-29 and hold (section 7). They are facts of that day: nothing in V3 checks them again by itself yet.
 
 ## 4. Records
 - The report of the helper carries `server_proof` (`pipe-owner-and-access-list`) and the owner that was READ. The driver refuses a report with another proof or none, so an older helper is refused.
@@ -30,7 +30,7 @@ Both are NOT MEASURED yet for the real accounts; the block of section 5 measures
 - Mutation M369 was changed in place, because the code it broke is gone. Until this change it was "the client no longer re-checks the server pid after holding its handle"; results recorded before mean that one.
 - `acceptance-pipe-windows.mjs`, phase A: one account can never be a genuine client now, so the refusals of the server are measured with raw clients.
 
-## 5. Two-account test (before the merge)
+## 5. The two-account test
 Accounts: three throwaway local accounts, made and removed by the owner's block. An unmerged helper never runs as an account that holds a real key. The server runs as a scheduled task (batch sign-in), the client is
 started the way the acceptance run starts it, both with the production driver under a synthetic signed policy that names the throwaway accounts. It must show: the old helper fails with
 `PIPE.SERVER_NOT_QUERYABLE` (control); a full request, answer and bound receipt; one answer over 64 KiB; a wrong expected account; a third account that takes the name first or tries to add an instance; pipes of
@@ -42,3 +42,17 @@ kernel and breaks each observation once; that shows that the programs work, not 
 ## 6. Measured so far (one account, exact candidate binary)
 - The proof function: 20 pipes, one per clause and form of the list, 2 accepted, 18 refused with the right code.
 - Phase A: 38 of 38 checks. Control: the previous helper fails phase A.
+
+## 7. Measured between real accounts (2026-12-29, the same binary, tests of commit 176a1ebc)
+The owner ran the block once: 42 of 42 checks. The saved reports were judged a second time from another account, with the same result. Server and stranger ran as scheduled tasks (S4U, batch sign-in), the client
+with a password sign-in; three accounts, three sign-ins, none an administrator or a service, none with a privilege of section 3.
+- Control: the helper in use before this change fails with `PIPE.SERVER_NOT_QUERYABLE`, the defect of section 1. The new helper then gets the full answer from the same service.
+- A request with an answer of about 290 KB, and a complete acceptance record bound to the service's account, which the service recorded too.
+- Refused: a wrong expected account, before the request is sent; pipes of the right account with six other lists (an extra entry for everyone or for a third account, a list that is not protected, no list, the client
+  allowed to add instances, everyone in place of the client). The genuine list is accepted in the same row.
+- The stranger cannot name the service as owner of its pipe (3 of 3, Windows error 1307), cannot add an instance under the live name (20 of 20, error 5) and cannot open the pipe. When it takes the name before the
+  service starts or during a restart, service and client both refuse; once it lets go, the service works again (shown for the case before the start).
+- The real accounts (read only): none of the 17 holds a privilege of section 3, directly or through a group; none is an administrator; none of the 329 Windows services runs as one of them.
+The three accounts, their profiles, tasks, rights and files were removed afterwards.
+
+NOT MEASURED: a request between two real V3 accounts with this helper (the next acceptance run shows it), and the call from the controller to an issuer.
