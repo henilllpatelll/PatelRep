@@ -11,7 +11,7 @@
 //   allowed cannot open the pipe), admission of exactly the allowed SID, a 1 MiB transfer each way with digests, the instance cap and slot reuse, and the BOUNDED write queue (a client that does not
 //   read is disconnected, never buffered without limit). The peer side is native/acceptance-pipe-peer-windows.mjs (node builtins only), copied to <work>\peer and run as the peer account.
 // One account can never be a genuine client (doc 92), so the server's refusals are measured with raw clients that send the hello byte; the accepted `connect` exists only between two accounts: Phase B. The real kinds of
-//   sign-in (a scheduled task serves) and PIPE.SERVER_DACL_NOT_EXPECTED are PLANNED for a program of their own (doc 92 par. 5) and not covered by any program here.
+//   sign-in (a scheduled task serves) and PIPE.SERVER_DACL_NOT_EXPECTED are the subject of acceptance-pipe-accounts-windows.mjs (doc 92 par. 5).
 // Not covered by either phase (UNVERIFIED here): PIPE.SERVER_PID_UNREADABLE, PIPE.SERVER_SECURITY_UNREADABLE, PIPE.SERVER_DACL_NOT_EXPECTED, PIPE.IMPERSONATION_FAILED, PIPE.CLIENT_TOKEN_UNREADABLE, PIPE.INSTANCE_FAILED,
 //   and PIPE.DOWNLINK_FRAME_UNKNOWN (needs an admitted connection: Phase B cannot reach it either).
 import { spawn, spawnSync } from 'node:child_process'

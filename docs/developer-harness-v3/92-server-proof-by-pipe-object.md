@@ -36,6 +36,9 @@ started the way the acceptance run starts it, both with the production driver un
 `PIPE.SERVER_NOT_QUERYABLE` (control); a full request, answer and bound receipt; one answer over 64 KiB; a wrong expected account; a third account that takes the name first or tries to add an instance; pipes of
 the right account with another list. The privileges of the real accounts are read in the same block.
 
+Programs: `tests/support/acceptance-pipe-accounts-windows.mjs` (the three roles and the judge) and `tests/support/acceptance-pipe-objects-windows.ps1` (pipes with any access list). CI runs the three roles over a simulated
+kernel and breaks each observation once; that shows that the programs work, not that Windows does. Not covered by this test: the call from the controller to an issuer (`issuer/ipc.mjs`), which uses the same connector.
+
 ## 6. Measured so far (one account, exact candidate binary)
 - The proof function: 20 pipes, one per clause and form of the list, 2 accepted, 18 refused with the right code.
 - Phase A: 38 of 38 checks. Control: the previous helper fails phase A.
