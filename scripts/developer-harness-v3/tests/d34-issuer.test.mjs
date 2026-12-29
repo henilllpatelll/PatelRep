@@ -285,7 +285,7 @@ test('Track 1: a refused issuer start never advances the stored policy revision 
   const dir = path.join(h.dirs.issuer, `ord-dir-${randomBytes(3).toString('hex')}.json`); mkdirSync(dir)
   const r = start({ policy_state_file: dir }); assert.equal(r.status, 2); assert.match(r.stderr, /ISSUER\.POLICY_REJECTED:POLICY\.STATE_UNREADABLE/, 'a state path that cannot be read is not a first start')
   // a start refused at liveAuthorityFromPolicy (the signed policy provisions no custody account for the role) leaves no state either
-  { const bad = makeSignedPolicy({ edit: (la) => { delete la.accounts.roles.issuer_tests } }); assert.ok(bad.policy, String(bad.problems)); const envFile = path.join(h.dirs.root, 'no-issuer-tests.json'); writeFileSync(envFile, JSON.stringify(bad.envelope))
+  { const bad = makeSignedPolicy({ issuedAt: Date.now() - 60_000, edit: (la) => { delete la.accounts.roles.issuer_tests } }); assert.ok(bad.policy, String(bad.problems)); const envFile = path.join(h.dirs.root, 'no-issuer-tests.json'); writeFileSync(envFile, JSON.stringify(bad.envelope))
     const state = path.join(h.dirs.issuer, `ord-live-${randomBytes(3).toString('hex')}.json`)
     const lr = start({ signed_policy_file: envFile, test_trust_root: bad.plainRoot, policy_pin: bad.revision, policy_bootstrap: { revision: bad.revision, sequence: 1 }, policy_state_file: state })
     assert.equal(lr.status, 2); assert.match(lr.stderr, /ISSUER\.LIVE_AUTHORITY_REFUSED:CUSTODY\.ROLE_NOT_PROVISIONED:issuer_tests/); assert.equal(existsSync(state), false, 'a start refused at the live authority left a stored revision behind') }
