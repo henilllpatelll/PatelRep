@@ -20,7 +20,7 @@ can do anything here; they were trusted before too. Rejected: giving the client 
 ## 3. Preconditions
 - No service account may hold a privilege that lets it name a foreign owner or act as another account (SeRestore, SeTakeOwnership, SeImpersonate, SeAssignPrimaryToken, SeDebug, SeTcb, SeCreateToken).
 - **A role must never run as a Windows service**, only as a scheduled task or an owner-started program: service sign-ins bring SeImpersonate.
-Both were measured for the 17 real accounts on 2026-12-29 and hold (section 7). They are facts of that day: nothing in V3 checks them again by itself yet.
+Both were measured for the 17 real accounts on 2026-12-29 and hold (section 7). They are facts of that day. `infra/accounts.mjs check-roles` reads them again (doc 93 §6); the owner runs it, nothing in V3 does so by itself.
 
 ## 4. Records
 - The report of the helper carries `server_proof` (`pipe-owner-and-access-list`) and the owner that was READ. The driver refuses a report with another proof or none, so an older helper is refused.
@@ -53,6 +53,8 @@ with a password sign-in; three accounts, three sign-ins, none an administrator o
 - The stranger cannot name the service as owner of its pipe (3 of 3, Windows error 1307), cannot add an instance under the live name (20 of 20, error 5) and cannot open the pipe. When it takes the name before the
   service starts or during a restart, service and client both refuse; once it lets go, the service works again (shown for the case before the start).
 - The real accounts (read only): none of the 17 holds a privilege of section 3, directly or through a group; none is an administrator; none of the 329 Windows services runs as one of them.
+  Correction (same day): the block counted a service without an account name as SYSTEM. Most of those are per-user services, which run as whoever is signed in. So this last point was shown only for services with an
+  account of their own. The corrected reading of doc 93 §6 found none of the 17 accounts either.
 The three accounts, their profiles, tasks, rights and files were removed afterwards.
 
 NOT MEASURED: a request between two real V3 accounts with this helper (the next acceptance run shows it), and the call from the controller to an issuer.

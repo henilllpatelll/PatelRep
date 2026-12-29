@@ -5,7 +5,8 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { hostCollectors, whoProblem, ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, powerShellEnv, RIGHTS_LINES, RIGHTS_SCRIPT, rightsProblems, rootProblems, runPowerShell } from '../infra/accounts.mjs'
+import { hostCollectors, whoProblem, ACCOUNT, BROAD_SIDS, DENIED_RIGHTS, NODE_SHA256, guardLines, workerRootPlanLines, FULL_CONTROL, GROUP_SIDS, SYSTEM_SID, accountProblems, checkAccount, evaluateCheck, main, membershipProblems, parseRights, planLines, powerShellEnv, RIGHTS_LINES, RIGHTS_SCRIPT, rightsProblems, rootProblems, runPowerShell, ROLE_NAMES, checkRoles, rolesProblems } from '../infra/accounts.mjs'
+import { ROLE_ACCOUNTS } from '../orchestrator/live/custody.mjs'
 import { planLines as taskPlanLines } from '../infra/service-task.mjs'
 
 const SID = 'S-1-5-21-1000-2000-3000-1501'; const OWNER = 'S-1-5-21-1000-2000-3000-1001'; const WORKER = 'S-1-5-21-1000-2000-3000-1502'
@@ -243,6 +244,45 @@ test('accounts whoProblem: only this machine\'s own local account, and only for 
   for (const name of ['HOST-1\\dh3-controller', 'CORP\\dh3-reader', 'dh3-reader', 'HOST-1\\dh3-reader2', '']) assert.equal(p({ name }), 'NOT_THE_ACCOUNT_OF_THIS_ROLE', name)
   for (const over of [null, { sid: 'S-1-5-21-1000-2000-3000-1011' }, { sid: undefined }, { name: undefined }, { machine: undefined }, { name: '\\dh3-reader', machine: '' }]) assert.equal(p(over), 'ACCOUNT_UNKNOWN', JSON.stringify(over))
   assert.equal(p({ sid: undefined }, { sid: undefined }), 'ACCOUNT_UNKNOWN', 'two missing SIDs are not equal')
+})
+
+test('accounts check-roles (doc 93): every account of the custody map, its rights and groups, and no Windows service runs as one of them', () => {
+  assert.deepEqual(ROLE_NAMES, [...new Set(Object.values(ROLE_ACCOUNTS))].sort()); assert.equal(ROLE_NAMES.length, 17); assert.ok(Object.isFrozen(ROLE_NAMES))
+  const sidOf = (n) => `S-1-5-21-1000-2000-3000-${2000 + ROLE_NAMES.indexOf(n)}`; const one = (n, over = {}) => account({ sid: sidOf(n), profile_path: null, ...over })
+  const all = (over = {}) => ({ ...Object.fromEntries(ROLE_NAMES.map((n) => [n, one(n)])), ...over }); const services = (...more) => [...Array.from({ length: 30 }, (_, i) => ({ name: `Svc${i}`, sid: SYSTEM_SID })), ...more]
+  const full = (over = {}) => rights({ SeRestorePrivilege: ['*S-1-5-32-544', '*S-1-5-32-551'], ...over }); const f = (over = {}) => rolesProblems({ accounts: all(), members: members(), rights: full(), services: services(), ownerSid: OWNER, ...over })
+  assert.deepEqual(f(), [])
+  // the accounts
+  assert.deepEqual(f({ accounts: null }), ROLE_NAMES.map((n) => `ROLE.FACTS_UNREADABLE:${n}`)); assert.deepEqual(f({ accounts: all({ 'dh3-merger': null }) }), ['ROLE.FACTS_UNREADABLE:dh3-merger'])
+  assert.deepEqual(f({ accounts: all({ 'dh3-merger': { found: false } }) }), ['ROLE.NOT_FOUND:dh3-merger']); assert.deepEqual(f({ accounts: all({ 'dh3-merger': one('dh3-merger', { sid: SYSTEM_SID }) }) }), ['ROLE.SID_NOT_LOCAL_ACCOUNT:dh3-merger'])
+  assert.deepEqual(f({ accounts: all({ 'dh3-worker': one('dh3-reader') }) }), ['ROLE.SID_NOT_DISTINCT:dh3-worker']); assert.deepEqual(f({ ownerSid: sidOf('dh3-reader') }), ['ROLE.IS_THE_CHECKING_ACCOUNT:dh3-reader'])
+  for (const groups of [[], [GROUP_SIDS.users, 'S-1-5-32-559'], ['S-1-5-32-559'], undefined]) assert.deepEqual(f({ accounts: all({ 'dh3-iss-tests': one('dh3-iss-tests', { groups }) }) }), ['ROLE.NOT_IN_USERS_ONLY:dh3-iss-tests'], JSON.stringify(groups))
+  // groups and rights: of one account with its name, of everybody once
+  assert.deepEqual(f({ members: members({ [GROUP_SIDS.administrators]: { absent: false, sids: [sidOf('dh3-releaser')], unresolved: 0 } }) }), ['ACCOUNT.IN_GROUP:administrators:dh3-releaser'])
+  assert.deepEqual(f({ members: null }), ['ACCOUNT.MEMBERSHIP_UNREADABLE']); assert.deepEqual(f({ members: members({ [GROUP_SIDS.backup_operators]: { absent: false, sids: [GROUP_SIDS.users], unresolved: 0 } }) }), [`ACCOUNT.BROAD_GROUP_IN:backup_operators:${GROUP_SIDS.users}`])
+  for (const r of ['SeRestorePrivilege', 'SeTakeOwnershipPrivilege', 'SeImpersonatePrivilege', 'SeAssignPrimaryTokenPrivilege', 'SeDebugPrivilege', 'SeTcbPrivilege', 'SeCreateTokenPrivilege']) { // doc 92 §3
+    assert.ok(DENIED_RIGHTS.includes(r), r); assert.deepEqual(f({ rights: full({ [r]: ['*S-1-5-32-544', `*${sidOf('dh3-reader')}`] }) }), [`ACCOUNT.RIGHT_GRANTED:${r}:dh3-reader`]); assert.deepEqual(f({ rights: full({ [r]: ['*S-1-5-32-544', 'dh3-notifier'] }) }), [`ACCOUNT.RIGHT_GRANTED:${r}:dh3-notifier`], 'also by name')
+    for (const s of ['S-1-1-0', 'S-1-5-2', 'S-1-5-15', GROUP_SIDS.users]) assert.deepEqual(f({ rights: full({ [r]: ['*S-1-5-32-544', `*${s}`] }) }), [`ACCOUNT.RIGHT_GRANTED:${r}`], `everybody holds it: ${s}`)
+  }
+  assert.deepEqual(f({ rights: { elevated: false, rights: null } }), ['ACCOUNT.RIGHTS_NOT_ELEVATED']); assert.deepEqual(f({ rights: null }), ['ACCOUNT.RIGHTS_UNREADABLE']); assert.deepEqual(f({ rights: { elevated: true, rights: { SeChangeNotifyPrivilege: ['*S-1-1-0'] } } }), ['ROLE.RIGHTS_IMPLAUSIBLE'], 'Administrators always hold them: an empty reading is a failed one')
+  // the Windows services
+  assert.deepEqual(f({ services: services({ name: 'Evil', sid: sidOf('dh3-reader') }) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-reader']); assert.deepEqual(f({ services: services({ name: 'Other', sid: OWNER }) }), [], 'another account is not judged')
+  for (const sid of [null, undefined, '', 'dh3-reader']) assert.deepEqual(f({ services: services({ name: 'Odd', sid }) }), ['ROLE.SERVICE_ACCOUNT_UNRESOLVED:Odd'], String(sid))
+  assert.deepEqual(f({ services: services({ name: 'CDPUserSvc_1', sid: null, idle: true }) }), [], 'a per-user service without a process runs as nobody'); assert.deepEqual(f({ services: services({ name: 'CDPUserSvc_1', sid: null, idle: false }) }), ['ROLE.SERVICE_ACCOUNT_UNRESOLVED:CDPUserSvc_1'], 'it runs, its owner is not known')
+  assert.deepEqual(f({ services: services({ name: 'CDPUserSvc_1', sid: sidOf('dh3-worker'), idle: false }) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-worker'], 'a per-user service of a role that is signed in'); assert.deepEqual(f({ services: services({ name: 'X', sid: sidOf('dh3-worker'), idle: true }) }), ['ROLE.RUNS_AS_WINDOWS_SERVICE:dh3-worker'], 'idle excuses only a missing account')
+  for (const s of [null, [], services().slice(0, 19), [...services(), null], [...services(), { sid: SYSTEM_SID }]]) assert.deepEqual(f({ services: s }), ['ROLE.SERVICES_UNREADABLE'])
+  // the command
+  const asked = []; const collect = collectors({ account: (n) => { asked.push(n); return one(n) }, rights: () => full(), services: () => services() }); const out = []; const log = (l) => out.push(l)
+  assert.equal(main(['check-roles'], { log, platform: 'win32', collect }), 0); assert.deepEqual(asked, [...ROLE_NAMES]); const r = JSON.parse(out.join('')); assert.deepEqual([r.ok, r.accounts, r.services, r.problems], [true, 17, 30, []])
+  out.length = 0; assert.equal(main(['check-roles'], { log, platform: 'win32', collect: { ...collect, services: () => null } }), 1); assert.deepEqual(JSON.parse(out.join('')).problems, ['ROLE.SERVICES_UNREADABLE'])
+  out.length = 0; assert.equal(main(['check-roles'], { log, platform: 'linux', collect: { account: () => assert.fail('no host read') } }), 2); assert.deepEqual(JSON.parse(out[0]).problems, ['ACCOUNT.WINDOWS_ONLY'])
+  out.length = 0; assert.equal(main(['check-roles', 'x'], { log, platform: 'win32', collect }), 2); assert.match(out[0], /^usage:/)
+  assert.equal(checkRoles({ collect: { ...collect, acl: () => null } }).ok, true, 'the account of the caller is only compared')
+})
+
+test('accounts check-roles: Windows names the account of every service (real Windows PowerShell on Windows)', (t) => {
+  const s = hostCollectors.services(); if (process.platform !== 'win32') { assert.equal(s, null, 'no Windows folder: unknown, never guessed'); t.diagnostic('REAL_SERVICES_NOT_EXERCISED: not Windows'); return }
+  assert.ok(s.length >= 20 && s.some((x) => x.sid === SYSTEM_SID) && s.some((x) => x.sid === 'S-1-5-19')); assert.deepEqual(s.filter((x) => x.sid === null && x.idle !== true), [], 'every one is resolved, or is a per-user service without a process'); assert.ok(s.every((x) => x.idle === false || x.sid === null))
 })
 
 test('accounts who: on Windows the SID, the name and the machine come from the process token', (t) => {

@@ -802,6 +802,16 @@ export const GAMMA_MUTATIONS = [
   ["M1049 doc 93: the first of several release tags of the web page is taken","transports/github/production-view.mjs","named.length === 1 ? /^<meta","named.length > 0 ? /^<meta","v3j-production-model"],
   ["M1050 doc 93: a longer tag name counts as the release tag","transports/github/production-view.mjs","if (!m || m[1] !== name) return null","if (!m) return null","v3j-production-model"],
   ["M1051 doc 93: the evidence check trusts the account the client expected","ops/acceptance/acceptance-evidence.mjs"," || record.service.measured_sid !== serviceSid","","v3l-acceptance-client"],
+  ["M1052 doc 93: a run level written out in the export is not judged","infra/service-task.mjs","if (kids.has('RunLevel') && kids.get('RunLevel').text !== 'LeastPrivilege')","if (false)","v3z-service-task"],
+  ["M1053 doc 93: the value of a written-out Enabled is not judged","infra/service-task.mjs","Object.freeze(['IdleSettings', 'UseUnifiedSchedulingEngine'])","Object.freeze(['Enabled', 'IdleSettings', 'UseUnifiedSchedulingEngine'])","v3z-service-task"],
+  ["M1054 doc 93: the password used for the registration stays valid","infra/service-task.mjs","    '    Set-LocalUser -Name $u.Name -Password (& $new)',\n","","v3z-service-task"],
+  ["M1055 doc 93: the plan may replace a task that exists","infra/service-task.mjs","RegisterTaskDefinition($tn, $d, 2, $id,","RegisterTaskDefinition($tn, $d, 6, $id,","v3z-service-task"],
+  ["M1056 doc 93: everybody may change what is in a task folder the plan makes","infra/service-task.mjs","FOLDER_SDDL = 'D:P(A;OICI;FA;;;BA)","FOLDER_SDDL = 'D:P(A;OICI;FA;;;AU)(A;OICI;FA;;;BA)","v3z-service-task"],
+  ["M1057 doc 93: a name of the .NET runtime is accepted once a pin names it","orchestrator/live/trusted-runtime.mjs","|^(COR_|CORECLR_|DOTNET_|COMPLUS_|APPDOMAIN_MANAGER_)","","d39-trusted-controls"],
+  ["M1058 doc 93: a Windows service that runs as a role account is not reported","infra/accounts.mjs","else if (bySid.has(s.sid)) p.push(","else if (false) p.push(","v3z-accounts"],
+  ["M1059 doc 93: a running per-user service of an unknown account is excused","infra/accounts.mjs","if (s.idle === true && s.sid === null) continue;","if (s.sid === null) continue;","v3z-accounts"],
+  ["M1060 doc 93: a reading of the user rights that cannot be true is accepted","infra/accounts.mjs","p.push('ROLE.RIGHTS_IMPLAUSIBLE')","void 0","v3z-accounts"],
+  ["M1061 doc 93: a right given to every network sign-in is not reported","infra/accounts.mjs","groups: BROAD_SIDS, name: '' }","groups: [], name: '' }","v3z-accounts"],
 ]
 const S =(...t) => Object.freeze(t)
 export const GAMMA_SIGNATURES = Object.freeze({
@@ -1336,4 +1346,8 @@ export const GAMMA_SIGNATURES = Object.freeze({
   M1044: S("E-13 evidence: the client's UNSIGNED record"),
   M1045: S("doc 92 static"), M1046: S("doc 92 static"),
   M1047: S("reader view on the shape of real GitHub"), M1048: S("reader view on the shape of real GitHub"), M1049: S("doc 93 the web app states"), M1050: S("doc 93 the web app states"), M1051: S("E-13 evidence: the client's UNSIGNED record"),
+  M1052: S("task check: every deviation has its own fixed code (principa", "task check on a real export (doc 93)"), M1053: S("task check: every deviation has its own fixed code (principa", "task check on a real export (doc 93)"),
+  M1054: S("task plan (doc 93): the password of the account"), M1055: S("task plan (doc 93): the password of the account"), M1056: S("task plan (doc 93): the password of the account"),
+  M1057: S("trusted runtime: the pinned Node version AND executable"),
+  M1058: S("accounts check-roles (doc 93): every account"), M1059: S("accounts check-roles (doc 93): every account"), M1060: S("accounts check-roles (doc 93): every account"), M1061: S("accounts check-roles (doc 93): every account"),
 })

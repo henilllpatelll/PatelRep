@@ -1,6 +1,6 @@
-# 93. Corrections of the reader and of the evidence check before the second acceptance run
+# 93. Corrections before the second acceptance run: reader, evidence check, scheduled task, accounts
 
-Status: code and tests on this branch; NOT installed, NOT pinned, V3 stays inactive. No gate is closed by this change. An independent review of it has NOT taken place yet.
+Status: code and tests on this branch; NOT installed, NOT pinned, V3 stays inactive. No gate is closed by this change. One independent read-only AI review (2026-12-29) ended with GO WITH CONDITIONS, nothing critical or high; its corrections are NOT built yet.
 
 ## 1. The release of the web app is read from its page
 The reader wanted a JSON document from the `web` address. The web app has none: it states its release in two meta tags of every page (`apps/web/app/layout.tsx`), and the release scripts read it there. So
@@ -18,7 +18,25 @@ The reader wanted a JSON document from the `web` address. The web app has none: 
 `checkAcceptanceEvidence` compared the account in the receipts with the one the client measured and expected. It now also demands `serviceSid`, which the reviewer reads in the signed policy of the grant's revision. Without it, nothing is
 consistent.
 
-## 4. Left out on purpose
+## 4. The scheduled task (corrects doc 88 §2 and §6)
+Measured with the tasks of `dh3-reader` on 2026-12-27 and 2026-12-28:
+- **The check refused the right task.** Windows leaves the run level and `Enabled` out of an export when they have their default. Only these two may be absent now; written out they must be exact. Every other required
+  setting stays explicit, because its default is another value. The export of the real task is a test now.
+- **The printed plan could not register the task.** Windows registers an S4U task of another account only with the password of that account. The plan now gives the account a random password, registers, and replaces it by
+  a second random one in every case. Nobody sees either. So the owner's own password for `dh3-worker` is void after its plan and must be set again. The plan uses the calls that registered the real tasks, never replaces an
+  existing task, and makes a missing task folder with rights for SYSTEM and Administrators only. The plan as printed now has been parsed by Windows PowerShell, not run.
+- The account needs the right "Log on as a batch job". The plan says so; it does not give or check it.
+
+## 5. Refused environment names
+A name of the .NET runtime (`COR_*`, `CORECLR_*`, `DOTNET_*`, `COMPLUS_*`, `APPDOMAIN_MANAGER_*`) is refused even when a pin allows it. `CURL_CA_BUNDLE` is not on the list on purpose: no program of V3 runs curl or reads it, and an installed
+database sets it for the whole machine, so refusing it would stop every service here and protect nothing.
+
+## 6. The accounts themselves
+`infra/accounts.mjs check-roles` (read only, needs an elevated window) checks the preconditions of doc 92 §3 for all 17 accounts of the custody map: each exists, is an account of its own, is in `Users` only, holds none of the
+refused user rights directly or through a group every sign-in has, and no Windows service runs as one of them. A per-user service runs as whoever is signed in, so the owner of its process counts. Something that could not be
+read is a refusal. On 2026-12-29 a run without elevation read 17 accounts and 305 services and named one problem, the missing elevation. The elevated run has NOT taken place yet.
+
+## 7. Left out on purpose
 - **The limit of 2000 check runs** (doc 91): no change. The rule of a fresh head of `main` covers it, and GitHub's filter for the latest check runs does not make the list shorter (178 of 179 on 2026-12-29).
 - **The bypass list of the ruleset** (`G-MERGE-STRATEGY-VERIFIED`): GitHub shows it only to an account that may change the ruleset, and the reader never gets that right. What the App's own token is shown has not been seen yet; the next
   acceptance run records it. The design of another proof starts from that answer.

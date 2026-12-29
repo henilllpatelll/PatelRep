@@ -25,7 +25,8 @@ task of another service; no argument changes a row.
   `transports/service-common.mjs`).
 
 ## 3. Programs without a task
-The key tools, `init-ledger.mjs` and the acceptance program run once or on demand, print their result, and do not measure their own runtime. The owner starts them in a window of their account (`runas`), so they have no row.
+The key tools, `init-ledger.mjs` and the acceptance program run once or on demand, print their result, and do not measure their own runtime. The owner starts them from a sign-in of `dh3-admin` or as a scheduled task of their account, never with
+`runas` on the desktop of another user (programs on one desktop can reach each other). So they have no row.
 
 ## 4. Order of installation
 The tool belongs to the pinned closure, so this change needs a new pin, a new installation and a new isolation run, and host runs on update B alone would become stale with it. The owner decided in chat on 2026-12-26
