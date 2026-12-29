@@ -11,7 +11,7 @@
 // It creates no account, changes no right, reads no secret and never sees a password. The judge is pure and judges against the tables below, never against what an observation says about itself.
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, sign } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { loadSignedPolicy } from '../../authority/contract.mjs'
@@ -30,7 +30,7 @@ const ROLE = 'delivery_verifier'; const BASELINE = 'c'.repeat(40); const GATE = 
 const CALLS = Object.freeze([{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }])
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
-const fail = (code) => Object.assign(new Error(code), { code })
+const fail = (code, tool) => Object.assign(new Error(code), { code, tool })
 export const REPLY_LINES = 1000 // about 300 KB: several frames of 64 KiB (a service refuses an answer of more than 5000 values)
 /** The large answer: plain words, the same on both sides, never derived from a request. */
 export const reply = (tag) => ({ tag, lines: Array.from({ length: REPLY_LINES }, (_, i) => `line ${i} of the large answer of ${tag} `.repeat(8)) })
@@ -76,7 +76,9 @@ export function configProblems(c) {
 }
 
 // ------------------------------------------------------------------ files between the roles
-const put = (C, role, name, value) => { const f = path.join(C.dir, role, `${name}.json`); writeFileSync(`${f}.tmp`, JSON.stringify(value), { flag: 'wx' }); renameSync(`${f}.tmp`, f); return value }
+/** A virus scanner may hold a new file for a moment, and Windows then refuses to rename it: tried again for two seconds at most. */
+function settle(from, to) { for (let i = 0; ; i++) { try { return renameSync(from, to) } catch (e) { if (i >= 40 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50) } } }
+const put = (C, role, name, value) => { const f = path.join(C.dir, role, `${name}.json`); writeFileSync(`${f}.tmp`, JSON.stringify(value), { flag: 'wx' }); settle(`${f}.tmp`, f); return value }
 /** Waits for a file of another role; ends at once when a role has failed. */
 async function take(C, role, name, ms = 90_000) {
   const end = Date.now() + ms; const f = path.join(C.dir, role, `${name}.json`)
@@ -96,19 +98,20 @@ function windowsFacts() {
   return { sid: /"(S-1-[0-9-]+)"\s*$/.exec(who('/user', '/fo', 'csv', '/nh').trim())?.[1] ?? null, logon: /S-1-5-5-\d+-\d+/.exec(who('/logonid'))?.[0] ?? null,
     groups: [...who('/groups', '/fo', 'csv', '/nh').matchAll(/"(S-1-[0-9-]+)"/g)].map((m) => m[1]), privileges: [...who('/priv', '/fo', 'csv', '/nh').matchAll(/^"(Se[A-Za-z]+)"/gm)].map((m) => m[1]) }
 }
-/** The pipe tool as one running child: ask({op, ..}) resolves its one answer. */
-function windowsObjects() {
+/** The pipe tool as one running child: ask({op, ..}) resolves its one answer. It compiles a little C#, and a task may be given the temp folder of Windows, where an ordinary account cannot do that: so it always gets one of its own below `dir`. */
+function windowsObjects(dir) {
+  const tmp = path.join(dir, 'tmp'); mkdirSync(tmp, { recursive: true })
   const home = sys(path.join('WindowsPowerShell', 'v1.0')); const script = fileURLToPath(new URL('./acceptance-pipe-objects-windows.ps1', import.meta.url))
-  const env = { ...helperEnv(), PSModulePath: path.join(home, 'Modules'), ...Object.fromEntries(['TEMP', 'TMP'].filter((k) => process.env[k]).map((k) => [k, process.env[k]])) }
+  const env = { ...helperEnv(), PSModulePath: path.join(home, 'Modules'), TEMP: tmp, TMP: tmp }
   const child = spawn(path.join(home, 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], { shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env })
-  let buf = ''; let next = null; let dead = false
-  child.stdin.on('error', () => {}); child.stderr.on('data', () => {}); child.on('error', () => { dead = true; next?.(null) }); child.on('close', () => { dead = true; next?.(null) })
+  let buf = ''; let next = null; let dead = false; let err = ''
+  child.stdin.on('error', () => {}); child.stderr.on('data', (d) => { err = (err + d.toString('latin1')).slice(0, 4000) }); child.on('error', () => { dead = true; next?.(null) }); child.on('close', () => { dead = true; next?.(null) })
   child.stdout.on('data', (d) => { buf += d.toString('utf8'); const i = buf.indexOf('\n'); if (i >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); next?.(l) } })
   const ask = async (q, ms = 90_000) => {
-    if (dead) throw fail('ACCOUNTS.PIPE_TOOL_GONE')
+    if (dead) throw fail('ACCOUNTS.PIPE_TOOL_GONE', err)
     const line = await new Promise((r) => { const t = setTimeout(() => r(null), ms); next = (l) => { clearTimeout(t); next = null; r(l) }; child.stdin.write(`${JSON.stringify(q)}\n`) })
     let a = null; try { a = JSON.parse(line) } catch { /* refused below */ }
-    if (!plain(a) || 'failed' in a) throw fail('ACCOUNTS.PIPE_TOOL_FAILED')
+    if (!plain(a) || 'failed' in a) throw fail('ACCOUNTS.PIPE_TOOL_FAILED', plain(a) ? a.failed : err)
     return a
   }
   return { ask, close: () => { try { child.stdin.end() } catch { /* gone */ } try { child.kill() } catch { /* gone */ } } }
@@ -146,7 +149,7 @@ export async function runServer(C, W = LIVE) {
       storeFile: path.join(C.dir, 'server', 'acceptance.sqlite'), baseline: BASELINE, launcher: W.launcher, endpointFor: () => N.acc }), 'ACC'); open.push(acc)
     put(C, 'server', 'ready', { controller: { envelope: K.s.envelope, root: K.s.plainRoot }, acceptance: { envelope: Q.s.envelope, root: Q.s.plainRoot }, grant })
 
-    await take(C, 'client', 'lists'); tool = W.objects(); const made = []
+    await take(C, 'client', 'lists'); tool = W.objects(path.join(C.dir, 'server')); const made = []
     for (const [id, list] of LIST_CASES) made.push({ id, ...(await tool.ask({ op: 'make', id, name: N.list(id), sddl: list(A.server, A.client, A.stranger) })) })
     put(C, 'server', 'lists-made', { made }); await take(C, 'client', 'lists-asked'); const got = []
     for (const [id] of LIST_CASES) got.push({ id, ...(await tool.ask({ op: 'bytes', id, ms: 5000 })) })
@@ -169,7 +172,7 @@ export async function runStranger(C, W = LIVE) {
   const A = C.accounts; const N = names(C, W); const copied = genuineSddl(A.server, A.client).replace(`O:${A.server}`, `O:${A.stranger}`) // the genuine list, copied exactly; the owner cannot be copied
   const facts = put(C, 'stranger', 'facts', W.facts()); if (facts.sid !== A.stranger) throw fail('ACCOUNTS.WRONG_ACCOUNT')
   await take(C, 'client', 'facts', 240_000)
-  const tool = W.objects()
+  const tool = W.objects(path.join(C.dir, 'stranger'))
   try {
     // Windows must refuse a foreign owner to an ordinary account: this is what the whole proof rests on
     const forged = await tool.ask({ op: 'tries', name: `${N.name}-f`, sddl: genuineSddl(A.server, A.client), count: 3 })
@@ -321,7 +324,7 @@ async function main([mode, file, ...rest]) {
   if (mode === 'judge') return verdict(file).ok ? 0 : 1
   if (process.platform !== 'win32') { console.error('ACCOUNTS.WINDOWS_ONLY'); return 2 }
   const C = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); const p = configProblems(C); if (p.length) { console.error(p.join(' ')); return 2 }
-  const said = (e) => { const code = typeof e?.code === 'string' && /^[A-Z][A-Z0-9_.]{2,80}$/.test(e.code) ? e.code : 'ACCOUNTS.INTERNAL'; try { put(C, mode, 'failed', { code, at: String(e?.stack ?? '').split('\n')[1]?.trim().slice(0, 200) ?? null }) } catch { /* the others end by their own limits */ } return code }
+  const said = (e) => { const code = typeof e?.code === 'string' && /^[A-Z][A-Z0-9_.]{2,80}$/.test(e.code) ? e.code : 'ACCOUNTS.INTERNAL'; try { put(C, mode, 'failed', { code, at: String(e?.stack ?? '').split('\n')[1]?.trim().slice(0, 200) ?? null, tool: e?.tool ? String(e.tool).replace(/\s+/g, ' ').replace(/[^\x20-\x7e]/g, '?').slice(0, 600) : null }) } catch { /* the others end by their own limits */ } return code }
   const limit = setTimeout(() => { said(fail('ACCOUNTS.TOOK_TOO_LONG')); process.exit(4) }, mode === 'client' ? 280_000 : 540_000); limit.unref()
   try { await ROLES[mode](C) } catch (e) { const code = said(e); if (mode !== 'client') { console.error(code); return 3 } }
   if (mode !== 'client') return 0
