@@ -8,6 +8,8 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { digestOf } from '../lib/canonical.mjs'
+import { DELIVERY_EFFECTS, RELEASE_EFFECTS } from '../orchestrator/delivery/effect-subjects.mjs'
 import { ACTIVATION_SOURCE_BRAND } from '../orchestrator/effects/brands.mjs'
 import { CheckpointStore } from '../orchestrator/issuer/checkpoint-signer.mjs'
 import { DELIVERY_OPS, DeliveryIssuer, EXTENSION_DOMAINS, EXTENSION_GRANTS } from '../orchestrator/issuer/delivery-issuer.mjs'
@@ -16,6 +18,7 @@ import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { CAPABILITY, classOf } from '../orchestrator/milestones.mjs'
 import { createReaderFactSource, createReaderGitFacts } from '../orchestrator/reader/reader-facts.mjs'
+import { SimulatedDeliveryIssuer } from '../orchestrator/sim/sim-issuer.mjs'
 import { createAccountService } from '../transports/account-service.mjs'
 import { openAdmission, serviceAdmission } from '../transports/activation-guard.mjs'
 import { FRAME_VERSION, FrameDecoder, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, encodeFrame } from '../transports/frame.mjs'
@@ -152,6 +155,28 @@ test('the issuer refuses evidence types and documents above the ceiling on their
     assert.equal(w.issued(i), rows, `${raised}: a refused type leaves nothing in the store (two envelopes and one document per operation otherwise)`)
   }
   for (const answer of [undefined, null, 'M4', 'owner', 3, true]) { const C = class extends DeliveryIssuer { ceilingFor() { return answer } }; const i = w.add(new C({ ...w.o(), reader: w.v.reader, facts: w.v.facts })); for (const op of ['issue_merge_receipt', 'observe_main']) assert.equal((await i.handle(op, { task_id: w.id })).code, ABOVE, `an unknown ceiling allows nothing: ${answer}`) }
+})
+
+test('an intent whose action is above the ceiling is never observed: no view is read, nothing is signed and nothing is noted, although the operation itself belongs to M1; an unknown action has no class and is refused under every ceiling', async (t) => {
+  const w = await issuerWorld(t); const L = w.h.ledger; const { repository } = L.getTask(w.id); const seen = { views: 0, keys: 0 }; const view = () => { seen.views += 1; return w.v.reader.view() }
+  const policy = new Proxy(w.v.policy, { get: (p, k) => { if (k === 'trusted_keys') seen.keys += 1; return Reflect.get(p, k) } }) // no signature without a look at the keys of the policy
+  const sha = (x) => x.repeat(40); const request = { workflow: '.github/workflows/production-release.yml', request_id: 'v4e-request-1' }
+  const params = { publish_candidate_branch: { branch: 'dh3/v4e', sha: sha('a'), expected_old: null }, merge_pull_request: { pr_number: 7, head_sha: sha('a'), head_tree: sha('b'), expected_base_sha: sha('c'), merge_method: 'merge' }, production_release: { ...request, release_sha: sha('a'), version_bump: 'patch' }, production_recovery: { ...request, target_sha: sha('a'), target_version: 'v1.0.0' } }
+  const add = (action, i) => { const p = { repository, ...params[action] }; L.db.prepare("INSERT INTO action_intents(intent_id,task_id,action,idempotency_key,params_digest,params_json,policy_revision,fencing_token,evidence_ids_json,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,0,'[]','intended',?,?)").run('v4e-' + i, w.id, action, 'v4e-key-' + i, digestOf(p), JSON.stringify(p), w.v.policy.revision, L.now(), L.now()); return [action, 'v4e-' + i] }
+  const known = [...DELIVERY_EFFECTS, ...RELEASE_EFFECTS].map(add); const [within, above] = [known.slice(0, 6), known.slice(6)]; assert.deepEqual(known.map(([a]) => classOf('action', a)), [...Array(6).fill('M1'), 'M2', 'M3', 'M3'])
+  const unknown = ['promote_policy', 'access_credential', 'force_push', 'no_such_action', '__proto__', 'constructor', ''].map((a, i) => add(a, 'u' + i))
+  const notes = (i) => i.store.prepare('SELECT COUNT(*) c FROM production_reads').get().c
+  const refuses = async (i, list, why) => { const before = notes(i); for (const [action, intent_id] of list) { Object.assign(seen, { views: 0, keys: 0 }); assert.deepEqual(await i.handle('observe_intent', { intent_id }), { ok: false, code: ABOVE, more: [] }, why + ': ' + action); assert.deepEqual([seen, notes(i)], [{ views: 0, keys: 0 }, before], why + ': ' + action) } }
+  const observes = async (i, list, why) => { for (const [action, intent_id] of list) { Object.assign(seen, { views: 0, keys: 0 }); const r = await i.handle('observe_intent', { intent_id }); assert.equal(r.ok, true, why + ': ' + action + ' ' + r.code); assert.equal(r.envelope.payload.intent_id, intent_id); assert.ok(seen.views > 0 && seen.keys > 0, 'control: the counters see the read and the signature') } }
+  const o = () => ({ ...w.o(), policy }); const legacy = { reader: { view, jobLog: () => null }, facts: w.v.facts }; const build = (C) => w.add(new C({ ...o(), ...legacy }))
+  const exact = w.add(new DeliveryIssuer({ ...o(), ...legacy, ceilingFor: () => 'M3', ceiling: 'M3' })); const store = CheckpointStore.initialize(path.join(w.dir, 'state'), { ledgerIdentity: L.meta('ledger_id') })
+  const reader = w.add(createIndependentDeliveryIssuer({ ...o(), readerSource: createReaderFactSource({ read: view, jobLog: () => null, repository }), gitFacts: createReaderGitFacts(w.v.facts), checkpointStore: store, ceilingFor: () => 'M3' }))
+  for (const [i, why] of [[exact, 'the exact class'], [reader, 'the reader factory']]) for (const shadow of [false, true]) { if (shadow) i.ceilingFor = () => 'M3'; await refuses(i, [...above, ...unknown], why); await observes(i, within, why); assert.equal(notes(i), 0) }
+  assert.equal((await exact.handle('observe_intent', { intent_id: within[0][1] })).envelope.payload.state, 'absent')
+  // only the kind 'action' decides it, and only for a subclass: the simulation observes all nine, and an action without a class not even there
+  const raised = (kinds) => build(class extends DeliveryIssuer { ceilingFor(kind) { return kinds.includes(kind) ? 'M3' : super.ceilingFor(kind) } })
+  await refuses(raised(['issuer_operation', 'evidence', 'document']), above, 'every other kind raised')
+  for (const [i, why] of [[raised(['action']), 'only the action raised'], [build(SimulatedDeliveryIssuer), 'the simulation']]) { await observes(i, known, why); assert.equal(notes(i), 2, 'control: both production reads were noted'); await refuses(i, unknown, why) }
 })
 
 test('no broker is built for a role above the ceiling, before the client or the approvals are looked at; the publisher still needs its verifier', () => {

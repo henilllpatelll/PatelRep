@@ -104,7 +104,7 @@ export class DeliveryIssuer {
   close() { this.store.close() }
 
   /**
-   * Doc 94 D6 — the highest milestone this issuer serves, per KIND of question ('issuer_operation', 'evidence', 'document'). Only a SUBCLASS is ever asked (the simulation: orchestrator/sim/sim-issuer.mjs, and tests);
+   * Doc 94 D6 — the highest milestone this issuer serves, per KIND of question ('issuer_operation', 'evidence', 'document', 'action'). Only a SUBCLASS is ever asked (the simulation: orchestrator/sim/sim-issuer.mjs, and tests);
    * the exact class, the only one issuer/independent-issuer.mjs builds, reads MILESTONE_CEILING itself in #within, so neither an option nor a property set on the instance raises it.
    */
   ceilingFor(_kind) { return MILESTONE_CEILING }
@@ -278,6 +278,7 @@ export class DeliveryIssuer {
     const i = this.ledger.db.prepare('SELECT * FROM action_intents WHERE intent_id=?').get(intent_id); if (!i || !i.params_json) return refuse('ISSUER.UNKNOWN_INTENT')
     let pd = null; try { pd = digestOf(JSON.parse(i.params_json)) } catch { pd = null }
     if (pd !== i.params_digest) return refuse('ISSUER.INTENT_PARAMS_INCONSISTENT') // security review OPT-6: the reader never signs a digest it did not recompute
+    if (!this.#within('action', classOf('action', i.action))) return refuse('MILESTONE.ABOVE_CEILING') // doc 94 D6: the operation is M1, the effect it looks at may not be; before any view is read (an unknown action has no class)
     const t = this.ledger.getTask(i.task_id); const view = this.reader.view()
     // never sign an 'absent' we could not see: the full production view (simulation) or, Gamma E-2, the live reader's complete production EFFECT listing (both workflows' runs from `runs_since`, every claim tag, the fence)
     if (['production_release', 'production_recovery'].includes(i.action) && view.production_unreachable !== false && view.production?.effects_listing_complete !== true) return refuse('READER.PRODUCTION_UNREACHABLE')

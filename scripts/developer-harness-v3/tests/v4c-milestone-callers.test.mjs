@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { GATES, gateSatisfied } from '../orchestrator/activation-gates.mjs'
 import { ACTIVATION_SOURCE_BRAND, ACTIVATION_STORE_BRAND, INSTALLED_ACTIVATION_BRAND } from '../orchestrator/effects/brands.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
@@ -26,8 +26,10 @@ import { render } from '../ops/telegram/render.mjs'
 import { bareNotify } from './d38-helpers.mjs'
 import { RegisterBoundPortRuntime, createInertTestEnv, testActivation } from './support/inert-live-assembly.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
-import { createEffectGate, gatedCall } from '../orchestrator/effects/effect-gate.mjs'
+import { createEffectGate, gatedCall, isPreTransportRefusal } from '../orchestrator/effects/effect-gate.mjs'
 import { assembleTrusted, createLivePort, evaluateAssembly } from '../orchestrator/live/adapter-ports.mjs'
+import { CredentialCustody } from '../orchestrator/live/custody.mjs'
+import { ROUTES, createEffectTransport } from '../orchestrator/live/effect-transport.mjs'
 import { SHARED_TRANSPORT_MODULES, reviewedTransportProblems } from '../orchestrator/live/reviewed-transports.mjs'
 import { accountEndpoint } from '../transports/ipc-client.mjs'
 import { PORT_TRANSPORT_TABLE } from '../transports/port-table.mjs'
@@ -213,6 +215,24 @@ test('the registry mints exactly the ports within the ceiling: it hashes the mod
   const unreviewed = WITHIN.map((id) => 'LIVE.TRANSPORT_NOT_REVIEWED:' + id); assert.deepEqual((await mintReviewedTransports({})).problems, ['TRANSPORT.PINS_MISSING', ...unreviewed])
   for (const role of M1_ROLES.filter((x) => x !== 'controller')) { const { [role]: _gone, ...rest } = provisioning.roles; assert.deepEqual((await mint(good, { provisioning: { controller_sid, roles: rest } })).problems, ['CUSTODY.ROLE_NOT_PROVISIONED:' + role, ...unreviewed]) }
   assert.deepEqual(ABOVE.map((id) => PORT_TRANSPORT_TABLE[id].kind), Array(4).fill('ipc'), 'no port above the ceiling has local dependencies to ask for'); assert.deepEqual((await mint(good, { localDeps: {} })).problems, ['TRANSPORT.LOCAL_DEPS_MISSING:backup_restore', 'TRANSPORT.LOCAL_DEPS_MISSING:maintenance_shutdown', ...unreviewed])
+})
+
+/** The faults of a route table: every entry must be a classified operation of a known port that accepts exactly the role of the entry. */
+const routesOf = (table) => Object.entries(table).flatMap(([role, ops]) => Object.entries(ops).map(([op, [port, portOp]]) => ({ role, op, port, portOp })))
+const routeProblems = (table) => routesOf(table).filter(({ role, port, portOp }) => !Object.hasOwn(LIVE_PORTS, port) || !Object.hasOwn(LIVE_PORTS[port].ops, portOp) || LIVE_PORTS[port].role !== role || !M.MILESTONES.includes(M.classOf('port', port, portOp))).map((r) => r.role + '.' + r.op)
+test('the effect transport refuses a route above the ceiling before it reads the ports, whatever option is given, and without a "not sent" mark; every route is a classified operation of a port of its own role', async (t) => {
+  assert.equal(routesOf(ROUTES).length, 9); assert.deepEqual(routeProblems(ROUTES), []); const custody = new CredentialCustody({ record: liveAuthorityFromPolicy(makeSignedPolicy().policy).authority.provisioning, needed: Object.keys(ROUTES) })
+  const sent = []; let reads = 0; const seen = (f) => (...a) => { reads += 1; return Reflect[f](...a) }
+  const ports = new Proxy(Object.fromEntries(ALL.map((id) => [id, { call: async (op, _args, o) => { sent.push([id, op, o.credential.scope]); return { status: 200, body: { id } } } }])), Object.fromEntries(['get', 'has', 'ownKeys', 'getOwnPropertyDescriptor'].map((f) => [f, seen(f)])))
+  const refusal = (e) => { assert.deepEqual([e.code, isPreTransportRefusal(e), e.notSent, e.certain], ['MILESTONE.ABOVE_CEILING', false, undefined, undefined]); return true }
+  const ask = async (make, { role, op, port, portOp }, within, more = {}) => { reads = 0; sent.length = 0; const answer = make({ ports, ...more }).call(op, {}, { credential: custody.credentialFor(role), ...more })
+    if (within) { assert.deepEqual(await answer, { id: port }, op); assert.ok(reads > 0); assert.deepEqual(sent, [[port, portOp, role]]) } else { await assert.rejects(answer, refusal, role + '.' + op); assert.deepEqual([reads, sent], [0, []]) } }
+  for (const more of [{}, { ceiling: 'M3', ceilingFor: () => 'M3', ceilingAllows: () => true, milestone: 'M3' }]) for (const r of routesOf(ROUTES)) await ask(createEffectTransport, r, r.role === 'publisher', more)
+  // a changed table (a copy of the module): the question is about the operation of the PORT, and an entry without a class is refused at run time as well as by the table check above
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'v4c-fx-')); t.after(() => rmSync(dir, { recursive: true, force: true })); const file = pathToFileURL(path.join(V3_ROOT, 'orchestrator/live/effect-transport.mjs')); const src = readFileSync(file, 'utf8').replace(/ from '(\.[^']+)'/g, (_, s) => " from '" + new URL(s, file).href + "'")
+  const entry = "push_ref: ['publisher', 'push_ref']"; assert.equal(src.split(entry).length, 2)
+  for (const [name, changed, op, portOp, within] of [['unclassified', "push_ref: ['publisher', 'force_push']", 'push_ref', 'force_push', false], ['renamed', "push: ['publisher', 'push_ref']", 'push', 'push_ref', true]]) {
+    const f = path.join(dir, name + '.mjs'); writeFileSync(f, src.replace(entry, () => changed)); const m = await import(pathToFileURL(f).href); await ask(m.createEffectTransport, { role: 'publisher', op, port: 'publisher', portOp }, within); assert.deepEqual(routeProblems(m.ROUTES), within ? [] : ['publisher.push_ref'], name) }
 })
 
 test('static: only the two real environments name a port list, both times the ceiling; the code that still walks all ports is known by name', () => {
