@@ -121,3 +121,10 @@ export function resumeSuspended(e, taskId, { ownerActionId = null } = {}) {
   L.tx(() => { leaveSuspensionState(L, taskId); L.clearSuspension(taskId); L.db.prepare('DELETE FROM meta WHERE key=?').run(`step_exc:${taskId}`); L.setMeta(`epoch:${taskId}`, 0); L.setMeta(`suspension_gen:${taskId}`, generationOf(L, taskId) + 1); L.setMeta(`session_offset:${taskId}`, L.db.prepare('SELECT COUNT(*) c FROM executions WHERE task_id=?').get(taskId).c); setFloor(L, taskId); L.db.prepare('DELETE FROM retry_budgets WHERE task_id=?').run(taskId); L.db.prepare('DELETE FROM recovery_attempts WHERE scope=?').run(taskId); L.recordRecovery(taskId, 'technical_suspension_resumed', { epoch: s.epoch }) })
   return { ok: true }
 }
+
+// ------------------------------------------------------------------ the activation ended during a task (doc 94 §7 test 5)
+/** The code of a wait that only means: the start milestone is not active now. The task lifecycle (protected) has no reason of its own for it; HOST_UNRESPONSIVE stands in and the code tells the truth. */
+export const ACTIVATION_ENDED = 'ACTIVATION.NOT_ACTIVE'
+/** Did the activation this engine was admitted under end? What fails from then on says nothing about the task, its worker or its reviewer. A live engine that cannot answer counts as ended. */
+export const activationEnded = (e) => (typeof e?.activationHolds === 'function' ? e.activationHolds() !== true : e?.mode === 'live')
+export const activationWait = (e) => ({ kind: 'wait', state: 'waiting_resources', reason: 'HOST_UNRESPONSIVE', eligible_at: e.ledger.now() + e.cfg.resourceRecheckMs, codes: [ACTIVATION_ENDED] })

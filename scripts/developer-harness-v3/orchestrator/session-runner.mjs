@@ -14,7 +14,7 @@ import { createTelemetry, feedLine, verifyInit } from '../runtime/session-teleme
 import { classifyObservation, lifecycleFor, nextGovernorState } from '../runtime/subscription-governor.mjs'
 import { renewalDecision, verifyCheckpoint, composeRestorePrompt, verifyRestoredState, snapshotDirResolver } from './context-renewal.mjs'
 import { captureWork, persistCheckpoint, preserveOnExit, restoreArtifacts } from './preserve.mjs'
-import { safeCode } from './suspension.mjs'
+import { activationEnded, safeCode } from './suspension.mjs'
 import { MODEL_FAMILIES, verifyActualModel } from './routing.mjs'
 import { normalizeFingerprint } from './engineering-recovery.mjs'
 
@@ -138,7 +138,9 @@ async function runSessionStageTracked(e, taskId, spec) {
   e.hook('after_session_terminated', { taskId })
   // The stop is VERIFIED, so the worker tree is quiescent: preserve whatever uncommitted scoped work a non-completing exit leaves behind BEFORE the slot is released (a crash in between is
   // found by recovery, which captures it atomically with the supersession). An unverified stop captures nothing now — recovery does, once cleanup is verified.
-  if (outcome.status !== 'done' && term.verified && !outcome.checkpointed && spec.readonly !== true) await preserveOnExit(e, taskId, { reason: `SESSION_EXIT:${outcome.status}`, stage: spec.stage, lease })
+  let kept = null
+  if (outcome.status !== 'done' && term.verified && !outcome.checkpointed && spec.readonly !== true) kept = await preserveOnExit(e, taskId, { reason: `SESSION_EXIT:${outcome.status}`, stage: spec.stage, lease })
+  if (kept && kept.ok !== true && activationEnded(e)) term.verified = false // doc 94 §7 test 5: the stop is proven, the capture was refused: the slot stays held, so that recovery captures the work before anything replaces it
   const closed = L.closeLease(lease, { terminationVerified: term.verified, endReason: outcome.status === 'done' ? 'completed' : safeCode(outcome.code ?? outcome.status) })
   e.hook('after_lease_closed', { taskId })
   if (!closed.ok) return { status: 'failed', code: closed.code, fingerprint: fingerprint('close', closed.code), executions }

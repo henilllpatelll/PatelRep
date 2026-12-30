@@ -68,8 +68,11 @@ export function assembleInert(parts, env) {
 }
 export const inertAttestation = (adapters) => ATTESTATIONS.get(adapters) ?? null
 
+/** The start milestone in the attestation's synthetic register, under the attestation's source. */
+const testStart = (att) => milestoneState(START_MILESTONE, att?.activation, att ? att.register : GATES)
 /** The production Engine with a TEST live admission: only an inert assembly of this module, the start milestone active in ITS synthetic register, a temporary ledger, the assembly's own ledger. */
 export class InertAssemblyEngine extends Engine {
+  static activationHolds({ adapters }) { return testStart(ATTESTATIONS.get(adapters) ?? null).active }
   static admitLive({ adapters, ledger, mode }) {
     const att = ATTESTATIONS.get(adapters) ?? null
     const refusals = refusalsOf(milestoneState(START_MILESTONE, att?.activation, att ? att.register : GATES)) // no test attestation: the REAL register decides (and refuses)

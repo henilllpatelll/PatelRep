@@ -12,7 +12,7 @@ import { recordFailure, retryEligible, enqueueOutbox } from './ledger/intents.mj
 import { runSessionStage } from './session-runner.mjs'
 import { checkEntry } from './snapshot.mjs'
 import { normalizeSubmission, remediationInstruction } from './review.mjs'
-import { budgetExceeded, classifyBlocker, recordsInEpoch, reviewRoundsInEpoch, safeCode, suspendTechnically } from './suspension.mjs'
+import { activationEnded, activationWait, budgetExceeded, classifyBlocker, recordsInEpoch, reviewRoundsInEpoch, safeCode, suspendTechnically } from './suspension.mjs'
 import { runTestUnits, staleRun } from './test-units.mjs'
 import { INCIDENTS as INCIDENT_KINDS, reportIncident } from './recovery-supervisor.mjs'
 import { classifyFailure, detectTestWeakening, normalizeFingerprint, repeatedFailedPatch } from './engineering-recovery.mjs'
@@ -36,6 +36,18 @@ const AI_STAGES = ['implementing', 'planning']
 const technicallySuspend = (e, taskId, cause, stage, codes) => { suspendTechnically(e, taskId, { cause, stage, codes }); return PROGRESS('technically_suspended') }
 
 /**
+ * Doc 94 §7 test 5: the activation ended while a step ran. Its refused calls look like a failed test, a contaminated worker, a refused issuer or a modified candidate, so NOTHING of it is judged, charged or thrown away:
+ * the outcome is recorded and the task waits. An incident is held too: a refused re-capture reads as a broken checkpoint, and every new session attests the worker and verifies the restore again before its first unit.
+ * @returns {{progressed:true, action:string}|null} null while the activation holds
+ */
+function heldByEndedActivation(e, taskId, stageKey, out) {
+  if (!activationEnded(e)) return null
+  const facts = (o) => ({ status: o.status ? safeCode(o.status) : null, code: o.code ? safeCode(o.code) : null, incident: o.incident ? safeCode(o.incident) : null })
+  e.ledger.recordRecovery(taskId, 'outcome_held_by_ended_activation', { stage: stageKey, ...facts(out), ...(out.held && typeof out.held === 'object' ? { held: facts(out.held) } : {}) })
+  e.applyWait(taskId, activationWait(e)); return PROGRESS('waiting')
+}
+
+/**
  * A stage that did not complete: record the failure fingerprint, back off, escalate the model once, and when the AUTOMATED budget is spent suspend TECHNICALLY (durable cool-down, automatic resume,
  * diagnostics notification). A genuine owner blocker comes only from admission/authentication/isolation (engine.applyWait) — never from a retry budget running out.
  */
@@ -45,6 +57,7 @@ export function failStage(e, taskId, stageKey, out) {
   if (out.status === 'suspend') return technicallySuspend(e, taskId, out.cause, stageKey, out.codes ?? [])
   // D3.5-C: handled by the recovery supervisor (bounded, persisted). Review CR-10: incidents are themselves bounded per epoch (beyond it they are budgeted failures), and an unknown kind is a failure, never a crash
   if (out.status === 'incident') {
+    const h = heldByEndedActivation(e, taskId, stageKey, out); if (h) return h
     if (INCIDENT_KINDS.includes(out.incident) && recordsInEpoch(L, taskId, 'incident_reported') < MAX_INCIDENTS_PER_EPOCH) { reportIncident(L, taskId, { kind: out.incident, code: out.code ? safeCode(out.code) : null, stage: stageKey, detail: out.detail ?? {} }); return PROGRESS('incident_reported') }
     out = { status: 'failed', code: out.code ?? `INCIDENT:${safeCode(out.incident)}`, fingerprint: `incident:${safeCode(out.incident)}` }
   }
@@ -57,6 +70,7 @@ export function failStage(e, taskId, stageKey, out) {
   // a billing/authentication/permission condition is an OWNER matter the moment it is seen: no back-off, no retry, no cool-down
   const ownerCode = [out.code, ...(out.codes ?? [])].find((c) => c && classifyBlocker(c) === 'owner')
   if (ownerCode) { L.recordRecovery(taskId, 'stage_failure', { stage: stageKey, code: safeCode(ownerCode), fingerprint: `owner:${safeCode(ownerCode)}`.slice(0, 120), owner_condition: true }); e.applyWait(taskId, { kind: 'blocked', reason: 'OWNER_DECISION_REQUIRED', codes: [safeCode(ownerCode)] }); return PROGRESS('blocked_owner_condition') }
+  { const h = heldByEndedActivation(e, taskId, stageKey, out); if (h) return h } // after the owner conditions, before anything is counted
   const unverified = out.status === 'termination_unverified' // the slot stays held until recovery proves the session dead; the attempt is BUDGETED so a stuck stop cannot buy sessions forever
   // Gamma F-1: what the session ended with is never lost behind its unverified stop. It is recorded durably, and a held recovery incident is reported (bounded per epoch, like every incident): the recovery
   // supervisor handles it once recovery has proven the termination (the engine reconciles the held slot before any step of the task).
@@ -188,6 +202,7 @@ export async function implementing(e, taskId) {
   const f = await A.git.deriveCandidate(task)
   const bad = checkCandidate(e, task, f)
   const discard = () => L.db.prepare('DELETE FROM meta WHERE key=?').run(`stage_done:${taskId}:implementing`) // a refused result must not be re-used forever
+  if (bad) { const h = heldByEndedActivation(e, taskId, 'implementing', { status: 'failed', code: bad }); if (h) return h } // the finished, paid session is kept and derived again
   if (bad) { discard(); return failStage(e, taskId, 'implementing', { status: 'failed', code: bad, fingerprint: `candidate:${bad}` }) }
   const cur = L.currentCandidate(taskId)
   if (cur && cur.candidate_sha === f.candidate_sha && cur.tree_digest === f.tree_digest && remediation && L.meta(`dep_rebuild:${taskId}`) !== '1') { discard(); return failStage(e, taskId, 'implementing', { status: 'failed', code: 'CANDIDATE.UNCHANGED_AFTER_REMEDIATION', fingerprint: 'candidate:unchanged' }) }
@@ -268,6 +283,7 @@ export async function testing(e, taskId) {
     if (typeof A.tests.units === 'function') {
       // D3.5-D: resumable unit-granular run. A resource interruption is a WAIT (no failure fingerprint, no remediation budget), completed units are never repeated.
       const u = await runTestUnits(e, taskId, task, cand)
+      if (u.held) return heldByEndedActivation(e, taskId, 'testing', { status: 'failed', code: u.code }) ?? NONE
       if (u.stale) return NONE // F1: cancelled or superseded work yields no test run and no evidence
       if (u.wait) { e.applyWait(taskId, u.wait); return PROGRESS('waiting_resources') }
       if (u.suspend) return technicallySuspend(e, taskId, u.cause, 'testing', u.codes)
@@ -276,6 +292,7 @@ export async function testing(e, taskId) {
       res = await A.tests.run({ task, candidate: cand })
       const stale = staleRun(L, taskId, { token: task.fencing_token, candidate: cand }); if (stale) { L.recordRecovery(taskId, 'test_run_stale', { code: stale }); return NONE } // F1: the run finished after its candidate was superseded or its task cancelled
     }
+    if (res.passed !== true) { const h = heldByEndedActivation(e, taskId, 'testing', { status: 'failed', code: res.fingerprint }); if (h) return h } // a refused run is not a failed test
     runId = `run-${createHash('sha256').update(`${taskId}:${cand.candidate_sha}:${L.db.prepare('SELECT COUNT(*) c FROM test_runs WHERE task_id=?').get(taskId).c}`).digest('hex').slice(0, 20)}`
     L.recordTestRun(taskId, { run_id: runId, candidate_sha: cand.candidate_sha, tree_digest: cand.tree_digest, results: res.results ?? {}, passed: res.passed === true, failure_fingerprint: res.fingerprint ?? null })
     L.db.prepare('DELETE FROM meta WHERE key=?').run(`reverify:${taskId}`)
@@ -359,6 +376,7 @@ async function consumeDeliverable(e, taskId, kind, reviewId, lease) {
   if (problems.length) return discard(problems)
   // READ-ONLY enforcement is verified by the controller, independent of the reviewer's instructions: the candidate tree must be byte-identical after the (verified) stop.
   const post = await A.git.treeDigestAfterReview(L.getTask(taskId), lease ?? null)
+  if (post === null || post === undefined) return failStage(e, taskId, stageKey, { status: 'failed', code: 'REVIEW.WORKTREE_PROBE_FAILED', fingerprint: 'review:probe-failed' }) // NO digest is not a DIFFERENT digest: nothing is accepted and nobody is accused; the deliverable stays
   L.recordReviewReadonlyCheck(reviewId, { snapshotDigest: cand.tree_digest, postTreeDigest: post })
   e.hook('after_review_readonly_verified', { taskId })
   let dirty = null; try { dirty = await A.git.captureSnapshot(L.getTask(taskId), null) } catch { return failStage(e, taskId, stageKey, { status: 'failed', code: 'REVIEW.WORKTREE_PROBE_FAILED', fingerprint: 'review:probe-failed' }) } // the read-only proof covers UNCOMMITTED and untracked files too; unknown ⇒ nothing is accepted yet
@@ -393,6 +411,7 @@ async function finalizeReview(e, taskId, kind, reviewId) {
   if (!dependencyCurrent(L, taskId)) { noteOnce(L, taskId, 'evidence_withheld_dependency_basis', { stage: kind }); return NONE }
   const issued = await A.issuer.review(kind, taskId, reviewId)
   e.hook('after_evidence_issued', { taskId })
+  if (!issued.ok) { const h = heldByEndedActivation(e, taskId, stageKey, { status: 'failed', code: issued.code }); if (h) return h } // the paid review stays submitted
   if (!issued.ok) { if (!/^(CLIENT|IPC)\./.test(issued.code ?? '')) L.setReviewStatus(reviewId, 'invalidated'); return failStage(e, taskId, stageKey, { status: 'failed', code: issued.code, fingerprint: `evidence:${issued.code}` }) }
   const acc = acceptEvidence(L, issued.envelope, { policy: e.policy })
   if (!acc.ok) { L.setReviewStatus(reviewId, 'invalidated'); return failStage(e, taskId, stageKey, { status: 'failed', code: acc.problems[0], fingerprint: `evidence-accept:${acc.problems[0]}` }) }
@@ -446,6 +465,7 @@ async function reattest(e, taskId, missing) {
 /** A handoff attempt that could not complete: a PERSISTED retry schedule (never a silent stall); when the budget is spent, a technical suspension — never an owner decision. */
 function handoffRetry(e, taskId, cause, fingerprint, problems = []) {
   const L = e.ledger
+  if (activationEnded(e)) return NONE // nothing is counted; the engine holds every task until the activation is back
   // approvals that are too OLD to re-attest can never be obtained by waiting: stop at once, say why, and say what is actually needed (no wasted cool-downs)
   if (problems.length && problems.every((p) => p === 'ISSUER.REATTESTATION_BOUND_EXCEEDED') && L.lc.reverification) return scheduleReverification(e, taskId)
   if (problems.length && problems.every((p) => p === 'ISSUER.REATTESTATION_BOUND_EXCEEDED')) return PROGRESS((suspendTechnically(e, taskId, { cause: 'HANDOFF_APPROVALS_TOO_OLD', stage: 'publishing', codes: ['ISSUER.REATTESTATION_BOUND_EXCEEDED'], terminal: true,

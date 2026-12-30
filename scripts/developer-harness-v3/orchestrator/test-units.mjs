@@ -13,7 +13,7 @@
 //   5. Bounded: ambiguous reruns per unit, resource interruptions per unit and the total wait are capped; beyond them a TECHNICAL suspension with one diagnostic package.
 import { createHash } from 'node:crypto'
 import { executeCleanup, planTaskCleanup } from './cleanup.mjs'
-import { safeCode } from './suspension.mjs'
+import { activationEnded, safeCode } from './suspension.mjs'
 
 export const UNIT_DEFAULTS = Object.freeze({ runnerHeapMb: 1024, freeFloorMb: 3072, clearSamples: 3, sampleIntervalMs: 15_000, maxWaitMs: 4 * 3600_000, maxAmbiguousReruns: 2, maxResourceInterruptions: 6, evidenceWindowMs: 60_000 })
 const UNIT_ID = /^[A-Za-z0-9._-]{1,120}$/
@@ -145,12 +145,12 @@ function waitFor(e, taskId, { groupId, unit, code }) {
 }
 
 /**
- * Run (or resume) the candidate's test UNITS. @returns {Promise<{done:true,res:object}|{wait:object}|{suspend:true,cause:string,codes:string[]}|{stale:true,code:string}>}
+ * Run (or resume) the candidate's test UNITS. @returns {Promise<{done:true,res:object}|{wait:object}|{suspend:true,cause:string,codes:string[]}|{stale:true,code:string}|{held:true,code:string}>}  held = the activation ended: nothing was counted
  * Adapter contract: tests.units({task,candidate}) → string[]; tests.runUnit({task,candidate,unit}) → {status, signal?, timedOut?, counts, reaper?}.
  */
 export async function runTestUnits(e, taskId, task, cand) {
   const L = e.ledger; const A = e.adapters; const cfg = { ...UNIT_DEFAULTS, ...(e.cfg.units ?? {}) }
-  const units = await A.tests.units({ task, candidate: cand })
+  let units; try { units = await A.tests.units({ task, candidate: cand }) } catch (err) { if (activationEnded(e)) return { held: true, code: 'TESTS.UNITS_UNAVAILABLE' }; throw err }
   // review CR-2: a scheduled re-verification (P6 back-edge) is a NEW run epoch: units passed before it never count again
   const runEpoch = Number(L.meta(`reverify_count:${taskId}:${cand.candidate_sha}`) ?? 0)
   const depGen = Number(L.meta(`dep_gen:${taskId}`) ?? 0) // a dependency REBUILD is a new run epoch too: units that passed under the old dependency basis never count again, even for an unchanged candidate
@@ -160,6 +160,7 @@ export async function runTestUnits(e, taskId, task, cand) {
   // facts + the worker's own process list — is gate G-LIVE-RECOVERY-ADAPTERS); an adapter that cannot offer one, or offers an unproven answer, HOLDS the unit: no duplicate execution.
   for (const u of unitsOf(L, groupId).filter((x) => x.status === 'running')) {
     let v = null; try { v = await A.tests.verifyUnitStopped?.({ task, candidate: cand, unit: u.unit_id, group_id: groupId, recorded: u.result }) } catch { v = null }
+    if (v?.verified !== true && activationEnded(e)) return { held: true, code: 'TESTS.UNIT_WORKLOAD_UNVERIFIED' } // no wait clock starts
     if (v?.verified !== true) { L.recordRecovery(taskId, 'test_unit_workload_unverified', { group_id: groupId, unit: u.unit_id, code: safeCode(v?.code ?? (typeof A.tests.verifyUnitStopped === 'function' ? 'WORKLOAD_STOP_UNPROVEN' : 'NO_WORKLOAD_VERIFIER')) }); return waitFor(e, taskId, { groupId, unit: u.unit_id, code: 'RESOURCE.TEST_UNIT_WORKLOAD_UNVERIFIED' }) }
   }
   const lost = markLost(L, groupId, { samples: recentSamples(L, taskId, 'test_unit'), reaper: await A.tests.reaperRecord?.() ?? null }, cfg)
@@ -169,6 +170,7 @@ export async function runTestUnits(e, taskId, task, cand) {
     const stale0 = staleRun(L, taskId, { token: token0, candidate: cand }); if (stale0) return { stale: true, code: stale0 } // boundary: nothing new starts for cancelled or superseded work
     const u = nextUnit(L, groupId)
     if (!u) break
+    if (activationEnded(e)) return { held: true, code: 'TESTS.UNITS_INCOMPLETE' } // completed units are facts and stay; nothing new starts
     if (u.status === 'interrupted_ambiguous' && u.interruptions > cfg.maxAmbiguousReruns) return { suspend: true, cause: 'TEST_UNIT_INTERRUPTED_REPEATEDLY', codes: [`UNIT:${u.unit_id}:ambiguous`] }
     if (u.status === 'interrupted_resource' && u.interruptions > cfg.maxResourceInterruptions) return { suspend: true, cause: 'TEST_UNIT_INTERRUPTED_REPEATEDLY', codes: [`UNIT:${u.unit_id}:resource`] }
     await sampleFree(e, taskId)
@@ -180,6 +182,7 @@ export async function runTestUnits(e, taskId, task, cand) {
     e.hook('after_unit_started', { taskId, unit: u.unit_id })
     let raw
     try { raw = await A.tests.runUnit({ task, candidate: cand, unit: u.unit_id }) } catch { raw = { status: null, lost: true } }
+    if (!Number.isInteger(raw?.status) && activationEnded(e)) return { held: true, code: 'TESTS.UNIT_OUTCOME_UNKNOWN' } // it stays `running`: the resumed run proves its workload stopped first
     await sampleFree(e, taskId)
     const cls = classifyUnit({ ...raw, startedAt, endedAt: L.now(), samples: recentSamples(L, taskId, 'test_unit'), reaper: raw?.reaper ?? null }, cfg)
     recordOutcome(L, groupId, u.unit_id, cls, raw)
