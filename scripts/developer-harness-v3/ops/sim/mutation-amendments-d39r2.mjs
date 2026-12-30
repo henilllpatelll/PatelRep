@@ -56,4 +56,7 @@ export const D39R2_AMENDMENTS = Object.freeze([
   // ---- recorded at Milestone 1 package 1 (doc 94 D3): the all-gates rule became the milestone rule
   A('M160', H(['M160 adapter ports: the inactive-configuration refusal is bypassed (the transport is reached although gates are open)', 'orchestrator/live/adapter-ports.mjs', "if (!g.allowed || open.length) return { ok: false, code: 'ADAPTER.INACTIVE' }", "if (false) return { ok: false, code: 'ADAPTER.INACTIVE' }", 'd39-live-adapter-ports']),
     "if (this.milestoneActive(classOf('port', this.portId, opName), gates) !== true || open.length) return { ok: false, code: 'ADAPTER.INACTIVE' }", "if (false) return { ok: false, code: 'ADAPTER.INACTIVE' }", 'doc 94 D3 replaced the rule "every gate closed" by the milestone of the operation; same defect: the inactive refusal is bypassed'),
+  // ---- recorded at Milestone 1 package 1 step 5e (doc 94 D6): the assembly asks the ports of its environment (the real ceiling), not all of LIVE_PORTS
+  A('M166', H(['M166 trusted assembly: a missing port does not refuse the assembly', 'orchestrator/live/adapter-ports.mjs', "  for (const name of Object.keys(LIVE_PORTS)) if (!Object.hasOwn(p.ports ?? {}, name)) problems.push(`ASSEMBLY.PORT_MISSING:${name}`)\n", '', 'd39-live-adapter-ports']),
+    "  for (const name of listed ?? []) if (!Object.hasOwn(p.ports ?? {}, name)) problems.push(`ASSEMBLY.PORT_MISSING:${name}`)\n", '', 'doc 94 D6 (step 5e): the port list comes from the environment; same defect: a missing port does not refuse the assembly'),
 ])

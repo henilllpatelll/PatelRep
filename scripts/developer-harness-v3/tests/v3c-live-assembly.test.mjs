@@ -34,6 +34,7 @@ import { createEffectGate } from '../orchestrator/effects/effect-gate.mjs'
 import { RestoreSealGate } from '../orchestrator/restore/restore-seal.mjs'
 import { usableEvidence } from '../orchestrator/ledger/evidence-store.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
+import { portsWithinCeiling } from '../orchestrator/milestones.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'v3c-live-'))
@@ -114,7 +115,7 @@ test('REAL environment: composeLive / assembleLive refuse on every unmet real co
   const r = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spyT, policy: sp.policy })
   assert.equal(r.ok, false); assert.ok(!r.problems.includes('LIVE.ASSEMBLY_NOT_IMPLEMENTED'), 'the stub refusal is gone; concrete reasons replace it')
   for (const p of ['ACTIVATION.GATES_OPEN:17', 'MILESTONE.NO_CURRENT_RECORD:M1', 'EXCLUSION.OS_LOCK_NOT_HELD', 'RUNTIME.NOT_VALIDATED', 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED', 'ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND']) assert.ok(r.problems.includes(p), p)
-  for (const id of Object.keys(LIVE_PORTS)) assert.ok(r.problems.includes(`LIVE.TRANSPORT_NOT_REVIEWED:${id}`), `a caller-supplied function is never a reviewed transport: ${id}`)
+  for (const id of Object.keys(LIVE_PORTS)) assert.ok(r.problems.includes(`LIVE.TRANSPORT_${portsWithinCeiling().includes(id) ? 'NOT_REVIEWED' : 'ABOVE_CEILING'}:${id}`), `a caller-supplied function is never a reviewed transport: ${id}`)
   assert.ok(!r.problems.some((p) => p.startsWith('CUSTODY.')) && !r.problems.some((p) => p.startsWith('WORKER.')) && !r.problems.some((p) => p.startsWith('POLICY.')), 'the signed policy\'s provisioning record and worker pin are not themselves refused')
   const ctor = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spyT, policy: sp.policy, provisioning: PROVISIONING, workerPin: WORKER_PIN, runtime: runtimePin() })
   for (const k of ['provisioning', 'workerPin', 'runtime']) assert.ok(ctor.problems.includes(`ASSEMBLY.CONSTRUCTOR_AUTHORITY_REFUSED:${k}`), `constructor-selected ${k} is refused next to the policy`)
@@ -168,7 +169,7 @@ test('TEST assembly refusal paths: wrong ledger, non-temp ledger, open test gate
     assert.ok(re({ provisioning: { ...PROVISIONING, roles: { ...PROVISIONING.roles, merge: { account: 'dh3-merger', sid: sid(1), handle_id: 'merger' } } } }).includes('CUSTODY.ROLE_IN_CONTROLLER_ACCOUNT:merge'), 'a broker in the controller account')
     assert.ok(re({ runtime: { ...all.runtime, private_key: ['-----BEGIN', 'PRIVATE KEY-----x'].join(' ') } }).some((p) => p.startsWith('CUSTODY.SECRET_IN_CONTROLLER')), 'key material in the configuration')
     assert.ok(re({ runtime: { ok: true } }).includes('RUNTIME.NOT_VALIDATED'), 'a caller-authored runtime success is never accepted')
-    const realPorts = { makePort: (id, o) => createLivePort(id, o) }; const env2 = createInertTestEnv({ register: CLOSED, ...realPorts, exclusionCheck: () => ({ ok: true }) })
+    const realPorts = { makePort: (id, o) => createLivePort(id, o) }; const env2 = createInertTestEnv({ register: CLOSED, ...realPorts, exclusionCheck: () => ({ ok: true }), ports: portsWithinCeiling() }) // the real factory mints no port above the ceiling
     assert.ok(assembleInert(all, env2).problems.some((p) => p.startsWith('ASSEMBLY.PORT_NOT_MINTED:')), 'a test environment never accepts real (register-bound) ports, and vice versa')
     // the engine binds to the assembly's ledger
     const other = createHarness({ root: tmp() }); try { assert.throws(() => new InertAssemblyEngine({ ledger: other.ledger, policy: other.policy, adapters: r.assembly.adapters, mode: 'live', snapshotRoot: other.dirs.snapshots }), /ENGINE\.ASSEMBLY_NOT_FOR_THIS_LEDGER/) } finally { other.close() }
@@ -257,7 +258,8 @@ test('live session adapter refusal paths: review independence, worker admission,
 })
 
 test('custody, effect routing and escalation: scope tokens only, one broker per (role, op), static notices', async () => {
-  const c = new CredentialCustody({ record: PROVISIONING, needed: ASSEMBLY_ROLES }); const t = c.credentialFor('merge')
+  assert.throws(() => new CredentialCustody({ record: PROVISIONING, needed: ASSEMBLY_ROLES }).credentialFor('merge'), /CUSTODY.ROLE_NOT_PROVISIONED/, 'doc 94 D6: the custody of a real assembly holds no token above the ceiling, even when the record lists the account')
+  const c = new CredentialCustody({ record: PROVISIONING, needed: [...ASSEMBLY_ROLES, 'merge', 'production_recovery'] }); const t = c.credentialFor('merge')
   assert.ok(isCustodyToken(t, 'merge') && Object.isFrozen(t) && !isCustodyToken({ ...t })); assert.throws(() => c.credentialFor('admin'), /CUSTODY.ROLE_NOT_PROVISIONED/)
   assert.deepEqual(provisioningProblems(null, ['merge']), ['CUSTODY.NOT_PROVISIONED']); assert.ok(provisioningProblems({ ...PROVISIONING, roles: { ...PROVISIONING.roles, merge: { account: 'dh3-reader', sid: sid(3), handle_id: 'm' } } }, ['merge', 'delivery_verifier']).includes('CUSTODY.ROLE_WRONG_ACCOUNT:merge'))
   assert.deepEqual(secretMaterialProblems({ a: { token: 'ghs_' + 'x'.repeat(30) } }), ['CUSTODY.SECRET_IN_CONTROLLER:$.a.token']); assert.deepEqual(secretMaterialProblems({ note: `ghs_123456_${'aB-_'.repeat(12)}.${'c'.repeat(300)}.${'d'.repeat(170)}` }), ['CUSTODY.SECRET_IN_CONTROLLER:$.note'], 'an installation token with a signed part'); assert.deepEqual(secretMaterialProblems({ handle_id: 'merger', sid: sid(5) }), [])
@@ -314,7 +316,8 @@ test('INT-03: an injected transport under a synthetic register never receives a 
   const rt = new RegisterBoundPortRuntime('production_reader', { transport, gates: CLOSED })
   assert.equal((await rt.call('read_runs', {}, { credential: { scope: 'delivery_verifier' } })).status, 200, 'the synthetic register lets the enforcement logic run')
   assert.deepEqual(seen, [null], 'a test runtime passes NO admission: a reviewed transport would refuse it')
-  const real = createLivePort('production_reader', { transport }); await assert.rejects(() => real.call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), /ADAPTER\.INACTIVE/)
+  const real = createLivePort('remote_reader', { transport }); await assert.rejects(() => real.call('read_view', {}, { credential: { scope: 'delivery_verifier' } }), /ADAPTER\.INACTIVE/)
+  assert.throws(() => createLivePort('production_reader', { transport }), /MILESTONE\.ABOVE_CEILING/); await assert.rejects(() => new PortRuntime('production_reader', { transport }).call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), /ADAPTER\.INACTIVE/)
   assert.equal(seen.length, 1, 'the real register (gates open) never reaches the transport')
 })
 

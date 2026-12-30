@@ -9,6 +9,7 @@ import path from 'node:path'
 import { MAX_POLICY_TTL_MS, POLICY_SIGNATURE_DOMAIN, RESTORE_TRANSITION_DOMAIN, checkSignedPolicyDocument, ed25519KeyIdentity, validateContract, LIVE_AUTHORITY_FIELDS, LIVE_AUTHORITY_ISSUER_ROLES, LIVE_AUTHORITY_PORTS, LIVE_AUTHORITY_SHARED_MODULES, LIVE_AUTHORITY_WORKER_FIELDS, isLoadedPolicy, isSignedPolicy, loadContractFile, loadSignedPolicy } from '../authority/contract.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { SHARED_TRANSPORT_MODULES, reviewedTransportIdentity } from '../orchestrator/live/reviewed-transports.mjs'
+import { portsWithinCeiling } from '../orchestrator/milestones.mjs'
 import { WORKER_PIN_FIELDS } from '../orchestrator/live/worker-admission.mjs'
 import { isPolicyAuthority, liveAuthorityFromPolicy, nativeHelperPin, releaseAuthority } from '../orchestrator/live/policy-authority.mjs'
 import { assembleLive } from '../orchestrator/live/live-assembly.mjs'
@@ -153,14 +154,16 @@ test('E-3 transports: the registry mints from the POLICY\'s pins and accounts an
   assert.ok((await mintReviewedTransports({ ...common, policy: s.policy })).problems.includes('TRANSPORT.CONSTRUCTOR_AUTHORITY_REFUSED:peerVerifier'), 'E-4: under a policy the peer verifier is the policy-pinned pipe helper, never the caller\'s')
   const unsigned = await mintReviewedTransports({ ...base, policy: buildPolicy().policy }); assert.ok(unsigned.problems.includes('POLICY.NOT_SIGNED'))
   const r = await mintReviewedTransports({ ...base, policy: s.policy }); assert.equal(r.ok, true, JSON.stringify(r.problems))
-  for (const id of Object.keys(LIVE_PORTS)) assert.equal(reviewedTransportIdentity(r.transports[id]).policy_revision, s.revision, id)
-  const ctor = await mintReviewedTransports({ ...common, transportPins, provisioning: A.provisioning }); assert.equal(ctor.ok, true); assert.equal(reviewedTransportIdentity(ctor.transports.merger).policy_revision, null, 'caller pins bind no policy')
+  assert.deepEqual(Object.keys(r.transports), portsWithinCeiling(), 'doc 94 D6: nothing is minted for a port above the ceiling'); for (const id of portsWithinCeiling()) assert.equal(reviewedTransportIdentity(r.transports[id]).policy_revision, s.revision, id)
+  const ctor = await mintReviewedTransports({ ...common, transportPins, provisioning: A.provisioning }); assert.equal(ctor.ok, true); assert.equal(reviewedTransportIdentity(ctor.transports.publisher).policy_revision, null, 'caller pins bind no policy'); assert.equal(Object.hasOwn(ctor.transports, 'merger'), false)
   const cdir = mkdtempSync(path.join(os.tmpdir(), 'dh3g-ct-')); const sw = new EmergencyContainment({ file: path.join(cdir, 'STOP'), expected: A.containment })
   const live = (transports, containment = sw, extra = {}) => assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: s.policy, transports, containment, ...extra }).problems
-  const pb = live(r.transports); assert.ok(!pb.some((p) => p.startsWith('LIVE.TRANSPORT_NOT')), pb.join()); assert.ok(!pb.includes('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND')); assert.ok(pb.includes('ACTIVATION.GATES_OPEN:17'), 'and it STILL refuses on every real condition')
-  const cb = live(ctor.transports); for (const id of Object.keys(LIVE_PORTS)) assert.ok(cb.includes(`LIVE.TRANSPORT_NOT_POLICY_BOUND:${id}`), id)
+  const pb = live(r.transports); assert.ok(!pb.some((p) => p.startsWith('LIVE.TRANSPORT_')), pb.join()); assert.ok(!pb.includes('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND')); assert.ok(pb.includes('ACTIVATION.GATES_OPEN:17'), 'and it STILL refuses on every real condition')
+  const cb = live(ctor.transports); assert.deepEqual(cb.filter((p) => p.startsWith('LIVE.TRANSPORT_')), portsWithinCeiling().map((id) => `LIVE.TRANSPORT_NOT_POLICY_BOUND:${id}`))
+  // the merger, supplied with a minted transport that no policy bound: refused for its place above the ceiling, whatever its binding
+  assert.deepEqual(live({ ...r.transports, merger: ctor.transports.publisher }).filter((p) => p.startsWith('LIVE.TRANSPORT_')), ['LIVE.TRANSPORT_ABOVE_CEILING:merger'])
   const other = makeSignedPolicy({ fixture: { transportPins } }); const ob = assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: other.policy, transports: r.transports, containment: sw }).problems
-  assert.ok(ob.includes('LIVE.TRANSPORT_NOT_POLICY_BOUND:merger'), 'transports of ANOTHER signed policy (same pins) are not bound to this one')
+  assert.ok(ob.includes('LIVE.TRANSPORT_NOT_POLICY_BOUND:publisher'), 'transports of ANOTHER signed policy (same pins) are not bound to this one')
   assert.ok(live(r.transports, new EmergencyContainment({ file: path.join(cdir, 'STOP') })).includes('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND'), 'an unbound switch')
   assert.ok(live(r.transports, new EmergencyContainment({ file: path.join(cdir, 'STOP'), expected: { ...A.containment, authority: 'f'.repeat(64) } })).includes('ASSEMBLY.CONTAINMENT_NOT_POLICY_BOUND'), 'a switch bound to another authority')
   assert.ok(live(r.transports, sw, { transportPins }).includes('ASSEMBLY.CONSTRUCTOR_AUTHORITY_REFUSED:transportPins'))

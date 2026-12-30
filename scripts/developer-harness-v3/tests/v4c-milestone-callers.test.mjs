@@ -2,7 +2,9 @@
 // cases that need an all-closed REAL register run on a disposable copy (tests/v3e-transport-infrastructure.test.mjs). Nothing here activates anything.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GATES, gateSatisfied } from '../orchestrator/activation-gates.mjs'
@@ -11,7 +13,7 @@ import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
 import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
 import { createActivationSource, isActivationSourceFor, isInstalledActivationSource } from '../orchestrator/live/activation-record.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
-import { assembleLive, composeAssembly } from '../orchestrator/live/live-assembly.mjs'
+import { ASSEMBLY_ROLES, assembleLive, composeAssembly } from '../orchestrator/live/live-assembly.mjs'
 import { composeLive } from '../orchestrator/live/live-launcher.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { START_MILESTONE, activationLabel, milestoneState, refusalsOf } from '../orchestrator/milestone-state.mjs'
@@ -22,10 +24,14 @@ import { createProjection } from '../ops/projection/index.mjs'
 import { activationOf } from '../ops/projection/system.mjs'
 import { render } from '../ops/telegram/render.mjs'
 import { bareNotify } from './d38-helpers.mjs'
-import { RegisterBoundPortRuntime, testActivation } from './support/inert-live-assembly.mjs'
+import { RegisterBoundPortRuntime, createInertTestEnv, testActivation } from './support/inert-live-assembly.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
 import { createEffectGate, gatedCall } from '../orchestrator/effects/effect-gate.mjs'
-import { assembleTrusted } from '../orchestrator/live/adapter-ports.mjs'
+import { assembleTrusted, createLivePort, evaluateAssembly } from '../orchestrator/live/adapter-ports.mjs'
+import { SHARED_TRANSPORT_MODULES, reviewedTransportProblems } from '../orchestrator/live/reviewed-transports.mjs'
+import { accountEndpoint } from '../transports/ipc-client.mjs'
+import { PORT_TRANSPORT_TABLE } from '../transports/port-table.mjs'
+import { V3_ROOT, mintReviewedTransports } from '../transports/registry.mjs'
 import { ACTIVATION_ENDED } from '../orchestrator/suspension.mjs'
 import { gateParts } from './support/effect-gate-parts.mjs'
 
@@ -76,9 +82,9 @@ test('refusal codes: empty only for an active state, never empty for anything el
 
 test('the assembly hands ONE source to every port and to the decision, and the real one accepts only an installed source of exactly its policy', () => {
   const seen = []; const asked = []; const src = testActivation(['M1'])
-  const env = { makePort: (id, o) => { seen.push([id, o.activation]); return { kind: 'live' } }, transportProblems: () => [], ledgerProblem: () => null, assemblyEnv: { milestone: (a) => { asked.push(a); return milestoneState('M1', a) }, exclusion: () => ({ ok: true }), runtime: () => ({ ok: true, problems: [] }), effectGate: () => ({ ok: true }) } }
+  const env = { makePort: (id, o) => { seen.push([id, o.activation]); return { kind: 'live' } }, transportProblems: () => [], ledgerProblem: () => null, assemblyEnv: { ports: M.portsWithinCeiling(), milestone: (a) => { asked.push(a); return milestoneState('M1', a) }, exclusion: () => ({ ok: true }), runtime: () => ({ ok: true, problems: [] }), effectGate: () => ({ ok: true }) } }
   const c = composeAssembly({ mode: 'live', activation: src }, env); assert.equal(c.ok, false); assert.ok(c.problems.includes('ACTIVATION.GATES_OPEN:17')); assert.ok(!c.problems.some((p) => p.startsWith('MILESTONE.') || p.startsWith('ASSEMBLY.UNKNOWN_OPTION')), c.problems.join())
-  assert.deepEqual(seen.map(([id]) => id), Object.keys(LIVE_PORTS)); assert.ok(seen.every(([, a]) => a === src)); assert.deepEqual(asked, [src])
+  assert.deepEqual(seen.map(([id]) => id), M.portsWithinCeiling()); assert.ok(seen.every(([, a]) => a === src)); assert.deepEqual(asked, [src])
   const code = 'ASSEMBLY.ACTIVATION_NOT_POLICY_BOUND'; const world = () => { const s = makeSignedPolicy(); assert.ok(s.policy, s.problems?.join()); return { ...s, authority: liveAuthorityFromPolicy(s.policy).authority } }
   const A = world(); const B = world(); const store = { read: () => ({ ok: false, code: 'ACTIVATION.NO_RECORD' }), accept: () => ({ ok: true }) }; ACTIVATION_STORE_BRAND.add(store)
   const made = createActivationSource({ policy: A.policy, authority: A.authority, trustRoot: A.trustRoot, store }); assert.equal(made.ok, true, made.code)
@@ -138,4 +144,89 @@ test('displays: every view, page, chat answer and notice carries the decided lin
   const row = { outbox_id: 1, kind: 'completion', task_id: null, payload: {} }; for (const text of [formatNotification({ row, cls: { label: 'l' } }), formatMinimalNotice({ row })]) assert.equal(text.split('\n')[1], `[${INACTIVE}]`)
   const ops = fileURLToPath(new URL('../ops/', import.meta.url)); const files = ['telegram', 'dashboard', 'notify', 'projection'].flatMap((d) => readdirSync(path.join(ops, d)).filter((f) => f.endsWith('.mjs')).map((f) => `${d}/${f}`)); assert.ok(files.length > 14)
   const claims = files.filter((f) => /V3 is (in)?active|V3 inactive|\[SIMULATED|SIMULATED ·|G-[A-Z-]+ (open|prepared|closed)/i.test(readFileSync(path.join(ops, f), 'utf8').replace(/^\s*(\/\/|\*|\/\*).*$/gm, ''))); assert.deepEqual(claims, [], 'the words come from activationLabel / activationOf')
+})
+
+// ---- step 5e (doc 94 D6): which ports, accounts and modules an assembly handles at all
+const WITHIN = M.portsWithinCeiling(); const ALL = Object.keys(LIVE_PORTS); const ABOVE = ['merger', 'releaser', 'recovery', 'production_reader']; const M1_ROLES = ['worker_supervisor', 'review_supervisor', 'notifier', 'delivery_verifier', 'publisher', 'controller']
+const portSet = (ids) => Object.fromEntries(ids.map((id) => [id, { kind: 'live' }]))
+/** An assembly environment that accepts everything, so that only the port list decides. */
+const openEnv = (ports) => ({ ports, milestone: () => ({ active: true, open: [], problems: [] }), exclusion: () => ({ ok: true }), runtime: () => ({ ok: true, problems: [] }), effectGate: () => ({ ok: true }) })
+const BAD_LISTS = { missing: undefined, null: null, 'a text': 'publisher', 'an object': portSet(WITHIN), empty: [], hole: new Array(1), repeated: [...WITHIN, 'publisher'], unknown: [...WITHIN, 'admin'], inherited: [...WITHIN, 'toString'], nested: [['publisher']] }
+
+test('the assembly decision handles exactly the ports of its environment, and each fault is refused alone', () => {
+  assert.deepEqual([WITHIN.length, ALL.filter((id) => !WITHIN.includes(id))], [14, ABOVE])
+  for (const list of [WITHIN, ALL, ['publisher']]) assert.deepEqual(evaluateAssembly({ ports: portSet(list) }, openEnv(list)), { ok: true, problems: [], plan: list })
+  const own = [...WITHIN]; const { plan } = evaluateAssembly({ ports: portSet(own) }, openEnv(own)); assert.deepEqual([Object.isFrozen(plan), Object.isFrozen(own)], [true, false], 'a frozen copy, not the list itself')
+  for (const [name, list] of Object.entries(BAD_LISTS)) { const env = openEnv(list)
+    for (const ports of [{}, portSet(WITHIN), portSet(ALL)]) assert.deepEqual(evaluateAssembly({ ports }, env), { ok: false, problems: ['ASSEMBLY.PORT_LIST_UNCHECKED'] }, name)
+    assert.deepEqual(evaluateAssembly({ ports: { admin: { kind: 'live' }, merger: { simulated: true } } }, env).problems, ['ASSEMBLY.PORT_LIST_UNCHECKED', 'ASSEMBLY.UNKNOWN_PORT:admin', 'ASSEMBLY.SIMULATED_PORT:merger'], 'the other faults are still named') }
+  const ask = (ports) => evaluateAssembly({ ports }, openEnv(WITHIN)).problems; const full = portSet(WITHIN)
+  for (const id of ABOVE) for (const port of [{ kind: 'live' }, { simulated: true }, undefined]) assert.deepEqual(ask({ ...full, [id]: port }), ['ASSEMBLY.PORT_ABOVE_CEILING:' + id])
+  for (const id of WITHIN) { const { [id]: _gone, ...rest } = full; assert.deepEqual(ask(rest), ['ASSEMBLY.PORT_MISSING:' + id]) }
+  assert.deepEqual(ask({ ...full, admin: { kind: 'live' } }), ['ASSEMBLY.UNKNOWN_PORT:admin']); assert.deepEqual(ask({ ...full, publisher: null }), ['ASSEMBLY.SIMULATED_PORT:publisher'])
+  assert.deepEqual(assembleTrusted({}).problems.filter((p) => p.startsWith('ASSEMBLY.PORT_')), WITHIN.map((id) => 'ASSEMBLY.PORT_MISSING:' + id), 'the real environment')
+  assert.deepEqual(assembleTrusted({ ports: portSet(ABOVE) }).problems.filter((p) => ABOVE.some((id) => p.endsWith(':' + id))), ABOVE.map((id) => 'ASSEMBLY.PORT_ABOVE_CEILING:' + id))
+})
+
+test('the factory mints no port above the ceiling; an unknown name still fails at its first call', async () => {
+  for (const id of ABOVE) assert.throws(() => createLivePort(id), (e) => e.code === 'MILESTONE.ABOVE_CEILING', id)
+  for (const id of WITHIN) assert.equal(createLivePort(id).port, LIVE_PORTS[id]); await assert.rejects(async () => createLivePort('admin').call('x', {}), /PORT\.UNKNOWN/)
+})
+
+test('the composition: ONE list decides what is minted, whose accounts are needed and what custody holds; without a list nothing is minted', () => {
+  assert.deepEqual(ASSEMBLY_ROLES, M1_ROLES); const { provisioning: record, workerPin } = liveAuthorityFromPolicy(makeSignedPolicy().policy).authority
+  const { merge, production_release: release, production_recovery: recovery, ...roles } = record.roles; assert.ok(merge && release && recovery); const narrow = { ...record, roles }; const nothing = () => null
+  const compose = (ports, provisioning) => { const made = []; const env = { makePort: (id) => { made.push(id); return { kind: 'live', call: async () => ({ status: 200, body: {} }) } }, transportProblems: () => [], ledgerProblem: nothing, assemblyEnv: openEnv(ports) }
+    return { made, r: composeAssembly({ mode: 'live', ledgerFile: ':memory:', provisioning, workerPin, services: { hostSampler: nothing, subscriptionStore: { load: nothing, save: nothing }, contextPack: nothing, clock: () => 0 } }, env) } }
+  for (const [name, list] of Object.entries(BAD_LISTS)) { const c = compose(list, record); assert.deepEqual(c.r, { ok: false, problems: ['ASSEMBLY.ENVIRONMENT_INCOMPLETE'] }, name); assert.deepEqual(c.made, [], name) }
+  for (const provisioning of [narrow, record]) { const c = compose(WITHIN, provisioning); assert.equal(c.r.ok, true, c.r.problems?.join()); const a = c.r.assembly
+    assert.deepEqual([c.made, a.plan, a.custody.roles()], [WITHIN, WITHIN, M1_ROLES]); for (const role of ['merge', 'production_release', 'production_recovery']) assert.throws(() => a.credentialFor(role), /CUSTODY\.ROLE_NOT_PROVISIONED/, role) }
+  const wide = compose(ALL, record); assert.equal(wide.r.ok, true, wide.r.problems?.join()); assert.deepEqual([wide.made, wide.r.assembly.plan, wide.r.assembly.custody.roles().length], [ALL, ALL, 9], 'a test list of all ports needs and holds the other three')
+  assert.deepEqual(compose(ALL, narrow).r.problems, ['merge', 'production_release', 'production_recovery'].map((role) => 'CUSTODY.ROLE_NOT_PROVISIONED:' + role))
+  const s = makeSignedPolicy({ fixture: { accounts: narrow } }); assert.ok(s.policy, s.problems?.join()); assert.deepEqual(assembleLive({ mode: 'live', policy: s.policy }).problems.filter((p) => /^(CUSTODY|POLICY)\./.test(p)), [], 'the real assembly asks no account above the ceiling')
+})
+
+test('a transport for a port above the ceiling is refused by name as soon as its key is there, in the real check and in the test environment', () => {
+  const testEnv = (ports) => createInertTestEnv({ register: closed, makePort: () => null, exclusionCheck: () => ({ ok: true }), ...(ports ? { ports } : {}) }); const f = async () => ({ status: 200 }); const over = (id) => 'LIVE.TRANSPORT_ABOVE_CEILING:' + id
+  const unreviewed = WITHIN.map((id) => 'LIVE.TRANSPORT_NOT_REVIEWED:' + id); const missing = (ids) => ids.map((id) => 'LIVE.TRANSPORT_MISSING:' + id)
+  for (const none of [undefined, null, {}]) { assert.deepEqual(reviewedTransportProblems(none), unreviewed); assert.deepEqual(testEnv(WITHIN).transportProblems(none), missing(WITHIN)); assert.deepEqual(testEnv().transportProblems(none), missing(ALL)) }
+  for (const id of ABOVE) for (const value of [f, undefined, null]) { const t = { [id]: value }
+    assert.deepEqual(reviewedTransportProblems(t), [...unreviewed, over(id)], String(value)); assert.deepEqual(testEnv(WITHIN).transportProblems(t), [...missing(WITHIN), over(id)], String(value)); assert.ok(assembleLive({ transports: t }).problems.includes(over(id)))
+    assert.deepEqual(testEnv().transportProblems(t), missing(ALL.filter((x) => x !== id || value !== f)), 'a list that names the port asks for its transport') }
+  for (const id of ABOVE) { const hidden = Object.defineProperty({}, id, { value: f, enumerable: false }); assert.deepEqual(reviewedTransportProblems(hidden), [...unreviewed, over(id)], 'a key that Object.keys does not show'); assert.deepEqual(testEnv(WITHIN).transportProblems(hidden), [...missing(WITHIN), over(id)]); assert.ok(assembleLive({ transports: hidden }).problems.includes(over(id))) }
+  for (const [name, ports] of Object.entries(BAD_LISTS)) if (ports !== undefined) assert.throws(() => createInertTestEnv({ register: closed, makePort: () => null, exclusionCheck: () => null, ports }), /ASSEMBLY\.TEST_ENV_INCOMPLETE/, name)
+})
+
+test('the registry mints exactly the ports within the ceiling: it hashes the module of every port, but never loads one for a port above', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'v4c-')); t.after(() => { rmSync(root, { recursive: true, force: true }); delete globalThis.__v4cLoaded }); mkdirSync(path.join(root, 'transports')); const loaded = globalThis.__v4cLoaded = []
+  const sha = (f) => createHash('sha256').update(readFileSync(f)).digest('hex'); const build = "const make = () => async () => ({ status: 200, body: {} })\nexport { make as createPortTransport, make as createLedgerRecoveryTransport, make as createMaintenanceShutdownTransport }\n"
+  const module = (id) => 'transports/' + (ABOVE.includes(id) ? id.replace('_', '-') : 'within') + '.mjs'; const file = (id) => path.join(root, module(id)); for (const id of ALL) writeFileSync(file(id), 'globalThis.__v4cLoaded.push(' + JSON.stringify(module(id)) + ')\n' + build)
+  const { controller_sid, roles } = liveAuthorityFromPolicy(makeSignedPolicy().policy).authority.provisioning; const provisioning = { controller_sid, roles: Object.fromEntries(M1_ROLES.map((r) => [r, roles[r]])) }
+  const pins = (edit = {}) => ({ ports: { ...Object.fromEntries(ALL.map((id) => [id, { module: module(id), sha256: sha(file(id)) }])), ...edit }, shared: Object.fromEntries(SHARED_TRANSPORT_MODULES.map((f) => [f, sha(path.join(V3_ROOT, f))])) })
+  const mint = (transportPins, o = {}) => mintReviewedTransports({ transportPins, provisioning, peerVerifier: { verify: async () => ({ ok: true }) }, moduleRoot: root, endpointFor: (h) => accountEndpoint(h, { platform: 'win32' }), localDeps: { backup_restore: {}, maintenance_shutdown: {} }, ...o })
+  const good = pins(); const r = await mint(good); assert.equal(r.ok, true, r.problems?.join()); assert.deepEqual(Object.keys(r.transports), WITHIN); assert.deepEqual(reviewedTransportProblems(r.transports), []); assert.deepEqual(loaded, ['transports/within.mjs'], 'the one module of the ports within was loaded, none of the four others')
+  for (const id of ABOVE) { const bytes = readFileSync(file(id))
+    assert.deepEqual(await mint(pins({ [id]: { module: module(id), sha256: 'f'.repeat(64) } })), { ok: false, problems: ['TRANSPORT.PIN_MISMATCH:' + id] }, 'a wrong hash above the ceiling refuses the whole set')
+    writeFileSync(file(id), bytes + '\n'); assert.deepEqual(await mint(good), { ok: false, problems: ['TRANSPORT.PIN_MISMATCH:' + id] }, 'a changed module'); rmSync(file(id)); assert.deepEqual(await mint(good), { ok: false, problems: ['TRANSPORT.MODULE_MISSING:' + id] }); writeFileSync(file(id), bytes)
+    const { [id]: _gone, ...ports } = good.ports; assert.ok((await mint({ ...good, ports })).problems.includes('TRANSPORT.PIN_MISSING:' + id)) }
+  assert.deepEqual(loaded, ['transports/within.mjs']); assert.equal((await mint(good)).ok, true, 'control: the restored files mint again')
+  const unreviewed = WITHIN.map((id) => 'LIVE.TRANSPORT_NOT_REVIEWED:' + id); assert.deepEqual((await mintReviewedTransports({})).problems, ['TRANSPORT.PINS_MISSING', ...unreviewed])
+  for (const role of M1_ROLES.filter((x) => x !== 'controller')) { const { [role]: _gone, ...rest } = provisioning.roles; assert.deepEqual((await mint(good, { provisioning: { controller_sid, roles: rest } })).problems, ['CUSTODY.ROLE_NOT_PROVISIONED:' + role, ...unreviewed]) }
+  assert.deepEqual(ABOVE.map((id) => PORT_TRANSPORT_TABLE[id].kind), Array(4).fill('ipc'), 'no port above the ceiling has local dependencies to ask for'); assert.deepEqual((await mint(good, { localDeps: {} })).problems, ['TRANSPORT.LOCAL_DEPS_MISSING:backup_restore', 'TRANSPORT.LOCAL_DEPS_MISSING:maintenance_shutdown', ...unreviewed])
+})
+
+test('static: only the two real environments name a port list, both times the ceiling; the code that still walks all ports is known by name', () => {
+  const rel = (f) => path.relative(V3_ROOT, f).split(path.sep).join('/'); const code = new Map(readdirSync(V3_ROOT, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => path.join(e.parentPath, e.name)).filter((f) => !/^(tests|node_modules|ops\/sim)\//.test(rel(f)))
+    .map((f) => [rel(f), readFileSync(f, 'utf8').replace(/^\s*(\/\/|\*|\/\*).*$/gm, '').replace(/\s\/\/\s.*$/gm, '')])); assert.ok(code.size > 150)
+  const users = (re) => [...code].filter(([, src]) => re.test(src)).map(([f]) => f).sort(); const two = ['orchestrator/live/adapter-ports.mjs', 'orchestrator/live/live-assembly.mjs']
+  assert.deepEqual(users(/\b(evaluateAssembly|composeAssembly)\b/), two); for (const f of two) assert.deepEqual([...code.get(f).matchAll(/\bports['"]?\s*:\s*(.{0,36})/g)].map((m) => m[1]), ['Object.freeze(portsWithinCeiling()),'], f)
+  // the exact places where an environment is handed over: any other call, wrapper or copy of a real environment changes a number here
+  const [ports, live] = two.map((f) => code.get(f)); const named = (src, word) => src.split(new RegExp('\\b' + word + '\\b')).length - 1
+  assert.deepEqual([named(ports, 'evaluateAssembly'), named(ports, 'realEnv')], [2, 2], 'definition and one call'); assert.match(ports, /^export const assembleTrusted = \(parts\) => evaluateAssembly\(parts, realEnv\)$/m)
+  assert.deepEqual([named(live, 'evaluateAssembly'), named(live, 'composeAssembly'), named(live, 'REAL_ENV')], [2, 2, 2], 'import or definition, and one call'); assert.match(live, /^  const ev = evaluateAssembly\(\{[^\n]*\}, env\.assemblyEnv\);/m); assert.match(live, /^  const c = composeAssembly\(\{[^\n]*\}, REAL_ENV\)$/m)
+  // every use of a table counts as a walk (a loop, another name for it, handing it on), except its definition, a plain import and asking for ONE port. Not seen, because this reads text and is no parser: a list that
+  // another module derived from the table (policy-authority.mjs PORT_ROLES), and a table reached under a name put together at run time
+  const walkers = (name) => [...code].filter(([, src]) => new RegExp('\\b' + name + '\\b').test(src.replace(new RegExp('^import (?!.*\\b' + name + ' as\\b).*$', 'gm'), '').replace(new RegExp('export const ' + name + ' =|Object\\.hasOwn\\(' + name + ',|\\b' + name + '(\\?\\.)?(\\[|\\.\\w)', 'g'), ''))).map(([f]) => f).sort()
+  assert.deepEqual(walkers('LIVE_PORTS'), ['orchestrator/live/policy-authority.mjs', 'transports/account-service.mjs', 'transports/ipc-client.mjs', 'transports/port-table.mjs', 'transports/registry.mjs'])
+  assert.deepEqual(walkers('PORT_TRANSPORT_TABLE'), ['infra/policy-bundle.mjs', 'transports/registry.mjs'])
 })

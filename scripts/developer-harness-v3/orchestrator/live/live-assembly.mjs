@@ -9,6 +9,7 @@
 //   * CUSTODY.NOT_PROVISIONED            the owner's account-provisioning record (custody.mjs);
 //   * WORKER.PIN_MISSING                 the owner worker pin (worker-admission.mjs);
 //   * LIVE.TRANSPORT_NOT_REVIEWED:<port> no reviewed transport exists for any port (each needs its broker / reader / supervisor account and a pinned, reviewed transport module);
+//     LIVE.TRANSPORT_ABOVE_CEILING:<port> a transport was supplied for a port above the milestone ceiling (doc 94 D6: such a port is never minted, planned or provisioned);
 //   * ASSEMBLY.*                         the protected assembly decision (adapter-ports.mjs evaluateAssembly): minted ports, a trusted effect gate, no fixture option.
 // V3 activation INT-03 — test authority is OUTSIDE this module. `composeAssembly` is the pure composition (every problem under the given checks, then the adapter set) and mints nothing; the ONLY attestation an engine
 // accepts is minted by `assembleLive` against the REAL environment below (real register, real ports, reviewed transports, a non-temporary ledger). The inert end-to-end tests compose with their own environment in
@@ -20,7 +21,8 @@ import { EFFECT_GATE_BRAND } from '../effects/brands.mjs'
 import { acquireOsExclusion, checkExclusion } from '../exclusion/trusted-exclusion.mjs'
 import { START_MILESTONE, milestoneState } from '../milestone-state.mjs'
 import { isActivationSourceFor, isInstalledActivationSource } from './activation-record.mjs'
-import { LIVE_PORTS, createLivePort, evaluateAssembly, isLivePort } from './adapter-ports.mjs'
+import { portsWithinCeiling } from '../milestones.mjs'
+import { LIVE_PORTS, createLivePort, evaluateAssembly, isLivePort, portListOf } from './adapter-ports.mjs'
 import { CredentialCustody, ISSUER_CUSTODY_ROLES, provisioningProblems, secretMaterialProblems } from './custody.mjs'
 import { createEffectTransport } from './effect-transport.mjs'
 import { createLiveEngineAdapters } from './engine-adapters.mjs'
@@ -34,7 +36,9 @@ import { workerPinProblem } from './worker-admission.mjs'
 /** The only option names an assembly accepts (deny by default; the launcher's FORBIDDEN_INJECTION names are refused by composeLive before this module is reached). */
 export const ASSEMBLY_PART_KEYS = Object.freeze(['mode', 'ledgerFile', 'exclusion', 'runtime', 'effectGate', 'transports', 'fence', 'containment', 'activation', 'provisioning', 'workerPin', 'services'])
 const SERVICE_KEYS = Object.freeze(['hostSampler', 'subscriptionStore', 'contextPack', 'issuer', 'clock'])
-export const ASSEMBLY_ROLES = Object.freeze([...new Set(Object.values(LIVE_PORTS).map((p) => p.role))])
+const rolesOf = (ids) => Object.freeze([...new Set(ids.map((id) => LIVE_PORTS[id].role))])
+/** Doc 94 D6: the roles of the ports within the ceiling (merge, production_release and production_recovery are above it and never provisioned for an assembly). */
+export const ASSEMBLY_ROLES = rolesOf(portsWithinCeiling())
 const ENV_FUNCTIONS = Object.freeze(['makePort', 'transportProblems', 'ledgerProblem'])
 const V3_ROOT = decodeURIComponent(new URL('../../', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'))
 const ATTESTATIONS = new WeakMap() // engine adapter set -> frozen attestation (REAL assemblies only)
@@ -48,6 +52,7 @@ const REAL_ENV = Object.freeze({
   transportProblems: (transports) => reviewedTransportProblems(transports),
   ledgerProblem: (f) => (typeof f !== 'string' || !path.isAbsolute(f) || f === ':memory:' || underTmp(f) ? 'LIVE.FIXTURE_PATH:ledgerFile' : null),
   assemblyEnv: Object.freeze({
+    ports: Object.freeze(portsWithinCeiling()), // doc 94 D6: the ONE list of this assembly (minting, custody, provisioning, plan); nothing in `parts` names it
     milestone: (activation) => milestoneState(START_MILESTONE, activation, GATES),
     // only a minted os_lock (from the reviewed native helper under the signed policy) is accepted; without one the refusal names why (not held / lost)
     exclusion: (x) => { const c = checkExclusion(x, { simulated: false, prefix: 'ASSEMBLY' }); if (c.ok) return { ok: true }; const a = acquireOsExclusion(); return a.ok ? c : a },
@@ -64,6 +69,8 @@ const REAL_ENV = Object.freeze({
  */
 export function composeAssembly(parts, env) {
   if (!env || typeof env !== 'object' || ENV_FUNCTIONS.some((k) => typeof env[k] !== 'function') || !env.assemblyEnv || typeof env.assemblyEnv !== 'object') return { ok: false, problems: ['ASSEMBLY.ENVIRONMENT_INCOMPLETE'] }
+  const portIds = portListOf(env.assemblyEnv); if (!portIds) return { ok: false, problems: ['ASSEMBLY.ENVIRONMENT_INCOMPLETE'] }
+  const roles = rolesOf(portIds)
   const p = parts && typeof parts === 'object' ? parts : {}; const problems = []
   for (const k of Object.keys(p)) if (!ASSEMBLY_PART_KEYS.includes(k)) problems.push(`ASSEMBLY.UNKNOWN_OPTION:${String(k).slice(0, 40)}`)
   if (p.mode !== 'live') problems.push('LIVE.MODE_NOT_LIVE')
@@ -72,15 +79,15 @@ export function composeAssembly(parts, env) {
   for (const k of SERVICE_KEYS) if (k !== 'issuer' && !(typeof svc[k] === 'function' || (k === 'subscriptionStore' && typeof svc[k]?.load === 'function' && typeof svc[k]?.save === 'function'))) problems.push(`ASSEMBLY.SERVICE_MISSING:${k}`)
   for (const k of Object.keys(svc)) if (!SERVICE_KEYS.includes(k)) problems.push(`ASSEMBLY.UNKNOWN_SERVICE:${String(k).slice(0, 30)}`)
   problems.push(...secretMaterialProblems({ provisioning: p.provisioning, workerPin: p.workerPin, runtime: p.runtime, ledgerFile: p.ledgerFile }))
-  problems.push(...provisioningProblems(p.provisioning, ASSEMBLY_ROLES))
+  problems.push(...provisioningProblems(p.provisioning, roles))
   const wp = workerPinProblem(p.workerPin); if (wp) problems.push(wp)
   problems.push(...env.transportProblems(p.transports))
   // the ports are minted with the env's factory; minting touches no transport (PortRuntime is constructed per call, after every check)
-  const ports = Object.fromEntries(Object.keys(LIVE_PORTS).map((id) => [id, env.makePort(id, { transport: typeof p.transports?.[id] === 'function' ? p.transports[id] : null, fence: p.fence ?? null, containment: p.containment ?? null, activation: p.activation ?? null })]))
+  const ports = Object.fromEntries(portIds.map((id) => [id, env.makePort(id, { transport: typeof p.transports?.[id] === 'function' ? p.transports[id] : null, fence: p.fence ?? null, containment: p.containment ?? null, activation: p.activation ?? null })]))
   const ev = evaluateAssembly({ exclusion: p.exclusion, runtime: p.runtime, ports, effectGate: p.effectGate, activation: p.activation }, env.assemblyEnv); problems.push(...ev.problems)
   if (problems.length) return { ok: false, problems: [...new Set(problems)] }
 
-  const custody = new CredentialCustody({ record: p.provisioning, needed: ASSEMBLY_ROLES })
+  const custody = new CredentialCustody({ record: p.provisioning, needed: roles })
   const generation = () => { const t = p.exclusion?.generationToken; if (!t || typeof t !== 'object') throw Object.assign(new Error('GENERATION.MISSING'), { code: 'GENERATION.MISSING' }); return t }
   const notifier = createOwnerNotifier({ port: ports.owner_notifier, custody, generation })
   const adapters = createLiveEngineAdapters({ ports, custody, generation, workerPin: p.workerPin, clock: svc.clock, hostSampler: svc.hostSampler, subscriptionStore: svc.subscriptionStore, contextPack: svc.contextPack, notifier, issuer: svc.issuer ?? null })
@@ -98,7 +105,7 @@ export const CONSTRUCTOR_AUTHORITY_KEYS = Object.freeze(['runtime', 'workerPin',
  */
 function policyBindingProblems(auth, p) {
   const out = []
-  for (const id of Object.keys(LIVE_PORTS)) {
+  for (const id of portsWithinCeiling()) {
     const t = reviewedTransportIdentity(p.transports?.[id]); if (!t) continue // unreviewed: already LIVE.TRANSPORT_NOT_REVIEWED
     const pin = auth.transportPins.ports[id]; if (t.policy_revision !== auth.revision || t.module !== pin.module || t.sha256 !== pin.sha256) out.push(`LIVE.TRANSPORT_NOT_POLICY_BOUND:${id}`)
   }

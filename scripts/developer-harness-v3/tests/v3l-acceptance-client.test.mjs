@@ -39,7 +39,7 @@ import { kernelPipeStub } from './support/pipe-stub.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 import { rh, api, st, stopped } from './d37-helpers.mjs'
 import { attachLiveReader } from './support/live-release-reader.mjs'
-import { MILESTONES, ceilingAllows, classOf } from '../orchestrator/milestones.mjs'
+import { MILESTONES, ceilingAllows, classOf, portsWithinCeiling } from '../orchestrator/milestones.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = (p) => mkdtempSync(path.join(os.tmpdir(), p)); const BASE = 'c'.repeat(40); const NOW = Date.parse('2026-12-02T00:00:00Z'); const ACC = sid(15); const CTRL = sid(1)
@@ -354,9 +354,9 @@ test('E-13 inactive production layer (separately): the register still forbids li
   const snapshot = GATES.map((g) => `${g.id}:${g.status}`).join()
   const g = liveExecutionAllowed(); assert.equal(g.allowed, false, 'correction 1: the register still forbids live execution'); for (const gate of Object.keys(ACCEPTANCE_GATES)) assert.ok(g.open.includes(gate), gate)
   assert.ok(composeLive({ mode: 'live' }).problems.includes('ACTIVATION.GATES_OPEN:17'), 'the live launcher refuses while a gate of the first milestone is open')
-  let touched = 0
-  for (const [id, p] of Object.entries(LIVE_PORTS)) { const port = createLivePort(id, { transport: { call: async () => { touched += 1 } } }); await assert.rejects(async () => port.call(Object.keys(p.ops)[0], {}, {}), (e) => e.code === 'ADAPTER.INACTIVE', id) }
-  assert.equal(touched, 0, 'no transport was reached')
+  let touched = 0; const refused = []
+  for (const [id, p] of Object.entries(LIVE_PORTS)) { const make = () => createLivePort(id, { transport: async () => { touched += 1; return { status: 200 } } }); if (!portsWithinCeiling().includes(id)) { refused.push(id); assert.throws(make, (e) => e.code === 'MILESTONE.ABOVE_CEILING', id); continue } const port = make(); await assert.rejects(async () => port.call(Object.keys(p.ops)[0], {}, {}), (e) => e.code === 'ADAPTER.INACTIVE', id) }
+  assert.equal(touched, 0, 'no transport was reached'); assert.deepEqual(refused, ['merger', 'releaser', 'recovery', 'production_reader'], 'above the ceiling: not even minted')
   const { S, A } = signed(); const surf = surface({ S, A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => ({ status: 200, body: { n: 1 } }) } } })
   assert.equal((await accept({ S, A, gate: 'G-REMOTE-READER', surf, calls: [{ port: 'remote_reader', op: 'read_view', args: {} }] })).record.complete, true)
   assert.equal(GATES.map((x) => `${x.id}:${x.status}`).join(), snapshot, 'an acceptance run changes no gate'); assert.equal(Object.isFrozen(GATES), true); assert.equal(liveExecutionAllowed().allowed, false)

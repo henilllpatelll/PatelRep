@@ -13,7 +13,7 @@ import { GATES } from '../../orchestrator/activation-gates.mjs'
 import { ACTIVATION_SOURCE_BRAND, EFFECT_GATE_BRAND } from '../../orchestrator/effects/brands.mjs'
 import { START_MILESTONE, evaluateMilestone, milestoneState, refusalsOf } from '../../orchestrator/milestone-state.mjs'
 import { MILESTONES } from '../../orchestrator/milestones.mjs'
-import { LIVE_PORTS, PortRuntime } from '../../orchestrator/live/adapter-ports.mjs'
+import { LIVE_PORTS, PortRuntime, portListOf } from '../../orchestrator/live/adapter-ports.mjs'
 import { composeAssembly } from '../../orchestrator/live/live-assembly.mjs'
 import { isLiveEngineAdapters } from '../../orchestrator/live/engine-adapters.mjs'
 import { validateRuntime } from '../../orchestrator/live/trusted-runtime.mjs'
@@ -42,14 +42,15 @@ export const createInertTestPort = (portId, { transport = null, gates, fence = n
 export const isInertTestPort = (p) => TEST_PORTS.has(p)
 
 /** The checks of a TEST composition: synthetic register, a minted kernel-backed FIXTURE exclusion (`exclusionCheck`), the real validateRuntime with a controlled environment, temp ledgers only. */
-export function createInertTestEnv({ register, makePort, exclusionCheck, runtimeEnv = {} }) {
-  if (!Array.isArray(register) || typeof makePort !== 'function' || typeof exclusionCheck !== 'function') throw new Error('ASSEMBLY.TEST_ENV_INCOMPLETE')
+export function createInertTestEnv({ register, makePort, exclusionCheck, runtimeEnv = {}, ports = Object.keys(LIVE_PORTS) }) { // doc 94 D6: ALL ports by default, so the merge and release code stays testable; a test may name a narrower list
+  if (!Array.isArray(register) || typeof makePort !== 'function' || typeof exclusionCheck !== 'function' || !portListOf({ ports })) throw new Error('ASSEMBLY.TEST_ENV_INCOMPLETE')
   const reg = Object.freeze(register.map((g) => Object.freeze({ ...g })))
   return Object.freeze({
     register: reg, makePort,
-    transportProblems: (transports) => Object.keys(LIVE_PORTS).filter((id) => typeof transports?.[id] !== 'function').map((id) => `LIVE.TRANSPORT_MISSING:${id}`),
+    transportProblems: (transports) => [...ports.filter((id) => typeof transports?.[id] !== 'function').map((id) => `LIVE.TRANSPORT_MISSING:${id}`), ...Object.getOwnPropertyNames(transports ?? {}).filter((id) => Object.hasOwn(LIVE_PORTS, id) && !ports.includes(id)).map((id) => `LIVE.TRANSPORT_ABOVE_CEILING:${id}`)],
     ledgerProblem: (f) => (f === ':memory:' || (typeof f === 'string' && path.isAbsolute(f) && underTmp(f)) ? null : 'ASSEMBLY.TEST_LEDGER_OUTSIDE_TEMP'),
     assemblyEnv: Object.freeze({
+      ports: Object.freeze([...ports]),
       milestone: (activation) => milestoneState(START_MILESTONE, activation ?? ACTIVE, reg), exclusion: (x) => exclusionCheck(x),
       runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: V3_ROOT, env: runtimeEnv, execArgv: [] }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
       effectGate: (g) => (EFFECT_GATE_BRAND.has(g) && g.problems.length === 0 ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }),

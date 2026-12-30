@@ -24,6 +24,7 @@ import { createPortTransport } from '../transports/account-port-transport.mjs'
 import { PORT_TRANSPORT_TABLE, SUPERVISOR_HANDLER_PLAN } from '../transports/port-table.mjs'
 import { V3_ROOT, mintReviewedTransports } from '../transports/registry.mjs'
 import { RegisterBoundPortRuntime, testActivation } from './support/inert-live-assembly.mjs'
+import { portsWithinCeiling } from '../orchestrator/milestones.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CLOSED = GATES.map((g) => ({ ...g, status: 'closed' }))
@@ -168,27 +169,29 @@ function fixtureRegistry({ mutate = (x) => x } = {}) {
 
 test('REAL assembly: without owner transport pins every port stays LIVE.TRANSPORT_NOT_REVIEWED; a caller-supplied function is never a reviewed transport', async () => {
   const none = await mintReviewedTransports({}); assert.equal(none.ok, false); assert.ok(none.problems.includes('TRANSPORT.PINS_MISSING'))
-  for (const id of Object.keys(LIVE_PORTS)) assert.ok(none.problems.includes(`LIVE.TRANSPORT_NOT_REVIEWED:${id}`), id)
+  const above = Object.keys(LIVE_PORTS).filter((id) => !portsWithinCeiling().includes(id)); assert.equal(above.length, 4); for (const id of portsWithinCeiling()) assert.ok(none.problems.includes(`LIVE.TRANSPORT_NOT_REVIEWED:${id}`), id)
   const calls = []; const spy = Object.fromEntries(Object.keys(LIVE_PORTS).map((id) => [id, async () => { calls.push(id); return { status: 200, body: {} } }]))
   const r = assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: spy, provisioning: PROVISIONING })
-  for (const id of Object.keys(LIVE_PORTS)) assert.ok(r.problems.includes(`LIVE.TRANSPORT_NOT_REVIEWED:${id}`), `caller function for ${id}`)
-  assert.deepEqual(reviewedTransportProblems(undefined).length, Object.keys(LIVE_PORTS).length); assert.equal(calls.length, 0)
+  for (const id of Object.keys(LIVE_PORTS)) assert.ok(r.problems.includes(`LIVE.TRANSPORT_${above.includes(id) ? 'ABOVE_CEILING' : 'NOT_REVIEWED'}:${id}`), `caller function for ${id}`)
+  assert.deepEqual(reviewedTransportProblems(undefined), portsWithinCeiling().map((id) => `LIVE.TRANSPORT_NOT_REVIEWED:${id}`)); assert.equal(calls.length, 0)
 })
 
 test('registry: synthetic owner pins over a fixture module mint one branded transport per port; REAL_ENV accepts each ONLY for its own port; the transport never acts without a real-port admission', async () => {
   globalThis.__dh3e1Calls = []
   const { args } = fixtureRegistry(); const r = await mintReviewedTransports(args); assert.equal(r.ok, true, JSON.stringify(r.problems)); const T = r.transports
-  assert.deepEqual(Object.keys(T).sort(), Object.keys(LIVE_PORTS).sort()); assert.deepEqual(reviewedTransportProblems(T), [])
+  assert.deepEqual(Object.keys(T).sort(), portsWithinCeiling().sort()); assert.deepEqual(reviewedTransportProblems(T), [])
   for (const id of Object.keys(T)) { assert.ok(isReviewedTransport(T[id], id)); assert.equal(reviewedTransportIdentity(T[id]).module, 'transports/fixture-port.mjs') }
-  assert.deepEqual(reviewedTransportProblems({ ...T, merger: T.publisher, publisher: T.merger }).sort(), ['LIVE.TRANSPORT_NOT_REVIEWED:merger', 'LIVE.TRANSPORT_NOT_REVIEWED:publisher'], 'a transport minted for another port is not accepted')
-  assert.deepEqual(reviewedTransportProblems({ ...T, releaser: async () => ({ status: 200 }) }), ['LIVE.TRANSPORT_NOT_REVIEWED:releaser'], 'a caller function next to minted ones')
+  assert.deepEqual(reviewedTransportProblems({ ...T, remote_reader: T.publisher, publisher: T.remote_reader }).sort(), ['LIVE.TRANSPORT_NOT_REVIEWED:publisher', 'LIVE.TRANSPORT_NOT_REVIEWED:remote_reader'], 'a transport minted for another port is not accepted')
+  assert.deepEqual(reviewedTransportProblems({ ...T, ci_observer: async () => ({ status: 200 }) }), ['LIVE.TRANSPORT_NOT_REVIEWED:ci_observer'], 'a caller function next to minted ones')
+  for (const id of ['merger', 'releaser']) for (const t of [T.publisher, async () => ({ status: 200 })]) assert.deepEqual(reviewedTransportProblems({ ...T, [id]: t }), [`LIVE.TRANSPORT_ABOVE_CEILING:${id}`], 'doc 94 D6: above the ceiling neither a minted transport nor a caller function is looked at')
   // the REAL assembly (REAL_ENV.transportProblems): the minted set raises no transport problem — and the assembly STILL refuses on everything else (gates, exclusion, runtime ...)
   const real = assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), transports: T, provisioning: PROVISIONING })
-  assert.equal(real.ok, false); assert.ok(!real.problems.some((p) => p.startsWith('LIVE.TRANSPORT_NOT_REVIEWED')), real.problems.join()); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:17'))
+  assert.equal(real.ok, false); assert.ok(!real.problems.some((p) => p.startsWith('LIVE.TRANSPORT_')), real.problems.join()); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:17'))
   // admission: a direct call, a forged admission, a synthetic-register (test) runtime and the real register (gates open) all fail to reach the implementation
-  await assert.rejects(T.merger('merge_pull', {}, {}), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED')); await assert.rejects(T.merger('merge_pull', {}, { admission: Object.freeze({ kind: 'real_port_admission' }) }), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED'))
-  await assert.rejects(new RegisterBoundPortRuntime('production_reader', { transport: T.production_reader, gates: CLOSED }).call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.TRANSPORT_FAILED'), 'test authority never drives a reviewed transport')
-  await assert.rejects(createLivePort('production_reader', { transport: T.production_reader }).call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.INACTIVE'))
+  await assert.rejects(T.publisher('push_ref', {}, {}), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED')); await assert.rejects(T.publisher('push_ref', {}, { admission: Object.freeze({ kind: 'real_port_admission' }) }), code('TRANSPORT.REAL_PORT_ADMISSION_REQUIRED'))
+  await assert.rejects(new RegisterBoundPortRuntime('remote_reader', { transport: T.remote_reader, gates: CLOSED }).call('read_view', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.TRANSPORT_FAILED'), 'test authority never drives a reviewed transport')
+  await assert.rejects(createLivePort('remote_reader', { transport: T.remote_reader }).call('read_view', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.INACTIVE'))
+  assert.throws(() => createLivePort('production_reader', { transport: T.remote_reader }), code('MILESTONE.ABOVE_CEILING')); await assert.rejects(new PortRuntime('production_reader', { transport: T.remote_reader }).call('read_runs', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.INACTIVE'))
   assert.deepEqual(globalThis.__dh3e1Calls, [], 'the pinned implementation was never invoked'); delete globalThis.__dh3e1Calls
 })
 
@@ -299,7 +302,10 @@ test('doc 94 D5, D6 (disposable all-closed copy): with every gate closed the exa
   await port('backup_restore', activation).call('verify_backup', {}, read); assert.equal(seen.length, 1); assert.notEqual(seen[0], null, 'an installed source: a real admission')
   await port('backup_restore', source(['M1'], false)).call('verify_backup', {}, read); assert.deepEqual(seen.slice(1), [null], 'a source of a test root: NO admission, a reviewed transport refuses it')
   const all = source(['M1', 'M2', 'M3'], true)
-  for (const [id, op, scope] of [['merger', 'merge_pull', 'merge'], ['releaser', 'dispatch_workflow', 'production_release'], ['recovery', 'dispatch_workflow', 'production_recovery'], ['production_reader', 'read_runs', 'delivery_verifier'], ['release_range', 'read_commits', 'delivery_verifier']]) await assert.rejects(port(id, all).call(op, {}, { credential: { scope }, generation }), code('ADAPTER.INACTIVE'), `${id}.${op} above the ceiling`)
+  for (const [id, op, scope] of [['merger', 'merge_pull', 'merge'], ['releaser', 'dispatch_workflow', 'production_release'], ['recovery', 'dispatch_workflow', 'production_recovery'], ['production_reader', 'read_runs', 'delivery_verifier'], ['release_range', 'read_commits', 'delivery_verifier']]) {
+    if (id !== 'release_range') assert.throws(() => port(id, all), code('MILESTONE.ABOVE_CEILING'), `${id} is not even minted`) // the exact runtime below refuses it a second time
+    await assert.rejects(new ports.PortRuntime(id, { transport, fence, containment, activation: all }).call(op, {}, { credential: { scope }, generation }), code('ADAPTER.INACTIVE'), `${id}.${op} above the ceiling`) }
+  await assert.rejects(port('release_range', all).call('read_commits', {}, { credential: { scope: 'delivery_verifier' } }), code('ADAPTER.INACTIVE'), 'an operation above the ceiling of a port within it')
   await port('release_range', all).call('read_main', {}, { credential: { scope: 'delivery_verifier' } }); assert.equal(seen.length, 3)
   // the effect gate of the copy: each action asks for its own milestone, at the tick, at every admission and at the transport
   { const { createEffectGate, gatedCall, isPreTransportRefusal } = await imp('orchestrator/effects/effect-gate.mjs'); const { RestoreSealGate } = await imp('orchestrator/restore/restore-seal.mjs'); const { mintSimulatedExclusion } = await imp('orchestrator/exclusion/trusted-exclusion.mjs'); const { ACTION_CLASS } = await imp('orchestrator/milestones.mjs')

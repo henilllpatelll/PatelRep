@@ -9,7 +9,7 @@
 import { GATES } from '../activation-gates.mjs'
 import { CONTAINMENT_BRAND, EFFECT_GATE_BRAND, INSTALLED_ACTIVATION_BRAND } from '../effects/brands.mjs'
 import { START_MILESTONE, gateSatisfiedUnder, milestoneActive, milestoneState, refusalsOf } from '../milestone-state.mjs'
-import { classOf } from '../milestones.mjs'
+import { classOf, portsWithinCeiling } from '../milestones.mjs'
 import { digestOf } from '../../lib/canonical.mjs'
 import { validateRuntime } from './trusted-runtime.mjs'
 
@@ -127,15 +127,23 @@ export class PortRuntime {
   }
 }
 Object.freeze(PortRuntime.prototype); Object.freeze(PortRuntime) // Gamma C-2: no prototype or static patch can change a real decision (subclasses define their own members)
-/** The ONLY factory production code may use: bound to the real register (no active milestone -> every call refused, the transport is never invoked). */
-export const createLivePort = (portId, { transport = null, fence = null, containment = null, activation = null } = {}) => { const p = Object.freeze({ port: LIVE_PORTS[portId] ?? null, call: (opName, args, opts) => new PortRuntime(portId, { transport, fence, containment, activation }).call(opName, args, opts) }); MINTED_PORTS.add(p); return p }
+/** The ONLY factory production code may use: bound to the real register (no active milestone -> every call refused, the transport is never invoked). Doc 94 D6: a known port above the ceiling is never minted (an unknown one is refused at its first call, as before). */
+export const createLivePort = (portId, { transport = null, fence = null, containment = null, activation = null } = {}) => { if (Object.hasOwn(LIVE_PORTS, portId) && !portsWithinCeiling().includes(portId)) throw refuse('MILESTONE.ABOVE_CEILING'); const p = Object.freeze({ port: LIVE_PORTS[portId] ?? null, call: (opName, args, opts) => new PortRuntime(portId, { transport, fence, containment, activation }).call(opName, args, opts) }); MINTED_PORTS.add(p); return p }
 /** Was this port made by createLivePort (bound to the REAL activation register)? */
 export const isLivePort = (p) => MINTED_PORTS.has(p)
 // INT-03: the former test-only port factory (an injected register) is no longer part of this module; it lives in tests/support/inert-live-assembly.mjs, outside the production closure.
 
 /**
+ * Doc 94 D6: the ports an assembly environment handles (`env.ports`; the real environments: the ports within the ceiling), as a frozen copy. @returns {readonly string[]|null} null when there is no list, when it is
+ * empty (an empty list must never be a complete assembly) or when it names an unknown or a repeated port.
+ */
+export function portListOf(env) {
+  const ids = Array.isArray(env?.ports) ? [...env.ports] : []
+  return ids.length > 0 && new Set(ids).size === ids.length && ids.every((id) => typeof id === 'string' && Object.hasOwn(LIVE_PORTS, id)) ? Object.freeze(ids) : null
+}
+/**
  * The pure assembly decision. `env` supplies the checks (defaults = the REAL environment). A live assembly needs: the start milestone active (doc 94), a minted `os_lock` exclusion, a validated runtime + closure, no simulated / fixture
- * dependency, every required port present and live. @returns {{ok:boolean, problems:string[]}} — `ok` produces a PLAN of port ids, never a constructed controller.
+ * dependency, every port of the environment's list present and live, and no other port. @returns {{ok:boolean, problems:string[]}} — `ok` produces a PLAN of port ids, never a constructed controller.
  */
 export function evaluateAssembly(parts, env) {
   const problems = []; const p = parts && typeof parts === 'object' ? parts : {}
@@ -143,14 +151,15 @@ export function evaluateAssembly(parts, env) {
   const x = env.exclusion(p.exclusion); if (!x.ok) problems.push(x.code)
   const r = env.runtime(p.runtime); if (!r.ok) problems.push(...r.problems)
   const eg = typeof env.effectGate === 'function' ? env.effectGate(p.effectGate, p.activation) : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_UNCHECKED' }; if (!eg.ok) problems.push(eg.code)
-  for (const [name, a] of Object.entries(p.ports ?? {})) { if (!Object.hasOwn(LIVE_PORTS, name)) problems.push(`ASSEMBLY.UNKNOWN_PORT:${String(name).slice(0, 30)}`); else if (!a || a.simulated === true || a.kind === 'simulated' || /SIMULATED/i.test(String(a.label ?? ''))) problems.push(`ASSEMBLY.SIMULATED_PORT:${name}`); else if (env.portMinted && !env.portMinted(a)) problems.push(`ASSEMBLY.PORT_NOT_MINTED:${name}`) }
-  for (const name of Object.keys(LIVE_PORTS)) if (!Object.hasOwn(p.ports ?? {}, name)) problems.push(`ASSEMBLY.PORT_MISSING:${name}`)
+  const listed = portListOf(env); if (!listed) problems.push('ASSEMBLY.PORT_LIST_UNCHECKED') // doc 94 D6: without a list no port is judged against it (the assembly is refused anyway)
+  for (const [name, a] of Object.entries(p.ports ?? {})) { if (!Object.hasOwn(LIVE_PORTS, name)) problems.push(`ASSEMBLY.UNKNOWN_PORT:${String(name).slice(0, 30)}`); else if (listed && !listed.includes(name)) problems.push(`ASSEMBLY.PORT_ABOVE_CEILING:${name}`); else if (!a || a.simulated === true || a.kind === 'simulated' || /SIMULATED/i.test(String(a.label ?? ''))) problems.push(`ASSEMBLY.SIMULATED_PORT:${name}`); else if (env.portMinted && !env.portMinted(a)) problems.push(`ASSEMBLY.PORT_NOT_MINTED:${name}`) }
+  for (const name of listed ?? []) if (!Object.hasOwn(p.ports ?? {}, name)) problems.push(`ASSEMBLY.PORT_MISSING:${name}`)
   for (const k of Object.keys(p)) if (!ASSEMBLY_KEYS.includes(k)) problems.push(`ASSEMBLY.UNKNOWN_OPTION:${String(k).slice(0, 40)}`) // deny by default: no fixture opt-out, test activation or injected evaluator can be named here, let alone accepted
-  return problems.length ? { ok: false, problems } : { ok: true, problems: [], plan: Object.keys(LIVE_PORTS) }
+  return problems.length ? { ok: false, problems } : { ok: true, problems: [], plan: listed }
 }
 // D3.9-R A5 (TRU-9 / SEC-15): the REAL environment establishes every fact ITSELF — it validates the runtime PIN (never a caller-authored `{ok:true}`), accepts only minted ports and a minted, NON-simulated effect gate.
 const V3_ROOT = new URL('../../', import.meta.url)
-const realEnv = { milestone: (activation) => milestoneState(START_MILESTONE, activation, GATES), exclusion: () => ({ ok: false, code: 'EXCLUSION.OS_LOCK_NOT_HELD' }), // the D3.9 pure decision never accepts an exclusion; the live path is live-assembly.mjs (Gamma E-3)
+const realEnv = { ports: Object.freeze(portsWithinCeiling()), milestone: (activation) => milestoneState(START_MILESTONE, activation, GATES), exclusion: () => ({ ok: false, code: 'EXCLUSION.OS_LOCK_NOT_HELD' }), // the D3.9 pure decision never accepts an exclusion; the live path is live-assembly.mjs (Gamma E-3)
   runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: decodeURIComponent(V3_ROOT.pathname.replace(/^\/([A-Za-z]:)/, '$1')) }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
   effectGate: (g, activation) => (!(EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0) ? { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' } : g.activation === activation ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_OTHER_ACTIVATION' }), portMinted: (a) => MINTED_PORTS.has(a) }
 export const assembleTrusted = (parts) => evaluateAssembly(parts, realEnv)
