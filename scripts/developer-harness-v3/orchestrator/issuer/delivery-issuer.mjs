@@ -25,6 +25,7 @@ import { branchFor } from '../delivery/state.mjs'
 import { acquisitionOf, checkIssuerParams, isReaderFactSource, isReaderGitFacts, isReaderView, viewProvenance } from '../reader/reader-facts.mjs'
 import { p10BlobFor } from '../release/release-contract.mjs'
 import { PACKAGE_DOMAIN } from '../delivery/approval.mjs'
+import { MILESTONE_CEILING, classOf, documentClassOfDomain, withinCeiling } from '../milestones.mjs'
 
 export const DELIVERY_OPS = Object.freeze({
   delivery_verifier: Object.freeze(['observe_intent', 'observe_delivery', 'observe_main', 'observe_merge_strategy', 'ci_failure_details', 'staging_failure_details', 'issue_ci_gate', 'issue_ci_failure_diagnosis', 'issue_staging_admission', 'issue_staging_gate', 'issue_delivery_verification']),
@@ -102,12 +103,21 @@ export class DeliveryIssuer {
   }
   close() { this.store.close() }
 
+  /**
+   * Doc 94 D6 — the highest milestone this issuer serves, per KIND of question ('issuer_operation', 'evidence', 'document'). Only a SUBCLASS is ever asked (the simulation: orchestrator/sim/sim-issuer.mjs, and tests);
+   * the exact class, the only one issuer/independent-issuer.mjs builds, reads MILESTONE_CEILING itself in #within, so neither an option nor a property set on the instance raises it.
+   */
+  ceilingFor(_kind) { return MILESTONE_CEILING }
+  #within(kind, cls) { return withinCeiling(cls, Object.getPrototypeOf(this) === DeliveryIssuer.prototype ? MILESTONE_CEILING : this.ceilingFor(kind)) }
+
   async handle(op, params = {}) {
     const ext = this.extensions.find((e) => e.ops?.[this.identity]?.includes(op))
     if (!DELIVERY_OPS[this.identity].includes(op) && !ext) return refuse('ISSUER.OPERATION_NOT_PERMITTED_FOR_IDENTITY')
+    const grant = ext ? EXTENSION_GRANTS[op] : null; if (ext && !grant) return refuse('ISSUER.EXTENSION_OP_NOT_GRANTED')
+    if (!this.#within('issuer_operation', classOf('issuer_operation', op))) return refuse('MILESTONE.ABOVE_CEILING') // doc 94 D6: whatever the policy, the grant table or an extension says; also an operation that only signs an observation
     if (this.independentFacts) { const pc = checkIssuerParams(op, params); if (!pc.ok) return refuse(pc.code, pc.key ?? null) } // WP-D: identifiers only; a controller can name WHAT to look at, never what is true
     try {
-      if (ext) { const grant = EXTENSION_GRANTS[op]; if (!grant) return refuse('ISSUER.EXTENSION_OP_NOT_GRANTED'); return await ext.handle(op, params, this.#capability(op, grant)) }
+      if (ext) return await ext.handle(op, params, this.#capability(op, grant))
       const fn = this[`op_${op}`]; return fn ? await fn.call(this, params) : refuse('ISSUER.UNKNOWN_OPERATION')
     } catch (e) { return refuse(e?.rate_limited ? 'GITHUB.RATE_LIMITED' : 'ISSUER.INTERNAL_ERROR', String(e?.code ?? e?.message ?? '').slice(0, 60), e?.reset_at ?? null) }
   }
@@ -124,7 +134,7 @@ export class DeliveryIssuer {
       checkpoints: grant.checkpoints === true ? Object.freeze({ latest: () => this.#cpLatest(), put: (details, env) => this.#cpPut(details, env) }) : null,
       restoreSeals: grant.restoreSeals === true ? Object.freeze({ get: (epoch) => this.#sealGet(epoch), latest: () => this.#sealLatest(), put: (epoch, env, at, inv) => this.#sealPut(epoch, env, at, inv), inventory: (epoch) => this.#sealInventory(epoch) }) : null,
       restoreAuthorities: grant.restoreSeals === true ? this.restoreAuthorities : Object.freeze([]), revocationWitness: grant.restoreSeals === true ? this.revocationWitness : null, restoreEpoch: grant.restoreSeals === true ? this.restoreEpochWitness : null,
-      signDocument: (domain, doc) => (EXTENSION_DOMAINS.includes(domain) && grant.domains.includes(domain) ? this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) : refuse('ISSUER.DOMAIN_NOT_ALLOWED')) })
+      signDocument: (domain, doc) => { if (!EXTENSION_DOMAINS.includes(domain) || !grant.domains.includes(domain)) return refuse('ISSUER.DOMAIN_NOT_ALLOWED'); if (!this.#within('document', documentClassOfDomain(domain))) return refuse('MILESTONE.ABOVE_CEILING'); return this.#sign(Buffer.from(`${domain}${canonicalize(doc)}`, 'utf8')) } })
   }
   /**
    * D3.9 R-58 — the issuer's OWN durable record that IT issued evidence of `type` for `subjectKey` (or one of its bounded successors `#rN`), read from the issuer's own store — never from the controller's ledger.
@@ -177,6 +187,7 @@ export class DeliveryIssuer {
   }
   /** Evidence, at most once per subject while live (an expired one is re-issued under a successor subject; the controller accepts each nonce once). */
   #emit(type, subjectKey, t, fields, bundle = null) {
+    if (!this.#within('evidence', classOf('evidence', type))) return refuse('MILESTONE.ABOVE_CEILING') // doc 94 D6: by TYPE, because the policy names issuers for M2 / M3 evidence too; before the store is read
     if (!Object.hasOwn(this.policy.contract.evidence_types, type)) return refuse('ISSUER.EVIDENCE_TYPE_NOT_IN_POLICY')
     if (!this.policy.contract.evidence_types[type].issuers.includes(this.identity)) return refuse('ISSUER.NOT_AN_ISSUER_OF_TYPE')
     let key = subjectKey

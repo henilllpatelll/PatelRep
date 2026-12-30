@@ -19,7 +19,7 @@ import { createAccountService } from '../transports/account-service.mjs'
 import { createPortTransport } from '../transports/account-port-transport.mjs'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { ROLE_TOKEN_PERMISSIONS } from '../transports/github/app-token.mjs'
-import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
+import { brokerHandlersOfAnyMilestone } from '../transports/github/broker-handlers.mjs'
 import { approvalWorld } from './support/approval-fixture.mjs'
 import { createNotifierHandlers, isStaticNotice } from '../transports/notifier/telegram-notifier.mjs'
 import { assembleReader } from '../transports/reader/reader-assembly.mjs'
@@ -146,7 +146,7 @@ test('END TO END (inert): controller IPC client -> loopback account services -> 
     if (p === `/repos/${REPO}/git/commits/${merge}`) return reply(200, { parents: [{ sha: base }, { sha: head }] })
     return reply(404, {}) }
   const fence = { admit: (g) => (g && g.gen === 7 ? { ok: true, generation: 7 } : { ok: false, code: 'GENERATION.STALE' }) }
-  const merger = createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: createBrokerHandlers({ role: 'merge', client: createGitHubClient({ repository: REPO, token: async () => GH_TOKEN, fetchImpl: mergeFetch }), approvals: approved.verifier }) })
+  const merger = createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: brokerHandlersOfAnyMilestone({ role: 'merge', client: createGitHubClient({ repository: REPO, token: async () => GH_TOKEN, fetchImpl: mergeFetch }), approvals: approved.verifier }) })
   const tg = telegram(); const notifier = createAccountService({ admission: OPEN, role: 'notifier', account: 'dh3-notifier', fence, clientVerifier: OK, handlers: createNotifierHandlers({ botTokenFile: botFile(), chatId: 4242, fetchImpl: tg.fetchImpl }) })
   const eps = { r: endpoint(), m: endpoint(), n: endpoint() }
   await reader.service.listen(eps.r); await merger.listen(eps.m); await notifier.listen(eps.n)

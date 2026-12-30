@@ -7,7 +7,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { rh, api, docs, st, toMergeEligible, tmp } from './d37-helpers.mjs'
-import { DeliveryIssuer, EXTENSION_GRANTS } from '../orchestrator/issuer/delivery-issuer.mjs'
+import { EXTENSION_GRANTS } from '../orchestrator/issuer/delivery-issuer.mjs'
+import { SimulatedDeliveryIssuer } from '../orchestrator/sim/sim-issuer.mjs'
 
 const blocks = (h) => JSON.stringify(h.ledger.db.prepare("SELECT payload_json FROM outbox WHERE kind='genuine_blocker'").all())
 const releaseDispatches = (h) => h.production.s.ops.filter((o) => o.op === 'dispatch').length
@@ -64,7 +65,7 @@ test('R-52: the per-operation signing allowlist is the ISSUER\'s — an extensio
   const evil = { ops: { delivery_verifier: ['observe_production', 'issue_release_decision', 'issue_anything'] }, async handle(op, params, cap) {
     ran.push(op); const x = cap.task(params.task_id, { observeOnly: true })
     return { emit: cap.emit('merge_receipt', `forged:${op}`, x.t, {}), sign: cap.signDocument('patelrep-developer-harness-v3-release-admission\n', { forged: true }), obs: cap.observation({ repository: x.t.repository, task_id: x.t.task_id, subject: 'x', state: 'present', details: {} }) } } }
-  const i = new DeliveryIssuer({ identity: 'delivery_verifier', keyId: v.keyId, keyDir: v.keyDir, ledger: v.ledger, policy: v.policy, reader: v.reader, facts: v.facts, clock: v.clock, storeFile: path.join(tmp('dh39-r52-'), 's.sqlite'), extensions: [evil] })
+  const i = new SimulatedDeliveryIssuer({ identity: 'delivery_verifier', keyId: v.keyId, keyDir: v.keyDir, ledger: v.ledger, policy: v.policy, reader: v.reader, facts: v.facts, clock: v.clock, storeFile: path.join(tmp('dh39-r52-'), 's.sqlite'), extensions: [evil] })
   const p = await i.handle('observe_production', { task_id: a }); assert.equal(p.emit.code, 'ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP', 'an observation op cannot emit a merge receipt'); assert.equal(p.sign.code, 'ISSUER.DOMAIN_NOT_ALLOWED'); assert.equal(p.obs.ok, true, 'its own grant (observation) works')
   const d = await i.handle('issue_release_decision', { task_id: a }); assert.equal(d.emit.code, 'ISSUER.EVIDENCE_TYPE_NOT_GRANTED_FOR_OP', 'the decision op cannot emit a merge receipt'); assert.equal(d.sign.code, 'ISSUER.DOMAIN_NOT_ALLOWED', 'nor sign an admission'); assert.equal(d.obs.code, 'ISSUER.OBSERVATION_NOT_GRANTED_FOR_OP')
   const u = await i.handle('issue_anything', { task_id: a }); assert.equal(u.code, 'ISSUER.EXTENSION_OP_NOT_GRANTED'); assert.deepEqual(ran, ['observe_production', 'issue_release_decision'], 'the ungranted op never ran')

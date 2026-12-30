@@ -7,7 +7,7 @@ import path from 'node:path'
 import { APPROVAL_EVIDENCE, MAX_EFFECT_ARGS_BYTES, PACKAGE_DOMAIN, buildEffectArgs, collectApproval, createApprovalVerifier, isApprovalVerifier } from '../orchestrator/delivery/approval.mjs'
 import { PACKAGE_DOMAIN as ISSUER_DOMAIN, PUBLISHER_AUTHOR } from '../orchestrator/issuer/delivery-issuer.mjs'
 import { secretMaterialProblems } from '../orchestrator/live/custody.mjs'
-import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
+import { brokerHandlersOfAnyMilestone, createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
 import { createGitHubClient } from '../transports/github/github-client.mjs'
 import { createPublicKey, verify as verifySignature } from 'node:crypto'
 import { canonicalize, digestOf } from '../lib/canonical.mjs'
@@ -43,7 +43,7 @@ function github(f = F, { pr = {} } = {}) {
   return { writes, client: createGitHubClient({ repository: REPO, token: async () => `ghs_${'T'.repeat(36)}`, fetchImpl }) }
 }
 const OPS = { merge_pull: ['merge', 'merger', (a) => ({ number: 7, sha: F.head_sha, merge_method: 'merge', approval: a })], mark_ready: ['publisher', 'publisher', (a) => ({ number: 7, approval: a })] }
-async function run(op, w, a, f = F, o = {}) { const g = github(f, o); const [role, port, args] = OPS[op]; const h = createBrokerHandlers({ role, client: g.client, approvals: w.verifier }); try { return { r: await h[port][op](args(a), {}), writes: g.writes } } catch (e) { return { e, writes: g.writes } } }
+async function run(op, w, a, f = F, o = {}) { const g = github(f, o); const [role, port, args] = OPS[op]; const h = (role === 'publisher' ? createBrokerHandlers : brokerHandlersOfAnyMilestone)({ role, client: g.client, approvals: w.verifier }); try { return { r: await h[port][op](args(a), {}), writes: g.writes } } catch (e) { return { e, writes: g.writes } } }
 async function refused(op, w, a, code, f, o) { const x = await run(op, w, a, f, o); assert.equal(x.e?.code, `BROKER.REFUSED:${op.toUpperCase()}.${code}`.slice(0, 80), code); assert.equal(x.e.certain, true, 'a certain refusal'); assert.deepEqual(x.writes, [], `${code}: nothing was written`) }
 
 test('BROKER APPROVAL: a complete signed approval of the exact head is accepted by both brokers; without a verifier under a SIGNED policy neither broker is built', async () => {
@@ -53,9 +53,9 @@ test('BROKER APPROVAL: a complete signed approval of the exact head is accepted 
   // mark_ready is judged against the package's base, not live main: main may have moved since (a merge may not)
   const moved = { ...F, main_sha: SHA('f') }; assert.equal((await run('mark_ready', w, w.approval('mark_ready'), moved)).e, undefined); await refused('merge_pull', w, w.approval('merge_pull'), 'APPROVAL.MAIN_MOVED', moved)
   const { client } = github()
-  for (const role of ['merge', 'publisher']) for (const approvals of [undefined, null, {}, { verify: () => ({ ok: true }) }, { ...w.verifier }]) assert.throws(() => createBrokerHandlers({ role, client, approvals }), (e) => e.code === 'BROKER.NO_APPROVAL_VERIFIER' && e.certain === true)
+  for (const role of ['merge', 'publisher']) for (const approvals of [undefined, null, {}, { verify: () => ({ ok: true }) }, { ...w.verifier }]) assert.throws(() => brokerHandlersOfAnyMilestone({ role, client, approvals }), (e) => e.code === 'BROKER.NO_APPROVAL_VERIFIER' && e.certain === true)
   assert.equal(isApprovalVerifier(w.verifier), true); assert.throws(() => createApprovalVerifier({ policy: buildPolicy().policy }), /APPROVAL\.POLICY_NOT_SIGNED/, 'a merely loaded policy'); assert.throws(() => createApprovalVerifier({ policy: { ...w.policy } }), /APPROVAL\.POLICY_NOT_SIGNED/, 'a copy'); assert.throws(() => createApprovalVerifier(), /APPROVAL\.POLICY_NOT_SIGNED/)
-  assert.ok(createBrokerHandlers({ role: 'production_release', client }).releaser, 'the dispatch brokers send nothing and need none')
+  assert.ok(brokerHandlersOfAnyMilestone({ role: 'production_release', client }).releaser, 'the dispatch brokers send nothing and need none')
 })
 
 test('BROKER APPROVAL: exactly the required evidence types, one envelope each â€” missing, duplicate, extra and unknown refuse with nothing sent', async () => {
@@ -71,7 +71,7 @@ test('BROKER APPROVAL: exactly the required evidence types, one envelope each â€
   }
   assert.deepEqual(APPROVAL_EVIDENCE, { merge_pull: ['delivery_verification', 'independent_review', 'security_review', 'ci_gate', 'staging_gate'], mark_ready: ['independent_review', 'security_review', 'ci_gate'], push_ref: ['test_results', 'independent_review', 'security_review'] })
   const none = await run('merge_pull', w, w.approval('merge_pull')); assert.equal(none.e, undefined)
-  const g = github(); const h = createBrokerHandlers({ role: 'merge', client: g.client, approvals: w.verifier }); await assert.rejects(h.merger.merge_pull({ number: 7, sha: F.head_sha, merge_method: 'merge' }, {}), /MERGE_PULL\.ARGS/)
+  const g = github(); const h = brokerHandlersOfAnyMilestone({ role: 'merge', client: g.client, approvals: w.verifier }); await assert.rejects(h.merger.merge_pull({ number: 7, sha: F.head_sha, merge_method: 'merge' }, {}), /MERGE_PULL\.ARGS/)
 })
 
 test('BROKER APPROVAL: a validly signed envelope that does not PASS, is stale, forged, from another key, task, fence, base, head or tree refuses; the two reviews must be different sessions', async () => {

@@ -10,7 +10,7 @@ import { createReaderHandlers } from '../../transports/github/reader-handlers.mj
 import { createProductionModel, fileHealthStore } from '../../transports/github/production-view.mjs'
 import { createRemoteStateReader } from '../../orchestrator/live/remote-state.mjs'
 import { createReaderFactSource, createReaderGitFacts } from '../../orchestrator/reader/reader-facts.mjs'
-import { DeliveryIssuer } from '../../orchestrator/issuer/delivery-issuer.mjs'
+import { SimulatedDeliveryIssuer } from '../../orchestrator/sim/sim-issuer.mjs' // the DeliveryIssuer under the simulation's ceiling: these worlds merge and release
 import { RESTORE_SEAL_READER_EXTENSION, createReleaseReaderExtension } from '../../orchestrator/issuer/release-reader.mjs'
 import { Ledger } from '../../orchestrator/ledger/ledger.mjs'
 import { createFacts } from '../../orchestrator/sim/facts-sim.mjs'
@@ -33,7 +33,7 @@ export function attachLiveReader(h, { faults = {}, maxViewAgeMs = 60_000 } = {})
   const old = h.issuers.delivery_verifier; const ext = old.extensions.find((e) => Array.isArray(e?.p10WorkflowBlobs)) // the SAME release-reader contract as the simulated reader
   old.close() // the reader process restarts with the live composition: the SAME durable store (delivery-harness.mjs names it), key and policy
   const ro = Ledger.openReadOnly(h.dirs.ledger, { clock })
-  issuer = new DeliveryIssuer({ identity: 'delivery_verifier', keyId: h.pol.keyIds.delivery_verifier, keyDir: h.dirs.keys, ledger: ro, policy: h.policy, reader: source,
+  issuer = new SimulatedDeliveryIssuer({ identity: 'delivery_verifier', keyId: h.pol.keyIds.delivery_verifier, keyDir: h.dirs.keys, ledger: ro, policy: h.policy, reader: source,
     facts: createReaderGitFacts(createFacts({ sim_world_dir: h.dirs.world })), clock, storeFile: path.join(h.dirs.issuer, 'delivery-delivery_verifier.sqlite'), extensions: [ext ?? createReleaseReaderExtension(), RESTORE_SEAL_READER_EXTENSION],
     p10WorkflowBlobs: old.p10WorkflowBlobs, restoreAuthorities: [h.restoreAuthority.authority], restoreEpochWitness: (id) => h.restoreAuthority.attestEpoch({ ledgerIdentity: id, at: clock() }), independentFacts: true })
   const log = []; let closed = false

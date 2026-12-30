@@ -16,6 +16,7 @@
 // Answers are the normalized objects the controllers confirm (delivery/effect-subjects.mjs confirmResponse); they never contain a token or a GitHub message.
 import { githubError, repoPath } from './github-client.mjs'
 import { isApprovalVerifier } from '../../orchestrator/delivery/approval.mjs'
+import { ceilingAllows } from '../../orchestrator/milestones.mjs'
 
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const SHA = /^[0-9a-f]{40}$/
@@ -38,8 +39,16 @@ export const bodyForDigest = (digest) => `PatelRep Developer Harness V3 delivery
 
 /** The roles whose handlers verify signed approval; without a verifier they are never built. */
 const APPROVED_ROLES = Object.freeze(['publisher', 'merge'])
-/** @param {{role:string, client:ReturnType<import('./github-client.mjs').createGitHubClient>, approvals?:ReturnType<import('../../orchestrator/delivery/approval.mjs').createApprovalVerifier>}} o  @returns {Record<string, Record<string, Function>>} handlers for createAccountService */
+/**
+ * The brokers this code may ever build: a role above the milestone ceiling (merge, production_release, production_recovery; also an unknown role) is refused before anything else is looked at (doc 94 D6).
+ * @param {{role:string, client:ReturnType<import('./github-client.mjs').createGitHubClient>, approvals?:ReturnType<import('../../orchestrator/delivery/approval.mjs').createApprovalVerifier>}} o  @returns {Record<string, Record<string, Function>>} handlers for createAccountService
+ */
 export function createBrokerHandlers({ role, client, approvals = null }) {
+  if (!ceilingAllows('role', role)) throw githubError('MILESTONE.ABOVE_CEILING', { certain: true })
+  return brokerHandlersOfAnyMilestone({ role, client, approvals })
+}
+/** The handlers WITHOUT the ceiling question. Exported for the tests of the M2 / M3 handlers only; no program names it (static test: tests/v4e-service-admission.test.mjs). */
+export function brokerHandlersOfAnyMilestone({ role, client, approvals = null }) {
   if (APPROVED_ROLES.includes(role) && !isApprovalVerifier(approvals)) throw githubError('BROKER.NO_APPROVAL_VERIFIER', { certain: true })
   const R = client.repository; const p = (...s) => repoPath(R, ...s)
   /** an OPEN V3 pull request of this repository (head dh3/*, base main) — everything the publisher may touch after creating it */

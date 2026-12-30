@@ -9,16 +9,22 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ACTIVATION_SOURCE_BRAND } from '../orchestrator/effects/brands.mjs'
+import { CheckpointStore } from '../orchestrator/issuer/checkpoint-signer.mjs'
+import { DELIVERY_OPS, DeliveryIssuer, EXTENSION_DOMAINS, EXTENSION_GRANTS } from '../orchestrator/issuer/delivery-issuer.mjs'
+import { createIndependentDeliveryIssuer } from '../orchestrator/issuer/independent-issuer.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { CAPABILITY, classOf } from '../orchestrator/milestones.mjs'
+import { createReaderFactSource, createReaderGitFacts } from '../orchestrator/reader/reader-facts.mjs'
 import { createAccountService } from '../transports/account-service.mjs'
 import { openAdmission, serviceAdmission } from '../transports/activation-guard.mjs'
 import { FRAME_VERSION, FrameDecoder, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, encodeFrame } from '../transports/frame.mjs'
 import { createIpcClient } from '../transports/ipc-client.mjs'
+import { brokerHandlersOfAnyMilestone, createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
 import { loadPolicyForRoles } from '../transports/service-common.mjs'
 import { createSupervisorHandlers } from '../transports/supervisor/supervisor-handlers.mjs'
 import { channelEnd } from '../transports/supervisor/vm-backend.mjs'
+import { api, rh } from './d37-helpers.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
 
@@ -107,6 +113,59 @@ test('a role above the milestone ceiling gets no authority: refused before anyth
   const nothing = new Proxy({}, { get: (_, k) => { throw new Error(`read: ${String(k)}`) } }); const load = (roles) => loadPolicyForRoles({ config: nothing, trustRoot: {}, P: nothing, roles })
   for (const r of ['merge', 'production_release', 'production_recovery', 'no_such_role']) for (const roles of [[r], ['delivery_verifier', r]]) assert.deepEqual(load(roles), { ok: false, code: `MILESTONE.ABOVE_CEILING:${r}` })
   for (const roles of [['worker_supervisor', 'review_supervisor'], ['delivery_verifier'], ['acceptance_client', 'delivery_verifier'], ['publisher'], ['notifier']]) assert.deepEqual(load(roles), { ok: false, code: 'SERVICE.TRUST_ROOT_REFUSED' }, 'at or below it: the next check decides')
+})
+
+/** The issuers of one simulated world, every one with the same extension: it answers each granted operation and tries to emit and to sign the FIRST type and domain of that operation's grant. */
+async function issuerWorld(t) {
+  const h = await rh(); const id = api(h); const v = h.issuers.delivery_verifier; const dir = mkdtempSync(path.join(os.tmpdir(), 'v4e-iss-')); const open = []; const ran = []; let n = 0
+  t.after(() => { for (const i of open) i.close(); h.close(); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }) })
+  const spy = { ops: { delivery_verifier: Object.keys(EXTENSION_GRANTS) }, async handle(op, params, cap) {
+    ran.push(op); const g = EXTENSION_GRANTS[op]; const x = cap.task(params.task_id, { observeOnly: true }); const type = g.evidence[0]; n += 1
+    return { ok: true, emit: type ? cap.emit(type, `v4e:${n}`, x.t, {}) : null, emitDocument: type ? cap.emitDocument(type, `v4e:doc:${n}`, x.t, {}, { a: 1 }) : null, sign: g.domains[0] ? cap.signDocument(g.domains[0], { a: 1 }) : null } } }
+  const o = () => ({ identity: 'delivery_verifier', keyId: v.keyId, keyDir: v.keyDir, ledger: v.ledger, policy: v.policy, clock: v.clock, storeFile: path.join(dir, `s${open.length}.sqlite`), extensions: [spy] })
+  const add = (i) => { open.push(i); return i }; const issued = (i) => i.store.prepare('SELECT COUNT(*) c FROM issued').get().c + i.store.prepare('SELECT COUNT(*) c FROM issued_documents').get().c
+  /** the class under a ceiling per kind of question: only the kinds named in `raised` are opened to M3 */
+  const under = (raised) => { const C = class extends DeliveryIssuer { ceilingFor(kind) { return raised.includes(kind) ? 'M3' : super.ceilingFor(kind) } }; return add(new C({ ...o(), reader: v.reader, facts: v.facts })) }
+  return { h, id, v, dir, ran, o, add, issued, under }
+}
+const ABOVE = 'MILESTONE.ABOVE_CEILING'; const opsOf = (...classes) => Object.keys(EXTENSION_GRANTS).filter((op) => classes.includes(classOf('issuer_operation', op)))
+
+test('the issuer refuses every operation above the ceiling itself, also one that only signs an observation; no option and no property of the instance raises it, and the reader factory builds exactly this class', async (t) => {
+  const w = await issuerWorld(t); const above = opsOf('M2', 'M3'); const below = opsOf('M1'); assert.equal(above.length, 9); assert.deepEqual(below, ['observe_restore_seal', 'observe_ledger_checkpoint'])
+  const exact = w.add(new DeliveryIssuer({ ...w.o(), reader: w.v.reader, facts: w.v.facts, ceilingFor: () => 'M3', ceiling: 'M3' }))
+  const store = CheckpointStore.initialize(path.join(w.dir, 'state'), { ledgerIdentity: w.h.ledger.meta('ledger_id') })
+  const source = createReaderFactSource({ read: () => w.v.reader.view(), jobLog: () => null, repository: w.v.reader.view().repository })
+  const reader = w.add(createIndependentDeliveryIssuer({ ...w.o(), readerSource: source, gitFacts: createReaderGitFacts(w.v.facts), checkpointStore: store, ceilingFor: () => 'M3' })); assert.equal(Object.getPrototypeOf(reader), DeliveryIssuer.prototype)
+  for (const i of [exact, reader]) {
+    for (const shadow of [false, true]) { if (shadow) i.ceilingFor = () => 'M3'; w.ran.length = 0; for (const op of above) assert.deepEqual(await i.handle(op, { task_id: w.id }), { ok: false, code: ABOVE, more: [] }, op); assert.deepEqual(w.ran, [], 'the extension never ran') }
+    for (const op of below) assert.equal((await i.handle(op, {})).ok, true, op); assert.deepEqual(w.ran, below, 'what belongs to M1 still runs'); assert.equal(w.issued(i), 0)
+    const main = await i.handle('observe_main', {}); assert.equal(main.ok, true, main.code)
+  }
+  for (const ops of Object.values(DELIVERY_OPS)) for (const op of ops) assert.equal(classOf('issuer_operation', op), 'M1', op) // the issuer's own operations all belong to M1: nothing of today's delivery is lost
+})
+
+test('the issuer refuses evidence types and documents above the ceiling on their own: with the operation let through, and with each of the two let through alone', async (t) => {
+  const w = await issuerWorld(t); const signing = opsOf('M2', 'M3').filter((op) => EXTENSION_GRANTS[op].evidence.length); assert.equal(signing.length, 7); assert.deepEqual(signing.map((op) => EXTENSION_GRANTS[op].domains[0]).sort(), [...EXTENSION_DOMAINS].sort(), 'every document domain is tried')
+  const codes = (r) => ['emit', 'emitDocument', 'sign'].map((k) => (r[k].ok ? 'ok' : r[k].code))
+  for (const [raised, want, rows] of [[['issuer_operation'], [ABOVE, ABOVE, ABOVE], 0], [['issuer_operation', 'evidence'], ['ok', 'ok', ABOVE], 21], [['issuer_operation', 'document'], [ABOVE, ABOVE, 'ok'], 0], [['issuer_operation', 'evidence', 'document'], ['ok', 'ok', 'ok'], 21]]) {
+    const i = w.under(raised); for (const op of signing) assert.deepEqual(codes(await i.handle(op, { task_id: w.id })), want, `${raised}: ${op}`)
+    assert.equal(w.issued(i), rows, `${raised}: a refused type leaves nothing in the store (two envelopes and one document per operation otherwise)`)
+  }
+  for (const answer of [undefined, null, 'M4', 'owner', 3, true]) { const C = class extends DeliveryIssuer { ceilingFor() { return answer } }; const i = w.add(new C({ ...w.o(), reader: w.v.reader, facts: w.v.facts })); for (const op of ['issue_merge_receipt', 'observe_main']) assert.equal((await i.handle(op, { task_id: w.id })).code, ABOVE, `an unknown ceiling allows nothing: ${answer}`) }
+})
+
+test('no broker is built for a role above the ceiling, before the client or the approvals are looked at; the publisher still needs its verifier', () => {
+  const nothing = new Proxy({}, { get: (_, k) => { throw new Error(`read: ${String(k)}`) } }); const code = (c) => (e) => { assert.deepEqual([e.code, e.certain], [c, true]); return true }
+  for (const role of ['merge', 'production_release', 'production_recovery', 'no_such_role', undefined, null, '__proto__']) assert.throws(() => createBrokerHandlers({ role, client: nothing, approvals: nothing }), code(ABOVE), String(role))
+  assert.throws(() => createBrokerHandlers({ role: 'publisher', client: nothing }), code('BROKER.NO_APPROVAL_VERIFIER')); assert.ok(brokerHandlersOfAnyMilestone({ role: 'production_release', client: { repository: 'a/b' } }).releaser, 'control: only the ceiling refused it')
+})
+
+test('only the simulation and the tests name another ceiling for the issuer or build a broker without the question', () => {
+  const rel = (f) => path.relative(V3, f).split(path.sep).join('/'); const code = (f) => readFileSync(path.join(V3, f), 'utf8').replace(/^\s*(\/\/|\/?\*).*$/gm, '')
+  const files = readdirSync(V3, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => rel(path.join(e.parentPath, e.name))).filter((f) => !/^(tests|node_modules|ops\/sim)\//.test(f)); assert.ok(files.length > 150)
+  const users = (re) => files.filter((f) => re.test(code(f))).sort()
+  assert.deepEqual(users(/\bceilingFor\b/), ['orchestrator/issuer/delivery-issuer.mjs', 'orchestrator/sim/sim-issuer.mjs']); assert.deepEqual(users(/\bextends DeliveryIssuer\b/), ['orchestrator/sim/sim-issuer.mjs']); assert.deepEqual(users(/sim-issuer\.mjs|SimulatedDeliveryIssuer/), ['orchestrator/sim/delivery-harness.mjs', 'orchestrator/sim/sim-issuer.mjs'])
+  assert.deepEqual(users(/\bnew DeliveryIssuer\(/), ['orchestrator/issuer/independent-issuer.mjs'], 'one production builder'); assert.deepEqual(users(/\bbrokerHandlersOfAnyMilestone\b/), ['transports/github/broker-handlers.mjs'])
 })
 
 test('the end of a test job: closed, out of time or stopped by the signal; the last two end the job, and no listener is left behind', async () => {

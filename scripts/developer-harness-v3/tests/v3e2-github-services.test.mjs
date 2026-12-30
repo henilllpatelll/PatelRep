@@ -10,7 +10,7 @@ import path from 'node:path'
 import { createGitHubClient, mapBounded } from '../transports/github/github-client.mjs'
 import { ROLE_TOKEN_PERMISSIONS, createInstallationTokenProvider } from '../transports/github/app-token.mjs'
 import { redact } from '../orchestrator/delivery/diagnostics.mjs'
-import { createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
+import { brokerHandlersOfAnyMilestone, createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
 import { PRODUCTION_MODES, READER_DEFAULTS, READER_WORKFLOWS, createReaderHandlers, parseClaimDocument } from '../transports/github/reader-handlers.mjs'
 import { createRemoteStateReader } from '../orchestrator/live/remote-state.mjs'
 import { completeListing, jobFactsProblems } from '../orchestrator/live/reader-jobs.mjs'
@@ -113,7 +113,7 @@ const APPROVED = approvalWorld({ repository: REPO, number: 7, branch: 'dh3/task-
 /** a publication of `sha` by the task that owns `branch`; the fake GitHub holds every commit c…c with the tree SHA('d') */
 const PUSH = (task, sha) => APPROVED.approval('push_ref', { over: Object.fromEntries(['test_results', 'independent_review', 'security_review'].map((t) => [t, { task_id: task, candidate_sha: sha }])) })
 const approvalFacts = (r) => (r.method !== 'GET' ? null : ['2', '3', '4'].some((c) => r.path.endsWith(`/git/commits/${SHA(c)}`)) ? reply(200, { sha: r.path.split('/').at(-1), tree: { sha: SHA('d') } }) : r.path.endsWith(`/git/commits/${SHA('b')}`) ? reply(200, { sha: SHA('b'), tree: { sha: SHA('d') } }) : r.path.endsWith('/git/ref/heads/main') ? reply(200, { object: { sha: SHA('a') } }) : null)
-const broker = (role, routes) => { const { f, c } = client(async (r) => approvalFacts(r) ?? routes(r)); return { f, h: createBrokerHandlers({ role, client: c, approvals: APPROVED.verifier }) } }
+const broker = (role, routes) => { const { f, c } = client(async (r) => approvalFacts(r) ?? routes(r)); return { f, h: (role === 'publisher' ? createBrokerHandlers : brokerHandlersOfAnyMilestone)({ role, client: c, approvals: APPROVED.verifier }) } }
 
 test('publisher: dh3/* refs only, never forced (create-only or a move from EXACTLY the observed sha), V3 pull requests only; refusals are certain and send nothing', async () => {
   const world = { ref: SHA('1') }
