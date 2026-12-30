@@ -44,6 +44,12 @@ test('E-13 notifier live entry: runtime validated, its OWN durable generation fe
   const none = await entry('notifier-none'); assert.equal(none.ok, true); assert.equal(none.acceptance, false); assert.equal(none.notice.complete, false)
   const np = await entry('notifier-no-principal'); assert.deepEqual([np.ok, np.code], [false, 'ACCEPTANCE.PRINCIPAL_NOT_PROVISIONED'])
 })
+test('E-13 notifier live entry under the policy of M1 (15 roles, none above the ceiling): it serves and delivers the notice; without its own account (within M1) the service itself refuses (doc 94 D6)', async () => {
+  const roles = ['acceptance_client', 'controller', 'delivery_verifier', 'issuer_generation', 'issuer_independent_review', 'issuer_restore_admission', 'issuer_revocation', 'issuer_security_review', 'issuer_task_ingress', 'issuer_tests', 'issuer_trusted_publisher', 'notifier', 'publisher', 'review_supervisor', 'worker_supervisor']
+  const s = await entry('notifier-m1'); assert.equal(s.ok, true, brief(s)); assert.deepEqual(s.policy_roles, roles, 'the policy used has exactly the 15 roles of M1, none of merge, production_release, production_recovery')
+  assert.equal(s.notice.complete, true, JSON.stringify(s.notice)); assert.deepEqual(s.notice.bodies[0], { delivered: true }); assert.deepEqual(s.sent, [{ host: 'api.telegram.org', chat: 4242 }])
+  const m = await entry('notifier-m1-missing'); assert.deepEqual([m.ok, m.code], [false, 'PIPE.ROLE_NOT_PROVISIONED'], brief(m)); assert.equal(m.policy_roles.length, 14); assert.equal(m.policy_roles.includes('notifier'), false); assert.equal(m.sent, undefined, 'nothing was served, nothing sent')
+})
 
 test('E-13 service entries fail closed before anything is served: a non-policy authority, an unvalidated runtime, an unprovisioned or misconfigured account; the production layer stays inactive', async () => {
   const f = inertWorker(); try {

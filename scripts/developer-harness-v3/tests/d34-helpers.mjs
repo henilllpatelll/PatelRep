@@ -27,12 +27,12 @@ export const CHILD_ENV = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTE
  * Gamma E-5: the SIGNED test policy of a harness root (created once, reloaded on restart): the D3.4 test issuer keys (plus test keys for the two identities the sim policy lacks), a synthetic owner root, and a
  * live authority whose provisioning record carries every custody class with per-root handles and whose pipe-helper pin is the kernel-simulation stub. Pass `makePolicy` to createHarness.
  */
-export function signedTestPolicy(root) {
+export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS } = {}) {
   const keyDir = path.join(root, 'keys-outside-repo'); mkdirSync(keyDir, { recursive: true }); const file = path.join(root, 'signed-policy.json')
   if (!existsSync(file)) {
     const base = makeTestPolicy({ keyDir }); const trusted_keys = structuredClone(base.bundle.trusted_keys); const keyIds = { ...base.keyIds }
     for (const identity of ['task_ingress', 'trusted_publisher']) { const g = generateIssuerKey({ identity, keyId: `test-${identity.replace(/_/g, '-')}`, keyDir, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(g.code); const { key_id, ...rest } = g.entry; trusted_keys[key_id] = rest; keyIds[identity] = key_id }
-    const tag = randomBytes(3).toString('hex'); const accounts = structuredClone(SYNTH_ACCOUNTS); for (const r of Object.values(accounts.roles)) r.handle_id = `${r.handle_id}-${tag}`
+    const tag = randomBytes(3).toString('hex'); const accounts = structuredClone(provisioned); for (const r of Object.values(accounts.roles)) r.handle_id = `${r.handle_id}-${tag}`
     const stub = kernelPipeStub(root, { sids: Object.fromEntries(Object.values(accounts.roles).map((r) => [r.handle_id, r.sid])), controllerSid: accounts.controller_sid })
     const contract = structuredClone(base.bundle.contract); const ownerRoot = keyPair()
     contract.owner_root_of_trust = { key_id: TEST_ROOT_KEY_ID, alg: 'ed25519', public_key: ownerRoot.spki }; contract.owner_actions = { release_reservation_disposition: { issuer: 'owner', single_use: true } }

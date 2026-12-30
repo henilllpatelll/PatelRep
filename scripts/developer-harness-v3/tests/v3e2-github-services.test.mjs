@@ -75,7 +75,7 @@ const grant = (role, o = {}) => ({ token: TOKEN, expires_at: new Date(Date.UTC(2
 
 test('App installation tokens are opaque: the form with an app id and a signed part is taken as it is, and so is the older short one; anything an Authorization header could not carry safely is refused', async () => {
   const { f } = rsaFile(); const clock = () => Date.UTC(2030, 0, 1)
-  const provider = (token) => createInstallationTokenProvider({ role: 'merge', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: async () => reply(201, grant('merge', { token })), clock })
+  const provider = (token) => createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: async () => reply(201, grant('publisher', { token })), clock })
   const signed = `ghs_123456_${'aB-_'.repeat(12)}.${'c9_-'.repeat(75)}.${'Dz-_'.repeat(42)}`; assert.ok(signed.length > 500)
   for (const token of [TOKEN, signed, `${signed}~+/=`, `ghs_${'x'.repeat(8192)}`]) assert.equal(await provider(token).get().catch((e) => e.code), token)
   for (const token of [signed.replace('ghs_', 'ghu_'), signed.replace('ghs_', ''), `${signed} x`, `${signed}\n`, `${signed}\r\nx-other: 1`, `${signed}\u00e9`, 'ghs_short', `ghs_${'x'.repeat(8193)}`, '', null]) await rejectsCode(provider(token).get(), 'TOKEN.RESPONSE_MALFORMED')
@@ -84,26 +84,46 @@ test('App installation tokens are opaque: the form with an app id and a signed p
 
 test('App installation tokens: RS256 JWT from the account key file, ONE repository, the role\'s exact minimal permissions, cached until expiry minus the margin, never exposed', async () => {
   const { f, publicKey } = rsaFile(); let now = Date.UTC(2030, 0, 1, 0); let reads = 0
-  const gh = fake(async () => reply(201, grant('merge', { expires_at: new Date(now + 3600_000).toISOString() })))
-  const t = createInstallationTokenProvider({ role: 'merge', appId: 123456, installationId: 42, privateKeyFile: f, repository: REPO, fetchImpl: gh.fetchImpl, clock: () => now, readKey: (p) => { reads += 1; return readFileSync(p) } })
+  const gh = fake(async () => reply(201, grant('publisher', { expires_at: new Date(now + 3600_000).toISOString() })))
+  const t = createInstallationTokenProvider({ role: 'publisher', appId: 123456, installationId: 42, privateKeyFile: f, repository: REPO, fetchImpl: gh.fetchImpl, clock: () => now, readKey: (p) => { reads += 1; return readFileSync(p) } })
   assert.equal(await t.get(), TOKEN); assert.equal(await t.get(), TOKEN); assert.equal(gh.calls.length, 1, 'cached'); assert.equal(reads, 1, 'the key file is read only to mint')
   const req = gh.calls[0]; assert.equal(req.method, 'POST'); assert.equal(req.path, '/app/installations/42/access_tokens'); assert.equal(req.redirect, 'error')
-  assert.deepEqual(req.body, { repositories: ['widgets'], permissions: ROLE_TOKEN_PERMISSIONS.merge }, 'one repository, the minimal set')
+  assert.deepEqual(req.body, { repositories: ['widgets'], permissions: ROLE_TOKEN_PERMISSIONS.publisher }, 'one repository, the minimal set')
   const [h, pl, s] = req.headers.authorization.replace(/^Bearer /, '').split('.'); const unb64 = (x) => Buffer.from(x.replace(/-/g, '+').replace(/_/g, '/'), 'base64')
   assert.equal(verify('sha256', Buffer.from(`${h}.${pl}`), publicKey, unb64(s)), true, 'RS256 under the App key')
   const claims = JSON.parse(unb64(pl).toString()); assert.equal(claims.iss, '123456'); assert.ok(claims.exp - claims.iat <= 600); assert.equal(JSON.parse(unb64(h).toString()).alg, 'RS256')
   now = Date.UTC(2030, 0, 1, 0, 50); await t.get(); assert.equal(gh.calls.length, 1, 'still cached 10 minutes before expiry')
   now = Date.UTC(2030, 0, 1, 0, 56); await t.get(); assert.equal(gh.calls.length, 2, 're-minted inside the expiry margin'); assert.equal(reads, 2)
-  for (const [name, body, code] of [['an extra permission', grant('merge', { permissions: { ...ROLE_TOKEN_PERMISSIONS.merge, workflows: 'write' } }), 'TOKEN.SCOPE_MISMATCH'], ['a missing permission', grant('merge', { permissions: { contents: 'write', metadata: 'read' } }), 'TOKEN.SCOPE_MISMATCH'],
-    ['another repository', grant('merge', { repositories: [{ full_name: 'acme/other' }] }), 'TOKEN.SCOPE_MISMATCH'], ['all repositories', grant('merge', { repositories: undefined }), 'TOKEN.SCOPE_MISMATCH'], ['a malformed token', grant('merge', { token: 'x' }), 'TOKEN.RESPONSE_MALFORMED']]) {
-    const g2 = fake(async () => reply(201, body)); const p2 = createInstallationTokenProvider({ role: 'merge', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: g2.fetchImpl, clock: () => Date.UTC(2030, 0, 1) })
+  for (const [name, body, code] of [['an extra permission', grant('publisher', { permissions: { ...ROLE_TOKEN_PERMISSIONS.publisher, workflows: 'write' } }), 'TOKEN.SCOPE_MISMATCH'], ['a missing permission', grant('publisher', { permissions: { contents: 'write', metadata: 'read' } }), 'TOKEN.SCOPE_MISMATCH'],
+    ['another repository', grant('publisher', { repositories: [{ full_name: 'acme/other' }] }), 'TOKEN.SCOPE_MISMATCH'], ['all repositories', grant('publisher', { repositories: undefined }), 'TOKEN.SCOPE_MISMATCH'], ['a malformed token', grant('publisher', { token: 'x' }), 'TOKEN.RESPONSE_MALFORMED']]) {
+    const g2 = fake(async () => reply(201, body)); const p2 = createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: g2.fetchImpl, clock: () => Date.UTC(2030, 0, 1) })
     await rejectsCode(p2.get(), code); assert.equal(p2.expiresAt(), null, `${name}: discarded unused`)
   }
   for (const [status, code] of [[401, 'TOKEN.APP_NOT_AUTHENTICATED'], [404, 'TOKEN.INSTALLATION_NOT_FOUND'], [422, 'TOKEN.SCOPE_REFUSED'], [500, 'TOKEN.REQUEST_REFUSED']]) await rejectsCode(createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: async () => reply(status, { message: TOKEN }) }).get(), code)
   const weak = rsaFile(1024); await rejectsCode(createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: weak.f, repository: REPO, fetchImpl: gh.fetchImpl }).get(), 'TOKEN.APP_KEY_UNSUITABLE')
   const ed = path.join(keyDir(), 'ed.key'); writeFileSync(ed, generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' })); await rejectsCode(createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: ed, repository: REPO, fetchImpl: gh.fetchImpl }).get(), 'TOKEN.APP_KEY_UNSUITABLE')
-  assert.throws(() => createInstallationTokenProvider({ role: 'admin', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO }), /TOKEN\.ROLE_UNKNOWN/); assert.throws(() => createInstallationTokenProvider({ role: 'merge', appId: 1, installationId: 2, privateKeyFile: 'relative.key', repository: REPO }), /TOKEN\.APP_KEY_FILE_NOT_CONFIGURED/)
+  assert.throws(() => createInstallationTokenProvider({ role: 'admin', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO }), /TOKEN\.ROLE_UNKNOWN/); assert.throws(() => createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: 'relative.key', repository: REPO }), /TOKEN\.APP_KEY_FILE_NOT_CONFIGURED/)
   assert.ok(!Object.values(ROLE_TOKEN_PERMISSIONS).some((p) => Object.hasOwn(p, 'workflows') || Object.hasOwn(p, 'administration') || Object.hasOwn(p, 'secrets')), 'no role may edit workflows, settings or secrets')
+})
+
+test('App installation tokens: the table is the reviewed one (all five roles); one mint at a time; a role above the milestone ceiling gets no provider before anything else is looked at (doc 94 D6)', async () => {
+  assert.deepEqual(ROLE_TOKEN_PERMISSIONS, {
+    delivery_verifier: { actions: 'read', checks: 'read', contents: 'read', metadata: 'read', pull_requests: 'read' }, publisher: { actions: 'write', contents: 'write', metadata: 'read', pull_requests: 'write' },
+    merge: { contents: 'write', metadata: 'read', pull_requests: 'write' }, production_release: { actions: 'write', metadata: 'read' }, production_recovery: { actions: 'write', metadata: 'read' } }, 'M2 and M3 may ask for exactly this later')
+  const { f } = rsaFile(); const clock = () => Date.UTC(2030, 0, 1)
+  const gate = fake(async () => { await new Promise((r) => setTimeout(r, 25)); return reply(201, grant('publisher')) }); let reads = 0
+  const t = createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: gate.fetchImpl, clock, readKey: (p) => { reads += 1; return readFileSync(p) } })
+  assert.deepEqual(await Promise.all([t.get(), t.get()]), [TOKEN, TOKEN]); assert.equal(gate.calls.length, 1, 'two callers at once share ONE request'); assert.equal(reads, 1, 'and one read of the key')
+  for (const role of ['delivery_verifier', 'publisher']) assert.equal(typeof createInstallationTokenProvider({ role, appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: gate.fetchImpl }).get, 'function', `control: ${role} is within the ceiling`)
+  const never = { reads: 0, calls: 0 }; const readKey = () => { never.reads += 1; return Buffer.alloc(0) }; const fetchImpl = async () => { never.calls += 1; return reply(201, grant('publisher')) }
+  const bad = [{}, { appId: 'x' }, { installationId: 0 }, { privateKeyFile: 'relative.key' }, { repository: 'not a repo' }, { fetchImpl: null }]
+  for (const role of ['merge', 'production_release', 'production_recovery']) for (const over of bad) {
+    const make = () => createInstallationTokenProvider({ role, appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl, readKey, ...over })
+    assert.throws(make, (e) => e.code === 'MILESTONE.ABOVE_CEILING' && e.certain === true && e.message === 'MILESTONE.ABOVE_CEILING', `${role} ${JSON.stringify(Object.keys(over))}: the ceiling, before the configuration is judged`)
+  }
+  assert.deepEqual(never, { reads: 0, calls: 0 }, 'the key reader and the network were never touched')
+  for (const role of ['admin', '', 'Merge', '__proto__', 'toString']) for (const over of [{}, { appId: 'x' }]) assert.throws(() => createInstallationTokenProvider({ role, appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl, readKey, ...over }), (e) => e.code === 'TOKEN.ROLE_UNKNOWN' && e.certain === true, `${JSON.stringify(role)}: an unknown role keeps its own code`)
+  assert.throws(() => createInstallationTokenProvider({ role: 'publisher', appId: 'x', installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl }), /TOKEN\.INSTALLATION_NOT_CONFIGURED/, 'control: a role within the ceiling still gets the configuration judged')
 })
 
 // ---------------------------------------------------------------- brokers

@@ -55,7 +55,7 @@ export const CONFIG = { schema: 'patelrep.developer-harness-v3.reader-service', 
 export function readerFixture(tmp, { init = true, client = sid(15), baseline = true, policy = {} } = {}) {
   const root = path.join(tmp, 'AppData', 'Local', 'PatelRep', 'dh3'); mkdirSync(path.join(root, 'service'), { recursive: true }); const RD = `rd-${randomBytes(3).toString('hex')}`
   const pin = kernelPipeStub(tmp, { sids: { [RD]: RUN }, controllerSid: sid(1), clientSid: client })
-  const signed = makeSignedPolicy({ issuedAt: Date.now() - 60_000, ...policy, edit: (la) => { la.runtime = RUNTIME(); la.native_helpers.pipe = { ...pin }; la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: RD } } })
+  const signed = makeSignedPolicy({ issuedAt: Date.now() - 60_000, ...policy, edit: (la) => { la.runtime = RUNTIME(); la.native_helpers.pipe = { ...pin }; if (la.accounts.roles.delivery_verifier) la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: RD } } }) // a policy without the reader's account stays without it (a missing account, not a malformed one)
   assert.ok(signed.policy, `fixture policy: ${signed.problems}`)
   const config = { ...CONFIG, root, policy_pin: signed.revision, policy_bootstrap: { revision: signed.revision, sequence: 1 }, ...(baseline ? { acceptance_baseline: BASE } : {}) }
   const P = readerPaths(root); writeFileSync(P.policy, JSON.stringify(signed.envelope)); writeFileSync(P.appKey, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }))

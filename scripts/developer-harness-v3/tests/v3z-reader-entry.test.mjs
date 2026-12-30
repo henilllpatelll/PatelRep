@@ -29,7 +29,7 @@ import { exportEvidence, initReader, measureReader, readerConfigProblem, readerK
 import { loadPolicyForRoles } from '../transports/service-common.mjs'
 import { prepareAcceptanceGrant } from './support/acceptance-grant.mjs'
 import { ADM, BASE, CONFIG, KEY_ID, MAIN, REPO, RUN, URLS, ace, fakeCollect, github, pfDir, readerFixture } from './support/reader-fixture.mjs'
-import { sid } from './support/signed-policy.mjs'
+import { M1_ACCOUNTS, M1_ROLE_NAMES, sid } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CHILD = process.argv[2] === 'v3z-child'
@@ -160,6 +160,21 @@ SCENARIOS.answers = async () => {
   const n = fixture({ baseline: false }); const t = await start(n); assert.equal(t.ok, true, JSON.stringify(t)); assert.equal(t.acceptance, null); assert.equal((await accept(n, grantFor(n, 'G-INTENT-EVALUATOR', calls), calls)).complete, false); await t.close()
 }
 
+const m1Policy = (without = null) => ({ fixture: { accounts: { controller_sid: M1_ACCOUNTS.controller_sid, roles: Object.fromEntries(Object.entries(M1_ACCOUNTS.roles).filter(([r]) => r !== without)) } } })
+const policyRoles = (f) => Object.keys(f.signed.policy.contract.live_authority.accounts.roles).sort()
+SCENARIOS.m1 = async () => {
+  // doc 94 D6 (step 5f A1): the reader initialises, starts and ANSWERS under the policy of M1 (the 15 roles, none of the three above the ceiling)
+  const f = fixture({ policy: m1Policy() }); const roles = policyRoles(f); assert.deepEqual(roles, [...M1_ROLE_NAMES], 'the policy used has exactly the 15 roles of M1'); for (const r of ['merge', 'production_release', 'production_recovery']) assert.equal(roles.includes(r), false, r)
+  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); assert.notEqual(s.acceptance, null)
+  const calls = [call('observe_main')]; const o = await accept(f, grantFor(f, 'G-INTENT-EVALUATOR', calls), calls); assert.deepEqual([o.complete, o.sid, o.calls], [true, RUN, [['observe_main', 'answered', null]]], JSON.stringify(o.calls)); await s.close()
+}
+SCENARIOS.m1missing = async () => {
+  // step 5f A2: the reader's own account (within M1) is not provisioned: not the ceiling but the missing account refuses, at the start AND at the initialisation, and nothing is made or stored
+  const f = fixture({ init: false, policy: m1Policy('delivery_verifier') }); const roles = policyRoles(f); assert.equal(roles.length, 14); assert.equal(roles.includes('delivery_verifier'), false)
+  const want = 'SERVICE.LIVE_AUTHORITY_REFUSED:CUSTODY.ROLE_NOT_PROVISIONED:delivery_verifier'
+  assert.deepEqual(await start(f), { ok: false, code: want }); assert.equal(existsSync(f.P.policyState), false, 'nothing stored'); assert.equal(existsSync(f.P.stateDir), false, 'no state made')
+  assert.deepEqual(initIt(f), { ok: false, code: want }); assert.equal(existsSync(f.P.stateDir), false, 'no state made by the initialisation either')
+}
 SCENARIOS.evidence = async () => {
   // evidence: the service's own rows in one file, also while it serves; it needs no policy and no owner root, changes nothing, and never makes a store
   const f = fixture({ init: false }); const { P } = f; const d = path.join(pfDir(f.tmp), 'PatelRep', 'dh3-service'); mkdirSync(d); const cfg = path.join(d, 'reader.json'); writeFileSync(cfg, JSON.stringify(f.config))
@@ -235,6 +250,7 @@ const runChild = (name) => {
 test('reader start: the refusal ORDER, one fixed code per stage, no state made by serve, the revision stored only after serving', () => runChild('order'))
 test('reader init: the state is made once, all or none, from the signed policy; nothing existing is completed or replaced', () => runChild('init'))
 test('reader answers: observe_main answered and signed by the reader\'s own key; a used grant stays used after a restart and after a lost store', () => runChild('answers'))
+test('reader under the policy of M1 (15 roles, none above the ceiling): initialises, starts and answers; without its own account (within M1) start and init refuse with that code (doc 94 D6)', () => { runChild('m1'); runChild('m1missing') })
 test('reader evidence: the service\'s own rows of every grant, while serving and after; no store is made and none is changed', () => runChild('evidence'))
 test('reader without a ledger: every issuer operation that needs one refuses, observe_main does not', () => runChild('noledger'))
 test('reader expiry: both surfaces refuse from the policy\'s expiry on, and the service closes', () => runChild('expiry'))

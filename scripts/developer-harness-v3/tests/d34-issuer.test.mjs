@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { createHarness, FixtureClock } from '../orchestrator/sim/harness.mjs'
 import { issuerConfig, signedTestPolicy, startIssuers } from './d34-helpers.mjs'
-import { keyPair, makeSignedPolicy } from './support/signed-policy.mjs'
+import { M1_ACCOUNTS, M1_ROLE_NAMES, keyPair, makeSignedPolicy } from './support/signed-policy.mjs'
 import { OPS } from '../orchestrator/issuer/issuer-core.mjs'
 import { aclPlan, assertOutside, emergencyDeactivate, generateIssuerKey, loadSigningKey, proposeKeyRegistration, proposeKeyRevocation, proposeKeyRotation } from '../orchestrator/issuer/key-custody.mjs'
 import { callIssuer } from '../orchestrator/issuer/ipc.mjs'
@@ -273,6 +273,21 @@ test('routing denylist hardening: bypass spellings, case, permission modes and a
   for (const argv of [['--permission-mode', 'bypassPermissions'], ['--allow-dangerously-skip-permissions'], ['--FALLBACK-MODEL=haiku'], ['--dangerously-skip-permissions']]) assert.ok(checkInvocationSafety({ argv }).length > 0, argv.join(' '))
   assert.deepEqual(checkInvocationSafety({ argv: ['--permission-mode', 'dontAsk'] }), [])
   for (const e of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'CLAUDE_CONFIG_DIR']) assert.ok(checkInvocationSafety({ argv: [], envNames: [e] }).length > 0, e)
+})
+
+test('step 5f (doc 94 D6): REAL issuer processes start and answer under the policy of M1 (15 roles, none above the ceiling); without its own account (within M1) an issuer refuses to start', async () => {
+  const root = tmp(); const sp = signedTestPolicy(root, { accounts: M1_ACCOUNTS }); const roles = Object.keys(sp.policy.contract.live_authority.accounts.roles).sort()
+  assert.deepEqual(roles, [...M1_ROLE_NAMES], 'the policy used has exactly the 15 roles of M1'); for (const r of ['merge', 'production_release', 'production_recovery']) assert.equal(roles.includes(r), false, r)
+  const { h, id } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy, clock: new FixtureClock(Date.now()) }); const run = h.ledger.latestTestRun(id); const iss = await startIssuers(h, sp)
+  try {
+    const ok = await iss.client.testResults(id, run.run_id); assert.ok(ok.ok, JSON.stringify(ok)); assert.equal(ok.envelope.payload.evidence_type, 'test_results'); assert.ok((await iss.client.testResults(id, run.run_id)).duplicate, 'answered twice, the second time as the same record')
+    // the opposite: the same M1 policy, one account of M1 removed (the ceiling is not what refuses); the start is refused before anything is stored
+    const bad = makeSignedPolicy({ issuedAt: Date.now() - 60_000, fixture: { accounts: M1_ACCOUNTS }, edit: (la) => { delete la.accounts.roles.issuer_tests } }); assert.ok(bad.policy, String(bad.problems)); const envFile = path.join(h.dirs.root, 'm1-no-issuer-tests.json'); writeFileSync(envFile, JSON.stringify(bad.envelope))
+    const state = path.join(h.dirs.issuer, `m1-state-${randomBytes(3).toString('hex')}.json`); const cfgFile = path.join(h.dirs.root, 'm1-missing.json')
+    writeFileSync(cfgFile, JSON.stringify(issuerConfig(h, sp, 'orchestrator', { signed_policy_file: envFile, test_trust_root: bad.plainRoot, policy_pin: bad.revision, policy_bootstrap: { revision: bad.revision, sequence: 1 }, policy_state_file: state })))
+    const lr = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { encoding: 'utf8', timeout: 20000 })
+    assert.equal(lr.status, 2); assert.match(lr.stderr, /ISSUER\.LIVE_AUTHORITY_REFUSED:CUSTODY\.ROLE_NOT_PROVISIONED:issuer_tests/); assert.equal(existsSync(state), false, 'a refused start left no stored revision')
+  } finally { iss.stop(); h.close() }
 })
 
 test('Track 1: a refused issuer start never advances the stored policy revision — the pin, the live authority and the key are checked BEFORE the state is committed; an unreadable state is refused, not bootstrapped', async () => {

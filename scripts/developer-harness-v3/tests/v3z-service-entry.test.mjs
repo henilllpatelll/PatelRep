@@ -27,7 +27,7 @@ import { expiryGuard } from '../transports/expiry-guard.mjs'
 import { LIMITS, composedAttestationFacts, composedPlan, composeBackend, initCustody, initFences, loadServicePolicy, measureRuntime, rootProblem, runMain, serviceConfigProblem, servicePaths, policyBoundGolden, startService, verifyConfigFile, verifyServiceRoot, writeStatus } from '../transports/service-entry.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 import { kernelPipeStub } from './support/pipe-stub.mjs'
-import { makeSignedPolicy, sid } from './support/signed-policy.mjs'
+import { M1_ACCOUNTS, M1_ROLE_NAMES, makeSignedPolicy, sid } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CHILD = process.argv[2] === 'v3z-child'
@@ -52,13 +52,14 @@ const fakeCollect = (profile, o = {}) => ({ programFiles: () => ('pf' in o ? o.p
 /** everything a start needs, in a temp account root: the signed policy under the owner root, the stub pipe helper, a config */
 const sha256 = (b) => createHash('sha256').update(b).digest('hex')
 /** image: {policy: bytes whose sha256 the signed policy names, file: bytes of the golden image on disk, sealed: sha256 in the sealed file} */
-function fixture({ init = true, bootstrap = true, image = null } = {}) {
+function fixture({ init = true, bootstrap = true, image = null, accounts = undefined, drop = null } = {}) {
   const tmp = tmpdir(); const root = path.join(tmp, 'AppData', 'Local', 'PatelRep', 'dh3'); mkdirSync(path.join(root, 'service'), { recursive: true })
   const rnd = randomBytes(3).toString('hex'); const WS = `ws-${rnd}`; const RS = `rs-${rnd}`
   const pin = kernelPipeStub(tmp, { sids: { [WS]: sid(2), [RS]: sid(2) }, controllerSid: sid(1) })
-  const signed = makeSignedPolicy({ issuedAt: Date.now() - 60_000, edit: (la) => { la.runtime = RUNTIME(); la.native_helpers.pipe = { ...pin }
+  const signed = makeSignedPolicy({ issuedAt: Date.now() - 60_000, ...(accounts ? { fixture: { accounts } } : {}), edit: (la) => { la.runtime = RUNTIME(); la.native_helpers.pipe = { ...pin }
     if (image) la.worker = { ...la.worker, image_sha256: sha256(image.policy) }
-    la.accounts.roles.worker_supervisor = { ...la.accounts.roles.worker_supervisor, handle_id: WS }; la.accounts.roles.review_supervisor = { ...la.accounts.roles.review_supervisor, handle_id: RS } } })
+    if (drop) delete la.accounts.roles[drop] // a role removed from the policy stays removed: the handle edits below only touch roles that exist
+    if (la.accounts.roles.worker_supervisor) la.accounts.roles.worker_supervisor = { ...la.accounts.roles.worker_supervisor, handle_id: WS }; if (la.accounts.roles.review_supervisor) la.accounts.roles.review_supervisor = { ...la.accounts.roles.review_supervisor, handle_id: RS } } })
   assert.ok(signed.policy, `fixture policy: ${signed.problems}`)
   const config = { schema: 'patelrep.developer-harness-v3.supervisor-service', version: 1, root, worker_id: 'w1', vm: { ram_mb: 2048, cpus: 2, accel: 'tcg' }, policy_pin: signed.revision,
     unit_plan: { units: { u: { argv: ['/usr/bin/true'], cwd: '.', timeout_ms: 60_000 } } }, ...(bootstrap ? { policy_bootstrap: { revision: signed.revision, sequence: 1 } } : {}) }
@@ -131,6 +132,25 @@ SCENARIOS.order = async () => {
   const s2 = await start(f); assert.equal(s2.ok, true, 'the endpoints were released: the same statement starts again'); await s2.close()
 }
 
+const UPPER_ROLES = ['merge', 'production_release', 'production_recovery']
+SCENARIOS.m1 = async () => {
+  // doc 94 D6 (step 5f A1): the supervisors start under the policy of M1 (the 15 roles, none of the three above the ceiling), serve both roles and release the endpoints again
+  const f = fixture({ accounts: M1_ACCOUNTS }); const roles = Object.keys(f.signed.policy.contract.live_authority.accounts.roles).sort()
+  assert.deepEqual(roles, [...M1_ROLE_NAMES], 'the policy used has exactly the 15 roles of M1'); for (const r of UPPER_ROLES) assert.equal(roles.includes(r), false, r)
+  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); assert.ok(s.handlers.worker_supervisor && s.handlers.review_supervisor, 'both services are served')
+  assert.deepEqual([read(f.P.status).state, read(f.P.status).revision], ['serving', f.signed.revision]); await s.close()
+  const again = await start(f); assert.equal(again.ok, true, 'the endpoints were released'); await again.close()
+}
+SCENARIOS.m1missing = async () => {
+  // step 5f A2: a role WITHIN M1 that the policy does not provision: not the ceiling but the missing account refuses, with the code that exists for it, and nothing is stored
+  for (const role of ['worker_supervisor', 'review_supervisor']) {
+    const f = fixture({ init: false, accounts: M1_ACCOUNTS, drop: role }); const roles = Object.keys(f.signed.policy.contract.live_authority.accounts.roles)
+    assert.equal(roles.length, 14); assert.equal(roles.includes(role), false); for (const r of UPPER_ROLES) assert.equal(roles.includes(r), false, r)
+    const want = `SERVICE.LIVE_AUTHORITY_REFUSED:CUSTODY.ROLE_NOT_PROVISIONED:${role}`
+    assert.deepEqual(await start(f), { ok: false, code: want }, role); assert.deepEqual([read(f.P.status).state, read(f.P.status).code], ['refused', want]); assert.equal(existsSync(f.P.policyState), false, 'nothing stored')
+    assert.deepEqual(initFences({ config: f.config, trustRoot: f.trustRoot, deps: f.deps }), { ok: false, code: want }, 'the initialisation asks the same question')
+  }
+}
 SCENARIOS.unprepared = async () => {
   // start: a root that was never prepared creates nothing, a refused start writes a status only where service\\ already exists, the status code is always fixed
   const f = fixture({ init: false }); rmSync(f.P.dir, { recursive: true, force: true })
@@ -290,6 +310,7 @@ const runChild = (name) => {
   assert.equal(r.status, 0, `scenario ${name}: ${r.stderr.slice(0, 3000)}`); assert.equal(r.stdout, 'CHILD_OK\n')
 }
 test('start: the refusal ORDER, one fixed code per stage, the stored revision committed only after serving, nothing left behind by a refusal', () => runChild('order'))
+test('start under the policy of M1 (15 roles, none above the ceiling): the supervisors serve; a role within M1 that the policy does not provision refuses with its own code (doc 94 D6)', () => { runChild('m1'); runChild('m1missing') })
 test('start: a root that was never prepared creates nothing, a refused start writes a status only where service\\ already exists, the status code is always fixed', () => runChild('unprepared'))
 test('start (production composition): the real VM backend is composed; missing host directories refuse; planning and attestation facts refuse (G-LIVE-ADAPTER)', () => runChild('compose'))
 test('init: custody and fences are created once and never overwritten; a half-existing store refuses; a missing root is never created', () => runChild('init'))

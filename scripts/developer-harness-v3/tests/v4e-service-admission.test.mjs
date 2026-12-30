@@ -193,6 +193,15 @@ test('only the simulation and the tests name another ceiling for the issuer or b
   assert.deepEqual(users(/\bnew DeliveryIssuer\(/), ['orchestrator/issuer/independent-issuer.mjs'], 'one production builder'); assert.deepEqual(users(/\bbrokerHandlersOfAnyMilestone\b/), ['transports/github/broker-handlers.mjs'])
 })
 
+test('no other program mints an App installation token: the request, the App JWT and the provider belong to app-token.mjs, and the only caller builds the reader\'s provider (doc 94 D6)', () => {
+  const rel = (f) => path.relative(V3, f).split(path.sep).join('/'); const code = (f) => readFileSync(path.join(V3, f), 'utf8').replace(/^\s*(\/\/|\/?\*).*$/gm, '')
+  const files = readdirSync(V3, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => rel(path.join(e.parentPath, e.name))).filter((f) => !/^(tests|node_modules|ops\/sim)\//.test(f)); assert.ok(files.length > 150)
+  const users = (re) => files.filter((f) => re.test(code(f))).sort()
+  assert.deepEqual(users(/access_tokens/), ['transports/github/app-token.mjs']); assert.deepEqual(users(/\bappJwt\b/), ['transports/github/app-token.mjs'])
+  assert.deepEqual(users(/\bcreateInstallationTokenProvider\(/), ['transports/github/app-token.mjs', 'transports/reader/reader-assembly.mjs'], 'the definition and ONE caller')
+  assert.deepEqual(users(/\bcreateInstallationTokenProvider\(\{ role: 'delivery_verifier'/), ['transports/reader/reader-assembly.mjs'], 'the caller names a role within the ceiling')
+})
+
 test('the end of a test job: closed, out of time or stopped by the signal; the last two end the job, and no listener is left behind', async () => {
   const world = () => { const ch = new EventEmitter(); ch.kills = 0; ch.kill = () => { ch.kills += 1 }; const ac = new AbortController(); return { ch, ac, left: () => getEventListeners(ac.signal, 'abort').length } }
   const a = world(); const pa = channelEnd(a.ch, { timeoutMs: 10_000, signal: a.ac.signal }); assert.equal(a.left(), 1); a.ch.emit('close', 0, null); assert.deepEqual([await pa, a.ch.kills, a.left()], ['closed', 0, 0])

@@ -24,6 +24,8 @@ export const SYNTH_ACCOUNTS = Object.freeze({ controller_sid: sid(1), roles: Obj
 const { merge: _merge, production_release: _release, production_recovery: _recovery, ...m1Roles } = SYNTH_ACCOUNTS.roles
 /** The accounts a policy within milestone ceiling M1 provisions (doc 94 D6): SYNTH_ACCOUNTS without the three roles above it, named here one by one and not computed by the code under test. */
 export const M1_ACCOUNTS = Object.freeze({ controller_sid: SYNTH_ACCOUNTS.controller_sid, roles: Object.freeze(m1Roles) })
+/** The 15 roles of M1, written out and not derived: a start test under M1_ACCOUNTS proves that the policy it used has exactly these and none of the three above the ceiling. */
+export const M1_ROLE_NAMES = Object.freeze(['acceptance_client', 'controller', 'delivery_verifier', 'issuer_generation', 'issuer_independent_review', 'issuer_restore_admission', 'issuer_revocation', 'issuer_security_review', 'issuer_task_ingress', 'issuer_tests', 'issuer_trusted_publisher', 'notifier', 'publisher', 'review_supervisor', 'worker_supervisor'])
 const PORTS = ['session_execution', 'review_execution', 'worker_lifecycle', 'worker_git', 'worker_tests', 'owner_notifier', 'remote_reader', 'publisher', 'ci_observer', 'staging_observer', 'merger', 'release_range', 'releaser', 'recovery', 'production_reader', 'backup_restore', 'evidence_capture', 'maintenance_shutdown']
 const LOCAL = { backup_restore: 'ops/live-recovery-transport.mjs', maintenance_shutdown: 'ops/live-maintenance-transport.mjs' }
 const ROOT_DIR = process.platform === 'win32' ? 'C:\\dh3' : '/opt/dh3'

@@ -2,7 +2,7 @@
 // (transports/reader/reader-service.mjs serveReader, transports/notifier/notifier-service.mjs serveNotifier) under a SYNTHETIC signed policy whose runtime pin is exactly THIS process (Node version, executable
 // digest, no options, the inherited environment names, the orchestrator/live closure), with the stub pipe-helper kernel (every client "is" the provisioned acceptance principal), a GitHub double (token mint +
 // repository + rulesets) and a Telegram double — so runtime validation, the reader assembly, the notifier's durable fence, both pipe services and the acceptance surfaces run unchanged, with no seam.
-// Modes: reader | reader-none | reader-no-principal | reader-bad-issuer | reader-wrong-account | notifier | notifier-none | notifier-no-principal. It prints ONE JSON line. Nothing here reaches GitHub, Telegram or any account.
+// Modes: reader | reader-none | reader-no-principal | reader-bad-issuer | reader-wrong-account | notifier | notifier-none | notifier-no-principal | notifier-m1 (the policy of M1: the 15 roles) | notifier-m1-missing (that policy without the notifier's own account; the authority is asked for the reader only, so that the service itself refuses). It prints ONE JSON line. Nothing here reaches GitHub, Telegram or any account.
 import { OPEN } from './open-admission.mjs'
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -22,7 +22,7 @@ import { ACCEPTANCE_NOTICE, grantMessage } from '../../transports/acceptance-sco
 import { runAcceptance } from '../../ops/acceptance/acceptance-client.mjs'
 import { prepareAcceptanceGrant } from './acceptance-grant.mjs'
 import { kernelPipeStub } from './pipe-stub.mjs'
-import { makeSignedPolicy, sid } from './signed-policy.mjs'
+import { M1_ACCOUNTS, makeSignedPolicy, sid } from './signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const mode = process.argv[2]; const BASE = 'c'.repeat(40); const REPO = 'henilllpatelll/PatelRep'
@@ -32,14 +32,15 @@ const runtime = { node_version: process.version, exec_path: process.execPath, ex
   env_allow: names.filter((n) => !BASE_ENV_ALLOW.includes(n.toUpperCase())).map((n) => n.toUpperCase()), env_values: Object.fromEntries(names.filter((n) => VALUE_PINNED_ENV.includes(n.toUpperCase())).map((n) => [n.toUpperCase(), process.env[n]])),
   closure: { paths: ['orchestrator/live'], digest: closureDigest(V3, ['orchestrator/live']) } }
 let pinSids = null
-const signed = makeSignedPolicy({ edit: (la) => {
-  la.runtime = runtime; la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: RD }; la.accounts.roles.notifier = { ...la.accounts.roles.notifier, handle_id: NT }
-  pinSids = { [RD]: la.accounts.roles.delivery_verifier.sid, [NT]: la.accounts.roles.notifier.sid }
+const signed = makeSignedPolicy({ ...(/-m1/.test(mode) ? { fixture: { accounts: M1_ACCOUNTS } } : {}), edit: (la) => {
+  if (mode === 'notifier-m1-missing') delete la.accounts.roles.notifier // a role removed stays removed: the edits below only touch roles that exist
+  la.runtime = runtime; if (la.accounts.roles.delivery_verifier) la.accounts.roles.delivery_verifier = { ...la.accounts.roles.delivery_verifier, handle_id: RD }; if (la.accounts.roles.notifier) la.accounts.roles.notifier = { ...la.accounts.roles.notifier, handle_id: NT }
+  pinSids = { [RD]: la.accounts.roles.delivery_verifier.sid, [NT]: la.accounts.roles.notifier?.sid ?? sid(8) }
   la.native_helpers.pipe = { ...kernelPipeStub(dir, { sids: pinSids, controllerSid: sid(1), clientSid: sid(15) }) }
   if (/no-principal/.test(mode)) delete la.accounts.roles.acceptance_client
 } })
-const out = { mode }
-const la = liveAuthorityFromPolicy(signed.policy); if (!la.ok) { process.stdout.write(`${JSON.stringify({ mode, fixture: la.problems })}\n`); process.exit(0) }
+const out = { mode }; if (/-m1/.test(mode)) out.policy_roles = Object.keys(signed.policy.contract.live_authority.accounts.roles).sort()
+const la = liveAuthorityFromPolicy(signed.policy, mode === 'notifier-m1-missing' ? { roles: ['delivery_verifier'] } : undefined); if (!la.ok) { process.stdout.write(`${JSON.stringify({ mode, fixture: la.problems })}\n`); process.exit(0) }
 const A = la.authority; const endpointFor = (h) => accountEndpoint(h, { baseDir: dir }); const conn = createPipeConnector({ authority: A, launcher: process.execPath, timeoutMs: 3_000 })
 const grant = (gate, calls) => { const g = prepareAcceptanceGrant({ gate, calls, baseline: BASE, authority: A, notBefore: Date.now() - 60_000, notAfter: Date.now() + 600_000 }); return { g, envelope: { grant: g, signature: { alg: 'ed25519', key_id: signed.trustRoot.key_id, value: sign(null, grantMessage(g), signed.root.privateKey).toString('base64') } } } }
 const run = async (gate, calls, handle, expectedSid) => { const { g, envelope } = grant(gate, calls); const r = await runAcceptance({ envelope, calls, connect: (e, o) => { const x = conn.connect(e, o); x.on('error', () => {}); return x }, identityOf: serverIdentityOf, endpoint: endpointFor(handle), expectedSid, timeoutMs: 20_000 })

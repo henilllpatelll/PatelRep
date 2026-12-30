@@ -3,10 +3,12 @@
 //   * the JWT is RS256 (iss = App id, iat 60 s in the past, exp 9 min ahead) signed with node:crypto; a key that is not RSA >= 2048 bits is refused;
 //   * the token request names exactly ONE repository and the role's MINIMAL permission set (ROLE_TOKEN_PERMISSIONS); the answer must grant exactly that (no more, no less) for exactly that repository, or the token
 //     is discarded unused (TOKEN.SCOPE_MISMATCH);
+//   * a role above the milestone ceiling (merge, production_release, production_recovery) gets no provider at all (MILESTONE.ABOVE_CEILING); ROLE_TOKEN_PERMISSIONS stays the reviewed table of what later milestones may ask;
 //   * the token is cached until `expires_at - marginMs` and is only ever handed to the GitHub client of the same process; no error, response body or log line carries it, the JWT or the key.
 import { createPrivateKey, sign } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
+import { ceilingAllows } from '../../orchestrator/milestones.mjs'
 import { GITHUB_API, REPO, readBounded } from './github-client.mjs'
 
 /** role -> the ONLY permissions its installation token may carry (GitHub always adds metadata:read; it is requested explicitly so the comparison is exact). */
@@ -42,6 +44,7 @@ export function appJwt({ appId, keyPem, now }) {
 export function createInstallationTokenProvider({ role, appId, installationId, privateKeyFile, repository, fetchImpl = globalThis.fetch, clock = Date.now, marginMs = TOKEN_DEFAULTS.marginMs, readKey = null }) {
   const permissions = Object.hasOwn(ROLE_TOKEN_PERMISSIONS, role) ? ROLE_TOKEN_PERMISSIONS[role] : null
   if (!permissions) throw fail('TOKEN.ROLE_UNKNOWN')
+  if (!ceilingAllows('role', role)) throw fail('MILESTONE.ABOVE_CEILING') // doc 94 D6: a known role above the milestone ceiling gets no provider; asked before the key file, the installation or the network is looked at
   if (!/^[1-9][0-9]{0,15}$/.test(String(appId)) || !Number.isSafeInteger(installationId) || installationId < 1) throw fail('TOKEN.INSTALLATION_NOT_CONFIGURED')
   if (typeof privateKeyFile !== 'string' || !path.isAbsolute(privateKeyFile)) throw fail('TOKEN.APP_KEY_FILE_NOT_CONFIGURED')
   if (typeof repository !== 'string' || !REPO.test(repository) || typeof fetchImpl !== 'function') throw fail('TOKEN.NOT_CONFIGURED')
