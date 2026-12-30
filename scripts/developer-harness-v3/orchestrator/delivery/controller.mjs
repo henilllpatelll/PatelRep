@@ -325,6 +325,7 @@ export class DeliveryController {
     // an action the ACTIVE policy does not activate (or does not know) can never succeed by retrying: ONE terminal, explained suspension — not a retry loop, not an owner prompt per task
     const inactive = (r.decision?.reason_codes ?? []).filter((c) => /^ACTIVATION\.NOT_ACTIVE:|^ACTION\.UNKNOWN$/.test(c))
     if (inactive.length) return this.suspend(taskId, 'DELIVERY_NOT_ACTIVATED', inactive, { terminal: true, howToResume: 'V3 delivery actions are INACTIVE by policy. Nothing is wrong with this task: its candidate is locally verified and handed off. Real delivery needs the protected proposals (P7) and the owner activation ceremony (G-* gates, D3.9); until then the existing human PR process applies.' })
+    if (r.status === 'refused' && r.code === 'ACTIVATION.NOT_ACTIVE') return this.wait(taskId, r.code) // doc 94 §7 test 5: the activation record ended during this tick; proven not sent, so nothing is charged
     const f = recordFailure(this.L, { taskId, stage: `delivery:${what}`, fingerprint: `${what}:${r.code}`.slice(0, 120), rng: this.e.rng })
     if (f.exhausted || r.status === 'exhausted') return this.suspend(taskId, `DELIVERY_${what.toUpperCase()}_REFUSED`, [r.code ?? 'unknown', ...((r.decision?.reason_codes ?? []).slice(0, 5))])
     return this.wait(taskId, r.code ?? r.status, { at: f.next_eligible_at })

@@ -24,6 +24,10 @@ import { render } from '../ops/telegram/render.mjs'
 import { bareNotify } from './d38-helpers.mjs'
 import { RegisterBoundPortRuntime, testActivation } from './support/inert-live-assembly.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
+import { createEffectGate, gatedCall } from '../orchestrator/effects/effect-gate.mjs'
+import { assembleTrusted } from '../orchestrator/live/adapter-ports.mjs'
+import { ACTIVATION_ENDED } from '../orchestrator/suspension.mjs'
+import { gateParts } from './support/effect-gate-parts.mjs'
 
 const closed = GATES.map((g) => ({ ...g, status: 'closed' }))
 const withStatus = (status, ...ids) => closed.map((g) => (ids.includes(g.id) ? { ...g, status } : g))
@@ -85,6 +89,31 @@ test('the assembly hands ONE source to every port and to the decision, and the r
   assert.equal(isActivationSourceFor(made.source, A.authority), true); assert.ok(!live({ activation: made.source }).includes(code)); assert.ok(live({ activation: made.source }, B).includes(code), 'a source of another signed policy')
   const viaLauncher = composeLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: B.policy, activation: made.source }).problems
   assert.ok(viaLauncher.includes(code), 'the launcher passes the source on'); assert.ok(!viaLauncher.includes('LIVE.UNKNOWN_OPTION:activation')); assert.ok(!composeLive({ mode: 'live', activation: src }).problems.includes('MILESTONE.NO_CURRENT_RECORD:M1'), 'the launcher asks the given source')
+})
+
+test('effect gate: without a simulation it needs a real activation source, and with today\'s register it sends nothing, whatever records exist', async () => {
+  const { containment, sealGate, exclusion, engage, asked } = gateParts(); const all = testActivation(); const make = (o) => createEffectGate({ containment, sealGate, exclusion, ...o })
+  for (const bad of [undefined, null, 'M1', true, {}, { current: (m) => ({ milestone: m, effect: 'activate', gates: [] }) }]) {
+    const g = make({ activation: bad }); assert.deepEqual(g.problems, ['EFFECT_GATE.ACTIVATION_NOT_CONFIGURED']); assert.deepEqual([(await g.ensure()).code, g.admit('publish_candidate_branch').code], Array(2).fill('EFFECT_GATE.ACTIVATION_NOT_CONFIGURED'))
+  }
+  assert.deepEqual([make({ simulated: true, activation: all }).activation, make({ simulated: true }).problems], [null, []], 'a simulated gate asks no source and names none')
+  const g = make({ activation: all }); assert.deepEqual([g.problems, g.activation === all, g.simulated], [[], true, false])
+  assert.deepEqual([await g.ensure(), g.admit('publish_candidate_branch'), g.admit('merge_pull_request'), g.admit('production_release'), g.admit('promote_policy')].map((x) => x.code), [ACTIVATION_ENDED, ACTIVATION_ENDED, ...Array(3).fill('MILESTONE.ABOVE_CEILING')])
+  for (const unknown of [undefined, null, '', 'force_push', '__proto__', 'constructor', 7, {}]) assert.equal(g.admit(unknown).code, 'EFFECT_GATE.ACTION_UNKNOWN', String(unknown))
+  assert.equal(asked(), 0, 'the reader is not asked for the restore seal while nothing is active')
+  const broken = { current: () => { throw new Error('x') } }; ACTIVATION_SOURCE_BRAND.add(broken); assert.equal(make({ activation: broken }).admit('publish_candidate_branch').code, ACTIVATION_ENDED, 'a source that cannot answer has ended')
+  let ran = 0; assert.throws(() => gatedCall(g, 'publish_candidate_branch', () => { ran += 1 }), (e) => e.notSent === true && e.code === ACTIVATION_ENDED); assert.equal(ran, 0)
+  engage(); assert.deepEqual([(await g.ensure()).code, g.admit('publish_candidate_branch').code], ['CONTAINMENT.ENGAGED', 'CONTAINMENT.ENGAGED'], 'the emergency switch is named first')
+})
+
+test('effect gate: the assembly accepts it only with the SAME activation source as its own', () => {
+  const { containment, sealGate, exclusion } = gateParts(); const a = testActivation(); const b = testActivation(); const other = 'ASSEMBLY.EFFECT_GATE_OTHER_ACTIVATION'; const untrusted = 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED'
+  const real = createEffectGate({ containment, sealGate, exclusion, activation: a }); const sim = createEffectGate({ containment, sealGate, exclusion, simulated: true, activation: a })
+  const codes = (r) => r.problems.filter((p) => p.startsWith('ASSEMBLY.EFFECT_GATE')); const live = (o) => assembleLive({ mode: 'live', ledgerFile: path.resolve('C:/dh3/ledger.sqlite'), policy: makeSignedPolicy().policy, ...o })
+  for (const ask of [live, assembleTrusted]) {
+    assert.deepEqual(codes(ask({ effectGate: real, activation: a })), []); assert.deepEqual(codes(ask({ effectGate: real, activation: b })), [other]); assert.deepEqual(codes(ask({ effectGate: real })), [other])
+    for (const bad of [sim, { ...real }, null, createEffectGate({ containment, sealGate, exclusion })]) assert.deepEqual(codes(ask({ effectGate: bad, activation: a })), [untrusted])
+  }
 })
 
 test('displays: nothing is active today, whatever source a viewer brings, and every milestone says why', () => {

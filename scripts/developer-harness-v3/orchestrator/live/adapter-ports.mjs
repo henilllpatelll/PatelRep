@@ -142,7 +142,7 @@ export function evaluateAssembly(parts, env) {
   problems.push(...refusalsOf(env.milestone(p.activation)))
   const x = env.exclusion(p.exclusion); if (!x.ok) problems.push(x.code)
   const r = env.runtime(p.runtime); if (!r.ok) problems.push(...r.problems)
-  const eg = typeof env.effectGate === 'function' ? env.effectGate(p.effectGate) : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_UNCHECKED' }; if (!eg.ok) problems.push(eg.code)
+  const eg = typeof env.effectGate === 'function' ? env.effectGate(p.effectGate, p.activation) : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_UNCHECKED' }; if (!eg.ok) problems.push(eg.code)
   for (const [name, a] of Object.entries(p.ports ?? {})) { if (!Object.hasOwn(LIVE_PORTS, name)) problems.push(`ASSEMBLY.UNKNOWN_PORT:${String(name).slice(0, 30)}`); else if (!a || a.simulated === true || a.kind === 'simulated' || /SIMULATED/i.test(String(a.label ?? ''))) problems.push(`ASSEMBLY.SIMULATED_PORT:${name}`); else if (env.portMinted && !env.portMinted(a)) problems.push(`ASSEMBLY.PORT_NOT_MINTED:${name}`) }
   for (const name of Object.keys(LIVE_PORTS)) if (!Object.hasOwn(p.ports ?? {}, name)) problems.push(`ASSEMBLY.PORT_MISSING:${name}`)
   for (const k of Object.keys(p)) if (!ASSEMBLY_KEYS.includes(k)) problems.push(`ASSEMBLY.UNKNOWN_OPTION:${String(k).slice(0, 40)}`) // deny by default: no fixture opt-out, test activation or injected evaluator can be named here, let alone accepted
@@ -152,5 +152,5 @@ export function evaluateAssembly(parts, env) {
 const V3_ROOT = new URL('../../', import.meta.url)
 const realEnv = { milestone: (activation) => milestoneState(START_MILESTONE, activation, GATES), exclusion: () => ({ ok: false, code: 'EXCLUSION.OS_LOCK_NOT_HELD' }), // the D3.9 pure decision never accepts an exclusion; the live path is live-assembly.mjs (Gamma E-3)
   runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: decodeURIComponent(V3_ROOT.pathname.replace(/^\/([A-Za-z]:)/, '$1')) }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
-  effectGate: (g) => (EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0 ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }), portMinted: (a) => MINTED_PORTS.has(a) }
+  effectGate: (g, activation) => (!(EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0) ? { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' } : g.activation === activation ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_OTHER_ACTIVATION' }), portMinted: (a) => MINTED_PORTS.has(a) }
 export const assembleTrusted = (parts) => evaluateAssembly(parts, realEnv)

@@ -65,7 +65,7 @@ test('A1: the gate is MANDATORY and only the real thing counts — no gate, a lo
   assert.deepEqual(createEffectGate({ containment: { guard: () => ({ ok: true }), ensure: async () => ({ ok: true }) }, sealGate: sg, exclusion: ex, simulated: true }).problems, ['EFFECT_GATE.CONTAINMENT_NOT_CONFIGURED'], 'a look-alike switch')
   assert.deepEqual(createEffectGate({ containment: c, sealGate: { ensure: async () => ({ ok: true }), guard: () => ({ ok: true }) }, exclusion: ex, simulated: true }).problems, ['EFFECT_GATE.RESTORE_SEAL_NOT_CONFIGURED'], 'a look-alike seal gate')
   assert.deepEqual(createEffectGate({ containment: c, sealGate: sg, simulated: true }).problems, ['EFFECT_GATE.EXCLUSION_NOT_CONFIGURED']); assert.equal(isContainment(c), true)
-  const g = createEffectGate({ containment: c, sealGate: sg, exclusion: ex }); assert.equal((await g.ensure()).code, 'EFFECT_GATE.SIMULATED_EXCLUSION_OUTSIDE_SIMULATION', 'a NON-simulated gate never accepts a simulated exclusion')
+  assert.deepEqual(createEffectGate({ containment: c, sealGate: sg, exclusion: ex }).problems, ['EFFECT_GATE.ACTIVATION_NOT_CONFIGURED'], 'a NON-simulated gate needs an activation source (doc 94); that it refuses a simulated exclusion is proven on the all-closed copy (v3e)')
   const neverVerified = createEffectGate({ containment: c, sealGate: new RestoreSealGate({ ledger: L, policy: h.delivery.policy, fetchSeal: async () => ({ ok: false, code: 'RESTORE.NOT_RESTORED' }), now: h.clock.now }), exclusion: ex, simulated: true })
   assert.equal(neverVerified.admit('merge_pull_request').code, 'RESTORE.SEAL_NOT_VERIFIED', 'the transport check never passes a seal gate that has not verified with the reader')
   assert.equal(ghOps(h, 'merge_pull').length, 0); h.close(); void a

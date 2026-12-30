@@ -52,7 +52,7 @@ const REAL_ENV = Object.freeze({
     // only a minted os_lock (from the reviewed native helper under the signed policy) is accepted; without one the refusal names why (not held / lost)
     exclusion: (x) => { const c = checkExclusion(x, { simulated: false, prefix: 'ASSEMBLY' }); if (c.ok) return { ok: true }; const a = acquireOsExclusion(); return a.ok ? c : a },
     runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: V3_ROOT }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
-    effectGate: (g) => (EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0 ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }),
+    effectGate: (g, activation) => (!(EFFECT_GATE_BRAND.has(g) && g.simulated === false && g.problems.length === 0) ? { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' } : g.activation === activation ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_OTHER_ACTIVATION' }),
     portMinted: (p) => isLivePort(p),
   }),
 })

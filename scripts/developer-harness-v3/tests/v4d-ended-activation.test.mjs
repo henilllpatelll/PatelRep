@@ -11,7 +11,10 @@ import { Scheduler } from '../orchestrator/scheduler.mjs'
 import { createHarness } from '../orchestrator/sim/harness.mjs'
 import { ACTIVATION_ENDED, activationEnded } from '../orchestrator/suspension.mjs'
 import { WORKER_HOLD_META, preserveWorkerWide } from '../orchestrator/worker-custody.mjs'
-import { InertAssemblyEngine } from './support/inert-live-assembly.mjs'
+import { InertAssemblyEngine, testActivation } from './support/inert-live-assembly.mjs'
+import { createEffectGate } from '../orchestrator/effects/effect-gate.mjs'
+import { createOwnerNotifier } from '../orchestrator/live/escalation.mjs'
+import { api, ghOps, intentsOf, rh, st } from './d37-helpers.mjs'
 
 const CODE = 'ADAPTER.INACTIVE'
 const refusedUnit = () => ({ status: 'failed', adapterRefusal: true, code: CODE, lines: [] })
@@ -119,4 +122,28 @@ test('admission is refused as a wait that names the reason; a record that ends i
     const id = h.submit(); s.on = false; const a = await h.engine.checkAdmission(id, h.engine.needFor('planning')); assert.deepEqual([a.ok, a.kind, a.state, a.reason, a.codes], [false, 'wait', 'waiting_resources', 'HOST_UNRESPONSIVE', [ACTIVATION_ENDED]]); assert.ok(a.eligible_at > h.clock.now())
   } finally { h.close() }
   const b = world(); try { let asked = 0; b.h.engine.activationHolds = () => { asked += 1; return asked === 1 }; const r = await b.h.engine.tick(); assert.deepEqual([r.held, r.code], [true, ACTIVATION_ENDED]); assert.ok(r.next_wakeup > b.h.clock.now()) } finally { b.h.close() }
+})
+
+test('delivery: a record that ends during the reauthorization of a push is a proven non-dispatch that charges nothing; the same push goes out once the activation is back', async () => {
+  const h = await rh(); const own = h.delivery.effectGate; const orig = h.delivery.validator.bind(h.delivery); let ended = false; const push = 'publish_candidate_branch'
+  const inactive = createEffectGate({ containment: h.trust.containment, sealGate: h.trust.sealGate, exclusion: () => h.delivery.exclusion, activation: testActivation() }) // a gate that is NOT simulated: with today's register no record activates anything
+  h.delivery.validator = (action) => { const v = orig(action); return async (p, t) => { if (action === push && !ended && intentsOf(h, push).some((i) => i.status === 'intended')) { h.delivery.effectGate = inactive; ended = true } return v(p, t) } }
+  try {
+    const a = api(h); for (let i = 0; i < 300 && !ended; i += 1) { await h.engine.tick(); await h.delivery.tick(); h.clock.advance(60_000) }
+    assert.equal(ended, true); const state = st(h, a); const check = () => { assert.equal(ghOps(h, 'push_ref').length, 0); assert.deepEqual(intentsOf(h, push).map((i) => [i.status, i.dispatched_at]), [['intended', null]]); assert.equal(n(h, "SELECT COUNT(*) c FROM retry_budgets WHERE stage LIKE 'delivery:%'"), 0); assert.equal(n(h, 'SELECT COUNT(*) c FROM suspensions'), 0) }
+    check(); for (let i = 0; i < 12; i += 1) { assert.deepEqual([(await h.delivery.tick()).blocked, st(h, a)], [ACTIVATION_ENDED, state]); h.clock.advance(10 * 60_000) } check()
+    h.delivery.effectGate = own; const r = await h.drive({ until: () => st(h, a) === 'completed', maxRounds: 2500 }); assert.ok(r.done, st(h, a)); assert.equal(ghOps(h, 'push_ref').length, 1)
+    // control: every other refusal is still charged
+    h.delivery.afterEffect(a, 'probe', { status: 'refused', code: 'CONTAINMENT.ENGAGED' }); h.delivery.afterEffect(a, 'probe', { status: 'refused', code: ACTIVATION_ENDED }); assert.deepEqual(h.ledger.db.prepare("SELECT fingerprint, attempts FROM retry_budgets WHERE stage='delivery:probe'").all().map((x) => ({ ...x })), [{ fingerprint: 'probe:CONTAINMENT.ENGAGED', attempts: 1 }])
+  } finally { h.close() }
+})
+
+test('owner notices: a refused notice port loses nothing and never gives up; the same notice goes out once the activation is back', async () => {
+  const { h } = world()
+  try {
+    const sent = []; let on = false; h.adapters.notifier = createOwnerNotifier({ port: { call: async (op, args) => { if (!on) thrown(); sent.push(args.text); return { status: 200, body: { delivered: true } } } }, custody: { credentialFor: () => ({ scope: 'notifier' }) }, generation: () => ({}) }); h.engine.adapters.notifier = h.adapters.notifier
+    h.submit(); const open = () => n(h, "SELECT COUNT(*) c FROM outbox WHERE status<>'sent'"); assert.ok(await drive(h, () => h.engine.tick(), () => open() > 0)); const waiting = open()
+    for (let i = 0; i < 100; i += 1) { await h.engine.deliverOutbox(); h.clock.advance(61_000) }
+    assert.equal(sent.length, 0); assert.equal(open(), waiting); on = true; await h.engine.deliverOutbox(); assert.equal(sent.length, waiting); assert.equal(open(), 0)
+  } finally { h.close() }
 })
