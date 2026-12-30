@@ -1,6 +1,6 @@
 // Gamma E-4 (AC-1) — NATIVE PEER AUTHENTICATION of the account-service connections through the policy-pinned pipe helper (transports/pipe-helper.mjs, native/dh3-pipe-helper.cs). HERMETIC: the helper is a
 // STUB script (both modes, behaviour fixed in its bytes, so each scenario has its own pinned digest) run through this Node executable over a real local pipe / unix socket. The stub REPORTS what the native
-// helper would measure; the kernel measurement itself (token-user SIDs, held handle, first instance, DACL, impersonation) is the owner's C-5 acceptance of the built binary, not claimed here.
+// helper would measure; the kernel measurement itself (owner and access list of the pipe, first instance, impersonation) is the owner's C-5 acceptance of the built binary, not claimed here.
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { createAccountService } from '../transports/account-service.mjs'
 import { accountEndpoint, createIpcClient } from '../transports/ipc-client.mjs'
-import { clientIdentityOf, createPipeConnector, endpointOk, pipeClientVerifier, serverIdentityOf, servePipe, servePipeAccountService } from '../transports/pipe-helper.mjs'
+import { SERVER_PROOF, clientIdentityOf, createPipeConnector, endpointOk, pipeClientVerifier, serverIdentityOf, servePipe, servePipeAccountService } from '../transports/pipe-helper.mjs'
 import { makeSignedPolicy, sid, SYNTH_ACCOUNTS } from './support/signed-policy.mjs'
 import { LIVE_AUTHORITY_ISSUER_ROLES } from '../authority/contract.mjs'
 import { ISSUER_CUSTODY_ROLES, ISSUER_ROLE_OF_IDENTITY, ROLE_ACCOUNTS, provisioningProblems, secretMaterialProblems } from '../orchestrator/live/custody.mjs'
@@ -47,7 +47,7 @@ if (a[0] === 'connect') {
       if (C.hang) return
       sock.write(Buffer.from([1]))
       if (C.reportRaw !== undefined) { process.stdout.write(C.reportRaw); return }
-      line(Object.assign({ event: 'connected', helper_sha256: self, server_pid: 4321, server_sid: measured }, C.report || {})); relaying = true
+      const rep = Object.assign({ event: 'connected', helper_sha256: self, server_pid: 4321, server_proof: 'pipe-owner-and-access-list', server_sid: measured }, C.report || {}); if (C.omit) delete rep[C.omit]; line(rep); relaying = true
       process.stdin.on('data', (d) => sock.write(d)); sock.on('data', (d) => process.stdout.write(d)); sock.on('close', () => process.exit(0))
     }, C.delayMs || 0)
   })
@@ -100,7 +100,7 @@ test('E-4 end to end: controller IPC client -> policy-pinned helper (both ends) 
   const w = await served({ client: { earlyFile: early, delayMs: 150 } }); assert.equal(w.served.ok, true, w.served.code)
   const r = await w.ipc.request({ port: 'remote_reader', op: 'read_view', args: { q: 1 }, timeoutMs: 4_000 }); assert.deepEqual(r, VIEW)
   assert.equal(w.calls.length, 1, 'exactly one request reached the handler'); assert.equal(readFileSync(early, 'utf8'), '0', 'the controller wrote NOTHING before the helper reported the authenticated server')
-  assert.deepEqual(serverIdentityOf(w.sockets[0]), { server_sid: READER, server_pid: 4321 }, 'the controller side holds the measured server identity')
+  assert.deepEqual(serverIdentityOf(w.sockets[0]), { server_sid: READER, server_pid: 4321, server_proof: SERVER_PROOF }, 'the controller side holds the measured server identity and what it rests on')
   assert.equal(endpointOk(w.ep), true); assert.equal(endpointOk('\\\\.\\pipe\\someone-else', 'win32'), false); assert.equal(endpointOk('/tmp/../x.sock', 'linux'), false)
   await w.served.close()
 })
@@ -110,6 +110,9 @@ test('E-4 client side: a server measured as another account, a report naming ano
     [{ client: { serverSid: sid(6) } }, 'TRANSPORT.PEER_NOT_VERIFIED', 'the helper measured the releaser account behind the reader pipe (it refuses before writing)'],
     [{ client: { serverSid: sid(6), lie: true } }, 'TRANSPORT.PEER_NOT_VERIFIED', 'a report naming another account is refused by the driver itself'],
     [{ client: { report: { helper_sha256: 'e'.repeat(64) } } }, 'TRANSPORT.PEER_NOT_VERIFIED', 'the running image must report the pinned digest'],
+    [{ client: { report: { server_proof: 'process-token' } } }, 'TRANSPORT.PEER_NOT_VERIFIED', 'a report that rests on another proof than the reviewed one'],
+    [{ client: { omit: 'server_proof' } }, 'TRANSPORT.PEER_NOT_VERIFIED', 'a report that does not say what it rests on (the helper before doc 92)'],
+    ...['PIPE.SERVER_DACL_NOT_EXPECTED', 'PIPE.SERVER_ACCESS_DENIED', 'PIPE.SID_UNREADABLE', 'PIPE.SERVER_SECURITY_UNREADABLE', 'PIPE.SERVICE_IN_CLIENT_ACCOUNT', 'PIPE.TOKEN_UNREADABLE', 'PIPE.SERVER_PID_UNREADABLE'].map((c) => [{ client: { refuse: c } }, 'TRANSPORT.PEER_NOT_VERIFIED', `${c} is an identity refusal`]),
     [{ client: { reportRaw: 'x'.repeat(2000) } }, 'TRANSPORT.PEER_NOT_VERIFIED', 'an oversized report without a line end'],
     [{ client: { reportRaw: '{"event":"connected"}\n' } }, 'TRANSPORT.PEER_NOT_VERIFIED', 'a malformed report'],
     [{ client: { refuse: 'PIPE.BUSY' } }, 'TRANSPORT.UNREACHABLE', 'a helper refusal before connecting'],
@@ -201,10 +204,26 @@ test('E-5 controller secret isolation (AC-3): the controller-side issuer client,
   assert.deepEqual(secretMaterialProblems({ provisioning: A.provisioning, runtime: A.runtimePin, workerPin: A.workerPin, transports: A.transportPins, helpers: A.nativeHelpers, issuers: A.issuerKeyIds }), [])
 })
 
-test('E-4 static: the native source implements the reviewed protocol (identification-only client, held server handle + pid re-check, first instance + protected DACL without create-instance, impersonation with unconditional revert, bounded frames)', () => {
+test('E-4 static: the native source implements the reviewed protocol (identification-only client, server proven by owner + exact access list of the pipe, first instance + protected DACL without create-instance, impersonation with unconditional revert, bounded frames)', () => {
   const cs = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../native/dh3-pipe-helper.cs'), 'utf8')
-  for (const needle of ['FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION', 'CLIENT_ACCESS = 0x0012008B', 'GetNamedPipeServerProcessId(h, out pid2) || pid2 != pid', 'GetExitCodeProcess(proc, out code) || code != STILL_ACTIVE',
-    'PIPE.SERVER_NOT_EXPECTED_ACCOUNT', 'FILE_FLAG_FIRST_PIPE_INSTANCE', 'D:P(A;;0x0012008B;;;', 'PIPE_REJECT_REMOTE_CLIENTS', 'ImpersonateNamedPipeClient(h)', 'if (!RevertToSelf()) Environment.FailFast',
+  for (const needle of ['FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION', 'CLIENT_ACCESS = 0x0012008B',
+    'FILE_FLAG_FIRST_PIPE_INSTANCE', 'D:P(A;;0x0012008B;;;', 'PIPE_REJECT_REMOTE_CLIENTS', 'ImpersonateNamedPipeClient(h)', 'if (!RevertToSelf()) Environment.FailFast',
     'PIPE.CLIENT_NOT_ALLOWED', 'PIPE.SERVICE_IN_CLIENT_ACCOUNT', 'len > MaxPayload', 'new BlockingCollection<byte[]>(QueueFrames)']) assert.ok(cs.includes(needle), needle)
   assert.ok(!/HMAC|secret/i.test(cs.replace(/\/\/.*$/gm, '')), 'no shared secret anywhere in the helper')
+})
+
+test('doc 92 static: the client proves the server by the pipe object alone: own account refused first, owner, protection and every entry compared with the ONE list serve sets, nothing written before', () => {
+  const cs = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../native/dh3-pipe-helper.cs'), 'utf8').replace(/^\s*\/\/.*$/gm, '')
+  assert.ok(!/OpenProcess\b|GetExitCodeProcess|SERVER_NOT_QUERYABLE/.test(cs), 'the process of the server is never opened: Windows refuses that between two ordinary accounts')
+  const body = (sig) => { const i = cs.indexOf(sig); assert.ok(i >= 0, sig); return cs.slice(i, cs.indexOf('\n    }', i)) }
+  const inOrder = (text, needles) => { let at = -1; for (const n of needles) { const i = text.indexOf(n, at + 1); assert.ok(i > at, `in this order: ${n}`); at = i } }
+  inOrder(body('static int Connect('), ['if (string.Equals(selfSid, expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVICE_IN_CLIENT_ACCOUNT")', 'WaitNamedPipeW(', 'CreateFileW(', 'e == ERROR_ACCESS_DENIED ? "PIPE.SERVER_ACCESS_DENIED"', 'ownerSid = ProvenServerSid(h, expectSid, selfSid); } catch (Refusal) { throw; } catch (Exception) { throw new Refusal("PIPE.SERVER_SECURITY_UNREADABLE"); }', 'stream.Write(new byte[] { 0x01 }', '\\"server_sid\\":" + Str(ownerSid)'])
+  assert.ok(!/\b(Write|Flush|Line|Frame)\(/.test(body('static int Connect(').split('ProvenServerSid(')[0]), 'nothing is written or printed before the proof')
+  inOrder(body('static string ProvenServerSid('), ['GetSecurityInfo(pipe, 6, 1 | 4,', '!string.Equals(actual.Owner.Value, expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVER_NOT_EXPECTED_ACCOUNT")',
+    '(actual.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 || actual.DiscretionaryAcl == null) throw new Refusal("PIPE.SERVER_DACL_NOT_EXPECTED")', 'Entries(new RawSecurityDescriptor(PipeSddl(expectSid, selfSid)).DiscretionaryAcl)',
+    'if (found.Count != want.Count) throw new Refusal("PIPE.SERVER_DACL_NOT_EXPECTED")', 'if (!string.Equals(found[i], want[i], StringComparison.Ordinal)) throw new Refusal("PIPE.SERVER_DACL_NOT_EXPECTED")', 'return actual.Owner.Value;'])
+  assert.ok(body('static List<string> Entries(').includes('ace.GetBinaryForm(b, 0); all.Add(Convert.ToBase64String(b));'), 'an entry is compared as its exact bytes: kind, flags, rights and account')
+  assert.ok(body('static int Serve(').includes('ConvertStringSecurityDescriptorToSecurityDescriptorW(PipeSddl(selfSid, allowSid), 1,'), 'serve sets the list connect demands'); assert.equal(cs.split('D:P(').length, 2, 'the list is written down once')
+  assert.ok(cs.includes('return "O:" + serviceSid + "D:P(A;;0x0012008B;;;" + allowSid + ")(A;;FA;;;SY)(A;;FA;;;" + serviceSid + ")";'))
+  assert.ok(cs.includes(`\\"server_proof\\":\\"${SERVER_PROOF}\\"`), 'the helper names the proof the driver demands')
 })

@@ -1,6 +1,7 @@
 // Developer Harness V3 (Gamma E-2, G-PRODUCTION-READER) — the FULL production model the release reader consumes (orchestrator/issuer/release-reader.mjs `view.production`), read by the reader account ITSELF and
 // authenticated piece by piece. Nothing here writes, and nothing is taken from the controller:
-//   runtime        the owner-configured PUBLIC identity endpoints `api`, `ready`, `web` (https, no credential, bounded, strict shape). API / web / readiness consistency is judged by the release reader (runtimeOf);
+//   runtime        the owner-configured PUBLIC identity endpoints `api`, `ready` (JSON) and `web` (a PAGE of the web app: its release stands in two meta tags, webIdentityOf below), https, no credential, bounded, strict
+//                  shape. API / web / readiness consistency is judged by the release reader (runtimeOf);
 //   runs           production-release and production-rollback runs (the effects listing: actor, triggering actor, attempt, request id) with `inputs` parsed from the FULL run name (the workflows' `run-name`) and
 //                  cross-checked against the run's own authenticated evidence; production-release-stabilization runs, each bound to its source release run by its OWN authenticated stabilization document;
 //   artifacts      only the documented artifact of each run kind, each AUTHENTICATED: the archive's SHA-256 equals the artifact digest GitHub recorded at upload, the archive holds exactly one JSON member whose CRC-32
@@ -16,7 +17,7 @@ import { crc32, inflateRawSync } from 'node:zlib'
 import { githubError, mapBounded, readBounded, repoPath } from './github-client.mjs'
 import { WORKFLOWS } from '../../orchestrator/release/release-contract.mjs'
 
-export const MODEL_LIMITS = Object.freeze({ maxArchiveBytes: 512 * 1024, maxEntryBytes: 256 * 1024, maxIdentityBytes: 16 * 1024, releasePages: 3, healthKeep: 40, artifactHosts: Object.freeze(['.blob.core.windows.net', '.actions.githubusercontent.com']) })
+export const MODEL_LIMITS = Object.freeze({ maxArchiveBytes: 512 * 1024, maxEntryBytes: 256 * 1024, maxIdentityBytes: 16 * 1024, maxPageBytes: 256 * 1024, releasePages: 3, healthKeep: 40, artifactHosts: Object.freeze(['.blob.core.windows.net', '.actions.githubusercontent.com']) })
 /** run kind -> the artifacts the release reader reads, with their exact schemas (the real workflows' upload names) */
 export const PRODUCTION_ARTIFACTS = Object.freeze({
   release: Object.freeze({ 'production-release-evidence': 'patelrep.production-release-evidence.v1' }),
@@ -49,6 +50,25 @@ export function singleJsonArchive(buf, { maxEntryBytes = MODEL_LIMITS.maxEntryBy
   } catch { return null }
 }
 
+/** member of the web identity -> the meta tag that carries it (apps/web/app/layout.tsx). `api_url` is optional: the web app does not publish it today, and until it does the release reader calls the address unverified. */
+const WEB_TAGS = Object.freeze({ release_sha: 'patelrep-release-sha', release_version: 'patelrep-release-version', api_url: 'patelrep-api-url' })
+/** The release identity a page of the web app states: exactly ONE tag per name, in exactly the form the app renders. Anything else (absent, twice, another form) is no identity: null, never a guess. */
+export function webIdentityOf(html) {
+  const tags = String(html).match(/<meta\b[^>]*>/gi) ?? []; const out = {}
+  for (const [key, name] of Object.entries(WEB_TAGS)) {
+    const named = tags.filter((t) => t.toLowerCase().includes(name)); if (named.length === 0 && key === 'api_url') continue
+    const m = named.length === 1 ? /^<meta name="([a-z-]+)" content="([^"<>&]{1,300})"\s?\/?>$/.exec(named[0]) : null
+    if (!m || m[1] !== name) return null
+    out[key] = m[2]
+  }
+  return out
+}
+/** What an identity endpoint is asked for, and its bounded answer as a plain document (null = none). One definition for the production model and for `read_runtime`. */
+export const identityAccept = (name) => (name === 'web' ? 'text/html' : 'application/json')
+export async function identityDocument(name, res) {
+  try { const d = name === 'web' ? webIdentityOf(await readBounded(res, MODEL_LIMITS.maxPageBytes)) : JSON.parse(await readBounded(res, MODEL_LIMITS.maxIdentityBytes)); return plain(d) ? d : null } catch { return null }
+}
+
 const identityShape = {
   api: (j) => str(j.status, 40) && str(j.db, 40) && str(j.environment, 40) && SHA.test(j.release_sha ?? '') && VERSION.test(j.release_version ?? ''),
   ready: (j) => str(j.status, 40) && str(j.database, 40) && SHA.test(j.release_sha ?? ''),
@@ -67,10 +87,10 @@ export function createProductionModel({ client, fetchImpl = globalThis.fetch, en
   for (const n of ['api', 'ready', 'web']) { let u = null; try { u = new URL(byName[n]) } catch { u = null } if (!u || u.protocol !== 'https:' || u.username || u.password) throw githubError('PRODUCTION.RUNTIME_ENDPOINT_INVALID', { certain: true }) }
 
   async function identity(name, signal) {
-    let res; try { res = await fetchImpl(byName[name], { method: 'GET', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), headers: { accept: 'application/json' } }) } catch { throw fail('PRODUCTION.RUNTIME_UNREACHABLE') }
+    let res; try { res = await fetchImpl(byName[name], { method: 'GET', redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000), headers: { accept: identityAccept(name) } }) } catch { throw fail('PRODUCTION.RUNTIME_UNREACHABLE') }
     if (res.status !== 200) throw fail('PRODUCTION.RUNTIME_UNREACHABLE')
-    let j = null; try { j = JSON.parse(await readBounded(res, MODEL_LIMITS.maxIdentityBytes)) } catch { j = null }
-    if (!plain(j) || !identityShape[name](j)) throw fail('PRODUCTION.RUNTIME_IDENTITY_MALFORMED')
+    const j = await identityDocument(name, res)
+    if (j === null || !identityShape[name](j)) throw fail('PRODUCTION.RUNTIME_IDENTITY_MALFORMED')
     return j
   }
   /** one run's documented artifacts: absent ones are absent; a present one is authenticated or the model is refused */

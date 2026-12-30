@@ -50,7 +50,7 @@ function pair(service, { clientSid = ACC, serverSid }) {
     const c = new EventEmitter(); const s = new EventEmitter(); let open = true
     c.write = (b) => { if (open) setImmediate(() => s.emit('data', Buffer.from(b))); return true }; c.destroy = () => { if (open) { open = false; setImmediate(() => { s.emit('close'); c.emit('close') }) } }
     s.end = (b) => { if (b && open) setImmediate(() => c.emit('data', Buffer.from(b))); setImmediate(() => c.destroy()) }; s.destroy = () => c.destroy()
-    ids.set(s, { client_sid: clientSid }); servers.set(c, { server_sid: serverSid }); service.handleConnection(s); setImmediate(() => c.emit('connect')); return c
+    ids.set(s, { client_sid: clientSid }); servers.set(c, { server_sid: serverSid, server_proof: 'pipe-owner-and-access-list' }); service.handleConnection(s); setImmediate(() => c.emit('connect')); return c
   }
   return { connect, identify: (s) => ids.get(s) ?? null, identityOf: (c) => servers.get(c) ?? null }
 }
@@ -269,10 +269,14 @@ test('E-13 evidence: the client\'s UNSIGNED record establishes nothing alone —
   const { S, A } = signed(); const reads = { remote_reader: { read_view: async () => ({ status: 200, body: { view: { n: 1 } } }) }, release_range: { read_main: async () => ({ status: 200, body: { main: 'a'.repeat(40) } }) } }
   const surf = surface({ S, A, role: 'delivery_verifier', handlers: reads })
   const r = await accept({ S, A, gate: 'G-REMOTE-READER', surf, calls: [{ port: 'remote_reader', op: 'read_view', args: {} }, { port: 'release_range', op: 'read_main', args: {} }] }); assert.equal(r.record.complete, true)
-  const rows = surf.store.rows(r.record.grant_id); const base = { envelope: r.envelope, record: r.record, bodies: r.bodies, serviceRows: rows, trustRoot: S.trustRoot }
+  const rows = surf.store.rows(r.record.grant_id); const base = { envelope: r.envelope, record: r.record, bodies: r.bodies, serviceRows: rows, trustRoot: S.trustRoot, serviceSid: S.policy.contract.live_authority.accounts.roles.delivery_verifier.sid }
   const okv = checkAcceptanceEvidence(base); assert.equal(okv.ok, true, okv.code); assert.equal(okv.closes_gate, false); assert.ok(okv.still_required.length === 3)
   assert.equal(checkAcceptanceEvidence({ ...base, serviceRows: undefined }).code, 'ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISSING', 'the unsigned client record alone is never evidence')
   const tamper = (f) => { const x = structuredClone(base); f(x); return checkAcceptanceEvidence(x).code }
+  for (const f of [(s) => { s.measured_by = null }, (s) => { delete s.measured_by }, (s) => { s.measured_by = 'process-token' }, (s) => { s.expected_sid = sid(8) }, (s) => { s.measured_sid = null; s.expected_sid = null }]) assert.equal(tamper((x) => f(x.record.service)), 'ACCEPTANCE_EVIDENCE.SERVICE_NOT_PROVEN', 'a record that does not say how the service was proven, or names another one, is no evidence (doc 92)')
+  // the client, the service and its receipts may agree on an account: without the one of the signed policy that is nothing (doc 93)
+  for (const serviceSid of [undefined, null, sid(8)]) assert.equal(checkAcceptanceEvidence({ ...base, serviceSid }).code, 'ACCEPTANCE_EVIDENCE.SERVICE_NOT_PROVEN', 'the reviewer names the account of the signed policy itself')
+  assert.equal(tamper((x) => { x.record.version = 1 }), 'ACCEPTANCE_EVIDENCE.RECORD_NOT_THE_GRANT')
   assert.equal(tamper((x) => { x.serviceRows[1].outcome = 'failed' }), 'ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISMATCH')
   assert.equal(tamper((x) => { x.serviceRows[0].body_digest = 'f'.repeat(64) }), 'ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISMATCH')
   assert.equal(tamper((x) => { x.bodies[0] = { view: { n: 2 } } }), 'ACCEPTANCE_EVIDENCE.BODY_NOT_BOUND')
@@ -282,7 +286,7 @@ test('E-13 evidence: the client\'s UNSIGNED record establishes nothing alone —
   const bad = surface({ S, A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => { throw Object.assign(new Error('x'), { code: 'READER.VIEW_UNAVAILABLE' }) } } } })
   const inc = await accept({ S, A, gate: 'G-REMOTE-READER', surf: bad, calls: [{ port: 'remote_reader', op: 'read_view', args: {} }, { port: 'remote_reader', op: 'read_view', args: {} }] })
   assert.equal(inc.record.complete, false); assert.equal(inc.record.calls.length, 1, 'the client stopped at the failure'); assert.equal(codeOf(inc), 'READER.VIEW_UNAVAILABLE')
-  assert.equal(checkAcceptanceEvidence({ envelope: inc.envelope, record: inc.record, bodies: inc.bodies, serviceRows: bad.store.rows(inc.record.grant_id), trustRoot: S.trustRoot }).code, 'ACCEPTANCE_EVIDENCE.INCOMPLETE')
+  assert.equal(checkAcceptanceEvidence({ envelope: inc.envelope, record: inc.record, bodies: inc.bodies, serviceRows: bad.store.rows(inc.record.grant_id), trustRoot: S.trustRoot, serviceSid: base.serviceSid }).code, 'ACCEPTANCE_EVIDENCE.INCOMPLETE')
   assert.equal(liveExecutionAllowed().open.includes('G-REMOTE-READER'), true, 'consistent evidence changed nothing in the register')
 })
 
@@ -298,9 +302,9 @@ test('E-13 transport: the acceptance surface served by the pinned pipe helper at
     assert.equal(s.ok, true, s.code)
     try {
       const out = await run(S, A); assert.equal(out.record.complete, expectOk, `${clientSid === ACC ? 'acceptance principal' : 'controller'}: ${JSON.stringify(out.record.calls)}`)
-      if (expectOk) { assert.equal(out.record.service.measured_sid, sid(3), 'the server SID measured by the pinned helper'); assert.equal(s.evidence(out.record.grant_id)[0].outcome, 'answered') }
+      if (expectOk) { assert.equal(out.record.service.measured_sid, sid(3), 'the server SID measured by the pinned helper'); assert.deepEqual([out.record.version, out.record.service.measured_by], [2, 'pipe-owner-and-access-list'], 'the record says what the measurement rests on'); assert.equal(s.evidence(out.record.grant_id)[0].outcome, 'answered') }
       else assert.ok(s.server.refusals().includes('PIPE.CLIENT_NOT_ALLOWED'), 'the helper itself refused the controller')
-      if (expectOk) { const wrong = await run(S, A, sid(8)); assert.equal(wrong.record.calls[0].code, 'ACCEPTANCE.SERVER_NOT_AUTHENTICATED', 'an endpoint whose measured account is not the expected service is never sent to') }
+      if (expectOk) { const wrong = await run(S, A, sid(8)); assert.equal(wrong.record.calls[0].transport_code, 'PIPE.SERVER_NOT_EXPECTED_ACCOUNT', 'the record keeps why the transport refused (doc 92)'); assert.deepEqual([wrong.record.service.measured_sid, wrong.record.service.measured_by], [null, null]); assert.equal(wrong.record.calls[0].code, 'ACCEPTANCE.SERVER_NOT_AUTHENTICATED', 'an endpoint whose measured account is not the expected service is never sent to') }
     } finally { await s.close() }
   }
   // the controller-facing reader service and an issuer surface (both allow: the controller) refuse the acceptance principal at the helper; no verifier trusts an acceptance connection
