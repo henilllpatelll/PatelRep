@@ -207,28 +207,31 @@ test('Gamma E-6 live entry: a non-policy authority and an unvalidated runtime ar
   assert.equal(r.ok, false); assert.equal(r.code, 'RUNTIME.NOT_VALIDATED', 'the synthetic runtime pin is not this process')
 })
 
-// ---- step 5h part A: who owns the VM (the way of the call decides, never the task id)
+// ---- step 5h part B-2: the facts the supervisor's own watch reads (activation-watch.mjs); the VM has no owner, who asked for it decides nothing
 const ownerWorld = () => { const f = inertWorker(); fixtures.push(f); const h = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan: { units: { 'unit-a': { argv: [process.execPath, '--version'], cwd: '.', timeout_ms: 60_000 } } }, custody: f.custody() }); return { f, h } }
 const ctrl = () => ({ signal: new AbortController().signal, generation: 1 })
 const acc = () => ({ signal: new AbortController().signal, generation: 1_000_000, acceptance: Object.freeze({ grant_id: 'g1', gate: 'G-TEST' }) })
 const ACC_TASK = 'dh3-acceptance-0123abcd'
 
-test('5h A the owner of the VM is noted at the boot from the way of the call: an acceptance boot stays acceptance, one controller operation makes it the controller\'s, the task id decides nothing', async () => {
-  const { h } = ownerWorld(); const hs = h.worker_supervisor; assert.equal(h.lifecycle.vmOwner(), null, 'no VM, no owner')
-  const release = h.acceptanceWindow(isAcceptanceTask); assert.equal(typeof release, 'function')
+test('5h B-2 the lifecycle facts: windowOpen follows the acceptance windows, acceptanceWrites counts the acceptance writes that run (no window, a refused window, a read and a refused write are not counted), no owner of the VM is kept, and the way of the call or the task id decides nothing', async () => {
+  const { h } = ownerWorld(); const hs = h.worker_supervisor
+  assert.equal(h.lifecycle.vmOwner, undefined, 'no owner of the VM is kept'); assert.equal(h.lifecycle.windowsOpened, undefined, 'a window that was opened is no fact of the lifecycle'); assert.deepEqual([h.lifecycle.windowOpen(), h.lifecycle.acceptanceWrites(), h.lifecycle.bootInProgress()], [false, 0, false])
+  const release = h.acceptanceWindow(isAcceptanceTask); assert.equal(typeof release, 'function'); assert.deepEqual([h.lifecycle.windowOpen(), h.lifecycle.acceptanceWrites()], [true, 0], 'a window that was opened and has not written is not counted')
+  assert.equal(h.acceptanceWindow(isAcceptanceTask), null, 'one window at a time'); assert.equal(h.lifecycle.acceptanceWrites(), 0, 'a refused window is not counted')
   try { assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: ACC_TASK }, acc())).body.ok, true) } finally { release() }
-  assert.equal(h.lifecycle.vmOwner(), 'acceptance', 'booted by the acceptance service')
-  const w1 = h.acceptanceWindow(isAcceptanceTask); try { await hs.worker_lifecycle.worker_attestation({ task_id: ACC_TASK }, acc()) } finally { w1() } assert.equal(h.lifecycle.vmOwner(), 'acceptance', 'more acceptance work changes nothing')
-  await hs.worker_lifecycle.worker_liveness({}, ctrl()); assert.equal(h.lifecycle.vmOwner(), 'controller', 'one controller operation that passed the guard makes it the controller\'s')
-  const w2 = h.acceptanceWindow(isAcceptanceTask); try { await hs.worker_lifecycle.worker_liveness({}, acc()) } finally { w2() } assert.equal(h.lifecycle.vmOwner(), 'controller', 'and an acceptance read does not give it back')
-  assert.equal((await hs.worker_lifecycle.stop_worker({}, ctrl())).body.verified, true); assert.equal(h.lifecycle.vmOwner(), null, 'a proven stop ends the ownership')
-  // the opposite orders: an acceptance-shaped task id booked by the controller is the controller's; a production task id booked through the acceptance surface is acceptance
-  assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: ACC_TASK }, ctrl())).body.ok, true); assert.equal(h.lifecycle.vmOwner(), 'controller')
-  await hs.worker_lifecycle.stop_worker({}, ctrl())
-  const w3 = h.acceptanceWindow(isAcceptanceTask); try { assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: 't-production' }, acc())).body.ok, true) } finally { w3() } assert.equal(h.lifecycle.vmOwner(), 'acceptance')
+  assert.deepEqual([h.lifecycle.windowOpen(), h.lifecycle.acceptanceWrites()], [false, 1], 'closed again, and the counter keeps the write that ran')
+  release(); assert.equal(h.lifecycle.acceptanceWrites(), 1, 'a second release changes nothing')
+  await assert.rejects(hs.worker_lifecycle.ensure_worker({ task_id: ACC_TASK }, acc()), (e) => /WINDOW_NOT_HELD/.test(String(e?.code ?? e?.message))); assert.equal(h.lifecycle.acceptanceWrites(), 1, 'a write that is refused (no window) is not counted')
+  // the VM an acceptance call booted is served to a controller operation and to a second acceptance window alike: nothing changed hands, nothing is kept about who asked
+  assert.ok((await hs.worker_lifecycle.worker_liveness({}, ctrl())).body.record, 'a controller operation is served'); assert.deepEqual([h.lifecycle.windowOpen(), h.lifecycle.acceptanceWrites()], [false, 1], 'a controller operation opens no window and counts nothing')
+  const w2 = h.acceptanceWindow(isAcceptanceTask); try { await hs.worker_lifecycle.worker_liveness({}, acc()) } finally { w2() } assert.equal(h.lifecycle.acceptanceWrites(), 1, 'a window with an acceptance read only: a read is not counted')
+  assert.equal((await hs.worker_lifecycle.stop_worker({}, ctrl())).body.verified, true)
+  // the opposite orders: an acceptance-shaped task id booked by the controller, a production task id booked through the acceptance surface: both boot, both are stopped the same way
+  assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: ACC_TASK }, ctrl())).body.ok, true); await hs.worker_lifecycle.stop_worker({}, ctrl()); assert.equal(h.lifecycle.acceptanceWrites(), 1, 'a controller write is not an acceptance write')
+  const w3 = h.acceptanceWindow(isAcceptanceTask); try { assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: 't-production' }, acc())).body.ok, true) } finally { w3() } assert.equal(h.lifecycle.acceptanceWrites(), 2)
   // the stop the supervisor asks for itself counts as a controller operation: no acceptance window opens beside it, and one opens again afterwards
-  const p = h.lifecycle.stop(); assert.equal(h.acceptanceWindow(isAcceptanceTask), null, 'refused while the stop runs'); assert.equal((await p).body.verified, true)
-  const w4 = h.acceptanceWindow(isAcceptanceTask); assert.equal(typeof w4, 'function', 'and possible again afterwards'); w4()
+  const p = h.lifecycle.stop(); assert.equal(h.acceptanceWindow(isAcceptanceTask), null, 'refused while the stop runs'); assert.equal(h.lifecycle.acceptanceWrites(), 2, 'and nothing is counted'); assert.equal((await p).body.verified, true)
+  const w4 = h.acceptanceWindow(isAcceptanceTask); assert.equal(typeof w4, 'function', 'and possible again afterwards'); assert.equal(h.lifecycle.acceptanceWrites(), 2); w4()
 })
 
 test('5h A only the acceptance service can put `acceptance` into the context of a handler (no other production file builds one), and the service builds it only for the owner\'s signed grant', () => {

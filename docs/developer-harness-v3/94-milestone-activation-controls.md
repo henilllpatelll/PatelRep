@@ -97,10 +97,10 @@ the clock again on every call. The clock is taken when the module is loaded and 
 
 - **A service** asks the ceiling first, without reading, and then the milestone. It asks before the generation fence and again every 5 seconds while a handler runs. Refused before the start is certain: nothing ran and nothing
   was stored. When the record ends during the work, the handler is aborted and its answer is replaced by an error that is not certain. Stop operations have no exception.
-- A service starts without a record and then refuses every operation of the controller. An issuer does the same: it reads the record once before it reports ready, whatever the answer, and then refuses every signing operation while answering `status`. If it cannot decide in time (the first read takes seconds) it answers `ACTIVATION.UNAVAILABLE`, nothing is signed, and the controller asks once more for that answer and no other.
+- A service starts without a record and then refuses every operation of the controller. An issuer does the same: it reads the record once before it reports ready, whatever the answer, and then refuses every signing operation while answering `status`. If it cannot decide in time (the first read takes seconds) it answers `ACTIVATION.UNAVAILABLE`, nothing is signed, and the controller asks once more for that answer and no other. Before it serves, an issuer also checks its own runtime (Node, executable, options, environment and code closure) against the runtime pin of the policy, like the services, and refuses with `ISSUER.RUNTIME_REFUSED` otherwise.
 - **The acceptance surface** needs no activation record, because it runs under its own owner-signed grants. The ceiling holds there too: today only grants for M1 gates are possible.
 - **A stopped test run** is reported as aborted, never as passed or failed.
-- **When a record ends during a task**, the task waits with the reason `ACTIVATION.NOT_ACTIVE`. Nothing is charged, judged or handed to the owner, and the task goes on when the milestone is active again.
+- **When a record ends during a task**, the task waits with the reason `ACTIVATION.NOT_ACTIVE`. The end itself charges and judges nothing and hands nothing to the owner. The worker VM is stopped by the supervisor's own watch (section 8). The task goes on when the milestone is active again only if its work was saved; work that was not saved waits for the owner's release. Each stop costs one of the starts of the task at this supervisor (3 for each task as long as the process runs), and nothing refunds it. When they are used up, the start is refused with `WORKER.START_BUDGET_EXHAUSTED`, and the controller treats that like any other failure of a worker.
 - The simulation still exercises merge, release and recovery. It brings its own ceiling (`orchestrator/sim/sim-issuer.mjs`); a static test refuses any other user of it. That test leaves out the tests and the simulation programs (`ops/sim`).
 - Only `app-token.mjs` makes an installation token request or names the App JWT function, and only the reader's assembly calls the provider, for a role within the ceiling. A static test checks this, with the same exclusions.
 
@@ -127,7 +127,7 @@ The checks of each port (gates, credential role, generation fence, containment, 
 `key-custody.mjs` are not edited by this package.
 
 ## 7. Tests
-New suites: `v4a-milestones`, `v4b-activation-record`, `v4c-milestone-callers`, `v4d-ended-activation`, `v4e-service-admission`. All keys, policies, registers and transports in them are synthetic. The result of the complete suite
+New suites: `v4a-milestones`, `v4b-activation-record`, `v4c-milestone-callers`, `v4d-ended-activation`, `v4e-service-admission`, `v4f-supervisor-watch`. All keys, policies, registers and transports in them are synthetic. The result of the complete suite
 belongs in the pull request, not here.
 
 1. **Table** (v4a): every gate, role, action, credential identity, evidence type, document, issuer operation and port operation has exactly one class. An unclassified one fails the suite and refuses at run time.
@@ -147,11 +147,19 @@ belongs in the pull request, not here.
     ceiling. The reader, the notifier and an issuer also answer a real request. The opposite: a role within M1 that the policy does not provision refuses the start with the code that exists for it, so that the missing account, not the ceiling, is
     what refuses; the same pair of policies, one with the account and one without, is built the same way. A source under a test root is never an installed one, so these start tests bring a stand-in for the admission, which only a test can make. The
     issuer process refuses a stand-in outside a test (without the test flag, or with a real key id). The opposite case starts an issuer without the stand-in, through the real admission up to ready, and checks that every signing operation is refused, `status` answers and nothing is stored.
+12. **The watch of the supervisor** (v4f, with v3i and v3v): on stand-ins with an injected clock and timers, each rule with its opposite (149 and 151 seconds, two refusals only, a break by an active answer, a throw, a hung question, nothing held, a
+    record that cannot be read, an acceptance window open or closed without a write, an acceptance write that ran between two ticks, during a long window or during the last question, a gap of 9, 10 and 11 seconds between two calls of the timer, a refusal that arrives after a block in either order of the timers, another VM, a boot in progress, a stop that is verified, not verified, measured gone, not measurable or thrown,
+    a pending stop when the record is active again, the times of the new tries, the status written only on a change, a close during a question and during a stop); the production factory with its fixed times; the same rules on the real handlers
+    over the inert worker (the custody journal says `ACTIVATION_ENDED`, work that was not saved holds the next boot and saved work does not, a stop joined with the controller's stop, a stop that is not proven and then measured gone, an acceptance
+    window and an acceptance write, a replayed call that counts nothing, through the real acceptance surface in v3l); the watch as production wires it, in a child process of v3z with the interval and the clock replaced (the held VM is stopped after 150
+    seconds, the status file shows the unproven stop and its end, `close()` ends the timer and nothing is written after `stopped`); the pure judgement of the QEMU process with its second answer; and text checks of the wiring.
 
 **Not tested**
 - "Active, therefore served" of a real service and of a real issuer: the real register has 31 unsatisfied gates, so the guard cannot say yes. Only the stand-in of the tests shows it.
 - Stopping a test job in a real virtual machine. The function that ends the job is tested by its behaviour, the backend around it only by a check of its source.
 - A real activation record, an installed one, or a deletion on the installed host.
+- The watch on a real virtual machine: whether helper and QEMU really end after a terminate that is not proven, after the helper's input was closed, and when the process ends; how long the measurement of the QEMU process (up to 60 seconds) and the
+  poweroff over ssh (up to 30 seconds) block the process; whether a full volume makes the journal write fail; and whether work that was not saved survives a hard end of the VM on its overlay disk. The last one belongs into the acceptance run.
 - The acceptance surface of the supervisors under a policy of M1, and any broker service: no broker has a start path yet, so only its handlers are tested.
 
 ## 8. Operating notes and limits
@@ -161,4 +169,20 @@ belongs in the pull request, not here.
 - **The installed folder must stay administrator-only all the time**, not only at the start: the small file of the reading thread is loaded for each read. This is the same trust in administrators as in D4.
 - **The reader's M1 view also reads the status of production and the production runs.** It gives no way to act on them. If that part cannot be read, the whole view is refused.
 - The controller's own read of the record blocks its event loop for the time of the rights check.
+- **The watch of the worker supervisor** (`transports/supervisor/activation-watch.mjs`). A record that ended does not stop a VM that is already running, and the acceptance surface needs no record, so the supervisor watches for itself.
+  Every 5 seconds, while it holds a VM (or a boot is in its critical section), it asks its own admission whether the stop of the worker may be served now. When no answer "active" came for 150 seconds without a break, from at least 3 refusals, it stops the
+  worker completely through the same stop the controller uses, with the reason `ACTIVATION_ENDED` in the custody journal. A stop of the controller that is already running is joined and keeps its own reason, `STOPPED`. A refusal is every answer but null, a throw,
+  and no answer after 15 seconds. The 150 seconds are the rule, not the whole bound. To them come up to 40 seconds (the last text read of the record counts as young for 30 seconds, and a read is waited for at most 10 seconds), the question that is running (15 seconds),
+  handlers that still run and block the event loop, and the stop itself (a boot it waits for, the poweroff and the termination of the VM). No sum of these is stated, because none was measured. The count belongs to one VM; another VM starts it anew.
+  A stall, that is more than 10 seconds between two calls of the timer (a long pause of the process or a blocked event loop), forgets the refusals, and a refusal that arrives in a stall is not counted. Granted acceptance operations can delay the stop in the same way; a grant limits their number.
+  An open acceptance window means: nothing is asked and nothing is done, and the window alone forgets nothing. An acceptance write that has run since the last tick (counted where the handler of a granted write is entered, never for a read or for a call that is refused before its handler is entered) means:
+  nothing is asked in that tick and the refusals are forgotten (the acceptance surface runs under its own owner-signed grant). An acceptance operation that hangs gets its abort after 35 minutes; the window closes, and the watch
+  goes on, when its handler has ended.
+  A stop that is not verified is pending for its VM: the status file says `serving` with the code `SUPERVISOR.STOP_UNPROVEN`, a new try follows after 5, 10, 20 and 40 seconds and then every 60 seconds, each time after a measurement of the VM (helper and QEMU
+  both exactly gone), and it goes on also when the record is active again, because the custody of that VM has ended and it can never be admitted again. When the measurement shows both gone, the code is removed. The QEMU process is judged by its pid, image name,
+  command line and start time, and the measurement asks for this process too as a positive control: an answer without it proves nothing, and nothing counts as gone or as ours that was not proven. A process that is missing from the answer counts as gone only when the
+  operating system confirms in a second answer that no process has the pid. A process that cannot be identified keeps the measurement unknown: no boot and the code `SUPERVISOR.STOP_UNPROVEN` until it ends.
+  `serving` without a code says that the watch has nothing pending, not that no stop anywhere is unproven; `stopped` replaces an earlier code.
+  Work that was not saved is held: the end of the instance goes into the custody journal like every stop, work of the task that was not saved stays in the journal, and the next boot is refused (`WORKER_HELD`) until the owner releases it. Work of an acceptance task is
+  disposable and holds nothing. Closing the service ends the watch at once and does not stop the VM.
 - For later packages: one request is one task with at most 50 ordered steps, one branch, one pull request and one staging candidate. Mobile changes have no preview in M1; their CI checks stay required.

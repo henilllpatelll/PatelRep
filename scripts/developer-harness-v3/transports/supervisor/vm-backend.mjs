@@ -72,6 +72,35 @@ export async function stopVmJob(entry, jobId, poweroff) {
   return { verified: false }
 }
 
+/** Is there no process with this pid? true only when the operating system itself says so (ESRCH); success, EPERM, any other error and a pid that is no safe integer above 0 (never signalled: 0 and negative values address groups) are not. */
+export function processAbsent(pid, kill = process.kill) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try { kill(pid, 0); return false } catch (e) { return e?.code === 'ESRCH' }
+}
+
+/**
+ * Is the recorded QEMU process still ours? A pure judgement of the answer of processFacts, asked for the record's QEMU pid AND this process's own pid (the positive control: an answer that does not contain this
+ * process proves nothing, because an empty answer can also be a query that failed without an error). `qemu`: true = ours; false = PROVEN not there or not ours (no such pid, in an answer that holds this process AND
+ * confirmed by `absent`, a second, independent answer; another image; a readable command line without our -name); null = unknown (no usable answer, a missing pid that `absent` does not confirm, an image name or
+ * command line that cannot be read, a start time that is unreadable or more than 10 s away). `absent(pid)` is called only when the pid is not in the answer; only the answer true confirms (no function, a throw or
+ * anything else = unknown). `reused`: a process with the recorded pid exists and is not proven to be ours. Nothing may boot beside a process that might be ours, and nothing counts as gone that was not proven gone.
+ * @returns {{qemu:boolean|null, qemuImage:string|null, reused:boolean}}
+ */
+export function qemuIdentity({ facts, record, vmName, selfPid, absent = null }) {
+  const unknown = { qemu: null, qemuImage: null, reused: false }
+  if (!Array.isArray(facts) || !Number.isSafeInteger(selfPid) || !Number.isSafeInteger(record?.qemu_pid) || record.qemu_pid <= 0) return unknown
+  if (!facts.every((p) => p !== null && typeof p === 'object' && !Array.isArray(p))) return unknown // something that is no object: the query proves nothing
+  if (!facts.some((p) => p.pid === selfPid)) return unknown
+  const q = facts.find((p) => p.pid === record.qemu_pid)
+  if (!q) { let gone = false; try { gone = typeof absent === 'function' && absent(record.qemu_pid) === true } catch { gone = false } return gone ? { qemu: false, qemuImage: null, reused: false } : unknown }
+  const image = typeof q.name === 'string' && q.name.length > 0 ? q.name : null; const cmd = typeof q.cmdline === 'string' && q.cmdline.length > 0 ? q.cmdline : null
+  if ((image !== null && !/^qemu-system-x86_64\.exe$/i.test(image)) || (cmd !== null && !cmd.includes(`-name ${vmName}`))) return { qemu: false, qemuImage: image, reused: true }
+  if (image === null || cmd === null) return { qemu: null, qemuImage: image, reused: true }
+  const started = Date.parse(record.qemu_start)
+  if (!Number.isFinite(q.created_ms) || !Number.isFinite(started) || Math.abs(q.created_ms - started) > 10_000) return { qemu: null, qemuImage: image, reused: true }
+  return { qemu: true, qemuImage: image, reused: false }
+}
+
 /**
  * A child-like view of a job whose stdout goes to a host file (the helper redirects it). Gamma S8: (T2) the guest's exit line is a CLAIM only — the channel closes when the HOST proves the job empty
  * (wait_job_empty under the pinned helper); a false or early claim is ignored and checked again later, and a helper gone without a proof closes it UNPROVEN; (T3) the file is read incrementally and capped.
@@ -197,9 +226,8 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
       async record() { return vm?.record ?? null },
       async liveness(record) {
         if (!vm || record !== vm.record) return { supervisor: false, qemu: false, qemuImage: null, reused: false }
-        const f = processFacts([record.qemu_pid]); const q = Array.isArray(f) ? f.find((p) => p.pid === record.qemu_pid) : null
-        const qOk = !!q && /^qemu-system-x86_64\.exe$/i.test(q.name ?? '') && Math.abs((q.created_ms ?? NaN) - Date.parse(record.qemu_start)) <= 10_000 && (q.cmdline ?? '').includes(`-name ${cfg.name}`)
-        return { supervisor: vm.job.alive(), qemu: f === null ? null : qOk, qemuImage: q?.name ?? null, reused: !!q && !qOk }
+        let f = null; try { f = processFacts([record.qemu_pid, process.pid]) } catch { f = null } // this process's own pid is the positive control (qemuIdentity)
+        return { supervisor: vm.job.alive(), ...qemuIdentity({ facts: f, record, vmName: cfg.name, selfPid: process.pid, absent: processAbsent }) }
       },
       async start({ instanceId }) {
         if (vm?.job.alive()) return { ok: false, code: 'WORKER.ALREADY_RUNNING' }

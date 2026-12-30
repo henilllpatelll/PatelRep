@@ -591,12 +591,12 @@ test('5h B-1 B3 when the first boot fails without a VM the waiting request boots
   } finally { w.f.close() }
   w = bare() // the opposite of both: nothing meanwhile — the second judgement boots, and its start is charged
   try {
-    const s2 = await second(w); s2.release(); const rb = await bounded(s2.b, 30_000, 'b'); assert.equal(rb.ok, true, J(rb)); assert.equal(s2.calls(), 3); assert.equal(w.h.lifecycle.vmOwner(), 'controller')
+    const s2 = await second(w); s2.release(); const rb = await bounded(s2.b, 30_000, 'b'); assert.equal(rb.ok, true, J(rb)); assert.equal(s2.calls(), 3); assert.deepEqual([w.h.lifecycle.bootInProgress(), w.h.lifecycle.windowOpen()], [false, false], 'the boot is over and nothing asked for it is kept')
   } finally { w.f.close() }
   w = bare() // aborted while waiting: it may wait, but it never boots
   try {
     const sp = startPlan(w, 1, { ok: false, code: 'WORKER.START_FAILED' }); const a = w.ensure('t1'); await until(() => sp.entered(), 'inside vm.start'); const ac = new AbortController(); const b = w.ensure('t2', { signal: ac.signal, generation: 1 }); await sleep(60); ac.abort(); sp.release()
-    assert.equal((await bounded(a, 30_000, 'a')).ok, false); const rb = await bounded(b, 30_000, 'b'); assert.deepEqual([rb.code, rb.certain], ['WORKER.BOOT_ABORTED', true]); assert.equal(sp.calls(), 1, 'no VM was started for it'); assert.equal(await w.f.backend.vm.record(), null); assert.equal(w.h.lifecycle.vmOwner(), null, 'no VM: no owner (the owner is set only once the start answered ok)')
+    assert.equal((await bounded(a, 30_000, 'a')).ok, false); const rb = await bounded(b, 30_000, 'b'); assert.deepEqual([rb.code, rb.certain], ['WORKER.BOOT_ABORTED', true]); assert.equal(sp.calls(), 1, 'no VM was started for it'); assert.equal(await w.f.backend.vm.record(), null); assert.equal(w.h.lifecycle.bootInProgress(), false, 'no VM and no boot in its critical section')
   } finally { w.f.close() }
 })
 
@@ -636,7 +636,7 @@ test('5h B-1 B4/C3/C4 a proven stop is kept until a start is attempted: a refusa
   const w = bare({ maxStartsPerTask: 1 }); const be = w.f.backend.vm; const reprov = () => w.hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: w.f.goldenSha }, X()).then((r) => r.body)
   const cycle = async (t) => { assert.equal((await w.ensure(t)).ok, true); assert.equal((await w.stop()).verified, true) }; const start = be.start
   try {
-    await cycle('t1'); be.start = async () => ({ ok: false, code: 'WORKER.QEMU_BINARY_UNVERIFIED' }); assert.equal((await w.ensure('t2')).code, 'WORKER.QEMU_BINARY_UNVERIFIED'); assert.equal(w.h.lifecycle.vmOwner(), null, 'a refused start leaves no owner'); be.start = start; assert.equal((await reprov()).ok, true, 'a refusal before the launch: the proof stands')
+    await cycle('t1'); be.start = async () => ({ ok: false, code: 'WORKER.QEMU_BINARY_UNVERIFIED' }); assert.equal((await w.ensure('t2')).code, 'WORKER.QEMU_BINARY_UNVERIFIED'); assert.equal(w.h.lifecycle.bootInProgress(), false, 'a refused start leaves no boot in its critical section'); be.start = start; assert.equal((await reprov()).ok, true, 'a refusal before the launch: the proof stands')
     await cycle('p1'); be.start = async () => ({ ok: false, code: 'WORKER.NO_QEMU_BINARY_PIN' }); assert.equal((await w.ensure('p2')).code, 'WORKER.NO_QEMU_BINARY_PIN'); be.start = start; assert.equal((await reprov()).ok, true, 'the missing pin: nothing was launched either')
     for (const code of ['WORKER.START_FAILED', 'WORKER.ALREADY_RUNNING', 'WORKER.SOMETHING_NEW']) { // the opposite: a WORKER.* code that is not a pre-launch refusal says nothing about a helper
       await cycle(`o-${code}`); be.start = async () => ({ ok: false, code }); assert.equal((await w.ensure(`o2-${code}`)).code, code); be.start = start; assert.equal((await reprov()).code, 'WORKER.STOP_NOT_PROVEN', `${code}: the proof is gone`)

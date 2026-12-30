@@ -3,7 +3,7 @@
 // Synthetic signed policies, a stub of the native pipe helper and a disposable worker only: no account, key, task, pipe helper binary, VM or installed root is involved.
 // The scenarios that serve run in a CHILD process of this very file (argv[2] === 'v3z-child') with a minimal environment and no node options: the signed runtime pin names exactly that process (the runner's
 // own node options and a developer's environment are not part of it), so the real runtime validation runs unchanged.
-import { OPEN } from './support/open-admission.mjs'
+import { OPEN, admissionOf } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -301,6 +301,35 @@ SCENARIOS.exception = async () => {
   assert.deepEqual(initFences({ config: g.config, trustRoot: g.trustRoot, deps: g.deps }), { ok: false, code: 'SERVICE.RUNTIME_REFUSED:RUNTIME.ENV_REFUSED' }); assert.equal(existsSync(g.P.fences.worker_supervisor), false, 'nothing was written')
 }
 
+SCENARIOS.watch = async () => {
+  // 5h B-2: the activation watch as production wires it (`acceptance: null`, so no acceptance block is entered): with an account that gets no "active" answer the watch stops the held VM after 150 seconds, and the status file
+  // follows it (a code while the stop is not proven, none afterwards); close() ends the timer first and nothing is written after "stopped". The interval and the monotonic clock are replaced for the time of this scenario only
+  // (it runs in its own child process); every other interval goes to the real function.
+  const f = fixture(); const w = inertWorker(); const deps = { ...f.deps, admission: admissionOf(async () => 'ACTIVATION.NOT_ACTIVE'), backend: w.backend }
+  const realSI = globalThis.setInterval; const realCI = globalThis.clearInterval; const own = Object.getOwnPropertyDescriptor(performance, 'now'); const realNow = performance.now.bind(performance)
+  let frozen = false; let T = 0; const caught = []
+  globalThis.setInterval = (fn, ms, ...a) => { if (ms === 5000) { const h = { fn, ms, unrefd: false, cleared: false, unref() { h.unrefd = true; return h } }; caught.push(h); return h } return realSI(fn, ms, ...a) }
+  globalThis.clearInterval = (h) => { if (caught.includes(h)) { h.cleared = true; return undefined } return realCI(h) }
+  Object.defineProperty(performance, 'now', { value: () => (frozen ? T : realNow()), configurable: true, writable: true })
+  try {
+    const s = await startService({ config: f.config, trustRoot: f.trustRoot, deps }); assert.equal(s.ok, true, JSON.stringify(s))
+    assert.equal(caught.length, 1, 'exactly one interval of 5 seconds was started while serving, and none was started in an acceptance block (acceptance is null here)'); const timer = caught[0]; assert.equal(timer.unrefd, true, 'it does not keep the process alive')
+    const status = () => read(f.P.status); assert.deepEqual([status().state, status().code, status().revision], ['serving', null, f.signed.revision])
+    assert.equal((await w.backend.vm.start({ instanceId: 'i-watch' })).ok, true); assert.notEqual(await w.backend.vm.record(), null, 'a VM is held')
+    frozen = true; T = realNow(); const t0 = T; let at = 0; const to = async (sec) => { for (let x = at + 5; x <= sec; x += 5) { T = t0 + x * 1000; at = x; await timer.fn() } }
+    await to(150); assert.notEqual(await w.backend.vm.record(), null, 'refused for 145 seconds: the VM runs'); assert.equal(status().code, null)
+    w.knobs.vmStopUnproven = true
+    await to(155); assert.notEqual(await w.backend.vm.record(), null, 'the stop did not prove the end of the VM: the record stays')
+    assert.deepEqual([status().state, status().code, status().revision], ['serving', 'SUPERVISOR.STOP_UNPROVEN', f.signed.revision], 'the watch writes the code with the revision of the policy')
+    w.knobs.vmStopUnproven = false; await to(160); assert.deepEqual([status().state, status().code, status().revision], ['serving', null, f.signed.revision], 'measured gone at the next try: no code')
+    await s.close(); assert.equal(timer.cleared, true, 'close ends the timer'); const last = status(); assert.deepEqual([last.state, last.code], ['stopped', null])
+    assert.equal((await w.backend.vm.start({ instanceId: 'i-late' })).ok, true); const held = await w.backend.vm.record(); assert.notEqual(held, null)
+    await to(400); assert.deepEqual(status(), last, 'nothing is written after "stopped"'); assert.equal(await w.backend.vm.record(), held, 'a closed watch stops nothing, however long a VM is refused')
+  } finally {
+    globalThis.setInterval = realSI; globalThis.clearInterval = realCI; if (own) Object.defineProperty(performance, 'now', own); else delete performance.now
+  }
+}
+
 if (CHILD) {
   try { await SCENARIOS[process.argv[3]](); process.stdout.write('CHILD_OK\n'); process.exit(0) } catch (e) { process.stderr.write(`${e?.stack ?? e}\n`); process.exit(1) }
 }
@@ -313,6 +342,7 @@ test('start: the refusal ORDER, one fixed code per stage, the stored revision co
 test('start under the policy of M1 (15 roles, none above the ceiling): the supervisors serve; a role within M1 that the policy does not provision refuses with its own code (doc 94 D6)', () => { runChild('m1'); runChild('m1missing') })
 test('start: a root that was never prepared creates nothing, a refused start writes a status only where service\\ already exists, the status code is always fixed', () => runChild('unprepared'))
 test('start (production composition): the real VM backend is composed; missing host directories refuse; planning and attestation facts refuse (G-LIVE-ADAPTER)', () => runChild('compose'))
+test('5h B-2 the watch as production wires it (acceptance null): an account without an active answer has its held VM stopped after 150 seconds, the status file shows the unproven stop and its end, close ends the timer first', () => runChild('watch'))
 test('init: custody and fences are created once and never overwritten; a half-existing store refuses; a missing root is never created', () => runChild('init'))
 test('measure: names, the five value-pinned values, the executable and the closure digest, nothing else from the environment', () => runChild('measure'))
 test('runMain: usage, unreadable or invalid config, trust root read AFTER the config and recorded, modes dispatch; supervisor-main.mjs refuses cleanly with no installed root', () => runChild('runmain'))

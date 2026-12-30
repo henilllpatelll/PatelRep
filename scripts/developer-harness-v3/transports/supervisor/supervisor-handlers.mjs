@@ -84,7 +84,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   const cfg = { ...SUPERVISOR_DEFAULTS, ...config }
   if (!plain(testPlan) || !plain(testPlan.units) || !Object.keys(testPlan.units).length || Object.keys(testPlan.units).length > 200) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
   for (const [id, u] of Object.entries(testPlan.units)) if (!/^[A-Za-z0-9._-]{1,120}$/.test(id) || !plain(u) || !Array.isArray(u.argv) || !u.argv.length || !u.argv.every((x) => typeof x === 'string' && !x.includes('\0')) || !/^(\/|[A-Za-z]:\\)/.test(u.argv[0]) /* absolute: never a search-path lookup */ || !relPath(u.cwd) || !Number.isSafeInteger(u.timeout_ms) || u.timeout_ms < 1000 || u.timeout_ms > 30 * 60_000) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
-  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, controllerOps: 0, effects: 0, stops: new Set(), stopRun: null, stopCount: 0, boot: null, bootCount: 0, vmOwner: null }
+  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, acceptanceWrites: 0, controllerOps: 0, effects: 0, stops: new Set(), stopRun: null, stopCount: 0, boot: null, bootCount: 0 }
   const assembler = new PromptArtifactAssembler({ maxOpen: 8 })
   const git = async (cwd, a, o = {}) => { const r = await B.git(cwd, [...HARDENING, ...a], o); if (!r || !Number.isSafeInteger(r.code) && r.code !== null) throw uncertain('GIT.UNAVAILABLE'); return r }
   const gitOk = async (cwd, a, o) => { const r = await git(cwd, a, o); if (r.code !== 0) throw uncertain('GIT.COMMAND_FAILED'); return r.stdout }
@@ -106,8 +106,9 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   /**
    * The ONE worker stop (stop_worker answers it): a stop in progress is JOINED (one VM termination, one answer for every caller). Its first synchronous step, with nothing awaited before it, closes the worker to new
    * units and tests; a boot in its critical section (custody mark until the instance is admitted) ends first, so a stop never runs beside a boot; a stop that throws leaves no admitted instance behind.
+   * 5h B-2: `reason` (the supervisor's own watch passes ACTIVATION_ENDED) is the reason the custody journal records for the instance; a stop that joins a running stop keeps that stop's reason.
    */
-  function stopWorker() {
+  function stopWorker(reason = null) {
     if (S.stopRun !== null) return S.stopRun
     // Gamma S11 (Opus F1): in the stop's FIRST synchronous step, before anything is awaited, the worker is closed to new units and tests (S.stops, refused on entry and in every reservation step) and every
     // session is ended (a unit still preparing never reserves: SESSION_ENDED, even if the VM stop below fails). No unit can then take a slot this stop's endJob releases, and an earlier unit's late
@@ -123,13 +124,14 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
         // 5h B-1 (B1, S2): a journal that cannot be written never keeps the VM alive: the error is kept, the VM is stopped all the same, and the kept error is thrown afterwards.
         let kept = null
         try {
+          if (reason !== null) custody.endInstance({ reason }) // the reason of the supervisor's own stop; the call below then changes nothing
           custody.endInstance({ reason: 'STOPPED' })
         } catch (e) { kept = e }
         // 5h B-1 (B4, A2): was there a VM record before this stop? A record() that fails counts as "yes": the VM stop below is tried all the same
         let had = true; try { had = await B.vm.record() !== null } catch { had = true }
         const r = await B.vm.stop({ jobId: WORKER_VM_JOB_ID }); S.instance = null; for (const s of S.sessions.values()) s.ended = true
         const verified = r?.verified === true && plain(r.job_result)
-        if (verified) { S.vmOwner = null; S.active = null; S.tests.active = false; S.tests.task = null; S.tests.job = null; for (const s of S.sessions.values()) s.job = null } // T2: the whole VM's job is proven empty
+        if (verified) { S.active = null; S.tests.active = false; S.tests.task = null; S.tests.job = null; for (const s of S.sessions.values()) s.job = null } // T2: the whole VM's job is proven empty
         // S.lastStop: job_result present = the VM is proven gone and no start was attempted since; verified true = that AND the instance's custody ended in the journal. Only stopWorker reads job_result of an
         // unverified one. B4: no VM record before this stop and an earlier proof stands (every start attempt clears it): it is the answer again, never a proof the host does not have.
         proof = verified ? r.job_result : (!had && plain(S.lastStop?.job_result) ? S.lastStop.job_result : undefined)
@@ -630,7 +632,6 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
         // 5h B-1 (B4, A5): from the mark on, an earlier proven stop says nothing about the VM that starts now (a custody mark that threw started nothing and left it); nothing is awaited between the clearing and the start
         const keptStop = S.lastStop; S.lastStop = null
         const r = await B.vm.start({ instanceId: id, golden_sha256: digest }); if (!r?.ok) { if (/^WORKER\.(QEMU_BINARY_|NO_QEMU_BINARY_PIN$)/.test(codeOf(r?.code, ''))) S.lastStop = keptStop; return ok({ ok: false, code: codeOf(r?.code, 'WORKER.START_FAILED') }) } // only the refusals that come BEFORE the launch (vm-backend.mjs start: the QEMU binary check) are certain: nothing was launched
-        S.vmOwner = ctx?.acceptance ? 'acceptance' : 'controller' // who asked for this VM, set once it exists: decided by the way of the call (the acceptance service sets ctx.acceptance), never by the task id
         const rec2 = await B.vm.record(); const lv2 = rec2 ? await B.vm.liveness(rec2) : null
         if (!rec2 || lv2?.supervisor !== true || lv2?.qemu !== true || lv2?.reused !== false) return ok({ ok: false, code: 'WORKER.IDENTITY_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: {} })
         S.instance = Object.freeze({ id, image_sha256: digest, started_at: clock() }); return ok({ ok: true })
@@ -743,15 +744,18 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   const guarded = (set) => Object.freeze(Object.fromEntries(Object.entries(set).map(([port, ops]) => [port, Object.freeze(Object.fromEntries(Object.entries(ops).map(([op, fn]) => {
     const write = LIVE_PORTS[port]?.ops?.[op]?.effect !== 'read'
     return [op, async (a, ctx = {}) => {
-      if (ctx?.acceptance) { if (write && !S.window) throw refuse('ACCEPTANCE.WINDOW_NOT_HELD'); return fn(a, ctx) }
+      if (ctx?.acceptance) { if (write && !S.window) throw refuse('ACCEPTANCE.WINDOW_NOT_HELD'); if (write) S.acceptanceWrites += 1; return fn(a, ctx) } // an acceptance write that runs is counted in the step that enters its handler (never a read, never a refused write)
       if (S.window) throw refuse('SUPERVISOR.ACCEPTANCE_WINDOW_ACTIVE')
-      S.controllerOps += 1; if (S.vmOwner !== null) S.vmOwner = 'controller' // one controller operation that passed the guard makes the VM the controller's
+      S.controllerOps += 1
       try { return await fn(a, ctx) } finally { S.controllerOps -= 1 }
     }]
   })))])))
-  /** For the supervisor's own watch (read-only facts and the one stop it may ask for; the stop counts as a controller operation, so no acceptance window opens beside it): who owns the VM ('acceptance' | 'controller' | null), whether a boot is in its critical section. */
-  const lifecycle = Object.freeze({ vmOwner: () => S.vmOwner, bootInProgress: () => S.boot !== null,
-    stop: () => { S.controllerOps += 1; return stopWorker().finally(() => { S.controllerOps -= 1 }) } })
+  /**
+   * For the supervisor's own watch (activation-watch.mjs: read-only facts and the one stop it may ask for; the stop counts as a controller operation, so no acceptance window opens beside it): whether an acceptance
+   * window is open, how many acceptance writes have run (a counter: a write shorter than a tick still shows), whether a boot is in its critical section. The VM belongs to nobody: who asked for it decides nothing.
+   */
+  const lifecycle = Object.freeze({ windowOpen: () => S.window, acceptanceWrites: () => S.acceptanceWrites, bootInProgress: () => S.boot !== null,
+    stop: () => { S.controllerOps += 1; return stopWorker('ACTIVATION_ENDED').finally(() => { S.controllerOps -= 1 }) } })
   return Object.freeze({ worker_supervisor: guarded(worker_supervisor), review_supervisor: guarded(review_supervisor), hostsOnly, acceptanceWindow, lifecycle, custody,
     state: () => ({ instance: S.instance?.id ?? null, sessions: S.sessions.size, active: S.active, tests_active: S.tests.active, acceptance_window: S.window }) })
 }

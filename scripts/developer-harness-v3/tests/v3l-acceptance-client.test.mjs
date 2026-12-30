@@ -169,6 +169,17 @@ test('E-13 notifier gate G-TELEGRAM-LIVE: ONE static owner notice to the enrolle
   assert.equal(sent.length, 1, 'nothing else was sent')
 })
 
+test('5h B-2 the watch\'s counter of acceptance writes through the real acceptance surface: a granted write that runs counts once; the replay of a used call is refused before its handler and counts nothing, a read counts nothing', async () => {
+  const f = inertWorker(); CLEAN.push(() => f.close?.()); const S = { policy: f.policy, root: f.root, trustRoot: { key_id: f.rootKeyId } }; const A = f.authority
+  const sup = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan: { units: { 'unit-a': { argv: [process.execPath, '--version'], cwd: '.', timeout_ms: 60_000 } } }, custody: f.custody() })
+  const wSurf = surface({ S, A, role: 'worker_supervisor', handlers: sup.worker_supervisor, resourceGuard: () => sup.acceptanceWindow(isAcceptanceTask) }); const T = `dh3-acceptance-${randomBytes(4).toString('hex')}`
+  const write = { port: 'worker_lifecycle', op: 'ensure_worker', args: { task_id: T } }; const read = { port: 'worker_lifecycle', op: 'worker_liveness', args: {} }
+  const env = grantFor({ S, A, gate: 'G-LIVE-ADAPTER', calls: [write, read] }); assert.equal(sup.lifecycle.acceptanceWrites(), 0)
+  const first = await raw(wSurf, frame(env, 0, write)); assert.equal(first.type !== undefined && first.code === undefined, true, JSON.stringify(first).slice(0, 200)); assert.equal(sup.lifecycle.acceptanceWrites(), 1, 'the granted write ran: counted once'); assert.equal(sup.lifecycle.windowOpen(), false)
+  for (let i = 0; i < 3; i += 1) { const again = await raw(wSurf, frame(env, 0, write)); assert.equal(typeof again.code, 'string', 'a used call is refused'); assert.equal(sup.lifecycle.acceptanceWrites(), 1, 'a replay never reaches its handler: the counter does not move'); assert.equal(sup.lifecycle.windowOpen(), false, 'and no window stays open') }
+  const look = await raw(wSurf, frame(env, 1, read)); assert.equal(look.code, undefined, JSON.stringify(look).slice(0, 200)); assert.equal(sup.lifecycle.acceptanceWrites(), 1, 'a granted read does not count')
+})
+
 test('E-13 worker gates G-LIVE-ADAPTER and G-LIVE-RECOVERY-ADAPTERS: one bounded disposable session and every recovery adapter on a worker hosting ONLY acceptance work; the acceptance generation alone never reaches production work', async () => {
   const f = inertWorker(); CLEAN.push(() => f.close?.()); const S = { policy: f.policy, root: f.root, trustRoot: { key_id: f.rootKeyId } }; const A = f.authority
   const sup = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan: { units: { 'unit-a': { argv: [process.execPath, '--version'], cwd: '.', timeout_ms: 60_000 } } }, custody: f.custody() })

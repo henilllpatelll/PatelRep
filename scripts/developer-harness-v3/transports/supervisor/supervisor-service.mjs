@@ -18,6 +18,7 @@ import { isAcceptanceTask } from '../acceptance-scope.mjs'
 import { serveAcceptance } from '../acceptance-service.mjs'
 import { expiryGuard } from '../expiry-guard.mjs'
 import { servePipeAccountService } from '../pipe-helper.mjs'
+import { startActivationWatch } from './activation-watch.mjs'
 import { createSupervisorHandlers } from './supervisor-handlers.mjs'
 import { WorkerCustody } from './worker-custody.mjs'
 
@@ -26,10 +27,11 @@ export const SUPERVISOR_ROLES = Object.freeze(['worker_supervisor', 'review_supe
 
 /**
  * @param {{authority:object, admission:{check:Function}, backend:object, testPlan:object, fenceFiles:{worker_supervisor:string, review_supervisor:string}, clock?:()=>number, launcher?:string|null, endpointFor?:Function, config?:object,
- *   acceptance?:{policy:object, storeFile:string, baseline:string}|null}} o  acceptance: the owner's C-19 configuration (the signed policy object, this account's acceptance store, M*)
+ *   acceptance?:{policy:object, storeFile:string, baseline:string}|null, status?:(code:string|null)=>void}} o  acceptance: the owner's C-19 configuration (the signed policy object, this account's acceptance store, M*);
+ *   status: written by the activation watch (a code while a stop is not proven, null otherwise; activation-watch.mjs)
  * @returns {Promise<{ok:true, close:()=>Promise<void>, handlers:object, acceptance:object|null}|{ok:false, code:string, problems?:string[]}>}
  */
-export async function serveSupervisors({ authority, admission, backend, testPlan, fenceFiles, custodyFile, clock = Date.now, launcher = null, endpointFor = undefined, config = {}, acceptance = null, notAfter = null } = {}) {
+export async function serveSupervisors({ authority, admission, backend, testPlan, fenceFiles, custodyFile, clock = Date.now, launcher = null, endpointFor = undefined, config = {}, acceptance = null, notAfter = null, status = () => {} } = {}) {
   if (!isPolicyAuthority(authority)) return { ok: false, code: 'SUPERVISOR.AUTHORITY_NOT_POLICY' }
   const rt = validateRuntime({ pin: authority.runtimePin, root: V3_ROOT }); if (!rt.ok) return { ok: false, code: 'RUNTIME.NOT_VALIDATED', problems: rt.problems.slice(0, 20) }
   const fences = {}
@@ -53,5 +55,7 @@ export async function serveSupervisors({ authority, admission, backend, testPlan
     if (!acc.ok) { for (const x of served) await x.close(); return acc }
     served.push(acc)
   }
-  return Object.freeze({ ok: true, handlers, acceptance: acc, close: async () => { for (const x of served) await x.close() } })
+  // 5h B-2 (doc 94 section 8): everything is served: ONLY NOW the watch starts (a failed start never had one); close() ends it first, synchronously, before any service is closed
+  const watch = startActivationWatch({ admission, lifecycle: handlers.lifecycle, vm: backend.vm, status })
+  return Object.freeze({ ok: true, handlers, acceptance: acc, close: async () => { watch.close(); for (const x of served) await x.close() } })
 }

@@ -13,6 +13,8 @@
 // state: `init-custody` and `init-fences` refuse an existing store.
 // STATUS FILE: Task Scheduler gives the process no usable stdin/stdout, so `service\status.json` (bounded, fixed keys, a fixed code) records serving / refused / stopped. It is written only when `service\` already exists as a
 // real directory (a wrong root never makes directories), best effort (a status that cannot be written never changes what was decided), and a hard stop by Task Scheduler leaves `serving` behind: read it with its pid.
+// `serving` with a code (SUPERVISOR.STOP_UNPROVEN) means the activation watch (supervisor/activation-watch.mjs) stopped the worker because the activation record ended and has not yet proven the end of the VM; `serving` with no code means
+// that the WATCH has nothing pending (it does not say that no stop anywhere is unproven); `stopped` replaces an earlier code.
 // SESSION PLANNING AND ATTESTATION FACTS HAVE NO PRODUCTION IMPLEMENTATION (gate G-LIVE-ADAPTER): the backend this entry composes answers `plan` with `{ok:false, code:'SUPERVISOR.PLAN_NOT_COMPOSED'}` and
 // `attestationFacts` with null. supervisor-handlers.mjs refuses both before anything runs (run_unit: `B.plan` not ok -> certain refusal with that code; worker_attestation: facts not a plain record ->
 // WORKER.ATTESTATION_FACTS_UNAVAILABLE), so a served process can start the VM but can plan no session and attest nothing until a reviewed implementation replaces these two functions.
@@ -121,7 +123,7 @@ async function serve({ config, trustRoot, deps, P, refuse }) {
   // M1: the policy's expiry is enforced while serving: `notAfter` makes expiryGuard refuse every operation after it, before a handler runs, and holdService closes the services.
   const expiresAt = L.loaded.policy.signed.expires_at; const clock = deps.clock ?? Date.now // the REAL clock: expiryGuard refuses explicitly, so no MAX timestamp can reach a journal
   const s = await serveSupervisors({ authority: A, admission: adm.admission, backend, testPlan: config.unit_plan, fenceFiles: P.fences, custodyFile: P.custody, acceptance: null, launcher: deps.launcher ?? null, clock, notAfter: expiresAt,
-    ...(deps.endpointFor ? { endpointFor: deps.endpointFor } : {}) })
+    status: (code) => writeStatus(P, 'serving', code, L.loaded.policy.revision), ...(deps.endpointFor ? { endpointFor: deps.endpointFor } : {}) })
   if (!s.ok) return refuse(String(s.code ?? '').startsWith('CUSTODY.') ? `SERVICE.CUSTODY_REFUSED:${s.code}` : `SERVICE.SERVE_REFUSED:${s.code}`)
   const held = await holdService({ served: s, loaded: L.loaded, status: (...a) => writeStatus(P, ...a), refuse, clock, checkIntervalMs: deps.checkIntervalMs }) // ONLY NOW the stored revision advances
   return held.ok ? Object.freeze({ ...held, handlers: s.handlers }) : held
