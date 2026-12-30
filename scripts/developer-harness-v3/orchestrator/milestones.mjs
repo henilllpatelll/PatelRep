@@ -57,9 +57,9 @@ export const DOCUMENT_CLASS = classes({ M2: ['merge-receipt'], M3: ['release-dec
 
 /** Operations of the reader and of the other issuers (issuer-core OPS, delivery-issuer DELIVERY_OPS and EXTENSION_GRANTS). Observing production is M3 although it only signs an observation. */
 export const ISSUER_OPERATION_CLASS = classes({
-  M1: ['issue_test_results', 'issue_review', 'issue_isolation_attestation', 'observe_intent', 'observe_delivery', 'observe_main', 'observe_merge_strategy', 'ci_failure_details', 'staging_failure_details', 'issue_ci_gate',
+  M1: ['issue_test_results', 'issue_review', 'issue_isolation_attestation', 'observe_intent', 'observe_delivery', 'observe_main', 'ci_failure_details', 'staging_failure_details', 'issue_ci_gate',
     'issue_ci_failure_diagnosis', 'issue_staging_admission', 'issue_staging_gate', 'issue_delivery_verification', 'issue_publication_receipt', 'issue_task_authority', 'observe_restore_seal', 'observe_ledger_checkpoint'],
-  M2: ['issue_merge_receipt'],
+  M2: ['issue_merge_receipt', 'observe_merge_strategy'], // only the merge controller (M2) asks for it, and its gate G-MERGE-STRATEGY-VERIFIED is M2 as well
   M3: ['issue_release_decision', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt', 'observe_production', 'observe_merge_order'],
 })
 

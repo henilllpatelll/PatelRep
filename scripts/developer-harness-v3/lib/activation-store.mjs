@@ -2,10 +2,11 @@
 // (signature, deployment and window: orchestrator/live/activation-record.mjs, which gets this store as a branded object).
 //   * place: %ProgramFiles%\PatelRep\dh3-trust\activation\<milestone>.json, beside owner-root.json and under the same rules as authority/trust-root.mjs readInstalledTrustRoot: Windows only, one fixed local path that no
 //     caller chooses, no reparse point, file and every directory up to PatelRep owned by an administrative principal with no write-capable right for anyone else, one bounded read;
-//   * age: a text is served for at most STORE_MAX_AGE_MS (30 s), then place and content are checked again, so a deleted record stops every consumer within that time. A refusal is kept for the same time (each check starts
+//   * age: a text is served for at most STORE_MAX_AGE_MS (30 s), then place and content are checked again, so a deleted record stops every consumer within that time (a service whose read hangs: at most 10 s more, see below). A refusal is kept for the same time (each check starts
 //     PowerShell for the rights, about 0.8 s on the owner's PC). The age is measured on the monotonic clock AND the wall clock: turning the wall clock back never keeps a text alive;
 //   * an account SERVICE must not stop its event loop for that check, so its store reads in a worker thread (activation-read-thread.mjs): refresh() starts the next read once a text is STORE_REFRESH_MS (20 s) old, and
-//     read() itself never reads, it refuses (ACTIVATION.NOT_READ) without a text younger than 30 s. A slow or hanging check therefore ends in "not active", never in an old text;
+//     read() itself never reads, it refuses (ACTIVATION.NOT_READ) without a text younger than 30 s. A slow or hanging check therefore ends in "not active", never in an old text. Nobody waits for a read longer than
+//     STORE_READ_LIMIT_MS (10 s): then the read counts as ACTIVATION.UNREADABLE and its thread is told to end;
 //   * order: the highest sequence this account accepted, per root fingerprint and milestone, in the account's own state file. A lower sequence is refused, the same sequence with another content too. Only a record that
 //     passed the full verification reaches accept(), so an unsigned file can never raise the number. A missing state is a first start; an unreadable or corrupt one refuses.
 // Residual (stated, doc 94 D4): an administrator can put an old file back where no consumer has seen a newer one; administrators are trusted throughout V3.
@@ -19,6 +20,7 @@ import { acquireLock, atomicWriteJson, readJsonState, releaseLock } from './atom
 
 export const STORE_MAX_AGE_MS = 30_000
 export const STORE_REFRESH_MS = 20_000 // a service reads again from this age on, so an unchanged record is never missing
+export const STORE_READ_LIMIT_MS = 10_000 // a service waits at most this long for ONE read; then the read counts as unreadable
 const MAX_BYTES = 32 * 1024 // the record module refuses the same size again (a test compares the two)
 const MAX_ENTRIES = 64
 const HEX64 = /^[0-9a-f]{64}$/
@@ -82,18 +84,23 @@ function commit(stateFile, next) {
 
 /** The store over any reader. ONLY the two open functions at the end (the installed place) and the tests call it: a static test refuses any other caller. The clocks exist for the tests alone. `later`: readText answers with
  * a promise, only refresh() starts a read, and read() serves what refresh() brought. */
-export function activationStoreOver(stateFile, readText, { mono = MONO, wall = WALL, later = false } = {}) {
+export function activationStoreOver(stateFile, readText, { mono = MONO, wall = WALL, later = false, readLimitMs = STORE_READ_LIMIT_MS } = {}) {
   if (typeof stateFile !== 'string' || !path.isAbsolute(stateFile)) throw Object.assign(new Error('ACTIVATION.STATE_NOT_CONFIGURED'), { code: 'ACTIVATION.STATE_NOT_CONFIGURED' })
   const younger = (x, ms) => { if (x === undefined) return false; const m = mono() - x.mono; const w = wall() - x.wall; return m >= 0 && m < ms && w >= 0 && w < ms }
   const fresh = (x) => younger(x, STORE_MAX_AGE_MS)
   const stamp = () => ({ mono: mono(), wall: wall() })
   const texts = new Map(); const accepted = new Map(); const reading = new Map()
-  /** One read per milestone at a time. A read that failed by itself never replaces a text that is still young: that text runs out on its own, and until then the next refresh() tries again. */
+  /**
+   * One read per milestone at a time, and a new one only when the old one is really over. A read that failed by itself never replaces a text that is still young: that text runs out on its own, and until then the next
+   * refresh() tries again. The wait for one read is bounded by `readLimitMs`: at the limit the read counts as unreadable and `readText` is told to end through its signal. The limit bounds the WAIT, not the work: a thread
+   * blocked in a synchronous call ends only when that call returns, so the entry in `reading` stays until the read has really ended. An answer that arrives after the limit is discarded.
+   */
   const start = (milestone) => {
-    const at = stamp(); const job = (async () => readText(milestone))().catch(() => no('ACTIVATION.UNREADABLE')).then((result) => {
-      reading.delete(milestone); if (!(UNJUDGED.includes(result?.code) && fresh(texts.get(milestone)))) texts.set(milestone, { ...at, result })
-    })
-    reading.set(milestone, job); return job
+    const at = stamp(); const ac = new AbortController(); const settle = (result) => { if (!(UNJUDGED.includes(result?.code) && fresh(texts.get(milestone)))) texts.set(milestone, { ...at, result }) }
+    const job = (async () => readText(milestone, { signal: ac.signal }))().catch(() => no('ACTIVATION.UNREADABLE')).then((result) => { reading.delete(milestone); return result })
+    let limit; const bound = new Promise((end) => { limit = setTimeout(() => { ac.abort(); end(no('ACTIVATION.UNREADABLE')) }, readLimitMs) }) // not unref'd on purpose: it holds the process while an issuer waits for its first read before READY (the thread itself is unref'd); a stopped service may therefore end up to 10 s later
+    const answer = Promise.race([job, bound]).then((result) => { clearTimeout(limit); settle(result) })
+    reading.set(milestone, answer); return answer
   }
   const store = Object.freeze({
     /** The installed text, at most 30 s old: the age counts from BEFORE the read. */
@@ -125,10 +132,12 @@ export function activationStoreOver(stateFile, readText, { mono = MONO, wall = W
 /** The store of one consumer: the installed records, and this account's own state file (an absolute path from its owner-controlled configuration, like the policy state). */
 export const openActivationStore = ({ stateFile } = {}) => activationStoreOver(stateFile, (milestone) => readRecordFile(activationRecordPath(milestone)))
 
-/** readRecordFile for the installed place, in a thread of its own: the rights check blocks that thread only. An error, or an end without an answer, is an unreadable record. */
-const readInThread = (milestone) => new Promise((resolve) => {
+/** readRecordFile for the installed place, in a thread of its own: the rights check blocks that thread only. An error, or an end without an answer, is an unreadable record. The signal of the store ends the thread; a thread
+ * that is blocked in the rights check (a synchronous call) is ended only when that call returns, and only then does this promise settle. */
+const readInThread = (milestone, { signal } = {}) => new Promise((resolve) => {
   const w = new Worker(new URL('./activation-read-thread.mjs', import.meta.url), { workerData: { milestone } }); w.unref() // it never keeps a stopped service alive
   const failed = () => resolve(no('ACTIVATION.UNREADABLE')); w.once('error', failed); w.once('exit', failed)
+  signal?.addEventListener('abort', () => { w.terminate().catch(() => {}) }, { once: true })
   w.once('message', (m) => { if (m?.ok === true && typeof m.text === 'string') resolve(Object.freeze({ ok: true, text: m.text })); else if (typeof m?.code === 'string') resolve(no(m.code)); else failed() })
 })
 /** The store of an account SERVICE: the same installed place and rules, read without stopping its event loop. Its consumer awaits refresh() before every question (transports/activation-guard.mjs). */

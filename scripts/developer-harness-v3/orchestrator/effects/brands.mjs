@@ -8,3 +8,5 @@ export const ACTIVATION_SOURCE_BRAND = new WeakSet()
 export const INSTALLED_ACTIVATION_BRAND = new WeakSet()
 /** Activation record stores (doc 94 D4): only lib/activation-store.mjs, which reads the administrator-only file and keeps the order of the records, adds one. */
 export const ACTIVATION_STORE_BRAND = new WeakSet()
+/** Admissions of an account service or an issuer (doc 94 D6): only transports/activation-guard.mjs, which asks a verified activation source, adds one (the tests add their own stand-ins from tests/support). */
+export const ADMISSION_BRAND = new WeakSet()

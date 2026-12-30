@@ -69,7 +69,7 @@ test('the ceiling of this code is M1 and every merge, production and recovery it
   for (const p of prohibited) assert.equal(M.ceilingAllowsAction(p, 'owner'), false, p)
   for (const e of ['merge_receipt', 'release_decision', 'release_admission', 'release_receipt', 'recovery_admission', 'recovery_receipt', 'production_verification', 'policy_promotion_approval']) assert.equal(M.ceilingAllows('evidence', e), false, e)
   for (const d of EXTENSION_DOMAINS) assert.equal(M.withinCeiling(M.documentClassOfDomain(d), M.MILESTONE_CEILING), false, JSON.stringify(d))
-  for (const o of ['issue_merge_receipt', 'issue_release_decision', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt', 'observe_production', 'observe_merge_order']) assert.equal(M.ceilingAllows('issuer_operation', o), false, o)
+  for (const o of ['issue_merge_receipt', 'observe_merge_strategy', 'issue_release_decision', 'issue_release_admission', 'issue_release_receipt', 'issue_production_verification', 'issue_recovery_admission', 'issue_recovery_receipt', 'observe_production', 'observe_merge_order']) assert.equal(M.ceilingAllows('issuer_operation', o), false, o)
   for (const [p, o] of [['merger', 'merge_pull'], ['releaser', 'dispatch_workflow'], ['recovery', 'dispatch_workflow'], ['production_reader', 'read_runs'], ['production_reader', 'read_artifacts'], ['production_reader', 'read_runtime'], ['release_range', 'read_commits']]) assert.equal(M.ceilingAllows('port', p, o), false, `${p}.${o}`)
 })
 

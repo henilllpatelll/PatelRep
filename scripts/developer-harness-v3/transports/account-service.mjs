@@ -13,6 +13,7 @@
 //   * the answer is `{status, body}`; a body carrying secret-shaped material is NEVER sent (SERVICE.SECRET_IN_RESPONSE); handler errors become a sanitized code (a handler marks a pre-effect refusal `certain:true`).
 // The handlers (what the account actually does: the GitHub client of a broker, the VM supervisor, the Telegram call) are supplied per account by reviewed modules; none is written here.
 import net from 'node:net'
+import { ADMISSION_BRAND } from '../orchestrator/effects/brands.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { secretMaterialProblems } from '../orchestrator/live/custody.mjs'
 import { FRAME_VERSION, FrameDecoder, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, encodeFrame, frameProblem, sanitizeCode } from './frame.mjs'
@@ -23,7 +24,7 @@ const fail = (code) => Object.assign(new Error(code), { code })
 const MAX_TIMER_MS = 2 ** 31 - 1 // above it setTimeout fires at once
 
 /**
- * @param {{role:string, account:string, handlers:Record<string,Record<string,Function>>, fence?:{admit:Function}|null, clientVerifier:{verify:Function}, admission:{check:(port:string, op:string)=>Promise<string|null>},
+ * @param {{role:string, account:string, handlers:Record<string,Record<string,Function>>, fence?:{admit:Function}|null, clientVerifier:{verify:Function}, admission:{check:(port:string, op:string)=>Promise<string|null>} (branded),
  *          clock?:()=>number, recheckMs?:number, maxConcurrent?:number, maxRequestBytes?:number, maxResponseBytes?:number, verifyTimeoutMs?:number}} o
  */
 export function createAccountService({ role, account, handlers, fence = null, clientVerifier, admission, clock = Date.now, recheckMs = 5000, maxConcurrent = 4, maxRequestBytes = MAX_REQUEST_FRAME_BYTES, maxResponseBytes = MAX_RESPONSE_FRAME_BYTES, verifyTimeoutMs = 5000 }) {
@@ -31,7 +32,7 @@ export function createAccountService({ role, account, handlers, fence = null, cl
   if (!ports.length || role === 'controller') throw fail('SERVICE.ROLE_NOT_ACCOUNT_OWNED')
   if (typeof account !== 'string' || !account) throw fail('SERVICE.ACCOUNT_REQUIRED')
   if (!clientVerifier || typeof clientVerifier.verify !== 'function') throw fail('SERVICE.CLIENT_VERIFIER_MISSING')
-  if (!admission || typeof admission.check !== 'function') throw fail('SERVICE.ADMISSION_MISSING')
+  if (typeof admission !== 'object' || admission === null || !ADMISSION_BRAND.has(admission) || typeof admission.check !== 'function') throw fail('SERVICE.ADMISSION_MISSING') // only an admission made by transports/activation-guard.mjs (or a test stand-in)
   if (!plain(handlers)) throw fail('SERVICE.HANDLERS_REQUIRED')
   for (const [port, ops] of Object.entries(handlers)) {
     if (!ports.includes(port) || !plain(ops)) throw fail('SERVICE.HANDLER_NOT_ALLOWED')
@@ -110,7 +111,7 @@ export function createAccountService({ role, account, handlers, fence = null, cl
         else if (secretMaterialProblems(r.body).length) out = { v: FRAME_VERSION, type: 'error', id: f.id, code: 'SERVICE.SECRET_IN_RESPONSE' } // never echoed
         else out = { v: FRAME_VERSION, type: 'response', id: f.id, status: r.status, body: r.body }
       } catch (e) {
-        out = { v: FRAME_VERSION, type: 'error', id: f.id, code: sanitizeCode(e?.code, 'SERVICE.HANDLER_FAILED'), ...(Number.isSafeInteger(e?.reset_at) ? { reset_at: e.reset_at } : {}), ...(e?.certain === true ? { refused: true } : {}) }
+        out = { v: FRAME_VERSION, type: 'error', id: f.id, code: sanitizeCode(e?.code, 'SERVICE.HANDLER_FAILED'), ...(Number.isSafeInteger(e?.reset_at) ? { reset_at: e.reset_at } : {}), ...(e?.certain === true && !ended ? { refused: true } : {}) }
       } finally { clearTimeout(deadline); clearTimeout(watch); inflight.delete(entry) }
       state = 'done'; send(out)
     }

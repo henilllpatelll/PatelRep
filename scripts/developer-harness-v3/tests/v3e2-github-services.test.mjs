@@ -114,7 +114,10 @@ test('App installation tokens: the table is the reviewed one (all five roles); o
   const gate = fake(async () => { await new Promise((r) => setTimeout(r, 25)); return reply(201, grant('publisher')) }); let reads = 0
   const t = createInstallationTokenProvider({ role: 'publisher', appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: gate.fetchImpl, clock, readKey: (p) => { reads += 1; return readFileSync(p) } })
   assert.deepEqual(await Promise.all([t.get(), t.get()]), [TOKEN, TOKEN]); assert.equal(gate.calls.length, 1, 'two callers at once share ONE request'); assert.equal(reads, 1, 'and one read of the key')
-  for (const role of ['delivery_verifier', 'publisher']) assert.equal(typeof createInstallationTokenProvider({ role, appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, fetchImpl: gate.fetchImpl }).get, 'function', `control: ${role} is within the ceiling`)
+  for (const role of ['delivery_verifier', 'publisher']) { // control: the same kind of configuration, with a role within the ceiling, DOES read the key and DOES send its request, so the counters below can move
+    const seen = { reads: 0, calls: 0 }; const own = createInstallationTokenProvider({ role, appId: 1, installationId: 2, privateKeyFile: f, repository: REPO, clock, fetchImpl: async () => { seen.calls += 1; return reply(201, grant(role)) }, readKey: (p) => { seen.reads += 1; return readFileSync(p) } })
+    assert.equal(await own.get(), TOKEN, `control: ${role} is within the ceiling`); assert.deepEqual(seen, { reads: 1, calls: 1 }, `${role}: the key was read and the request sent`)
+  }
   const never = { reads: 0, calls: 0 }; const readKey = () => { never.reads += 1; return Buffer.alloc(0) }; const fetchImpl = async () => { never.calls += 1; return reply(201, grant('publisher')) }
   const bad = [{}, { appId: 'x' }, { installationId: 0 }, { privateKeyFile: 'relative.key' }, { repository: 'not a repo' }, { fetchImpl: null }]
   for (const role of ['merge', 'production_release', 'production_recovery']) for (const over of bad) {

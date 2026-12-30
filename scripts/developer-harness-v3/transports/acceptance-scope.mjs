@@ -109,6 +109,7 @@ function callBoundsProblem(gate, calls) {
   const counts = new Map()
   for (const c of calls) {
     const sc = acceptanceScope(gate, c.port, c.op); if (!sc) return 'ACCEPTANCE.OP_NOT_IN_GATE'
+    if (c.port !== 'acceptance_reader' && !ceilingAllows('port', c.port, c.op)) return 'MILESTONE.ABOVE_CEILING' // the port operation itself must be within the ceiling too (the reader's acceptance port is no live port and has no class)
     const k = `${c.port}.${c.op}`; counts.set(k, (counts.get(k) ?? 0) + 1); if (counts.get(k) > sc.max) return 'ACCEPTANCE.CALL_BOUND_EXCEEDED'
   }
   return null

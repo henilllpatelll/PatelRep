@@ -10,7 +10,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { digestOf } from '../lib/canonical.mjs'
 import { DELIVERY_EFFECTS, RELEASE_EFFECTS } from '../orchestrator/delivery/effect-subjects.mjs'
-import { ACTIVATION_SOURCE_BRAND } from '../orchestrator/effects/brands.mjs'
+import { ACTIVATION_SOURCE_BRAND, ADMISSION_BRAND } from '../orchestrator/effects/brands.mjs'
 import { CheckpointStore } from '../orchestrator/issuer/checkpoint-signer.mjs'
 import { DELIVERY_OPS, DeliveryIssuer, EXTENSION_DOMAINS, EXTENSION_GRANTS } from '../orchestrator/issuer/delivery-issuer.mjs'
 import { createIndependentDeliveryIssuer } from '../orchestrator/issuer/independent-issuer.mjs'
@@ -20,7 +20,7 @@ import { CAPABILITY, classOf } from '../orchestrator/milestones.mjs'
 import { createReaderFactSource, createReaderGitFacts } from '../orchestrator/reader/reader-facts.mjs'
 import { SimulatedDeliveryIssuer } from '../orchestrator/sim/sim-issuer.mjs'
 import { createAccountService } from '../transports/account-service.mjs'
-import { openAdmission, serviceAdmission } from '../transports/activation-guard.mjs'
+import { issuerAdmission, openAdmission, serviceAdmission } from '../transports/activation-guard.mjs'
 import { FRAME_VERSION, FrameDecoder, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, encodeFrame } from '../transports/frame.mjs'
 import { createIpcClient } from '../transports/ipc-client.mjs'
 import { brokerHandlersOfAnyMilestone, createBrokerHandlers } from '../transports/github/broker-handlers.mjs'
@@ -29,6 +29,7 @@ import { createSupervisorHandlers } from '../transports/supervisor/supervisor-ha
 import { channelEnd } from '../transports/supervisor/vm-backend.mjs'
 import { api, rh } from './d37-helpers.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
+import { admissionOf, OPEN } from './support/open-admission.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -39,7 +40,7 @@ const deferred = () => { let resolve; const promise = new Promise((r) => { resol
 async function served(t, check, handler = async () => ({ status: 200, body: { ran: true } }), o = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'v4e-')); const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\v4e-${randomUUID()}` : path.join(dir, 's.sock'); const seen = { asked: [], fence: 0, ran: 0 }
   const h = async (args, ctx) => { seen.ran += 1; return handler(args, ctx) }
-  const svc = createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', clientVerifier: OK, fence: { admit: () => { seen.fence += 1; return { ok: true, generation: 7 } } }, admission: { check: async (port, op) => { seen.asked.push(`${port}.${op}`); return check(seen.asked.length) } },
+  const svc = createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', clientVerifier: OK, fence: { admit: () => { seen.fence += 1; return { ok: true, generation: 7 } } }, admission: admissionOf(async (port, op) => { seen.asked.push(`${port}.${op}`); return check(seen.asked.length) }),
     handlers: { worker_git: { prepare_worktree: h, worker_head: h } }, ...o })
   await svc.listen(endpoint); t.after(async () => { await svc.close({ graceMs: 50 }); rmSync(dir, { recursive: true, force: true }) })
   const client = createIpcClient({ endpoint, role: 'worker_supervisor', expectedSid: 'S-1-5-21-1-2-3-1001', peerVerifier: OK })
@@ -47,9 +48,12 @@ async function served(t, check, handler = async () => ({ status: 200, body: { ra
 }
 const refused = (code, uncertain = false) => (e) => { assert.equal(e.code, code); assert.equal(e.uncertain === true, uncertain, `${code}: uncertain`); return true }
 
-test('a service without an admission cannot be created', () => {
+test('a service without an admission cannot be created, and an object that only looks like one is no admission', () => {
   const make = (admission) => () => createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', clientVerifier: OK, handlers: {}, admission })
-  for (const x of [undefined, null, {}, { check: true }, async () => null]) assert.throws(make(x), { code: 'SERVICE.ADMISSION_MISSING' }); assert.doesNotThrow(make({ check: async () => null }))
+  const unbranded = { check: async () => null }; const frozen = Object.freeze({ check: async () => null }); const lent = Object.create(OPEN) // a look-alike, a frozen look-alike and an object that only inherits from a real one
+  for (const x of [undefined, null, {}, { check: true }, async () => null, unbranded, frozen, lent, 'check', 1]) assert.throws(make(x), { code: 'SERVICE.ADMISSION_MISSING' }); assert.doesNotThrow(make(admissionOf(async () => null))); assert.doesNotThrow(make(OPEN))
+  const branded = admissionOf(async () => null); ADMISSION_BRAND.add(unbranded); assert.doesNotThrow(make(unbranded), 'the brand, not the shape, decides'); assert.throws(make({ ...branded }), { code: 'SERVICE.ADMISSION_MISSING' }, 'a copy of a real one is no admission')
+  assert.throws(make(admissionOf(true)), { code: 'SERVICE.ADMISSION_MISSING' }, 'a branded object still needs a check function')
 })
 
 test('an operation whose milestone is not active is refused with certainty: no fence, no handler, reads too', async (t) => {
@@ -85,6 +89,9 @@ test('a record that ends while a handler runs: the handler is aborted, its answe
   const stopped = (end) => async (_args, { signal }) => { await new Promise((r) => { signal.addEventListener('abort', r, { once: true }) }); return end() }; const ended = (n) => (n < 3 ? null : 'ACTIVATION.NOT_ACTIVE')
   const half = await served(t, ended, stopped(() => ({ status: 200, body: { passed: false } })), { recheckMs: 20 }); await assert.rejects(half.write(), refused('SERVICE.ACTIVATION_ENDED', true)); assert.equal(half.seen.asked.length, 3, 'asked before, once more, and then it was over')
   const own = await served(t, ended, stopped(() => { throw Object.assign(new Error('x'), { code: 'TESTS.ABORTED' }) }), { recheckMs: 20 }); await assert.rejects(own.write(), refused('TESTS.ABORTED', true))
+  const sure = stopped(() => { throw Object.assign(new Error('x'), { code: 'TESTS.ABORTED', certain: true }) }) // a handler that calls its error certain: after the end it is not (it ran), before the end it is
+  const sureEnded = await served(t, ended, sure, { recheckMs: 20 }); await assert.rejects(sureEnded.write(), refused('TESTS.ABORTED', true))
+  const sureOpen = await served(t, () => null, async () => { throw Object.assign(new Error('x'), { code: 'TESTS.REFUSED', certain: true }) }, { recheckMs: 20 }); await assert.rejects(sureOpen.write(), refused('TESTS.REFUSED', false))
   const long = await served(t, () => null, async () => { await new Promise((r) => { setTimeout(r, 150) }); return { status: 200, body: { done: true } } }, { recheckMs: 20 }); assert.deepEqual((await long.write()).body, { done: true }); const n = long.seen.asked.length; assert.ok(n > 2, 'asked again while it ran'); await new Promise((r) => { setTimeout(r, 60) }); assert.equal(long.seen.asked.length, n, 'and never after it')
 })
 
@@ -97,17 +104,35 @@ test('the admission: only a real source, nothing is read above the ceiling, ever
   for (const [id, p] of Object.entries(LIVE_PORTS)) if (p.role !== 'controller') for (const g of [...(p.gates ?? []), ...Object.values(p.ops).flatMap((x) => x.gates ?? [])]) assert.notEqual(classOf('gate', g), CAPABILITY, `${id}: a capability gate of a served port would need a question of its own`)
 })
 
+test('the issuer admission: only a real source, an operation name, nothing is read above the ceiling (inherited names and `status` included), the milestones below are refreshed first, it never throws, and an admission of the other kind refuses by itself', async () => {
+  for (const x of [undefined, null, 'x', {}, { refresh: async () => {}, current: () => ({ milestone: 'M1' }) }]) assert.throws(() => issuerAdmission(x), { code: 'SERVICE.ACTIVATION_SOURCE_NOT_TRUSTED' })
+  const log = []; const source = { refresh: async (m) => { log.push(`refresh ${m}`) }, current: (m) => { log.push(`current ${m}`); return null }, state: () => null }; ACTIVATION_SOURCE_BRAND.add(source); const a = issuerAdmission(source); assert.ok(Object.isFrozen(a)); assert.ok(ADMISSION_BRAND.has(a))
+  for (const op of ['issue_merge_receipt', 'observe_merge_strategy', 'issue_release_decision', 'observe_production', 'sign_anything', 'constructor', '__proto__', 'toString', 'hasOwnProperty', 'status', '', undefined, null, 5, {}]) assert.equal(await a.check(op), 'MILESTONE.ABOVE_CEILING', String(op)); assert.deepEqual(log, [], 'nothing was read')
+  for (const op of ['issue_test_results', 'issue_review', 'issue_isolation_attestation', 'observe_main']) { log.length = 0; assert.equal(await a.check(op), 'ACTIVATION.NOT_ACTIVE', op); assert.equal(log[0], 'refresh M1'); assert.ok(log.includes('current M1')) }
+  const broken = { refresh: async () => { throw new Error('x') }, current: () => null }; ACTIVATION_SOURCE_BRAND.add(broken); assert.equal(await issuerAdmission(broken).check('issue_test_results'), 'ACTIVATION.UNAVAILABLE')
+  const service = serviceAdmission(source); log.length = 0 // a service admission at an issuer: its first argument is an operation name where it expects a port name
+  for (const op of ['issue_test_results', 'issue_review', 'observe_main']) assert.equal(await service.check(op), 'MILESTONE.ABOVE_CEILING', `${op} asked of a service admission`)
+  for (const [port, op] of [['worker_git', 'worker_head'], ['remote_reader', 'read_view'], ['publisher', 'push_ref']]) assert.equal(await a.check(port, op), 'MILESTONE.ABOVE_CEILING', `${port} asked of an issuer admission`) // and the other way round
+  assert.deepEqual(log, [], 'neither kind reads anything for the other one')
+})
+
 test('the admission of a live entry: the verified policy, the installed place, and today a refusal', async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'v4e-')); t.after(() => rmSync(dir, { recursive: true, force: true })); const hold = setInterval(() => {}, 1000); t.after(() => clearInterval(hold))
   const w = makeSignedPolicy({ issuedAt: Date.now() - 60_000 }); assert.ok(w.policy, w.problems?.join()); const { authority } = liveAuthorityFromPolicy(w.policy); const P = { activationState: path.join(dir, 'activation-state.json') }; const ask = (o) => openAdmission({ loaded: { policy: w.policy }, authority, trustRoot: w.trustRoot, P, ...o })
   const a = ask(); assert.equal(a.ok, true, a.code); assert.equal(await a.admission.check('worker_git', 'worker_head'), 'ACTIVATION.NOT_ACTIVE'); assert.equal(await a.admission.check('merger', 'merge_pull'), 'MILESTONE.ABOVE_CEILING')
+  assert.ok(ADMISSION_BRAND.has(a.admission)); const i = ask({ kind: 'issuer_operation' }); assert.equal(i.ok, true, i.code); assert.ok(ADMISSION_BRAND.has(i.admission)); assert.equal(await i.admission.check('issue_test_results'), 'ACTIVATION.NOT_ACTIVE', 'an issuer without a record refuses'); assert.equal(await i.admission.check('observe_merge_strategy'), 'MILESTONE.ABOVE_CEILING')
+  assert.deepEqual(ask({ kind: 'both' }), { ok: false, code: 'SERVICE.ACTIVATION_REFUSED:ADMISSION_KIND' }); assert.deepEqual(ask({ kind: undefined }).ok, true, 'the default is the port kind'); assert.equal(await ask({ kind: undefined }).admission.check('issue_test_results'), 'MILESTONE.ABOVE_CEILING')
   assert.deepEqual(ask({ trustRoot: { ...w.trustRoot } }), { ok: false, code: 'SERVICE.ACTIVATION_REFUSED:ACTIVATION.TRUST_ROOT_MISMATCH' }); assert.deepEqual(ask({ P: {} }), { ok: false, code: 'SERVICE.ACTIVATION_REFUSED:ACTIVATION.STATE_NOT_CONFIGURED' }); assert.equal(ask({ loaded: undefined }).ok, false)
 })
 
-test('STATIC: only the two live entries open an admission, and only a test hands in another one', () => {
+test('STATIC: only the two live entries and the issuer entry open an admission, and only a test hands in another one', () => {
   const rel = (f) => path.relative(V3, f).split(path.sep).join('/'); const code = (f) => readFileSync(path.join(V3, f), 'utf8').replace(/^\s*(\/\/|\*|\/\*).*$/gm, '')
   const files = readdirSync(V3, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => rel(path.join(e.parentPath, e.name))).filter((f) => !/^(tests|node_modules|ops\/sim)\//.test(f)); assert.ok(files.length > 150)
   const users = (re) => files.filter((f) => re.test(code(f))).sort(); assert.deepEqual(users(/\bserviceAdmission\(/), ['transports/activation-guard.mjs']); assert.deepEqual(users(/\bopenAdmission\(\{ loaded: L\.loaded, authority: A, trustRoot, P \}\)/), ['transports/reader/reader-entry.mjs', 'transports/service-entry.mjs'])
+  assert.deepEqual(users(/\bissuerAdmission\(/), ['transports/activation-guard.mjs']); assert.deepEqual(users(/\bopenAdmission\(\{ loaded, authority: la\.authority, trustRoot, P: \{ activationState: cfg\.activation_state_file \}, kind: 'issuer_operation' \}\)/), ['orchestrator/issuer/issuer-main.mjs'])
+  assert.deepEqual(users(/\bopenAdmission\(/), ['orchestrator/issuer/issuer-main.mjs', 'transports/activation-guard.mjs', 'transports/reader/reader-entry.mjs', 'transports/service-entry.mjs'], 'every caller of openAdmission is named here')
+  assert.deepEqual(users(/\bawait startIssuerServer\(/), ['orchestrator/issuer/issuer-main.mjs'], 'one caller of the issuer server'); assert.deepEqual(users(/\bADMISSION_BRAND\b/), ['orchestrator/effects/brands.mjs', 'orchestrator/issuer/ipc.mjs', 'transports/account-service.mjs', 'transports/activation-guard.mjs'])
+  assert.deepEqual(users(/\bADMISSION_BRAND\.add\(/), ['transports/activation-guard.mjs'], 'outside the tests only the guard makes an admission')
   assert.deepEqual(users(/openServiceActivationStore\(/), ['transports/activation-guard.mjs']); assert.deepEqual(users(/\bcheck: (async )?\(/).filter((f) => f.startsWith('transports/')), [], 'no service brings an answer of its own')
   for (const f of ['transports/supervisor/supervisor-main.mjs', 'transports/reader/reader-main.mjs']) assert.doesNotMatch(code(f), /admission|deps/)
 })
@@ -144,7 +169,9 @@ test('the issuer refuses every operation above the ceiling itself, also one that
     for (const op of below) assert.equal((await i.handle(op, {})).ok, true, op); assert.deepEqual(w.ran, below, 'what belongs to M1 still runs'); assert.equal(w.issued(i), 0)
     const main = await i.handle('observe_main', {}); assert.equal(main.ok, true, main.code)
   }
-  for (const ops of Object.values(DELIVERY_OPS)) for (const op of ops) assert.equal(classOf('issuer_operation', op), 'M1', op) // the issuer's own operations all belong to M1: nothing of today's delivery is lost
+  const second = ['observe_merge_strategy']; const own = Object.values(DELIVERY_OPS).flat() // the issuer's own operations belong to M1, except the merge-settings observation of the merge controller (M2)
+  for (const op of own.filter((o) => !second.includes(o))) assert.equal(classOf('issuer_operation', op), 'M1', op)
+  for (const op of second) { assert.ok(own.includes(op), op); assert.equal(classOf('issuer_operation', op), 'M2', op); assert.deepEqual(await w.add(new DeliveryIssuer({ ...w.o(), reader: w.v.reader, facts: w.v.facts })).handle(op, {}), { ok: false, code: ABOVE, more: [] }, op) }
 })
 
 test('the issuer refuses evidence types and documents above the ceiling on their own: with the operation let through, and with each of the two let through alone', async (t) => {

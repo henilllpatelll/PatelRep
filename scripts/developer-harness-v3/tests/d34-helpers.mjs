@@ -27,12 +27,12 @@ export const CHILD_ENV = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTE
  * Gamma E-5: the SIGNED test policy of a harness root (created once, reloaded on restart): the D3.4 test issuer keys (plus test keys for the two identities the sim policy lacks), a synthetic owner root, and a
  * live authority whose provisioning record carries every custody class with per-root handles and whose pipe-helper pin is the kernel-simulation stub. Pass `makePolicy` to createHarness.
  */
-export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS } = {}) {
+export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS, without = [] } = {}) { // `without`: roles left out of the provisioning record (the one difference between a pair of policies in a test)
   const keyDir = path.join(root, 'keys-outside-repo'); mkdirSync(keyDir, { recursive: true }); const file = path.join(root, 'signed-policy.json')
   if (!existsSync(file)) {
     const base = makeTestPolicy({ keyDir }); const trusted_keys = structuredClone(base.bundle.trusted_keys); const keyIds = { ...base.keyIds }
     for (const identity of ['task_ingress', 'trusted_publisher']) { const g = generateIssuerKey({ identity, keyId: `test-${identity.replace(/_/g, '-')}`, keyDir, notBefore: '2026-01-01T00:00:00Z', notAfter: '2027-12-31T00:00:00Z', test: true }); if (!g.ok) throw new Error(g.code); const { key_id, ...rest } = g.entry; trusted_keys[key_id] = rest; keyIds[identity] = key_id }
-    const tag = randomBytes(3).toString('hex'); const accounts = structuredClone(provisioned); for (const r of Object.values(accounts.roles)) r.handle_id = `${r.handle_id}-${tag}`
+    const tag = randomBytes(3).toString('hex'); const accounts = structuredClone(provisioned); for (const r of Object.values(accounts.roles)) r.handle_id = `${r.handle_id}-${tag}`; for (const r of without) delete accounts.roles[r]
     const stub = kernelPipeStub(root, { sids: Object.fromEntries(Object.values(accounts.roles).map((r) => [r.handle_id, r.sid])), controllerSid: accounts.controller_sid })
     const contract = structuredClone(base.bundle.contract); const ownerRoot = keyPair()
     contract.owner_root_of_trust = { key_id: TEST_ROOT_KEY_ID, alg: 'ed25519', public_key: ownerRoot.spki }; contract.owner_actions = { release_reservation_disposition: { issuer: 'owner', single_use: true } }
@@ -43,7 +43,7 @@ export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS 
   }
   const saved = JSON.parse(readFileSync(file, 'utf8')); const testRoot = testTrustRoot(saved.trustRoot); const sp = loadSignedPolicy(saved.envelope, { trustRoot: testRoot }); // the saved JSON lost the brand: re-brand
   if (!sp.ok) throw new Error(`signed test policy: ${sp.problems.join()}`)
-  const la = liveAuthorityFromPolicy(sp.policy, { roles: ['issuer_tests', 'issuer_independent_review', 'issuer_security_review', 'delivery_verifier'] }); if (!la.ok) throw new Error(la.problems.join())
+  const la = liveAuthorityFromPolicy(sp.policy, { roles: ['issuer_tests', 'issuer_independent_review', 'issuer_security_review', 'delivery_verifier'].filter((r) => !without.includes(r)) }); if (!la.ok) throw new Error(la.problems.join())
   const envelopeFile = path.join(root, 'signed-envelope.json'); writeFileSync(envelopeFile, JSON.stringify(saved.envelope))
   const endpointFor = (h) => issuerEndpoint(h, { baseDir: root })
   return { policy: sp.policy, revision: sp.policy.revision, keyIds: saved.keyIds, trustRoot: saved.trustRoot, envelopeFile, authority: la.authority, endpointFor, launcher: process.execPath, endpointDir: root,
@@ -53,7 +53,7 @@ export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS 
 }
 /** The issuer-main configuration of one identity for a harness on a signed test policy (no secret: the custody account is authenticated by the pipe helper). */
 export const issuerConfig = (h, sp, role, over = {}) => ({ identity: role, key_id: h.pol.keyIds[role], key_dir: h.dirs.keys, ledger_file: h.dirs.ledger, store_file: path.join(h.dirs.issuer, `p-${role}-${randomBytes(2).toString('hex')}.sqlite`), signed_policy_file: sp.envelopeFile, test_trust_root: sp.trustRoot,
-  policy_pin: sp.revision, policy_state_file: path.join(h.dirs.issuer, `policy-state-${role}-${randomBytes(3).toString('hex')}.json`), policy_bootstrap: { revision: sp.revision, sequence: sp.policy.signed.sequence }, custody_role: ISSUER_ROLE_OF_IDENTITY[role], allow_test_keys: true, helper_launcher: process.execPath, endpoint_dir: sp.endpointDir, facts_module: path.join(ORCH, 'sim', 'facts-sim.mjs'), sim_world_dir: h.dirs.world, ...over })
+  policy_pin: sp.revision, policy_state_file: path.join(h.dirs.issuer, `policy-state-${role}-${randomBytes(3).toString('hex')}.json`), activation_state_file: path.join(h.dirs.issuer, `activation-state-${role}-${randomBytes(3).toString('hex')}.json`), test_admission_module: path.join(HERE, 'support', 'issuer-admission.mjs'), policy_bootstrap: { revision: sp.revision, sequence: sp.policy.signed.sequence }, custody_role: ISSUER_ROLE_OF_IDENTITY[role], allow_test_keys: true, helper_launcher: process.execPath, endpoint_dir: sp.endpointDir, facts_module: path.join(ORCH, 'sim', 'facts-sim.mjs'), sim_world_dir: h.dirs.world, ...over })
 /** Start REAL issuer processes (one per identity, own key, own custody account served through the pipe helper) for a harness on `sp` (signedTestPolicy). */
 export async function startIssuers(h, sp) {
   const procs = []
