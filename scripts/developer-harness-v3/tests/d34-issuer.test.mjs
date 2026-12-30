@@ -13,7 +13,7 @@ import { randomBytes } from 'node:crypto'
 import { createHarness, FixtureClock } from '../orchestrator/sim/harness.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { CHILD_ENV, issuerConfig, signedTestPolicy, startIssuers } from './d34-helpers.mjs'
+import { CHILD_ENV, childRuntimePin, issuerConfig, signedTestPolicy, startIssuers } from './d34-helpers.mjs'
 import { admissionOf } from './support/open-admission.mjs'
 import { ACTIVATION_SOURCE_BRAND } from '../orchestrator/effects/brands.mjs'
 import { issuerAdmission, serviceAdmission } from '../transports/activation-guard.mjs'
@@ -205,7 +205,7 @@ test('Gamma E-5: REAL issuer processes behind the policy-pinned pipe helper — 
 
 test('the issuer process refuses to start with a policy that does not match its out-of-band pin or trust root, a retired secret / endpoint / unsigned-policy field, or another identity\'s custody role, and cannot write the controller ledger', async () => {
   const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
-  const start = (over) => { writeFileSync(path.join(h.dirs.root, 'c.json'), JSON.stringify(issuerConfig(h, sp, 'orchestrator', over))); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'c.json')], { encoding: 'utf8', timeout: 20000 }) }
+  const start = (over) => { writeFileSync(path.join(h.dirs.root, 'c.json'), JSON.stringify(issuerConfig(h, sp, 'orchestrator', over))); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), path.join(h.dirs.root, 'c.json')], { encoding: 'utf8', timeout: 20000, env: CHILD_ENV }) }
   for (const [over, re] of [[{ key_id: 'test-not-the-policy-key' }, /ISSUER\.KEY_NOT_THE_POLICY_KEY/], [{ policy_bootstrap: null }, /ISSUER\.POLICY_REJECTED:POLICY\.STATE_MISSING/], [{ policy_pin: 'f'.repeat(64) }, /ISSUER\.POLICY_REJECTED:POLICY\.REVISION_MISMATCH/], [{ ipc_secret_file: 'x' }, /ISSUER\.CONFIG_RETIRED:ipc_secret_file/], [{ ipc_path: 'x' }, /ISSUER\.CONFIG_RETIRED:ipc_path/],
     [{ policy_bundle_file: 'x' }, /ISSUER\.CONFIG_RETIRED:policy_bundle_file/], [{ custody_role: 'issuer_independent_review' }, /ISSUER\.CUSTODY_ROLE_MISMATCH/], [{ test_trust_root: { key_id: 'test-owner-root-1', public_key: keyPair().spki } }, /ISSUER\.POLICY_REJECTED:POLICY\.SIGNATURE_INVALID/]]) {
     const r = start(over); assert.equal(r.status, 2, JSON.stringify(over)); assert.match(r.stderr, re)
@@ -293,7 +293,7 @@ test('step 5f (doc 94 D6): REAL issuer processes start and answer under the poli
   try {
     assert.deepEqual(Object.keys(without.p.policy.contract.live_authority.accounts.roles).sort(), M1_ROLE_NAMES.filter((r) => r !== 'issuer_tests'), 'the second policy lacks exactly one role'); assert.deepEqual(Object.keys(withIt.p.policy.contract.live_authority.accounts.roles).sort(), [...M1_ROLE_NAMES])
     const state = path.join(without.hh.dirs.issuer, `m1-state-${randomBytes(3).toString('hex')}.json`); const cfgFile = path.join(without.hh.dirs.root, 'm1-missing.json'); writeFileSync(cfgFile, JSON.stringify(issuerConfig(without.hh, without.p, 'orchestrator', { policy_state_file: state })))
-    const lr = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { encoding: 'utf8', timeout: 20000 })
+    const lr = spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { encoding: 'utf8', timeout: 20000, env: CHILD_ENV })
     assert.equal(lr.status, 2); assert.match(lr.stderr, /ISSUER\.LIVE_AUTHORITY_REFUSED:CUSTODY\.ROLE_NOT_PROVISIONED:issuer_tests/); assert.equal(existsSync(state), false, 'a refused start left no stored revision')
     const control = await bootIssuer(withIt.hh, issuerConfig(withIt.hh, withIt.p, 'orchestrator'), 'm1-with-account'); await control.stop() // the same configuration with the account present starts
   } finally { withIt.hh.close(); without.hh.close() }
@@ -301,7 +301,7 @@ test('step 5f (doc 94 D6): REAL issuer processes start and answer under the poli
 
 test('Track 1: a refused issuer start never advances the stored policy revision — the pin, the live authority and the key are checked BEFORE the state is committed; an unreadable state is refused, not bootstrapped', async () => {
   const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
-  const start = (over) => { const cfgFile = path.join(h.dirs.root, 'ord.json'); writeFileSync(cfgFile, JSON.stringify(issuerConfig(h, sp, 'orchestrator', over))); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { encoding: 'utf8', timeout: 20000 }) }
+  const start = (over) => { const cfgFile = path.join(h.dirs.root, 'ord.json'); writeFileSync(cfgFile, JSON.stringify(issuerConfig(h, sp, 'orchestrator', over))); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), cfgFile], { encoding: 'utf8', timeout: 20000, env: CHILD_ENV }) }
   for (const [name, over, re] of [['pin mismatch', { policy_pin: 'f'.repeat(64) }, /ISSUER\.POLICY_REJECTED:POLICY\.REVISION_MISMATCH/], ['key mismatch', { key_id: 'test-not-the-policy-key' }, /ISSUER\.KEY_NOT_THE_POLICY_KEY/]]) {
     const state = path.join(h.dirs.issuer, `ord-state-${randomBytes(3).toString('hex')}.json`); const r = start({ ...over, policy_state_file: state })
     assert.equal(r.status, 2, name); assert.match(r.stderr, re, name); assert.equal(existsSync(state), false, `${name}: a refused start left a stored revision behind`); assert.equal(existsSync(`${state}.lock`), false, `${name}: no lock left behind`)
@@ -315,7 +315,7 @@ test('Track 1: a refused issuer start never advances the stored policy revision 
     assert.equal(lr.status, 2); assert.match(lr.stderr, /ISSUER\.LIVE_AUTHORITY_REFUSED:CUSTODY\.ROLE_NOT_PROVISIONED:issuer_tests/); assert.equal(existsSync(state), false, 'a start refused at the live authority left a stored revision behind') }
   // the positive half: an accepted start commits the revision (and only then serves)
   const okState = path.join(h.dirs.issuer, `ord-ok-${randomBytes(3).toString('hex')}.json`); const okCfg = path.join(h.dirs.root, 'ord-ok.json'); writeFileSync(okCfg, JSON.stringify(issuerConfig(h, sp, 'orchestrator', { policy_state_file: okState })))
-  const p = spawn(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), okCfg], { stdio: ['pipe', 'pipe', 'pipe'] })
+  const p = spawn(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), okCfg], { stdio: ['pipe', 'pipe', 'pipe'], env: CHILD_ENV })
   try { await new Promise((res, rej) => { const t = setTimeout(() => rej(new Error('issuer start timeout')), 20000); let err = ''; p.stderr.on('data', (d) => { err += d }); p.stdout.on('data', (d) => { if (String(d).includes('READY')) { clearTimeout(t); res() } }); p.on('exit', (c) => rej(new Error(`issuer exited ${c} ${err.trim()}`))) })
     assert.equal(JSON.parse(readFileSync(okState, 'utf8')).revision, sp.revision, 'the accepted start stored the revision') } finally { try { p.stdin.end() } catch { /* gone */ } p.kill() }
   h.close()
@@ -334,7 +334,7 @@ test('a test-keyed issuer refuses to start without the explicit test flag; the g
 
 test('P14: the issuer config carries NO trust root — trust_root is retired; a test root needs allow_test_keys AND a test- issuer key and must itself be a test- root; without the flag the owner-installed root is the only source', async () => {
   const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
-  const start = (over, drop = []) => { const c = issuerConfig(h, sp, 'orchestrator', over); for (const k of drop) delete c[k]; const f = path.join(h.dirs.root, 'p14.json'); writeFileSync(f, JSON.stringify(c)); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000 }) }
+  const start = (over, drop = []) => { const c = issuerConfig(h, sp, 'orchestrator', over); for (const k of drop) delete c[k]; const f = path.join(h.dirs.root, 'p14.json'); writeFileSync(f, JSON.stringify(c)); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000, env: CHILD_ENV }) }
   const refused = (r, re, why) => { assert.equal(r.status, 2, why); assert.match(r.stderr, re, why) }
   refused(start({ trust_root: sp.trustRoot }), /ISSUER\.CONFIG_RETIRED:trust_root/, 'a configured trust_root is retired (even the right key)')
   refused(start({ trust_root: sp.trustRoot }, ['test_trust_root']), /ISSUER\.CONFIG_RETIRED:trust_root/, 'retired with or without a test root')
@@ -377,7 +377,7 @@ test('step 5g: an issuer process WITHOUT a stand-in starts through the real admi
 
 test('step 5g: an issuer needs a state file of its own for the activation records, a test admission exists only inside a test, and a refused start leaves no stored revision', async () => {
   const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
-  const start = (over, drop = []) => { const c = issuerConfig(h, sp, 'orchestrator', over); for (const k of drop) delete c[k]; const f = path.join(h.dirs.root, 'g5.json'); writeFileSync(f, JSON.stringify(c)); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000 }) }
+  const start = (over, drop = []) => { const c = issuerConfig(h, sp, 'orchestrator', over); for (const k of drop) delete c[k]; const f = path.join(h.dirs.root, 'g5.json'); writeFileSync(f, JSON.stringify(c)); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000, env: CHILD_ENV }) }
   const refused = (r, re, why) => { assert.equal(r.status, 2, why); assert.match(r.stderr, re, why) }
   refused(start({}, ['activation_state_file']), /ISSUER\.CONFIG_MISSING:activation_state_file/, 'the state file is required')
   const shared = path.join(h.dirs.issuer, `shared-${randomBytes(3).toString('hex')}.json`)
@@ -456,4 +456,35 @@ test('P14 M-2: an issuer refuses to ISSUE once its signed policy has expired (ch
   h.cores.delivery_verifier.clock = () => exp + 1; assert.equal(h.cores.delivery_verifier.handle('issue_isolation_attestation', { task_id: id, environment_id: 'vm-isolated-sim' }).code, 'ISSUER.POLICY_EXPIRED')
   core.clock = () => exp; assert.notEqual(core.handle('issue_test_results', params).code, 'ISSUER.POLICY_EXPIRED', 'at expires_at the policy is still valid'); core.clock = () => Date.now(); const ok = core.handle('issue_test_results', params); assert.equal(ok.ok, true, JSON.stringify(ok))
   h.close()
+})
+
+// ------------------------------------------------------------------ step 5i: the issuer checks its own runtime against the runtime pin of its signed policy, like the other services
+test('step 5i: an issuer refuses to start when its runtime is not the one its signed policy pins — before a module is imported and before a revision is stored; the answer is a code only; nothing in the configuration switches the check off', () => {
+  const fit = childRuntimePin(); const main = path.join(ORCH, 'issuer', 'issuer-main.mjs')
+  const world = (runtime) => { const r = tmp(); const p = signedTestPolicy(r, runtime ? { runtime } : {}); return { p, hh: createHarness({ root: r, makePolicy: p.makePolicy }) } }
+  const probe = (hh, name, body) => { const f = path.join(hh.dirs.root, `${randomBytes(3).toString('hex')}-${name}`); writeFileSync(f, `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(`${f}.imported`)}, '1')\n${body}\n`); return f }
+  const start = ({ p, hh }, { over = {}, env = CHILD_ENV, args = [] } = {}) => { // the facts module and the test admission module only leave a mark when they are imported
+    const facts = probe(hh, 'facts-probe.mjs', 'export const createFacts = () => ({})'); const adm = probe(hh, 'admission-probe.mjs', 'export const createAdmission = () => null'); const state = path.join(hh.dirs.issuer, `rt-${randomBytes(3).toString('hex')}.json`)
+    const cfgFile = path.join(hh.dirs.root, 'rt.json'); writeFileSync(cfgFile, JSON.stringify(issuerConfig(hh, p, 'orchestrator', { policy_state_file: state, facts_module: facts, test_admission_module: adm, ...over })))
+    const r = spawnSync(process.execPath, [...args, main, cfgFile], { encoding: 'utf8', timeout: 20000, env })
+    return { r, state, imported: [facts, adm].filter((f) => existsSync(`${f}.imported`)).length, codes: r.stderr.split(/\r?\n/).filter((l) => /^ISSUER\./.test(l)) }
+  }
+  const refused = (x, code, why) => {
+    assert.equal(x.r.status, 2, why); assert.deepEqual(x.codes, [`ISSUER.RUNTIME_REFUSED:${code}`], why); assert.equal(existsSync(x.state), false, `${why}: no revision was stored`); assert.equal(existsSync(`${x.state}.lock`), false, why); assert.equal(x.imported, 0, `${why}: neither the facts module nor the test admission module was imported`)
+    return x.r.stderr }
+  const good = world()
+  { const x = start(good); assert.equal(x.r.status, 2); assert.equal(x.imported, 2, 'control: with a fitting runtime the start goes on past the check (both modules are imported)'); assert.ok(!x.codes.some((c) => /RUNTIME_REFUSED/.test(c)), x.codes.join()); assert.equal(existsSync(x.state), true, 'control: and the revision is stored') }
+  // the environment: a forbidden name, a name nobody pinned and a changed search path are refused with the code only (never the name)
+  assert.ok(!/NODE_NO_WARNINGS/.test(refused(start(good, { env: { ...CHILD_ENV, NODE_NO_WARNINGS: '1' } }), 'RUNTIME.ENV_REFUSED', 'a forbidden name')))
+  assert.ok(!/DH3_UNPINNED_NAME/.test(refused(start(good, { env: { ...CHILD_ENV, DH3_UNPINNED_NAME: 'x' } }), 'RUNTIME.ENV_REFUSED', 'a name the pin does not list')))
+  refused(start(good, { env: { ...CHILD_ENV, PATH: path.dirname(path.dirname(process.execPath)) } }), 'RUNTIME.ENV_VALUE_MISMATCH', 'another search path')
+  assert.ok(!/--no-warnings/.test(refused(start(good, { args: ['--no-warnings'] }), 'RUNTIME.OPTION_REFUSED', 'an option of the Node program')))
+  // the pin: another executable, another version, another code closure
+  refused(start(world({ ...fit, exec_sha256: 'e'.repeat(64) })), 'RUNTIME.EXECUTABLE_DIGEST_MISMATCH', 'another executable digest')
+  refused(start(world({ ...fit, node_version: 'v0.0.1' })), 'RUNTIME.NODE_VERSION', 'another Node version')
+  refused(start(world({ ...fit, closure: { ...fit.closure, digest: 'f'.repeat(64) } }), { over: { skip_runtime_check: true, allow_unpinned_runtime: true, runtime_pin: fit } }), 'RUNTIME.CLOSURE_DIGEST_MISMATCH', 'another code closure; no configuration field changes that')
+  // the check is one call, before the first thing that is imported or stored, and its arguments do not come from the configuration
+  const src = readFileSync(main, 'utf8'); const lines = src.split('\n'); const at = (s) => lines.findIndex((l) => l.includes(s)); const call = at('validateRuntime({')
+  assert.equal(src.split('validateRuntime(').length, 2, 'one call'); assert.ok(!/cfg/.test(lines[call].split('//')[0]), 'the pin and the root do not come from the configuration')
+  assert.ok(at('ISSUER.KEY_NOT_THE_POLICY_KEY') < call && call < at("Object.hasOwn(cfg, 'test_admission_module')) {") && call < at('openAdmission({ loaded') && call < at('commitAcceptedPolicy(loaded)') && call < at('import(pathToFileURL(cfg.facts_module)'), 'after the live authority and the key, before the test module, the admission, the stored revision and the facts module')
 })

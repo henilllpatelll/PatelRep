@@ -4,17 +4,19 @@
 //   node issuer-main.mjs <config.json>
 // The config is OWNER-controlled (never in a candidate checkout; it and both state files lie in a folder that only the issuer account and administrators may write) and names: identity, key_id, key_dir, ledger_file (opened READ-ONLY), store_file, signed_policy_file, policy_pin (the signed policy's revision, pinned out of
 // band), activation_state_file (the order of the activation records this issuer accepted, a file of its own, never policy_state_file), custody_role, facts_module (absolute path exporting createFacts(config)).
+// The issuer checks its own runtime against the runtime pin of the signed policy like the other services (ISSUER.RUNTIME_REFUSED:<code>), before it imports a test module or the facts module.
 // The issuer reads the owner's activation record itself and signs nothing while no current record names the milestone of the operation (transports/activation-guard.mjs issuerAdmission). There is NO ipc secret: the process serves its IPC only through
 // the policy-pinned native pipe helper, which admits only the policy's controller account (ipc.mjs). The config carries NO trust root (P14, review H2): the owner root is read from the file the owner installed
 // (authority/trust-root.mjs readInstalledTrustRoot), never from this configuration (`trust_root` is retired). Test-only, and only with allow_test_keys (which also requires a test- issuer key id): test_trust_root
 // {key_id (test-...), public_key}, test_admission_module (absolute path of a module exporting createAdmission(config), a branded stand-in for the activation record), helper_launcher (this Node executable), endpoint_dir (non-Windows).
 import { readFileSync } from 'node:fs'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import path from 'node:path'
 import { commitAcceptedPolicy, verifyAcceptedSignedPolicy } from '../../lib/policy-revision-store.mjs'
 import { readInstalledTrustRoot, testTrustRoot } from '../../authority/trust-root.mjs'
 import { ISSUER_ROLE_OF_IDENTITY } from '../live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../live/policy-authority.mjs'
+import { validateRuntime } from '../live/trusted-runtime.mjs'
 import { Ledger } from '../ledger/ledger.mjs'
 import { openAdmission } from '../../transports/activation-guard.mjs'
 import { IssuerCore, OPS } from './issuer-core.mjs'
@@ -43,6 +45,7 @@ if (!loaded.ok) fail(`ISSUER.POLICY_REJECTED:${loaded.problems[0]}`)
 if (loaded.policy.revision !== cfg.policy_pin) fail('ISSUER.POLICY_REJECTED:POLICY.REVISION_MISMATCH')
 const la = liveAuthorityFromPolicy(loaded.policy, { roles: [cfg.custody_role] }); if (!la.ok) fail(`ISSUER.LIVE_AUTHORITY_REFUSED:${la.problems[0]}`)
 if (la.authority.issuerKeyIds[cfg.identity] !== cfg.key_id) fail('ISSUER.KEY_NOT_THE_POLICY_KEY') // Gamma S8 (A3, P12.4): only the key the signed policy names for this identity signs (absent, superseded or revoked ids refused)
+const rt = validateRuntime({ pin: la.authority.runtimePin, root: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..') }); if (!rt.ok) fail(`ISSUER.RUNTIME_REFUSED:${String(rt.problems[0]).split(':')[0]}`) // like the other services: the runtime and the code the signed policy pins, no option switches it off; the code only, never an environment-variable name or option text
 // The issuer asks for itself whether an operation may be signed now: the owner's installed activation record, judged under the policy just accepted, with an order state of its own. Without a record it starts and refuses every
 // signing operation. A stand-in comes only from a test (allow_test_keys with a test- key, checked above): a module exporting createAdmission(cfg).
 let admission

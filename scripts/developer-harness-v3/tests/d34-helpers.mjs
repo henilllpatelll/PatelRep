@@ -1,9 +1,9 @@
 // D3.4 test helpers shared by the multi-process tests (not a test file). Test keys only.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { OPS } from '../orchestrator/issuer/issuer-core.mjs'
@@ -12,6 +12,7 @@ import { createIssuerClient } from '../orchestrator/issuer/issuer-client.mjs'
 import { generateIssuerKey } from '../orchestrator/issuer/key-custody.mjs'
 import { ISSUER_ROLE_OF_IDENTITY } from '../orchestrator/live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
+import { BASE_ENV_ALLOW, VALUE_PINNED_ENV, closureDigest } from '../orchestrator/live/trusted-runtime.mjs'
 import { MAX_POLICY_TTL_MS, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, buildPolicyBundle, loadSignedPolicy, policyRevision } from '../authority/contract.mjs'
 import { testTrustRoot } from '../authority/trust-root.mjs'
 import { makeTestPolicy } from '../orchestrator/sim/harness.mjs'
@@ -21,13 +22,25 @@ import { kernelPipeStub } from './support/pipe-stub.mjs'
 export const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const ORCH = path.join(HERE, '..', 'orchestrator')
 export const tmp = (p = 'dh34-') => mkdtempSync(path.join(os.tmpdir(), p))
-export const CHILD_ENV = { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP, NODE_NO_WARNINGS: '1' }
+// The environment of every child that must pass the runtime check of the signed policy: only names the check allows (no NODE_*), PATH = the folder of this Node program (an absolute search path).
+export const CHILD_ENV = { PATH: path.dirname(process.execPath), SYSTEMROOT: process.env.SYSTEMROOT, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP }
+let pinned = null
+/** The runtime pin that fits a child started with CHILD_ENV and this Node program (the way tests/support/reader-fixture.mjs pins its process). The environment is the one the child sees: the system adds names of its own (Windows: USERNAME, WINDIR, ...). */
+export const childRuntimePin = () => {
+  if (pinned) return structuredClone(pinned); const V3 = path.join(HERE, '..')
+  const seen = spawnSync(process.execPath, ['-p', 'JSON.stringify(process.env)'], { env: CHILD_ENV, encoding: 'utf8', timeout: 20_000 }); if (seen.status !== 0) throw new Error('the child environment cannot be measured')
+  const env = JSON.parse(seen.stdout); const names = Object.keys(env)
+  pinned = { node_version: process.version, exec_path: process.execPath, exec_sha256: createHash('sha256').update(readFileSync(process.execPath)).digest('hex'), exec_argv: [],
+    env_allow: names.filter((n) => !BASE_ENV_ALLOW.includes(n.toUpperCase())).map((n) => n.toUpperCase()), env_values: Object.fromEntries(names.filter((n) => VALUE_PINNED_ENV.includes(n.toUpperCase())).map((n) => [n.toUpperCase(), env[n]])),
+    closure: { paths: ['orchestrator/live'], digest: closureDigest(V3, ['orchestrator/live']) } }
+  return structuredClone(pinned)
+}
 
 /**
  * Gamma E-5: the SIGNED test policy of a harness root (created once, reloaded on restart): the D3.4 test issuer keys (plus test keys for the two identities the sim policy lacks), a synthetic owner root, and a
  * live authority whose provisioning record carries every custody class with per-root handles and whose pipe-helper pin is the kernel-simulation stub. Pass `makePolicy` to createHarness.
  */
-export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS, without = [] } = {}) { // `without`: roles left out of the provisioning record (the one difference between a pair of policies in a test)
+export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS, without = [], runtime = childRuntimePin() } = {}) { // `without`: roles left out of the provisioning record (the one difference between a pair of policies in a test); `runtime`: the pin of the policy (default: the issuer child of this helper)
   const keyDir = path.join(root, 'keys-outside-repo'); mkdirSync(keyDir, { recursive: true }); const file = path.join(root, 'signed-policy.json')
   if (!existsSync(file)) {
     const base = makeTestPolicy({ keyDir }); const trusted_keys = structuredClone(base.bundle.trusted_keys); const keyIds = { ...base.keyIds }
@@ -36,7 +49,7 @@ export function signedTestPolicy(root, { accounts: provisioned = SYNTH_ACCOUNTS,
     const stub = kernelPipeStub(root, { sids: Object.fromEntries(Object.values(accounts.roles).map((r) => [r.handle_id, r.sid])), controllerSid: accounts.controller_sid })
     const contract = structuredClone(base.bundle.contract); const ownerRoot = keyPair()
     contract.owner_root_of_trust = { key_id: TEST_ROOT_KEY_ID, alg: 'ed25519', public_key: ownerRoot.spki }; contract.owner_actions = { release_reservation_disposition: { issuer: 'owner', single_use: true } }
-    contract.live_authority = liveAuthorityFixture({ trusted_keys, accounts }).liveAuthority; contract.live_authority.native_helpers.pipe = { ...stub }
+    contract.live_authority = liveAuthorityFixture({ trusted_keys, accounts, runtime }).liveAuthority; contract.live_authority.native_helpers.pipe = { ...stub }
     const bundle = buildPolicyBundle({ contract, trusted_keys, parent_revision: null }); const issuedAt = Date.now() - 60_000; const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: issuedAt, expires_at: issuedAt + MAX_POLICY_TTL_MS } // from the clock at creation: a fixed date is a time bomb (the issuer loads it with the real clock)
     const envelope = { schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, ownerRoot) }
     writeFileSync(file, JSON.stringify({ envelope, trustRoot: { key_id: TEST_ROOT_KEY_ID, public_key: ownerRoot.spki }, keyIds }))
