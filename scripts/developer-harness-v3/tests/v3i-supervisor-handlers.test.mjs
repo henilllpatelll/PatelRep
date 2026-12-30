@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { RESPONSE_SCHEMAS, validateResponse } from '../orchestrator/live/live-schemas.mjs'
 import { evaluateWorkerAttestation } from '../orchestrator/live/worker-admission.mjs'
@@ -231,7 +232,7 @@ test('5h A the owner of the VM is noted at the boot from the way of the call: an
 })
 
 test('5h A only the acceptance service can put `acceptance` into the context of a handler (no other production file builds one), and the service builds it only for the owner\'s signed grant', () => {
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..'); const out = []
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'); const out = []
   const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { if (e.name === 'tests' || e.name === 'node_modules' || e.name.startsWith('.')) continue; const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.mjs') && /\bacceptance\s*:\s*(Object\.freeze\(|\{|[A-Za-z_$])/.test(readFileSync(p, 'utf8').replace(/\/\/[^\n]*/g, '')) && /\b(generation|signal)\s*:/.test(readFileSync(p, 'utf8'))) out.push(path.relative(root, p).split(path.sep).join('/')) } }
   walk(root)
   const builders = out.filter((f) => /acceptance\s*:\s*Object\.freeze\(\{\s*grant_id/.test(readFileSync(path.join(root, f), 'utf8')))

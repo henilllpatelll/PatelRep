@@ -129,7 +129,9 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
       crash() { if (vm) { vm.job.closeWithoutProof(); vm = null } }, // the SUPERVISOR PROCESS dies with its VM and starts again: the new process has no record (tests that restart the supervisor)
       /** only the VM dies, the supervisor process lives on: as the real backend, the record stays (helper and qemu gone) until the next boot replaces it */
       crashVm() { if (vm) vm.job.closeWithoutProof() },
-      async stop({ jobId }) { if (!vm || K.vmStopUnproven) return { verified: false }; const r = await vm.job.terminate({ timeoutMs: 10_000 }); if (jobId === 'dh3-worker-vm' && r.verified) vm = null; return jobId === 'dh3-worker-vm' && r.verified ? { verified: true, job_result: r.proof } : { verified: false } },
+      // `vmStopUnproven` (5h B-1, as the real driver): the helper's answer is terminated through the driver but the PROOF is dropped, the record stays, and the helper's input is closed (closeWithoutProof) — the VM
+      // is then gone and measured so, a second terminate answers NATIVE.JOB_ALREADY_FINISHED, and a test that wants "measured running" sets the liveness itself
+      async stop({ jobId }) { if (!vm || jobId !== 'dh3-worker-vm') return { verified: false }; const r = await vm.job.terminate({ timeoutMs: 10_000 }); if (K.vmStopUnproven) { vm.job.closeWithoutProof(); return { verified: false } } if (r.verified) vm = null; return r.verified ? { verified: true, job_result: r.proof } : { verified: false } },
       async golden() { return { path: golden, sealed_sha256: K.goldenTamper ? 'f'.repeat(64) : goldenSha, read_only: K.readOnly } },
       async hashFile(f) { return sha(readFileSync(f)) },
       async buildGoldenCandidate() { const c = path.join(dir, 'candidate.qcow2'); writeFileSync(c, 'rebuilt candidate'); return { ok: true, path: c, inputs_verified: true } },

@@ -84,7 +84,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   const cfg = { ...SUPERVISOR_DEFAULTS, ...config }
   if (!plain(testPlan) || !plain(testPlan.units) || !Object.keys(testPlan.units).length || Object.keys(testPlan.units).length > 200) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
   for (const [id, u] of Object.entries(testPlan.units)) if (!/^[A-Za-z0-9._-]{1,120}$/.test(id) || !plain(u) || !Array.isArray(u.argv) || !u.argv.length || !u.argv.every((x) => typeof x === 'string' && !x.includes('\0')) || !/^(\/|[A-Za-z]:\\)/.test(u.argv[0]) /* absolute: never a search-path lookup */ || !relPath(u.cwd) || !Number.isSafeInteger(u.timeout_ms) || u.timeout_ms < 1000 || u.timeout_ms > 30 * 60_000) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
-  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, controllerOps: 0, effects: 0, stops: new Set(), stopRun: null, stopCount: 0, boot: null, vmOwner: null }
+  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, controllerOps: 0, effects: 0, stops: new Set(), stopRun: null, stopCount: 0, boot: null, bootCount: 0, vmOwner: null }
   const assembler = new PromptArtifactAssembler({ maxOpen: 8 })
   const git = async (cwd, a, o = {}) => { const r = await B.git(cwd, [...HARDENING, ...a], o); if (!r || !Number.isSafeInteger(r.code) && r.code !== null) throw uncertain('GIT.UNAVAILABLE'); return r }
   const gitOk = async (cwd, a, o) => { const r = await git(cwd, a, o); if (r.code !== 0) throw uncertain('GIT.COMMAND_FAILED'); return r.stdout }
@@ -113,19 +113,31 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     // session is ended (a unit still preparing never reserves: SESSION_ENDED, even if the VM stop below fails). No unit can then take a slot this stop's endJob releases, and an earlier unit's late
     // completion (whose kept proof the production job wrapper answers again) finds no newer reservation to free. Closing admission proves nothing: an unproven job keeps its slot (T2).
     const stop = {}; S.stops.add(stop); for (const s of S.sessions.values()) s.ended = true // Gamma S11: closed and ended in one step
-    S.stopCount += 1; let over = false
+    S.stopCount += 1; let over = false; let proof // proof: the job proof of a VM end known to be proven by this stop (set only after the VM stop answered)
     const run = (async () => {
       try {
         if (S.boot !== null) await S.boot // a boot in its critical section is never cut: the stop follows it and then ends the VM it started
         for (const s of S.sessions.values()) if (s.job?.alive()) await endJob(s)
         // Gamma S8 (R1/C1): the instance's custody ends BEFORE the VM stops — what was not preserved at its current state is then `prior.unpreserved` and no later boot or reprovision may run over it.
         // A stop itself destroys nothing on the disk (isolation always may stop the VM); the NEXT BOOT is gated (ensure_worker / reprovision_overlay).
-        custody.endInstance({ reason: 'STOPPED' })
+        // 5h B-1 (B1, S2): a journal that cannot be written never keeps the VM alive: the error is kept, the VM is stopped all the same, and the kept error is thrown afterwards.
+        let kept = null
+        try {
+          custody.endInstance({ reason: 'STOPPED' })
+        } catch (e) { kept = e }
+        // 5h B-1 (B4, A2): was there a VM record before this stop? A record() that fails counts as "yes": the VM stop below is tried all the same
+        let had = true; try { had = await B.vm.record() !== null } catch { had = true }
         const r = await B.vm.stop({ jobId: WORKER_VM_JOB_ID }); S.instance = null; for (const s of S.sessions.values()) s.ended = true
-        const verified = r?.verified === true && plain(r.job_result); S.lastStop = { verified, at: clock() }
+        const verified = r?.verified === true && plain(r.job_result)
         if (verified) { S.vmOwner = null; S.active = null; S.tests.active = false; S.tests.task = null; S.tests.job = null; for (const s of S.sessions.values()) s.job = null } // T2: the whole VM's job is proven empty
-        return ok({ verified, ...(plain(r?.job_result) ? { job_result: r.job_result } : {}) })
-      } catch (e) { S.instance = null; S.lastStop = { verified: false, at: clock() }; for (const s of S.sessions.values()) s.ended = true; throw e // an unproven or failed stop: the custody has ended, so no unit may run on what is left
+        // S.lastStop: job_result present = the VM is proven gone and no start was attempted since; verified true = that AND the instance's custody ended in the journal. Only stopWorker reads job_result of an
+        // unverified one. B4: no VM record before this stop and an earlier proof stands (every start attempt clears it): it is the answer again, never a proof the host does not have.
+        proof = verified ? r.job_result : (!had && plain(S.lastStop?.job_result) ? S.lastStop.job_result : undefined)
+        if (kept !== null) throw kept // the catch below records the proof as not yet ended in the journal
+        if (proof !== undefined) { S.lastStop = { verified: true, at: clock(), job_result: proof }; return ok({ verified: true, job_result: proof }) }
+        S.lastStop = { verified: false, at: clock() }
+        return ok({ verified: false, ...(plain(r?.job_result) ? { job_result: r.job_result } : {}) })
+      } catch (e) { S.instance = null; S.lastStop = { verified: false, at: clock(), ...(proof !== undefined ? { job_result: proof } : {}) }; for (const s of S.sessions.values()) s.ended = true; throw e // an unproven or failed stop: the custody has ended, so no unit may run on what is left
       } finally { over = true; S.stops.delete(stop); S.stopRun = null } // the stop admission reopens only once THIS stop has answered (or failed); the sessions stay ended
     })()
     if (!over) S.stopRun = run
@@ -584,13 +596,25 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
       async ensure_worker(a, ctx) {
         const t = taskId(args(a, ['task_id']))
         if (S.stops.size) throw refuse('WORKER.STOP_IN_PROGRESS') // a stop and a boot never run beside each other
-        const begun = S.stopCount
-        const meanwhile = () => { if (S.stops.size || S.stopCount !== begun) throw refuse('WORKER.STOP_IN_PROGRESS'); if (S.boot !== null) throw refuse('WORKER.BOOT_IN_PROGRESS') } // a stop running or begun since the entry, a boot in its critical section
+        const begun = S.stopCount // read ONCE: a stop begun since this request always refuses it (both judgements)
+        const noStop = () => { if (S.stops.size || S.stopCount !== begun) throw refuse('WORKER.STOP_IN_PROGRESS') }
+        // 5h B-1 (B3, S3): a boot in progress, or one begun since the counter was read, is WAITED for and the request is judged anew from the top: at most two judgements and two waits in one call, then BOOT_IN_PROGRESS
+        let judgements = 0; let waits = 0
+        for (;;) {
+        noStop()
+        if (judgements >= 2) throw refuse('WORKER.BOOT_IN_PROGRESS') // a call that can no longer judge does not wait for another boot first
+        // a waiting call ends its wait with the boot OR with the abort of its own request (no listener stays on the signal once the boot ended first), so a cancelled request never holds a service slot until the boot ends
+        const waitBoot = () => new Promise((resolve) => { if (ctx?.signal?.aborted) return resolve(); const done = () => { ctx?.signal?.removeEventListener('abort', done); resolve() }; ctx?.signal?.addEventListener('abort', done, { once: true }); S.boot.then(done) })
+        while (S.boot !== null) { if (waits >= 2) throw refuse('WORKER.BOOT_IN_PROGRESS'); waits += 1; await waitBoot(); noStop(); if (ctx?.signal?.aborted) throw refuse('WORKER.BOOT_ABORTED') } // after a wait another call may have set S.boot again: wait again, never read the counter beside a running boot
+        judgements += 1; const seen = S.bootCount // read only while no boot runs: a boot that ended during the reads below is seen as a changed counter
+        const moved = () => { noStop(); return S.boot !== null || S.bootCount !== seen }
         const rec = await B.vm.record(); const lv = rec ? await B.vm.liveness(rec) : null
-        meanwhile() // before anything below changes a state: a VM that another boot is just starting is not a VM this supervisor lost
+        if (moved()) continue // before anything below changes a state: a VM that another boot is just starting is not a VM this supervisor lost
         if (S.instance && rec && lv?.supervisor === true && lv?.qemu === true && lv?.reused === false) return ok({ ok: true })
         if (rec && rec.state !== 'exited' && (lv?.supervisor !== false || lv?.qemu !== false)) { S.instance = null; lost('INSTANCE_UNVERIFIED'); return ok({ ok: false, code: 'WORKER.IDENTITY_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: { reused: lv?.reused === true } }) } // a VM this supervisor did not admit, or cannot identify
-        if (S.instance) { S.instance = null; lost('INSTANCE_LOST') } // the admitted VM is gone: its custody ends before anything boots
+        // 5h B-1 (A3): an admitted VM that is gone, or a journal instance no boot admitted (a failed boot, a failed stop's journal): its custody ends BEFORE bootAllowed is asked, with the throwing form. A journal that
+        // cannot be written = the error goes out, S.instance stays null, nothing boots and no start is counted
+        if (S.instance !== null || custody.instanceId !== null) { const admitted = S.instance !== null; S.instance = null; custody.endInstance({ reason: admitted ? 'INSTANCE_LOST' : 'INSTANCE_NOT_ADMITTED' }) }
         // Gamma S8 (R1/C1): a BOOT wipes every worktree an earlier instance left on the disk (the root sanitizer): never while that instance's work is not preserved — the disk is kept, un-booted, for the owner
         const gate = custody.bootAllowed(); if (!gate.ok) return ok({ ok: false, code: gate.code, incident: 'WORKER_HELD', detail: { prior_instance: gate.instance_id, unpreserved: gate.unpreserved } })
         const n = S.starts.get(t) ?? 0; if (n >= cfg.maxStartsPerTask) return ok({ ok: false, code: 'WORKER.START_BUDGET_EXHAUSTED' })
@@ -598,17 +622,20 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
         if (!g || !HEX64.test(g.sealed_sha256 ?? '') || digest !== g.sealed_sha256 || g.read_only !== true) return ok({ ok: false, code: 'WORKER.GOLDEN_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: {} })
         // ONE synchronous step from here to the custody mark: the awaits above (record, liveness, golden hash) may have let a cancel, a stop or another boot happen. Nothing is written and no start is counted on a refusal here.
         if (ctx?.signal?.aborted) throw refuse('WORKER.BOOT_ABORTED') // certain at the handler; the service decides what the controller is told when the activation record ended
-        meanwhile(); if (S.instance !== null) throw refuse('WORKER.BOOT_IN_PROGRESS') // an instance admitted meanwhile
-        const id = randomBytes(16).toString('base64url'); S.starts.set(t, n + 1)
-        S.vmOwner = ctx?.acceptance ? 'acceptance' : 'controller' // who asked for this VM: decided by the way of the call (the acceptance service sets ctx.acceptance), never by the task id
+        if (moved()) continue // a boot (or an instance it admitted) began meanwhile: wait for it and judge anew; nothing was written and no start is counted
+        const id = randomBytes(16).toString('base64url'); S.bootCount += 1
         let bootEnded; S.boot = new Promise((resolve) => { bootEnded = resolve }) // the critical section: from the custody mark until the instance is admitted or the boot failed (no abort check inside it)
         try {
-        custody.booted(id) // durably BEFORE the boot (the boot is what wipes the previous worktrees)
-        const r = await B.vm.start({ instanceId: id, golden_sha256: digest }); if (!r?.ok) return ok({ ok: false, code: codeOf(r?.code, 'WORKER.START_FAILED') })
+        custody.booted(id); S.starts.set(t, n + 1) // durably BEFORE the boot (the boot is what wipes the previous worktrees); a mark that threw started nothing and counts no start
+        // 5h B-1 (B4, A5): from the mark on, an earlier proven stop says nothing about the VM that starts now (a custody mark that threw started nothing and left it); nothing is awaited between the clearing and the start
+        const keptStop = S.lastStop; S.lastStop = null
+        const r = await B.vm.start({ instanceId: id, golden_sha256: digest }); if (!r?.ok) { if (/^WORKER\.(QEMU_BINARY_|NO_QEMU_BINARY_PIN$)/.test(codeOf(r?.code, ''))) S.lastStop = keptStop; return ok({ ok: false, code: codeOf(r?.code, 'WORKER.START_FAILED') }) } // only the refusals that come BEFORE the launch (vm-backend.mjs start: the QEMU binary check) are certain: nothing was launched
+        S.vmOwner = ctx?.acceptance ? 'acceptance' : 'controller' // who asked for this VM, set once it exists: decided by the way of the call (the acceptance service sets ctx.acceptance), never by the task id
         const rec2 = await B.vm.record(); const lv2 = rec2 ? await B.vm.liveness(rec2) : null
         if (!rec2 || lv2?.supervisor !== true || lv2?.qemu !== true || lv2?.reused !== false) return ok({ ok: false, code: 'WORKER.IDENTITY_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: {} })
-        S.instance = Object.freeze({ id, image_sha256: digest, started_at: clock() }); S.lastStop = null; return ok({ ok: true })
+        S.instance = Object.freeze({ id, image_sha256: digest, started_at: clock() }); return ok({ ok: true })
         } finally { S.boot = null; bootEnded() }
+        }
       },
       async worker_attestation(a) {
         taskId(args(a, ['task_id'])); const inst = await requireInstance()
@@ -642,9 +669,11 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
       async reprovision_overlay(a) {
         taskId(args(a, ['task_id', 'golden_sha256'])); if (!HEX64.test(a.golden_sha256 ?? '')) throw refuse('SUPERVISOR.ARGS_INVALID')
         if (S.instance !== null || S.lastStop?.verified !== true) return ok({ ok: false, code: 'WORKER.STOP_NOT_PROVEN' }) // INT-04: never over a VM whose stop is not host-proven
+        const boots = S.bootCount // 5h B-1 (A1): the awaits below may let a boot begin; createOverlay would then replace the disk under a VM that is just starting (a boot already in its critical section was refused above: its mark cleared the proof)
         const g = await B.vm.golden(); const sha = g?.path ? await B.vm.hashFile(g.path) : null
         if (!g || sha !== g.sealed_sha256 || sha !== a.golden_sha256) return ok({ ok: false, code: 'WORKER.GOLDEN_MISMATCH' })
         const gate = custody.bootAllowed(); if (!gate.ok) return ok({ ok: false, code: gate.code }) // Gamma S8 (R1): never a fresh overlay (and its boot) over work the ended instance did not preserve
+        if (S.bootCount !== boots) return ok({ ok: false, code: 'WORKER.BOOT_IN_PROGRESS' })
         S.lastStop = null; const r = await B.vm.createOverlay({ golden_sha256: sha }); return ok(r?.ok === true ? { ok: true } : { ok: false, code: codeOf(r?.code, 'WORKER.OVERLAY_FAILED') })
       },
     },

@@ -537,5 +537,5 @@ test('pid reuse (real): cleanup kills a pid created no later than the recorded m
     assert.equal(alive(later.pid), PROCESS_FACTS_SUPPORTED, PROCESS_FACTS_SUPPORTED ? 'a process created after the recorded moment was NOT killed' : 'off Windows cleanup kills as before')
     cleanup(fx(), [earlier.pid], Date.now() + 60_000); await waitFor(() => !alive(earlier.pid), 15_000, () => 'the process created before the recorded moment was not killed')
     cleanup(fx(), [unrecorded.pid]); await waitFor(() => !alive(unrecorded.pid), 15_000, () => 'without a recorded moment the process was not killed')
-  } finally { kill(later.pid); kill(earlier.pid); kill(unrecorded.pid) }
+  } finally { for (const c of [later, earlier, unrecorded]) c.kill() } // the test's own child handles: never a pid that was proven dead and may be another process by now
 })

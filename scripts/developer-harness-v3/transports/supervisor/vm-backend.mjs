@@ -58,6 +58,21 @@ export function serializedJob(job) {
 }
 
 /**
+ * The stop of the VM's job (vm.stop answers it), for `entry` = { job, record } (null: no VM). A job id other than the job's own touches nothing. The guest's poweroff over ssh is asked only while the helper
+ * still lives and only ONCE for each VM record (`poweroffSent`, set before the call; it blocks for up to 30 s and its failure is no answer). Then the job is terminated; a termination that is not verified (or that
+ * throws) ends with closeWithoutProof (the helper's input closes, the kernel kills the whole job) as the LAST step and the answer stays `verified: false`: only a proof is a proof, what is left is measured.
+ * @returns {Promise<{verified:true, job_result:object}|{verified:false}>}
+ */
+export async function stopVmJob(entry, jobId, poweroff) {
+  if (!entry || entry.job.jobId !== jobId) return { verified: false }
+  if (entry.poweroffSent !== true && entry.job.alive()) { entry.poweroffSent = true; try { poweroff() } catch { /* the job termination below is the stop */ } }
+  let r = { verified: false }; try { r = await entry.job.terminate({ timeoutMs: 60_000 }) } catch { r = { verified: false } }
+  if (r?.verified === true) return { verified: true, job_result: r.proof }
+  try { entry.job.closeWithoutProof() } catch { /* already closed */ }
+  return { verified: false }
+}
+
+/**
  * A child-like view of a job whose stdout goes to a host file (the helper redirects it). Gamma S8: (T2) the guest's exit line is a CLAIM only — the channel closes when the HOST proves the job empty
  * (wait_job_empty under the pinned helper); a false or early claim is ignored and checked again later, and a helper gone without a proof closes it UNPROVEN; (T3) the file is read incrementally and capped.
  */
@@ -197,11 +212,9 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
         return { ok: true }
       },
       async stop({ jobId }) {
-        if (!vm) return { verified: false }
-        try { sshExec(W, cfg, 'sudo -n systemctl poweroff --no-block', { timeoutMs: 30_000 }) } catch { /* the job termination below is the stop */ }
-        const r = vm.job.jobId === jobId ? await vm.job.terminate({ timeoutMs: 60_000 }) : { verified: false }
+        const r = await stopVmJob(vm, jobId, () => sshExec(W, cfg, 'sudo -n systemctl poweroff --no-block', { timeoutMs: 30_000 }))
         if (r.verified) vm = null // the record stays while the end of the VM is not proven: record() and liveness() keep telling the truth, and ensure_worker boots only after helper and qemu are measured gone
-        return r.verified ? { verified: true, job_result: r.proof } : { verified: false }
+        return r
       },
       async golden() { let sealed = null; try { sealed = JSON.parse(readFileSync(golden.sealedFile, 'utf8')).sha256 } catch { sealed = null } let ro = false; try { ro = (statSync(golden.path).mode & 0o222) === 0 } catch { ro = false } return { path: golden.path, sealed_sha256: sealed, read_only: ro } },
       hashFile: (file) => new Promise((resolve) => { const h = createHash('sha256'); createReadStream(file).on('data', (d) => h.update(d)).on('error', () => resolve(null)).on('end', () => resolve(h.digest('hex'))) }),
