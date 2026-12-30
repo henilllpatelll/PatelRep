@@ -2,6 +2,7 @@
 // owner root, the fake GitHub of the simulated world, the inert worker, a fake Telegram, the pipe-helper STUB kernel. No live acceptance (C-19) is performed or claimed. Matrix: the seven gates; negatives: wrong
 // peer (controller, service account, unprovisioned), scope (operation / resource / bound / production effects), stale, replayed and mismatched grants and calls, wrong deployment identity and pins, incomplete
 // evidence; durable replay refusal across restart, cancellation and failure; the service's own evidence; and, separately, the INACTIVE production layer still refuses.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -317,7 +318,7 @@ test('E-13 transport: the acceptance surface served by the pinned pipe helper at
       return s.server?.refusals?.() ?? s.refusals()
     } finally { await s.close() }
   }
-  const prod = await servePipeAccountService({ authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => { served += 1; return { status: 200, body: {} } } } }, launcher: process.execPath, endpointFor })
+  const prod = await servePipeAccountService({ admission: OPEN, authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => { served += 1; return { status: 200, body: {} } } } }, launcher: process.execPath, endpointFor })
   assert.ok((await refusedAt(prod, endpointFor(H), sid(3))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'the acceptance principal is refused by the controller-facing service\'s helper')
   const iss = await servePipe({ authority: A, role: 'issuer_tests', endpoint: endpointFor(`${I}-issuer`), onConnection: () => { served += 1 }, launcher: process.execPath, readyTimeoutMs: 3_000 })
   assert.ok((await refusedAt(iss, endpointFor(`${I}-issuer`), sid(9))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'an issuer surface never admits the acceptance principal (no production signing authority)')

@@ -3,6 +3,7 @@
 // repositories, a scripted CLI stub, job proofs from the real native-helper-driver with a pinned STUB helper), the REAL supervisor handlers, the REAL account service + IPC client + broker generation fence over
 // loopback pipes, the REAL live engine adapters, and the REAL engine / session runner / recovery supervisor over the simulation harness (engine mode `simulated`; the LIVE engine mode of the same paths is exercised by v3p-early-termination and v3q-replacement-recovery).
 // Nothing here reaches a VM, account, provider, network or production state.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -156,7 +157,7 @@ test('Recovery continuity interrupted restoration: a crash inside the convergenc
 async function liveWorker({ wrap = null } = {}) {
   const w = worker(); const handlers = wrap ? wrap(w, w.h.worker_supervisor) : w.h.worker_supervisor
   const gi = new GenerationIssuer(); const ledgerIdentity = `v3m-ledger-${randomBytes(4).toString('hex')}`
-  const svc = createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', handlers, fence: new BrokerFence(null, { authority: gi.authority, ledgerIdentity }), clientVerifier: OK })
+  const svc = createAccountService({ admission: OPEN, role: 'worker_supervisor', account: 'dh3-worker', handlers, fence: new BrokerFence(null, { authority: gi.authority, ledgerIdentity }), clientVerifier: OK })
   const ep = endpoint(); await svc.listen(ep); services.push(svc)
   const ipc = createIpcClient({ endpoint: ep, role: 'worker_supervisor', expectedSid: w.f.authority.provisioning.roles.worker_supervisor.sid, peerVerifier: OK })
   const ports = Object.fromEntries(['session_execution', 'worker_lifecycle', 'worker_git', 'worker_tests'].map((p) => { const t = createPortTransport({ portId: p, ipc, timeoutMs: 120_000 }); return [p, Object.freeze({ call: (op, args, o = {}) => t(op, args, { signal: o.signal, generation: o.generation }) })] }))

@@ -7,7 +7,8 @@
 //                        used grant usable again; without the marker an init that was cut off is never served), and the checkpoint
 //                        store and the revocation witness are for the ledger the policy names;
 //   5. SIGNING KEY       the key directory (fixed place, administrator-only parents, readable by this account only) and the key in it, which must be the one the policy names for the reader;
-//   6. SERVE             serveReader (reader-service.mjs) with the reader's own issuer, and ONLY THEN the accepted policy revision is committed (holdService).
+//   6. ACTIVATION        every operation for the controller needs the owner's current activation record, asked by this account itself (activation-guard.mjs openAdmission); without one the service runs and refuses them;
+//   7. SERVE             serveReader (reader-service.mjs) with the reader's own issuer, and ONLY THEN the accepted policy revision is committed (holdService).
 // WHAT THIS READER CANNOT DO (update B, stated): it has NO ledger and NO candidate repository. Both are objects that refuse every use, so an operation that needs one refuses; `observe_main` needs neither. The reader's
 // ledger access and the issuer's controller-facing channel belong to update D (G-ISSUER-INDEPENDENT-FACTS, G-LEDGER-FRESHNESS-WITNESS stay open).
 // The acceptance surface exists only while the owner's configuration has `acceptance_baseline` (the commit the grants are for).
@@ -24,6 +25,7 @@ import { createReaderGitFacts } from '../../orchestrator/reader/reader-facts.mjs
 import { REPOSITORY_RELEASE_CONTRACT } from '../../orchestrator/release/release-contract.mjs'
 import { RevocationWitness } from '../../orchestrator/restore/witness.mjs'
 import { AcceptanceCallStore, readAcceptanceRows } from '../acceptance-service.mjs'
+import { openAdmission } from '../activation-guard.mjs'
 import { V3_ROOT, exactKeys, fixedCode, holdService, loadPolicyForRoles, measureService, plain, realDir, runServiceMain, strictConfigProblem, verifyRoleRoot, writeServiceStatus } from '../service-common.mjs'
 import { serveReader } from './reader-service.mjs'
 
@@ -34,7 +36,7 @@ export const READER_MODES = Object.freeze(['serve', 'measure', 'init', 'evidence
 const ROLE = 'delivery_verifier'; const ACCOUNT = ROLE_ACCOUNTS[ROLE]
 const REQUIRED = Object.freeze(['app_id', 'installation_id', 'policy_pin', 'production_urls', 'root', 'schema', 'version'])
 const OPTIONAL = Object.freeze(['acceptance_baseline', 'measure_closure_paths', 'policy_bootstrap'])
-const DEPS = Object.freeze(['checkIntervalMs', 'clock', 'collect', 'endpointFor', 'fetchImpl', 'launcher'])
+const DEPS = Object.freeze(['admission', 'checkIntervalMs', 'clock', 'collect', 'endpointFor', 'fetchImpl', 'launcher'])
 const URL_NAMES = Object.freeze(['api', 'ready', 'web'])
 
 const positive = (n) => Number.isSafeInteger(n) && n >= 1
@@ -57,7 +59,7 @@ function ownConfigProblem(c) {
 export function readerPaths(root, platform = process.platform) {
   const J = platform === 'win32' ? path.win32.join : path.posix.join
   const dir = J(root, 'service'); const stateDir = J(dir, 'reader')
-  return Object.freeze({ root, dir, policy: J(dir, 'policy.json'), policyState: J(dir, 'policy-state.json'), status: J(dir, 'status.json'), measure: J(dir, 'measure.json'), evidence: J(dir, 'acceptance-rows.json'), appKey: J(dir, 'github-app-key'), stateDir,
+  return Object.freeze({ root, dir, policy: J(dir, 'policy.json'), policyState: J(dir, 'policy-state.json'), activationState: J(dir, 'activation-state.json'), status: J(dir, 'status.json'), measure: J(dir, 'measure.json'), evidence: J(dir, 'acceptance-rows.json'), appKey: J(dir, 'github-app-key'), stateDir,
     state: Object.freeze({ checkpoints: J(stateDir, CHECKPOINT_STATE_FILE), witness: J(stateDir, 'revocation-witness.json'), issuer: J(stateDir, 'issuer.sqlite'), acceptance: J(stateDir, 'acceptance.sqlite'), initialized: J(stateDir, 'initialized') }) })
 }
 const readerThings = (config) => { const P = readerPaths(config.root); return [['service', P.dir], ['state', P.stateDir], ['app_key', P.appKey]] }
@@ -113,8 +115,9 @@ async function serve({ config, trustRoot, deps, P, refuse }) {
   const revocationWitness = new RevocationWitness(P.state.witness); const w = revocationWitness.read(ledgerIdentity); if (!w.ok) return refuse(`SERVICE.WITNESS_REFUSED:${w.code}`)
   const collect = deps.collect ?? hostCollectors; const keyDir = readerKeyDir(collect.programFiles()); const kd = keyDirProblem(keyDir, { collect }); if (kd) return refuse(kd)
   const keyId = A.issuerKeyIds[ROLE]; const keyHandle = accountKeyHandle({ keyDir, keyId }); const kp = signingKeyProblem(keyHandle, policy.trusted_keys[keyId]); if (kp) return refuse(`SERVICE.SIGNING_KEY_REFUSED:${kp}`)
+  const adm = deps.admission ? { ok: true, admission: deps.admission } : openAdmission({ loaded: L.loaded, authority: A, trustRoot, P }); if (!adm.ok) return refuse(adm.code)
   const clock = deps.clock ?? Date.now
-  const s = await serveReader({ authority: A, keyHandle, stateDir: P.stateDir, clock, notAfter: L.loaded.policy.signed.expires_at, launcher: deps.launcher ?? null, ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}), ...(deps.endpointFor ? { endpointFor: deps.endpointFor } : {}),
+  const s = await serveReader({ authority: A, admission: adm.admission, keyHandle, stateDir: P.stateDir, clock, notAfter: L.loaded.policy.signed.expires_at, launcher: deps.launcher ?? null, ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}), ...(deps.endpointFor ? { endpointFor: deps.endpointFor } : {}),
     config: { repository: REPOSITORY_RELEASE_CONTRACT.repository, appId: config.app_id, installationId: config.installation_id, privateKeyFile: P.appKey, policyPin: A.revision, account: ACCOUNT, runtimeEndpoints: URL_NAMES.map((name) => ({ name, url: config.production_urls[name] })) },
     issuerDeps: { policy, keyDir, ledger: unreadableLedger(), storeFile: P.state.issuer, gitFacts: createReaderGitFacts({ candidate: () => ({ ok: false, code: 'FACTS.NOT_COMPOSED' }) }), revocationWitness },
     acceptance: Object.hasOwn(config, 'acceptance_baseline') ? { policy, storeFile: P.state.acceptance, baseline: config.acceptance_baseline } : null }) // L-3: the acceptance surface judges by the authority's own policy object

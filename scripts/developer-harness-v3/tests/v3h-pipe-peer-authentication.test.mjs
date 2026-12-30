@@ -1,6 +1,7 @@
 // Gamma E-4 (AC-1) — NATIVE PEER AUTHENTICATION of the account-service connections through the policy-pinned pipe helper (transports/pipe-helper.mjs, native/dh3-pipe-helper.cs). HERMETIC: the helper is a
 // STUB script (both modes, behaviour fixed in its bytes, so each scenario has its own pinned digest) run through this Node executable over a real local pipe / unix socket. The stub REPORTS what the native
 // helper would measure; the kernel measurement itself (owner and access list of the pipe, first instance, impersonation) is the owner's C-5 acceptance of the built binary, not claimed here.
+import { OPEN } from './support/open-admission.mjs'
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -87,7 +88,7 @@ const VIEW = Object.freeze({ status: 200, body: { view: { repository: 'acme/widg
 /** a reader account service served through the policy-pinned stub, and the controller-side IPC client through the SAME pin */
 async function served(S = {}, { handler = async () => VIEW } = {}) {
   const pin = stub(S); const A = policyFor(pin); const calls = []; const ep = endpointFor('reader'); const sockets = []
-  const s = track(await servePipeAccountService({ authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async (args, ctx) => { calls.push(args); return handler(args, ctx) } } }, launcher: L, endpointFor: () => ep }))
+  const s = track(await servePipeAccountService({ admission: OPEN, authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async (args, ctx) => { calls.push(args); return handler(args, ctx) } } }, launcher: L, endpointFor: () => ep }))
   const pipe = createPipeConnector({ authority: A, launcher: L, timeoutMs: 2_000 })
   const ipc = createIpcClient({ endpoint: ep, role: 'delivery_verifier', expectedSid: READER, peerVerifier: pipe.peerVerifier, connect: (e) => { const so = pipe.connect(e, { expectedSid: READER }); sockets.push(so); CLEANUP.push(() => so.destroy()); return so } })
   return { pin, A, calls, served: s, ep, ipc, sockets }
@@ -143,7 +144,7 @@ test('E-4 server side: only the policy CONTROLLER account is admitted; the servi
 
 test('E-4 verifiers trust only helper-authenticated sockets: a Node-owned listener can never satisfy a live service; a look-alike socket never satisfies the controller side', async () => {
   const A = policyFor(stub({})); const calls = []
-  const svc = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', handlers: { remote_reader: { read_view: async () => { calls.push(1); return VIEW } } }, clientVerifier: pipeClientVerifier(A) })
+  const svc = createAccountService({ admission: OPEN, role: 'delivery_verifier', account: 'dh3-reader', handlers: { remote_reader: { read_view: async () => { calls.push(1); return VIEW } } }, clientVerifier: pipeClientVerifier(A) })
   const ep = endpointFor('reader'); await svc.listen(ep); CLEANUP.push(() => svc.close())
   const ok = { verify: async () => ({ ok: true }) }
   await assert.rejects(createIpcClient({ endpoint: ep, role: 'delivery_verifier', expectedSid: READER, peerVerifier: ok }).request({ port: 'remote_reader', op: 'read_view', args: {}, timeoutMs: 1_500 }), (e) => /^TRANSPORT\./.test(e.code))

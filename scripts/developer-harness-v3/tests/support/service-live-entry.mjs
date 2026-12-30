@@ -3,6 +3,7 @@
 // digest, no options, the inherited environment names, the orchestrator/live closure), with the stub pipe-helper kernel (every client "is" the provisioned acceptance principal), a GitHub double (token mint +
 // repository + rulesets) and a Telegram double — so runtime validation, the reader assembly, the notifier's durable fence, both pipe services and the acceptance surfaces run unchanged, with no seam.
 // Modes: reader | reader-none | reader-no-principal | reader-bad-issuer | reader-wrong-account | notifier | notifier-none | notifier-no-principal. It prints ONE JSON line. Nothing here reaches GitHub, Telegram or any account.
+import { OPEN } from './open-admission.mjs'
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
@@ -63,7 +64,7 @@ try {
       return reply(404, { message: 'Not Found' }) }
     // reader-wrong-account (Gamma closeout §4, M443): an account the signed policy provisions for ANOTHER role (the notifier's): refused before anything is assembled or served
     const config = { repository: REPO, appId: 123, installationId: 77, privateKeyFile: keyFile, policyPin: signed.policy.revision, account: mode === 'reader-wrong-account' ? A.provisioning.roles.notifier.account : A.provisioning.roles.delivery_verifier.account }
-    const r = await serveReader({ authority: A, config, keyHandle: accountKeyHandle({ keyDir: mkdtempSync(path.join(dir, 'k-')), keyId: 'reader-key-1' }), stateDir, fetchImpl, launcher: process.execPath, endpointFor,
+    const r = await serveReader({ admission: OPEN, authority: A, config, keyHandle: accountKeyHandle({ keyDir: mkdtempSync(path.join(dir, 'k-')), keyId: 'reader-key-1' }), stateDir, fetchImpl, launcher: process.execPath, endpointFor,
       issuerDeps: mode === 'reader-bad-issuer' ? { policy: { revision: 'f'.repeat(64) } } : null, acceptance: mode === 'reader-none' ? null : { policy: signed.policy, storeFile: path.join(dir, 'acceptance.sqlite'), baseline: BASE } })
     Object.assign(out, { ok: r.ok, code: r.code ?? null, problems: r.problems ?? null, acceptance: r.ok ? r.acceptance !== null : null }); if (r.ok) closeIt = r.close
     if (r.ok) {
@@ -79,7 +80,7 @@ try {
     const tokenFile = path.join(dir, 'bot.token'); writeFileSync(tokenFile, `123456789:${'A'.repeat(35)}`); const fenceFile = path.join(dir, 'notifier.fence')
     DurableBrokerFence.initialize(fenceFile, { authority: A.generationAuthority, ledgerIdentity: A.containment.ledger_identity })
     const sent = []; const fetchImpl = async (url, o) => { sent.push({ host: new URL(url).host, chat: JSON.parse(o.body).chat_id }); return reply(200, { ok: true, result: { chat: { id: 4242 }, message_id: 7 } }) }
-    const r = await serveNotifier({ authority: A, botTokenFile: tokenFile, chatId: 4242, fenceFile, fetchImpl, launcher: process.execPath, endpointFor, acceptance: mode === 'notifier-none' ? null : { policy: signed.policy, storeFile: path.join(dir, 'acceptance.sqlite'), baseline: BASE } })
+    const r = await serveNotifier({ admission: OPEN, authority: A, botTokenFile: tokenFile, chatId: 4242, fenceFile, fetchImpl, launcher: process.execPath, endpointFor, acceptance: mode === 'notifier-none' ? null : { policy: signed.policy, storeFile: path.join(dir, 'acceptance.sqlite'), baseline: BASE } })
     Object.assign(out, { ok: r.ok, code: r.code ?? null, acceptance: r.ok ? r.acceptance !== null : null }); if (r.ok) closeIt = r.close
     if (r.ok) {
       const ns = A.provisioning.roles.notifier.sid; const call = { port: 'owner_notifier', op: 'send_notice', args: { text: ACCEPTANCE_NOTICE.text, dedupe_key: `acceptance-${randomBytes(8).toString('hex')}` } }

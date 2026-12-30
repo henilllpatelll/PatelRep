@@ -2,6 +2,7 @@
 // and never made by `serve`, the custody rule of the signing key, observe_main ANSWERED and signed by the reader's own key, and the policy's expiry on both surfaces.
 // Synthetic signed policies, a stub of the native pipe helper and a GitHub double only: no account, credential, pipe helper binary, network or installed root is involved, and no gate is closed by this file.
 // The scenarios that serve run in a CHILD process of this very file (argv[2] === 'v3z-child') with a minimal environment: the signed runtime pin names exactly that process, so the real runtime validation runs unchanged.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto'
@@ -179,7 +180,7 @@ SCENARIOS.evidence = async () => {
 SCENARIOS.noledger = async () => {
   // the reader's issuer over the object that is no ledger: an operation that needs the ledger refuses (never an answer, never an exception), and a git fact is not composed either
   const f = fixture(); const git = createReaderGitFacts({ candidate: () => ({ ok: false, code: 'FACTS.NOT_COMPOSED' }) })
-  const asm = assembleReader({ config: { repository: REPO, appId: 123, installationId: 77, privateKeyFile: f.P.appKey, policyPin: f.signed.revision, account: 'dh3-reader' }, keyHandle: accountKeyHandle({ keyDir: f.keyDir, keyId: KEY_ID }), stateDir: f.P.stateDir, clientVerifier: { verify: async () => ({ ok: true }) }, fetchImpl: github([]) }); assert.equal(asm.ok, true, JSON.stringify(asm.problems))
+  const asm = assembleReader({ admission: OPEN, config: { repository: REPO, appId: 123, installationId: 77, privateKeyFile: f.P.appKey, policyPin: f.signed.revision, account: 'dh3-reader' }, keyHandle: accountKeyHandle({ keyDir: f.keyDir, keyId: KEY_ID }), stateDir: f.P.stateDir, clientVerifier: { verify: async () => ({ ok: true }) }, fetchImpl: github([]) }); assert.equal(asm.ok, true, JSON.stringify(asm.problems))
   const issuer = asm.createIssuer({ policy: f.signed.policy, keyDir: f.keyDir, ledger: unreadableLedger(), storeFile: f.P.state.issuer, gitFacts: git, revocationWitness: new RevocationWitness(f.P.state.witness) })
   try {
     assert.equal((await asm.refresh()).ok, true); assert.equal((await issuer.handle('observe_main', {})).ok, true)

@@ -21,17 +21,17 @@ const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..',
 const ROLE = 'notifier'
 
 /**
- * @param {{authority:object, botTokenFile:string, chatId:number, fenceFile:string, fetchImpl?:Function, clock?:()=>number, launcher?:string|null, endpointFor?:Function,
+ * @param {{authority:object, admission:{check:Function}, botTokenFile:string, chatId:number, fenceFile:string, fetchImpl?:Function, clock?:()=>number, launcher?:string|null, endpointFor?:Function,
  *   acceptance?:{policy:object, storeFile:string, baseline:string}|null}} o
  * @returns {Promise<{ok:true, close:()=>Promise<void>, handlers:object, acceptance:object|null}|{ok:false, code:string, problems?:string[]}>}
  */
-export async function serveNotifier({ authority, botTokenFile, chatId, fenceFile, fetchImpl = globalThis.fetch, clock = Date.now, launcher = null, endpointFor = undefined, acceptance = null } = {}) {
+export async function serveNotifier({ authority, admission, botTokenFile, chatId, fenceFile, fetchImpl = globalThis.fetch, clock = Date.now, launcher = null, endpointFor = undefined, acceptance = null } = {}) {
   if (!isPolicyAuthority(authority)) return { ok: false, code: 'NOTIFIER.AUTHORITY_NOT_POLICY' }
   const rt = validateRuntime({ pin: authority.runtimePin, root: V3_ROOT }); if (!rt.ok) return { ok: false, code: 'RUNTIME.NOT_VALIDATED', problems: rt.problems.slice(0, 20) }
   let fence; try { fence = new DurableBrokerFence(fenceFile, { authority: authority.generationAuthority, ledgerIdentity: authority.containment.ledger_identity }) } catch (e) { return { ok: false, code: String(e?.code ?? 'GENERATION.FENCE_INVALID') } }
   let handlers; try { handlers = createNotifierHandlers({ botTokenFile, chatId, fetchImpl }) } catch (e) { return { ok: false, code: String(e?.code ?? 'NOTIFIER.NOT_CONFIGURED') } }
   const served = []
-  const s = await servePipeAccountService({ authority, role: ROLE, handlers, fence, clock, launcher, ...(endpointFor ? { endpointFor } : {}) }); if (!s.ok) return s
+  const s = await servePipeAccountService({ authority, role: ROLE, admission, handlers, fence, clock, launcher, ...(endpointFor ? { endpointFor } : {}) }); if (!s.ok) return s
   served.push(s)
   let acc = null
   if (acceptance !== null) {

@@ -162,6 +162,43 @@ test('a text is served for at most 30 seconds, counted from before the read, on 
   const broken = Store.activationStoreOver(path.join(tmp(t), 's.json'), () => { throw new Error('x') }); assert.equal(broken.read('M1').code, 'ACTIVATION.UNREADABLE')
 })
 
+/** A `later` store on clocks of the test, whose reads the test ends itself: jobs = the open reads, each {milestone, end(result), fail()}. */
+const laterStore = (t) => {
+  const at = { mono: 1000, wall: START }; const jobs = []; const pass = (ms) => { at.mono += ms; at.wall += ms }
+  const store = Store.activationStoreOver(path.join(tmp(t), 's.json'), (milestone) => new Promise((end, fail) => { jobs.push({ milestone, end, fail: () => fail(new Error('x')) }) }), { mono: () => at.mono, wall: () => at.wall, later: true }); return { store, jobs, pass }
+}
+const settled = async (p) => { let done = false; p.then(() => { done = true }); await sleep(5); return done }
+
+test('a service store never reads in read(): it serves what refresh() brought, for the same 30 seconds, and reads again from 20 seconds on without a pause', async (t) => {
+  const { store, jobs, pass } = laterStore(t); const age = Store.STORE_MAX_AGE_MS; const again = Store.STORE_REFRESH_MS; assert.ok(again < age); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_READ'); assert.equal(jobs.length, 0)
+  const first = store.refresh('M1'); const second = store.refresh('M1'); assert.equal(await settled(first), false, 'without a text the question waits'); assert.equal(jobs.length, 1, 'one read at a time'); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_READ')
+  jobs[0].end({ ok: true, text: 'a' }); await first; await second; assert.equal(store.read('M1').text, 'a'); pass(again - 1); await store.refresh('M1'); assert.equal(jobs.length, 1, 'still young')
+  pass(1); assert.equal(await settled(store.refresh('M1')), true, 'nobody waits for it'); assert.equal(jobs.length, 2, 'the next read has started'); assert.equal(store.read('M1').text, 'a'); await store.refresh('M1'); assert.equal(jobs.length, 2)
+  pass(age - again - 1); assert.equal(store.read('M1').text, 'a'); pass(1); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_READ', 'the read is late: the old text is over'); const late = store.refresh('M1'); assert.equal(await settled(late), false); assert.equal(jobs.length, 2)
+  jobs[1].end({ ok: true, text: 'b' }); await late; assert.equal(store.read('M1').text, 'b'); pass(again - 1); assert.equal(store.read('M1').text, 'b'); pass(1); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_READ', 'its age counts from before the read')
+  const other = store.refresh('M2'); assert.equal(jobs.at(-1).milestone, 'M2'); jobs.at(-1).end({ ok: true, text: 'c' }); await other; assert.equal(store.read('M2').text, 'c'); const n = jobs.length; for (const m of ['M4', undefined, null, '../M1']) await store.refresh(m); assert.equal(jobs.length, n, 'nothing but a milestone is read')
+})
+
+test('a service store: a deleted record counts at once, a read that failed by itself only once the young text is over', async (t) => {
+  const { store, jobs, pass } = laterStore(t); const next = async (how) => { const p = store.refresh('M1'); how(jobs.at(-1)); await p; await sleep(1) }; const good = { ok: true, text: 'a' }; const again = Store.STORE_REFRESH_MS
+  await next((j) => j.end(good)); pass(again); await next((j) => j.end({ ok: false, code: 'ACTIVATION.NOT_INSTALLED' })); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_INSTALLED', 'known to be gone'); pass(again); await next((j) => j.end(good)); assert.equal(store.read('M1').text, 'a')
+  pass(again)
+  for (const how of [(j) => j.end({ ok: false, code: 'ACTIVATION.ACL_UNREADABLE' }), (j) => j.end({ ok: false, code: 'ACTIVATION.UNREADABLE' }), (j) => j.fail()]) { const n = jobs.length; await next(how); assert.equal(jobs.length, n + 1, 'tried again at the next question'); assert.equal(store.read('M1').text, 'a') }
+  pass(Store.STORE_MAX_AGE_MS - again); const p = store.refresh('M1'); jobs.at(-1).fail(); await p; assert.equal(store.read('M1').code, 'ACTIVATION.UNREADABLE', 'the text ran out, never longer than 30 seconds')
+  const blocking = memory(t, { M1: 'x' }); await blocking.refresh('M1'); assert.equal(blocking.read('M1').text, 'x', 'the blocking store needs no refresh')
+})
+
+test('a source refreshes its store, swallows its failure and still decides by itself', async (t) => {
+  const { store, jobs } = laterStore(t); const s = sourceOf(store); assert.equal(s.state('M1').code, 'ACTIVATION.NOT_READ'); const p = s.refresh('M1'); jobs[0].end({ ok: true, text: signed(record({ sequence: 4 })) }); await p; assert.equal(s.current('M1').sequence, 4)
+  for (const refresh of [undefined, () => { throw new Error('x') }, async () => { throw new Error('x') }]) { const odd = { read: () => ({ ok: true, text: signed(record()) }), accept: () => ({ ok: true }), refresh }; ACTIVATION_STORE_BRAND.add(odd); const o = sourceOf(odd); assert.equal(await o.refresh('M1'), undefined); assert.equal(o.current('M1').sequence, 1) }
+})
+
+test('today: the store of a service reads the installed place in its thread and refuses too', async (t) => {
+  assert.throws(() => Store.openServiceActivationStore(), { code: 'ACTIVATION.STATE_NOT_CONFIGURED' }); const hold = setInterval(() => {}, 1000); t.after(() => clearInterval(hold)) // the thread alone keeps no process alive
+  const store = Store.openServiceActivationStore({ stateFile: path.join(tmp(t), 'activation.json') }); const s = sourceOf(store); assert.equal(s.state('M1').code, 'ACTIVATION.NOT_READ'); await s.refresh('M1')
+  assert.deepEqual(store.read('M1'), Store.readRecordFile(Store.activationRecordPath('M1')), 'the thread answers what the blocking read answers'); assert.equal(s.current('M1'), null); assert.equal(S.milestoneActive('M1', s), false)
+})
+
 const ord = (over = {}) => ({ root_fingerprint: hex('1'), milestone: 'M1', sequence: 3, digest: hex('d'), ...over })
 const fileStore = (file, clocks = always()) => Store.activationStoreOver(file, () => ({ ok: false, code: 'ACTIVATION.NOT_INSTALLED' }), clocks)
 
@@ -222,7 +259,9 @@ test('STATIC: who may make a store or a source, read the file, or name a time', 
   const files = readdirSync(V3, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.mjs')).map((e) => path.join(e.parentPath, e.name)).filter((f) => !/^(tests|node_modules|ops\/sim)\//.test(rel(f))); assert.ok(files.length > 150)
   const users = (word) => files.filter((f) => new RegExp(`\\b${word}\\b`).test(readFileSync(f, 'utf8').replace(/^\s*\/\/.*$/gm, ''))).map(rel).sort()
   assert.deepEqual(users('ACTIVATION_STORE_BRAND'), ['lib/activation-store.mjs', 'orchestrator/effects/brands.mjs', 'orchestrator/live/activation-record.mjs'])
-  for (const own of ['activationStoreOver', 'readRecordFile']) assert.deepEqual(users(own), ['lib/activation-store.mjs'], own); assert.deepEqual(users('verifyActivationRecord'), ['orchestrator/live/activation-record.mjs'], 'today not even the signing tool')
+  assert.deepEqual(users('activationStoreOver'), ['lib/activation-store.mjs']); assert.deepEqual(users('readRecordFile'), ['lib/activation-read-thread.mjs', 'lib/activation-store.mjs']); assert.deepEqual(users('worker_threads'), ['lib/activation-read-thread.mjs', 'lib/activation-store.mjs'], 'the only thread of V3'); assert.deepEqual(users('verifyActivationRecord'), ['orchestrator/live/activation-record.mjs'], 'today not even the signing tool')
   const code_ = (f) => readFileSync(path.join(V3, f), 'utf8').replace(/\/\/.*$/gm, ''); const rec = code_('orchestrator/live/activation-record.mjs'); assert.equal(rec.match(/Date\./g).length, 1, 'one clock, taken at load'); assert.doesNotMatch(rec, /activation-gates|process\.|node:fs|STORE_BRAND\.add/)
   assert.equal(code_('lib/activation-store.mjs').match(/Date\./g).length, 1); assert.match(code_('lib/activation-store.mjs'), /openActivationStore = \(\{ stateFile \} = \{\}\) => activationStoreOver\(stateFile, \(milestone\) => readRecordFile\(activationRecordPath\(milestone\)\)\)/, 'the installed store hands in no clock and no rights reader')
+  assert.match(code_('lib/activation-store.mjs'), /openServiceActivationStore = \(\{ stateFile \} = \{\}\) => activationStoreOver\(stateFile, readInThread, \{ later: true \}\)/); assert.match(code_('lib/activation-store.mjs'), /new Worker\(new URL\('\.\/activation-read-thread\.mjs', import\.meta\.url\), \{ workerData: \{ milestone \} \}\)/, 'the thread is one fixed file, told a milestone and nothing else')
+  assert.equal(code_('lib/activation-read-thread.mjs').trim().split('\n').at(-1), 'parentPort.postMessage(readRecordFile(activationRecordPath(workerData?.milestone)))')
 })

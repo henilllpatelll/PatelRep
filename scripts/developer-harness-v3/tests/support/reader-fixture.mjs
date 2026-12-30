@@ -1,6 +1,7 @@
 // Test support: ONE simulated machine in a temp folder on which the reader service (account dh3-reader) can start, shared by v3z-reader-entry and v3z-acceptance-main. Synthetic signed policy, a stub of the native pipe
 // helper, a GitHub double, and the account facts a real host is asked for by infra/accounts.mjs hostCollectors. No account, credential, helper binary, network or installed root is involved.
 // The policy's runtime pin names exactly the calling process (RUNTIME), so call it from a child process with a minimal environment: the real runtime validation then runs unchanged.
+import { OPEN } from './open-admission.mjs'
 import assert from 'node:assert/strict'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -59,7 +60,7 @@ export function readerFixture(tmp, { init = true, client = sid(15), baseline = t
   const config = { ...CONFIG, root, policy_pin: signed.revision, policy_bootstrap: { revision: signed.revision, sequence: 1 }, ...(baseline ? { acceptance_baseline: BASE } : {}) }
   const P = readerPaths(root); writeFileSync(P.policy, JSON.stringify(signed.envelope)); writeFileSync(P.appKey, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }))
   const keyDir = readerKeyDir(pfDir(tmp)); mkdirSync(keyDir, { recursive: true }); writeFileSync(privatePath(keyDir, KEY_ID), signed.keys.privateKeys[KEY_ID].export({ type: 'pkcs8', format: 'pem' }))
-  const seen = []; const deps = { collect: fakeCollect(tmp), launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: tmp }), fetchImpl: github(seen) }
+  const seen = []; const deps = { admission: OPEN, collect: fakeCollect(tmp), launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: tmp }), fetchImpl: github(seen) }
   const f = { tmp, root, config, P, signed, deps, keyDir, seen, RD, trustRoot: signed.trustRoot }
   if (init) assert.equal(initReader({ config, trustRoot: f.trustRoot, deps }).ok, true); return f
 }

@@ -3,6 +3,7 @@
 // Synthetic signed policies, a stub of the native pipe helper and a disposable worker only: no account, key, task, pipe helper binary, VM or installed root is involved.
 // The scenarios that serve run in a CHILD process of this very file (argv[2] === 'v3z-child') with a minimal environment and no node options: the signed runtime pin names exactly that process (the runner's
 // own node options and a developer's environment are not part of it), so the real runtime validation runs unchanged.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -64,7 +65,7 @@ function fixture({ init = true, bootstrap = true, image = null } = {}) {
   const P = servicePaths(root); writeFileSync(P.policy, JSON.stringify(signed.envelope))
   const goldenFile = layout(root).worker('w1').golden
   if (image) { mkdirSync(path.dirname(goldenFile), { recursive: true }); writeFileSync(goldenFile, image.file); chmodSync(goldenFile, 0o444); writeFileSync(P.sealed, JSON.stringify({ sha256: image.sealed })) }
-  const deps = { collect: fakeCollect(tmp), backend: {}, launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: tmp }) }
+  const deps = { admission: OPEN, collect: fakeCollect(tmp), backend: {}, launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: tmp }) }
   if (init) { assert.equal(initFences({ config, trustRoot: signed.trustRoot, deps }).ok, true); assert.equal(initCustody({ config, deps }).ok, true) }
   return { tmp, root, config, P, signed, deps, trustRoot: signed.trustRoot, profile: tmp, goldenFile }
 }
@@ -357,7 +358,7 @@ test('expiry guard (C-M1): after the policy expires a request carrying deadline_
   const calls = { fence: 0, handler: 0 }; const notAfter = Date.now() + 1200
   const fence = { admit: () => { calls.fence += 1; return { ok: true, generation: 1 } } }
   const handlers = { worker_lifecycle: { worker_liveness: async (a, ctx) => { calls.handler += 1; if (a.hang) await new Promise((r) => ctx.signal.addEventListener('abort', r, { once: true })); return { status: 200, body: { ok: true } } }, ensure_worker: async () => { calls.handler += 1; return { status: 200, body: { ok: true } } } } }
-  const g = expiryGuard({ fence, handlers, notAfter }); const svcX = createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', handlers: g.handlers, fence: g.fence, clientVerifier: { verify: async () => ({ ok: true }) } })
+  const g = expiryGuard({ fence, handlers, notAfter }); const svcX = createAccountService({ admission: OPEN, role: 'worker_supervisor', account: 'dh3-worker', handlers: g.handlers, fence: g.fence, clientVerifier: { verify: async () => ({ ok: true }) } })
   const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\v3z-expiry-${randomBytes(4).toString('hex')}` : path.join(tmpdir(), 'expiry.sock'); await svcX.listen(endpoint)
   const call = (req) => new Promise((resolve) => { const sock = net.connect(endpoint); const dec = new FrameDecoder(MAX_RESPONSE_FRAME_BYTES); sock.on('connect', () => sock.write(encodeFrame({ v: FRAME_VERSION, type: 'request', id: randomBytes(16).toString('hex'), role: 'worker_supervisor', args: {}, ...req }, MAX_REQUEST_FRAME_BYTES))); sock.on('data', (d) => { for (const f of dec.push(d)) { resolve(f); sock.destroy() } }); sock.on('error', () => resolve(null)) })
   try {

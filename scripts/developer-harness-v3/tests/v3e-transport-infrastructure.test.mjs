@@ -1,6 +1,7 @@
 // V3 activation WP-E1 — the shared TRANSPORT INFRASTRUCTURE: frame codec, controller-side IPC client, account service skeleton, the per-port transport module, the reviewed-transport registry and its brand, and the
 // REAL assembly's acceptance rule. Hermetic: loopback named pipes / unix sockets created and closed inside each test, fixture peer / client verifiers, synthetic SIDs, synthetic pins over files of this tree or a
 // temporary fixture module. No network, account, credential or external effect exists anywhere in this file.
+import { OPEN } from './support/open-admission.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import net from 'node:net'
@@ -66,7 +67,7 @@ test('frame codec: exact round trip across chunk boundaries; the bound is enforc
 
 test('loopback end to end: port transport -> IPC client -> account service; writes are fenced by the SERVICE\'s own fence; refusals are certain, reads need no fence', async () => {
   const ep = endpoint(); const calls = []
-  const svc = createAccountService({ role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: { merger: { merge_pull: async (args, o) => { calls.push({ args, gen: o.generation, port: o.port, op: o.op }); return { status: 200, body: { merged: true, n: args.n } } } } } })
+  const svc = createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: { merger: { merge_pull: async (args, o) => { calls.push({ args, gen: o.generation, port: o.port, op: o.op }); return { status: 200, body: { merged: true, n: args.n } } } } } })
   await svc.listen(ep)
   try {
     const ipc = createIpcClient({ endpoint: ep, role: 'merge', expectedSid: sid(5), peerVerifier: OK }); const t = createPortTransport({ portId: 'merger', ipc, timeoutMs: 5000 })
@@ -77,18 +78,18 @@ test('loopback end to end: port transport -> IPC client -> account service; writ
     await assert.rejects(ipc.request({ port: 'publisher', op: 'push_ref', args: {} }), code('TRANSPORT.PORT_NOT_THIS_ACCOUNT')); await assert.rejects(ipc.request({ port: 'merger', op: 'push_ref', args: {} }), code('TRANSPORT.OPERATION_NOT_ALLOWED'))
     assert.throws(() => createPortTransport({ portId: 'merger', ipc: { role: 'merge', request: async () => ({}) }, timeoutMs: 5 }), /IPC_CLIENT_NOT_FOR_THIS_ROLE/, 'only the reviewed client'); assert.throws(() => createPortTransport({ portId: 'backup_restore', ipc, timeoutMs: 5 }), /PORT_NOT_ACCOUNT_OWNED/)
   } finally { await svc.close({ graceMs: 50 }) }
-  const ep2 = endpoint(); const unfenced = createAccountService({ role: 'merge', account: 'dh3-merger', clientVerifier: OK, handlers: { merger: { merge_pull: async () => ({ status: 200, body: {} }) } } }); await unfenced.listen(ep2)
+  const ep2 = endpoint(); const unfenced = createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', clientVerifier: OK, handlers: { merger: { merge_pull: async () => ({ status: 200, body: {} }) } } }); await unfenced.listen(ep2)
   try { await assert.rejects(createIpcClient({ endpoint: ep2, role: 'merge', expectedSid: sid(5), peerVerifier: OK }).request({ port: 'merger', op: 'merge_pull', args: {}, generation: { gen: 7 } }), code('SERVICE.REFUSED.NO_FENCE', { uncertain: false })) } finally { await unfenced.close({ graceMs: 50 }) }
-  const ep3 = endpoint(); const reader = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', clientVerifier: OK, handlers: { production_reader: { read_runs: async () => ({ status: 200, body: { runs: [] } }) } } }); await reader.listen(ep3)
+  const ep3 = endpoint(); const reader = createAccountService({ admission: OPEN, role: 'delivery_verifier', account: 'dh3-reader', clientVerifier: OK, handlers: { production_reader: { read_runs: async () => ({ status: 200, body: { runs: [] } }) } } }); await reader.listen(ep3)
   try { assert.deepEqual(await createIpcClient({ endpoint: ep3, role: 'delivery_verifier', expectedSid: sid(3), peerVerifier: OK }).request({ port: 'production_reader', op: 'read_runs', args: {} }), { status: 200, body: { runs: [] } }, 'a read needs no fence') } finally { await reader.close({ graceMs: 50 }) }
 })
 
 test('account service deny-by-default: wrong role, foreign port, unlisted or unconfigured operation, oversize arguments, a passed deadline and malformed or oversize frames are refused; configuration outside the role is refused at construction', async () => {
-  assert.throws(() => createAccountService({ role: 'merge', account: 'dh3-merger', clientVerifier: OK, handlers: { publisher: { push_ref: async () => ({}) } } }), /SERVICE\.HANDLER_NOT_ALLOWED/)
-  assert.throws(() => createAccountService({ role: 'merge', account: 'dh3-merger', clientVerifier: OK, handlers: { merger: { delete_repository: async () => ({}) } } }), /SERVICE\.HANDLER_NOT_ALLOWED/)
-  assert.throws(() => createAccountService({ role: 'merge', account: 'dh3-merger', handlers: {} }), /SERVICE\.CLIENT_VERIFIER_MISSING/); assert.throws(() => createAccountService({ role: 'controller', account: 'dh3-controller', clientVerifier: OK, handlers: {} }), /SERVICE\.ROLE_NOT_ACCOUNT_OWNED/)
+  assert.throws(() => createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', clientVerifier: OK, handlers: { publisher: { push_ref: async () => ({}) } } }), /SERVICE\.HANDLER_NOT_ALLOWED/)
+  assert.throws(() => createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', clientVerifier: OK, handlers: { merger: { delete_repository: async () => ({}) } } }), /SERVICE\.HANDLER_NOT_ALLOWED/)
+  assert.throws(() => createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', handlers: {} }), /SERVICE\.CLIENT_VERIFIER_MISSING/); assert.throws(() => createAccountService({ admission: OPEN, role: 'controller', account: 'dh3-controller', clientVerifier: OK, handlers: {} }), /SERVICE\.ROLE_NOT_ACCOUNT_OWNED/)
   const ep = endpoint(); let ran = 0
-  const svc = createAccountService({ role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, maxRequestBytes: 128 * 1024, handlers: { merger: { merge_pull: async () => { ran += 1; return { status: 200, body: {} } } } } }); await svc.listen(ep)
+  const svc = createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, maxRequestBytes: 128 * 1024, handlers: { merger: { merge_pull: async () => { ran += 1; return { status: 200, body: {} } } } } }); await svc.listen(ep)
   try {
     const one = async (o) => { const r = await raw(ep, reqFrame(o)); assert.equal(r.frames.length, 1); assert.equal(r.frames[0].refused, true); return r.frames[0].code }
     assert.equal(await one({ role: 'delivery_verifier' }), 'SERVICE.REFUSED.WRONG_ROLE'); assert.equal(await one({ port: 'publisher', op: 'push_ref' }), 'SERVICE.REFUSED.PORT_NOT_SERVED')
@@ -106,7 +107,7 @@ test('cancellation, timeout, concurrency bound, response bounds and secrets: a c
   // The client's time limit and the service's deadline are the same moment. The handler answers its abort only after `answerAfter`, so the client's own timeout is what the test sees
   // (bounded: a client that never times out gets the handler's answer after 2 s and the test fails).
   const slow = async (args, { signal }) => { started += 1; return new Promise((resolve, reject) => { release = () => resolve({ status: 200, body: { late: true } }); signal.addEventListener('abort', () => { aborted += 1; answerAfter.then(() => reject(Object.assign(new Error('x'), { code: 'HANDLER.ABORTED' }))) }, { once: true }) }) }
-  const svc = createAccountService({ role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, maxConcurrent: 1, handlers: { merger: { merge_pull: slow } } }); await svc.listen(ep)
+  const svc = createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, maxConcurrent: 1, handlers: { merger: { merge_pull: slow } } }); await svc.listen(ep)
   const ipc = createIpcClient({ endpoint: ep, role: 'merge', expectedSid: sid(5), peerVerifier: OK }); const gen = { gen: 7 }
   try {
     const ac = new AbortController(); const p = ipc.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen, signal: ac.signal }); await until(() => started === 1)
@@ -118,7 +119,7 @@ test('cancellation, timeout, concurrency bound, response bounds and secrets: a c
     release(); assert.deepEqual(await first, { status: 200, body: { late: true } })
   } finally { await svc.close({ graceMs: 50 }) }
   const ep2 = endpoint(); let handled = 0
-  const svc2 = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', clientVerifier: OK, handlers: { production_reader: { read_runs: async (a) => { handled += 1; return { status: 200, body: a.big ? { blob: 'x'.repeat(4096) } : a.leak ? { note: `ghs_${'a'.repeat(36)}` } : { ok: true } } } } } }); await svc2.listen(ep2)
+  const svc2 = createAccountService({ admission: OPEN, role: 'delivery_verifier', account: 'dh3-reader', clientVerifier: OK, handlers: { production_reader: { read_runs: async (a) => { handled += 1; return { status: 200, body: a.big ? { blob: 'x'.repeat(4096) } : a.leak ? { note: `ghs_${'a'.repeat(36)}` } : { ok: true } } } } } }); await svc2.listen(ep2)
   try {
     const small = createIpcClient({ endpoint: ep2, role: 'delivery_verifier', expectedSid: sid(3), peerVerifier: OK, maxResponseBytes: 1024 })
     await assert.rejects(small.request({ port: 'production_reader', op: 'read_runs', args: { big: true } }), code('FRAME.TOO_LARGE', { uncertain: false }), 'an oversize answer is refused on its header')
@@ -131,10 +132,10 @@ test('cancellation, timeout, concurrency bound, response bounds and secrets: a c
     assert.throws(() => createIpcClient({ endpoint: ep2, role: 'delivery_verifier', expectedSid: 'S-1-1-0', peerVerifier: OK }), /EXPECTED_SID_INVALID/)
   } finally { await svc2.close({ graceMs: 50 }) }
   const ep3 = endpoint(); let ran = 0
-  const strict = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', clientVerifier: NO, handlers: { production_reader: { read_runs: async () => { ran += 1; return { status: 200, body: {} } } } } }); await strict.listen(ep3)
+  const strict = createAccountService({ admission: OPEN, role: 'delivery_verifier', account: 'dh3-reader', clientVerifier: NO, handlers: { production_reader: { read_runs: async () => { ran += 1; return { status: 200, body: {} } } } } }); await strict.listen(ep3)
   try { await assert.rejects(createIpcClient({ endpoint: ep3, role: 'delivery_verifier', expectedSid: sid(3), peerVerifier: OK }).request({ port: 'production_reader', op: 'read_runs', args: {} }), code('TRANSPORT.CONNECTION_LOST', { uncertain: false })); assert.equal(ran, 0, 'an unproven CLIENT gets no service') } finally { await strict.close({ graceMs: 50 }) }
   // graceful shutdown: the running handler is aborted after the grace period; nothing new is served
-  const ep4 = endpoint(); let s4 = 0; const svc4 = createAccountService({ role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: { merger: { merge_pull: async (a, { signal }) => { s4 += 1; return new Promise((_, rej) => signal.addEventListener('abort', () => rej(Object.assign(new Error('x'), { code: 'HANDLER.ABORTED' })))) } } } }); await svc4.listen(ep4)
+  const ep4 = endpoint(); let s4 = 0; const svc4 = createAccountService({ admission: OPEN, role: 'merge', account: 'dh3-merger', fence, clientVerifier: OK, handlers: { merger: { merge_pull: async (a, { signal }) => { s4 += 1; return new Promise((_, rej) => signal.addEventListener('abort', () => rej(Object.assign(new Error('x'), { code: 'HANDLER.ABORTED' })))) } } } }); await svc4.listen(ep4)
   const c4 = createIpcClient({ endpoint: ep4, role: 'merge', expectedSid: sid(5), peerVerifier: OK }); const p4 = c4.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen4() }); await until(() => s4 === 1)
   const r4 = assert.rejects(p4, code('HANDLER.ABORTED', { uncertain: true })); await svc4.close({ graceMs: 50 }); await r4; assert.equal(svc4.inflight(), 0)
   await assert.rejects(c4.request({ port: 'merger', op: 'merge_pull', args: {}, generation: gen4() }), (e) => ['TRANSPORT.UNREACHABLE', 'TRANSPORT.CONNECTION_LOST'].includes(e.code), 'after shutdown nothing is served')

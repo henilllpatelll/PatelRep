@@ -23,15 +23,15 @@ const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..',
 const ROLE = 'delivery_verifier'
 
 /**
- * @param {{authority:object, config:object, keyHandle:object, stateDir:string, fetchImpl?:Function, clock?:()=>number, launcher?:string|null, endpointFor?:(handle:string)=>string, issuerDeps?:object|null,
+ * @param {{authority:object, admission:{check:Function}, config:object, keyHandle:object, stateDir:string, fetchImpl?:Function, clock?:()=>number, launcher?:string|null, endpointFor?:(handle:string)=>string, issuerDeps?:object|null,
  *   acceptance?:{policy:object, storeFile:string, baseline:string}|null, notAfter?:number|null}} o  notAfter: the signed policy's expiry; from then on every operation of BOTH surfaces refuses (expiry-guard.mjs)
  * @returns {Promise<{ok:true, close:()=>Promise<void>, assembly:object, acceptance:object|null}|{ok:false, code:string, problems?:string[]}>}
  */
-export async function serveReader({ authority, config, keyHandle, stateDir, fetchImpl = globalThis.fetch, clock = Date.now, launcher = null, endpointFor = (handle) => accountEndpoint(handle), issuerDeps = null, acceptance = null, notAfter = null } = {}) {
+export async function serveReader({ authority, admission, config, keyHandle, stateDir, fetchImpl = globalThis.fetch, clock = Date.now, launcher = null, endpointFor = (handle) => accountEndpoint(handle), issuerDeps = null, acceptance = null, notAfter = null } = {}) {
   if (!isPolicyAuthority(authority)) return { ok: false, code: 'READER.AUTHORITY_NOT_POLICY' }
   const rt = validateRuntime({ pin: authority.runtimePin, root: V3_ROOT }); if (!rt.ok) return { ok: false, code: 'RUNTIME.NOT_VALIDATED', problems: rt.problems.slice(0, 20) }
   const r = authority.provisioning.roles[ROLE]; if (!r || r.account !== config?.account) return { ok: false, code: 'READER.ACCOUNT_NOT_PROVISIONED' } // the owner's reader account, as the signed policy provisions it
-  const asm = assembleReader({ config, keyHandle, fetchImpl, stateDir, clientVerifier: pipeClientVerifier(authority), clock, notAfter }); if (!asm.ok) return { ok: false, code: 'READER.ASSEMBLY_REFUSED', problems: asm.problems }
+  const asm = assembleReader({ config, keyHandle, fetchImpl, stateDir, clientVerifier: pipeClientVerifier(authority), admission, clock, notAfter }); if (!asm.ok) return { ok: false, code: 'READER.ASSEMBLY_REFUSED', problems: asm.problems }
   let issuer = null
   if (issuerDeps !== null) { try { issuer = asm.createIssuer(issuerDeps) } catch (e) { return { ok: false, code: String(e?.code ?? 'READER.ISSUER_REFUSED') } } }
   const served = []

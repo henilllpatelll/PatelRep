@@ -1,6 +1,7 @@
 // Gamma E-6 (AC-6) — the worker / review supervisor handlers over a DISPOSABLE worker (tests/support/inert-worker.mjs): real git on disposable repositories, the reviewed launcher's runSession over a scripted
 // CLI stub, and native job proofs from the real native-helper-driver with a policy-pinned STUB helper. Every answer is judged by the CONTROLLER's own rules (live-schemas validateResponse,
 // worker-admission evaluateWorkerAttestation, recovery-adapters terminationProof), so the supervisor and the controller are verified against each other. No VM, account, provider or real helper is involved.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -43,9 +44,9 @@ test('Gamma E-6 matrix: all 30 supervisor operations have one implemented handle
   assert.equal(n, 35) // Gamma closeout §3: + worker_git.capture_commits, put_restore_chunk, restore_replacement; Gamma S8 (R1): + worker_git.confirm_preserved, hosted_worktrees
   assert.deepEqual(Object.entries(SUPERVISOR_HANDLER_PLAN).flatMap(([p, ops]) => Object.entries(ops).filter(([, e]) => e.gap).map(([op]) => `${p}.${op}`)), ['worker_git.capture_commits'], 'the one stated residual (a replaced worker is now restored; the commits bound is stated)')
   const verifier = { verify: async () => ({ ok: false }) }
-  assert.doesNotThrow(() => createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', handlers: h.worker_supervisor, clientVerifier: verifier }))
-  assert.doesNotThrow(() => createAccountService({ role: 'review_supervisor', account: 'dh3-worker', handlers: h.review_supervisor, clientVerifier: verifier }))
-  assert.throws(() => createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', handlers: h.review_supervisor, clientVerifier: verifier }), /HANDLER_NOT_ALLOWED/)
+  assert.doesNotThrow(() => createAccountService({ admission: OPEN, role: 'worker_supervisor', account: 'dh3-worker', handlers: h.worker_supervisor, clientVerifier: verifier }))
+  assert.doesNotThrow(() => createAccountService({ admission: OPEN, role: 'review_supervisor', account: 'dh3-worker', handlers: h.review_supervisor, clientVerifier: verifier }))
+  assert.throws(() => createAccountService({ admission: OPEN, role: 'worker_supervisor', account: 'dh3-worker', handlers: h.review_supervisor, clientVerifier: verifier }), /HANDLER_NOT_ALLOWED/)
   assert.throws(() => createSupervisorHandlers({ authority: { ...h }, backend: {}, testPlan: { units: { a: {} } } }), /AUTHORITY_NOT_POLICY/)
   assert.throws(() => createSupervisorHandlers({ authority: setup().f.authority, backend: {}, testPlan: { units: { a: {} } } }), /SUPERVISOR\.CUSTODY_NOT_CONFIGURED/, 'Gamma S8: no custody journal, no supervisor')
 })
@@ -200,6 +201,6 @@ test('Gamma E-6 tests: only allowlisted units run, each in its own native job wi
 test('Gamma E-6 live entry: a non-policy authority and an unvalidated runtime are refused before any fence, handler or pipe exists', async () => {
   const f = inertWorker(); fixtures.push(f)
   assert.deepEqual(await serveSupervisors({ authority: {}, backend: f.backend, testPlan: {}, fenceFiles: {} }), { ok: false, code: 'SUPERVISOR.AUTHORITY_NOT_POLICY' })
-  const r = await serveSupervisors({ authority: f.authority, backend: f.backend, testPlan: {}, fenceFiles: {} })
+  const r = await serveSupervisors({ admission: OPEN, authority: f.authority, backend: f.backend, testPlan: {}, fenceFiles: {} })
   assert.equal(r.ok, false); assert.equal(r.code, 'RUNTIME.NOT_VALIDATED', 'the synthetic runtime pin is not this process')
 })

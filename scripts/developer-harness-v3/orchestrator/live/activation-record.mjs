@@ -114,6 +114,7 @@ export const isActivationSourceFor = (s, authority) => typeof s === 'object' && 
 /**
  * The activation source of one consumer. `state(milestone)` says why a record counts or not (displays, refusal texts); `current(milestone)` is the current ACTIVATING record or null (milestone-state.mjs). Both ask the
  * store, the verification and the clock again on every call; only the verification of an unchanged text is remembered (policy, authority and root of a source never change).
+ * `refresh(milestone)` lets the store of an account service bring its text up to date (awaited before a question; the blocking store does nothing). It decides nothing and never throws: the question after it answers.
  * @param {{policy:object, authority:object, trustRoot:object, store:object}} o  store = lib/activation-store.mjs (branded)  @returns {{ok:true, source:object}|{ok:false, code:string}}
  */
 export function createActivationSource({ policy, authority, trustRoot, store } = {}) {
@@ -135,7 +136,8 @@ export function createActivationSource({ policy, authority, trustRoot, store } =
       return r
     } catch { return refuse('ACTIVATION.UNAVAILABLE') }
   }
-  const source = Object.freeze({ state, current: (milestone) => { const s = state(milestone); return s.ok && s.record.effect === 'activate' ? s.record : null } })
+  const refresh = async (milestone) => { try { await store.refresh?.(milestone) } catch { /* state() decides over what the store has */ } }
+  const source = Object.freeze({ state, current: (milestone) => { const s = state(milestone); return s.ok && s.record.effect === 'activate' ? s.record : null }, refresh })
   SOURCES.set(source, Object.freeze({ revision: authority.revision })); ACTIVATION_SOURCE_BRAND.add(source); if (isInstalledTrustRoot(trustRoot)) INSTALLED_ACTIVATION_BRAND.add(source)
   return { ok: true, source }
 }

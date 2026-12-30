@@ -9,6 +9,7 @@
 //   by the server role and forgotten; nothing here is or can stand for the owner's policy). Pipes with a wrong access list come from acceptance-pipe-objects-windows.ps1.
 // It lives with the test tooling because it signs its own synthetic policy: no production folder may hold that (INT-03, P14).
 // It creates no account, changes no right, reads no secret and never sees a password. The judge is pure and judges against the tables below, never against what an observation says about itself.
+import { OPEN } from './open-admission.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, sign } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
@@ -139,7 +140,7 @@ export async function runServer(C, W = LIVE) {
   const g = prepareAcceptanceGrant({ gate: GATE, calls: CALLS, baseline: BASELINE, authority: Q.authority, notBefore: Date.now() - 60_000, notAfter: Date.now() + 900_000 })
   const grant = { grant: g, signature: { alg: 'ed25519', key_id: Q.s.trustRoot.key_id, value: sign(null, grantMessage(g), Q.s.root.privateKey).toString('base64') } }
   const seen = { ctl_calls: 0, name_calls: 0, acceptance_calls: 0, raw_clients: [], raw_received: 0 }
-  const service = (endpoint, tag) => servePipeAccountService({ authority: K.authority, role: ROLE, handlers: { remote_reader: { read_view: async () => { seen[`${tag}_calls`] += 1; return { status: 200, body: reply(tag) } } } }, launcher: W.launcher, endpointFor: () => endpoint })
+  const service = (endpoint, tag) => servePipeAccountService({ admission: OPEN, authority: K.authority, role: ROLE, handlers: { remote_reader: { read_view: async () => { seen[`${tag}_calls`] += 1; return { status: 200, body: reply(tag) } } } }, launcher: W.launcher, endpointFor: () => endpoint })
   const must = (r, what) => { if (!r.ok) throw fail(`ACCOUNTS.${what}_${String(r.code).replaceAll('.', '_')}`); return r }
   let tool = null
   try {

@@ -174,12 +174,12 @@ export const clientIdentityOf = (conn) => CLIENT_AUTH.get(conn) ?? null
 
 /**
  * THE live entry of an account service: the service is created with the pipe verifier (a Node-owned listener can never satisfy it) and served at the endpoint of `role`'s provisioned handle.
- * @param {{authority:object, role:string, handlers:object, fence?:object|null, clock?:()=>number, launcher?:string|null, endpointFor?:(handle:string)=>string, maxInstances?:number}} o
+ * @param {{authority:object, role:string, handlers:object, admission:{check:Function}, fence?:object|null, clock?:()=>number, launcher?:string|null, endpointFor?:(handle:string)=>string, maxInstances?:number}} o  admission: is the operation's milestone active for this account (activation-guard.mjs)
  */
-export async function servePipeAccountService({ authority, role, handlers, fence = null, clock = Date.now, launcher = null, endpointFor = (handle) => accountEndpoint(handle), maxInstances = 4 } = {}) {
+export async function servePipeAccountService({ authority, role, handlers, admission, fence = null, clock = Date.now, launcher = null, endpointFor = (handle) => accountEndpoint(handle), maxInstances = 4 } = {}) {
   if (!isPolicyAuthority(authority)) return { ok: false, code: 'PIPE.AUTHORITY_NOT_POLICY' }
   const r = authority.provisioning.roles[role]; if (!r) return { ok: false, code: 'PIPE.ROLE_NOT_PROVISIONED' }
-  let service; try { service = createAccountService({ role, account: r.account, handlers, fence, clientVerifier: pipeClientVerifier(authority), clock }) } catch (e) { return { ok: false, code: String(e?.code ?? 'SERVICE.INVALID') } }
+  let service; try { service = createAccountService({ role, account: r.account, handlers, fence, clientVerifier: pipeClientVerifier(authority), admission, clock }) } catch (e) { return { ok: false, code: String(e?.code ?? 'SERVICE.INVALID') } }
   const s = await servePipe({ authority, role, endpoint: endpointFor(r.handle_id), onConnection: (c) => service.handleConnection(c), launcher, maxInstances }); if (!s.ok) return s
   return Object.freeze({ ok: true, service, server: s, close: async () => { await service.close(); await s.close() } })
 }
