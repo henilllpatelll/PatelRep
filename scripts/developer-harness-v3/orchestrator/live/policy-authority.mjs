@@ -4,10 +4,12 @@
 // transports/reader/reader-assembly.mjs, ops/live-recovery-transport.mjs, recovery.mjs openLedgerForStart, release-controller.mjs).
 //   * fail closed: an unsigned policy (POLICY.NOT_SIGNED), a policy without a live authority (POLICY.LIVE_AUTHORITY_MISSING) or one whose fields fail a CONSUMER's own validator (defence in depth: the protected
 //     loader validated the shape, each consumer re-validates what it relies on) yields nothing;
+//   * a policy of a real root that provisions a role, enables an action or turns on forward fixes above the milestone ceiling yields nothing (doc 94 D6, milestones.mjs policyCeilingProblems), whatever roles the consumer asks for;
 //   * the result is frozen and branded: `isPolicyAuthority(a)` is true only for an object derived here, and `a.revision` names the signed policy it came from (consumers bind their outputs to it).
 // Pure: no file, network or process module. Values are owner data; tests use synthetic roots only (tests/support/signed-policy.mjs).
 import { isSignedPolicy } from '../../authority/contract.mjs'
 import { containmentIdentity } from '../containment/containment.mjs'
+import { policyCeilingProblems, portsWithinCeiling } from '../milestones.mjs'
 import { revocationAuthorityFingerprint } from '../restore/witness.mjs'
 import { LIVE_PORTS } from './adapter-ports.mjs'
 import { provisioningProblems } from './custody.mjs'
@@ -23,25 +25,27 @@ const AUTHORITIES = new WeakSet()
 // one that does (the test-root constructor accepts nothing else); (2) a digest the registry holds is a program a real policy pinned in THIS process; a hand-made pin for a DIFFERENT program is not
 // marked (it is not a real-policy pin; the drivers still hash it, and no live consumer takes a pin from anywhere but nativeHelperPin). (3) The mark can only make a pin stricter, so a caller that forges one gains nothing.
 const REAL_HELPER_DIGESTS = new Set()
-/** Does a policy signed by the root `keyId` need its helpers installed? Only a `test-` root does not; anything else (including a missing or non-string id) does (fail closed). */
+/** Does a policy signed by the root `keyId` need its helpers installed? Only a `test-` root does not; anything else (including a missing or non-string id) does (fail closed). The same answer decides whether the milestone ceiling is enforced. */
 export const rootRequiresInstalledHelpers = (keyId) => !(typeof keyId === 'string' && keyId.startsWith('test-'))
 /** Is `pin` a helper pin that came from a real (non-test-root) policy in this process, so that it may run only from the owner-installed location? */
 export const isInstallRequiredPin = (pin) => typeof pin === 'object' && pin !== null && typeof pin.sha256 === 'string' && REAL_HELPER_DIGESTS.has(pin.sha256)
-/** the roles the live port set uses (the same set live-assembly.mjs ASSEMBLY_ROLES derives) */
-export const PORT_ROLES = Object.freeze([...new Set(Object.values(LIVE_PORTS).map((p) => p.role))])
+/** the roles of the ports within the milestone ceiling (the same set live-assembly.mjs ASSEMBLY_ROLES derives) */
+export const PORT_ROLES = Object.freeze([...new Set(portsWithinCeiling().map((id) => LIVE_PORTS[id].role))])
 const deepFreeze = (o) => { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); for (const x of Object.values(o)) deepFreeze(x) } return o }
 const keyOf = (k) => ({ key_id: k.key_id, public_key: k.spki })
 
 /**
- * @param {object} policy  a policy from loadSignedPolicy  @param {{roles?:string[], requireInstalledHelpers?:boolean}} [o]  the roles the consumer needs provisioned (default: every live port role);
- *   `requireInstalledHelpers: true` marks the helper pins install-required even under a test root (it can only tighten: the mark is otherwise decided by the signing root's key id, never by the caller)
+ * @param {object} policy  a policy from loadSignedPolicy  @param {{roles?:string[], requireInstalledHelpers?:boolean, enforceCeiling?:boolean}} [o]  the roles the consumer needs provisioned (default: every role of a port within the ceiling);
+ *   `requireInstalledHelpers: true` marks the helper pins install-required even under a test root (it can only tighten: the mark is otherwise decided by the signing root's key id, never by the caller);
+ *   `enforceCeiling: true` refuses a policy above the milestone ceiling even under a test root (it too can only tighten: under every other root this is always refused)
  * @returns {{ok:true, authority:object}|{ok:false, problems:string[]}}
  */
-export function liveAuthorityFromPolicy(policy, { roles = PORT_ROLES, requireInstalledHelpers = false } = {}) {
+export function liveAuthorityFromPolicy(policy, { roles = PORT_ROLES, requireInstalledHelpers = false, enforceCeiling = false } = {}) {
   if (!isSignedPolicy(policy)) return { ok: false, problems: ['POLICY.NOT_SIGNED'] }
   const la = policy.contract.live_authority
   if (!la || typeof la !== 'object') return { ok: false, problems: ['POLICY.LIVE_AUTHORITY_MISSING'] }
   const problems = []
+  if (rootRequiresInstalledHelpers(policy.signed.key_id) || enforceCeiling === true) problems.push(...policyCeilingProblems(policy.contract)) // doc 94 D6: what the POLICY grants, never what the caller asks for; first, so a service names it
   const rp = runtimePinProblem(la.runtime); if (rp) problems.push(rp)
   const wp = workerPinProblem({ ...la.worker }); if (wp) problems.push(wp)
   for (const id of Object.keys(LIVE_PORTS)) { const pp = transportPinProblem(id, la.transports.ports[id] ? { ...la.transports.ports[id] } : undefined); if (pp) problems.push(pp) }

@@ -79,6 +79,33 @@ test('what Milestone 1 needs is not refused by the ceiling', () => {
   assert.deepEqual(Object.keys(LIVE_PORTS).filter((id) => !M.portsWithinCeiling().includes(id)), ['merger', 'releaser', 'recovery', 'production_reader'])
 })
 
+/** The safeguarded actions a policy of Milestone 1 may enable (doc 94 P-1), a fixed list. */
+const M1_ACTIVE = ['start_bypass_permissions_session', 'publish_candidate_branch', 'open_draft_pull_request', 'update_pull_request_metadata', 'mark_pull_request_ready', 'rerun_ci_jobs', 'dispatch_staging_candidate', 'verify_delivery_eligibility']
+const NOT_M1_ACTIVE = ['merge_pull_request', 'production_release', 'production_recovery', 'access_credential', 'promote_policy']
+test('what a policy may grant: every M1 role and the whole M1 action list pass; each role, action or forward fix above the ceiling is named alone, and an unknown name is refused like one above it', () => {
+  assert.deepEqual(Object.entries(contract.actions).filter(([, a]) => a.class === 'safeguarded').map(([k]) => k).sort(), [...M1_ACTIVE, ...NOT_M1_ACTIVE].sort(), 'the two lists are all the actions a policy can enable')
+  const roles = Object.keys(ROLE_ACCOUNTS).filter((r) => !['merge', 'production_release', 'production_recovery'].includes(r)); assert.equal(roles.length, 15)
+  const of = (over = {}) => ({ ...contract, activation: { active_actions: over.actions ?? M1_ACTIVE }, live_authority: { accounts: { roles: Object.fromEntries([...roles, ...(over.roles ?? [])].map((r) => [r, {}])) }, derived_tasks: { enabled: false, max_depth: 1, max_per_incident: 1 } } })
+  const ask = M.policyCeilingProblems; assert.deepEqual(ask(of()), []); assert.deepEqual(ask(contract), [], 'the reviewed contract only declares what is above the ceiling'); for (const a of M1_ACTIVE) assert.deepEqual(ask(of({ actions: [a] })), [], a)
+  for (const r of ['merge', 'production_release', 'production_recovery', 'merge_helper', 'toString']) assert.deepEqual(ask(of({ roles: [r] })), ['POLICY.ROLE_ABOVE_CEILING:' + r])
+  for (const a of [...NOT_M1_ACTIVE, 'force_push', 'merge_two', 'toString', '']) { assert.deepEqual(ask(of({ actions: [...M1_ACTIVE, a] })), ['POLICY.ACTION_ABOVE_CEILING:' + a]); assert.deepEqual(ask({ activation: { active_actions: [a] } }), ['POLICY.ACTION_ABOVE_CEILING:' + a], 'also without live_authority') }
+  const all = of({ roles: ['merge', 'x'.repeat(90)], actions: ['promote_policy', 'promote_policy'] }); all.live_authority.derived_tasks.enabled = true
+  assert.deepEqual(ask(all), ['POLICY.ROLE_ABOVE_CEILING:merge', 'POLICY.ROLE_ABOVE_CEILING:' + 'x'.repeat(60), 'POLICY.ACTION_ABOVE_CEILING:promote_policy', 'POLICY.DERIVED_TASKS_ABOVE_CEILING'], 'every fault once, a long name cut')
+})
+test('what a policy may grant: a member that is missing or cannot be read is a problem, never "nothing found", and nothing throws', () => {
+  const ask = M.policyCeilingProblems; const good = () => ({ activation: { active_actions: [] }, live_authority: { accounts: { roles: { publisher: {} } }, derived_tasks: { enabled: false } } }); assert.deepEqual(ask(good()), [])
+  const [accounts, activation, derived] = ['POLICY.CEILING_UNREADABLE:accounts', 'POLICY.CEILING_UNREADABLE:activation', 'POLICY.DERIVED_TASKS_ABOVE_CEILING']; const odd = [undefined, null, 'x', 0, 1, true, ['publisher'], () => 1]
+  const put = (at, value) => { const c = good(); const last = at.at(-1); const holder = at.slice(0, -1).reduce((o, k) => o[k], c); if (value === undefined) delete holder[last]; else holder[last] = value; return ask(c) }
+  for (const x of odd) {
+    assert.deepEqual(ask(x), [accounts, activation, derived], String(x)); if (x !== undefined) assert.deepEqual(put(['live_authority'], x), [accounts, derived], String(x))
+    assert.deepEqual(put(['live_authority', 'accounts'], x), [accounts]); assert.deepEqual(put(['live_authority', 'accounts', 'roles'], x), [accounts]); assert.deepEqual(put(['activation'], x), [activation]); assert.deepEqual(put(['live_authority', 'derived_tasks'], x), [derived])
+    if (!Array.isArray(x)) assert.deepEqual(put(['activation', 'active_actions'], x), [activation]); assert.deepEqual(put(['live_authority', 'derived_tasks', 'enabled'], x), [derived], 'only exactly false is off')
+  }
+  assert.deepEqual(put(['live_authority'], undefined), [], 'no live_authority: no account and no forward fix to ask for'); assert.deepEqual(put(['live_authority', 'derived_tasks', 'enabled'], 'false'), [derived])
+  for (const [entry, shown] of [[undefined, 'undefined'], [null, 'object'], [['publish_candidate_branch'], 'object'], [Object.create(null), 'object'], [Symbol('x'), 'symbol'], [7, 'number']]) assert.deepEqual(put(['activation', 'active_actions'], [entry]), ['POLICY.ACTION_ABOVE_CEILING:' + shown])
+  assert.deepEqual(put(['activation', 'active_actions'], new Array(1)), ['POLICY.ACTION_ABOVE_CEILING:undefined'], 'a hole is an entry too'); assert.deepEqual(put(['live_authority', 'accounts', 'roles'], JSON.parse('{"__proto__": {}}')), ['POLICY.ROLE_ABOVE_CEILING:__proto__'])
+})
+
 test('names outside the tables and prototype names are never allowed', () => {
   for (const n of ['toString', '__proto__', 'constructor', 'hasOwnProperty', '', 'M1', undefined, null, 1, ['publisher']]) {
     for (const k of ['gate', 'role', 'action', 'credential', 'evidence', 'document', 'issuer_operation', 'nothing']) assert.equal(M.ceilingAllows(k, n), false, `${k} ${String(n)}`)

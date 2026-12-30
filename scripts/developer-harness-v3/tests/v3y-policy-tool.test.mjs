@@ -3,18 +3,19 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, verify as edVerify } from 'node:crypto'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { CONTRACT_PATH, SIGNED_POLICY_SCHEMA, SIGNED_POLICY_VERSION, buildPolicyBundle, checkSignedPolicyDocument, isSignedPolicy, loadContractFile, loadPolicy, loadSignedPolicy, policyRevision, policySigningMessage, validateTrustedKeys } from '../authority/contract.mjs'
 import { parseTrustRootText, testTrustRoot, trustRootFingerprint } from '../authority/trust-root.mjs'
 import { MAX_DEPTH, parseStrictJson } from '../lib/strict-json.mjs'
 import { run as policyRun } from '../ops/owner-signer/policy-cli.mjs'
 import { run as issuerRun } from '../ops/custody/issuer-keygen.mjs'
 import { makeKeys } from './helpers.mjs'
-import { liveAuthorityFixture, signStatement, TEST_ROOT_KEY_ID } from './support/signed-policy.mjs'
+import { liveAuthorityFixture, M1_ACCOUNTS, signStatement, SYNTH_ACCOUNTS, TEST_ROOT_KEY_ID } from './support/signed-policy.mjs'
 import { AUTHORITY_KEY_FILES, INPUTS, LOCAL_PORT_MODULES, ACCOUNT_PORT_MODULE, WORKER_RECORD_SCHEMA, closurePaths, installedAt, main as bundleMain } from '../infra/policy-bundle.mjs'
 import { MANAGED_SETTINGS_TEXT, buildUserData } from '../infra/cloud-init.mjs'
 import { liveAuthorityChanges, liveAuthorityLines } from '../lib/policy-summary.mjs'
@@ -47,7 +48,7 @@ const ROOT_ID = 'test-owner-root-9'
 // ------------------------------------------------------------------------------------------------ fixtures
 const newRoot = () => { const k = generateKeyPairSync('ed25519'); return { privateKey: k.privateKey, spki: k.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'), pem: k.privateKey.export({ type: 'pkcs8', format: 'pem' }) } }
 const KEYS = makeKeys()
-const ATTESTED = liveAuthorityFixture({ trusted_keys: KEYS.trusted_keys }).liveAuthority // its worker digests are no marks: the signing tool refuses them
+const ATTESTED = liveAuthorityFixture({ trusted_keys: KEYS.trusted_keys, accounts: M1_ACCOUNTS }).liveAuthority // its worker digests are no marks: the signing tool refuses them
 const LIVE = { ...ATTESTED, worker: { ...ATTESTED.worker, ...notAttestedPins() } }
 function makeBundle({ root, rootKeyId = ROOT_ID, parentRevision = null, edit = null }) {
   const contract = structuredClone(loadContractFile())
@@ -242,6 +243,30 @@ test('sign-policy: a first policy, a renewal and one under a new owner root must
   for (const parent of parents) assert.match((await attempt(worker(marks), parent)).err, /REFUSED POLICY_CLI\.KEY_UNREADABLE/, 'both marks: it goes on to the key')
   for (const parent of parents) assert.match((await attempt((c) => { c.live_authority.runtime.exec_argv = ['--import=x'] }, parent)).err, /^REFUSED POLICY_CLI\.NODE_OPTIONS_PINNED\n/)
   assert.doesNotMatch(liveAuthorityLines(ATTESTED).join('\n'), /ADMITS NO WORKER/, 'only a marked policy says so')
+})
+/** Runs `f` and counts how often a file is opened, read or measured meanwhile (the ES imports of node:fs follow the patched functions). */
+async function countingReads(file, f) {
+  const names = ['openSync', 'readFileSync', 'statSync', 'lstatSync', 'createReadStream']; const was = names.map((n) => fs[n]); let reads = 0
+  names.forEach((n, i) => { fs[n] = function (p, ...a) { if (p === file) reads += 1; return Reflect.apply(was[i], fs, [p, ...a]) } }); syncBuiltinESMExports()
+  try { const r = await f(); return { ...r, reads } } finally { names.forEach((n, i) => { fs[n] = was[i] }); syncBuiltinESMExports() }
+}
+const M1_ACTIVE = ['start_bypass_permissions_session', 'publish_candidate_branch', 'open_draft_pull_request', 'update_pull_request_metadata', 'mark_pull_request_ready', 'rerun_ci_jobs', 'dispatch_staging_candidate', 'verify_delivery_eligibility']
+const UPPER_ACCOUNTS = ['dh3-merger', 'dh3-releaser', 'dh3-recovery']
+test('sign-policy: nothing above the milestone ceiling is signed, under any root and before the key is read; a renewal may drop what its parent held, and may enable the whole M1 action list', async () => {
+  const root = newRoot(); const other = newRoot(); const upper = (c) => { c.live_authority.accounts = structuredClone(SYNTH_ACCOUNTS) }; const role = (r) => (c) => { c.live_authority.accounts.roles[r] = { ...SYNTH_ACCOUNTS.roles[r] } }; const active = (...a) => (c) => { c.activation.active_actions = a }
+  const parentOf = (by, edit) => { const bundle = makeBundle({ root: by, edit }); const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: NOW - DAY, expires_at: NOW + DAY } // signed by hand, as the tool signed it before this rule
+    return { revision: statement.revision, file: putJson('parent.json', { schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, by, ROOT_ID) }) } }
+  const attempt = async (edit, parent = null, keyId = ROOT_ID) => { const bundle = makeBundle({ root, rootKeyId: keyId, parentRevision: parent?.revision ?? null, edit }); assert.equal(loadPolicy(bundle, policyRevision(bundle)).ok, true, 'the loader alone accepts it')
+    const key = put('key.pem', root.pem); const out = fresh('signed.json'); const sequence = parent ? 2 : 1; const r = await countingReads(key, () => cli(signArgs({ bundle: putJson('bundle.json', bundle), key, keyId, sequence, parent: parent?.file ?? null, out }), [phraseFor(bundle, sequence)])); assert.equal(existsSync(out), r.code === 0); return r }
+  const no = async (says, ...a) => { const r = await attempt(...a); assert.deepEqual([r.code, r.reads], [3, 0], r.err); assert.equal(r.err, `REFUSED POLICY_CLI.ABOVE_CEILING\n  this code runs milestone M1 at most: ${says}\n`) }
+  const three = ['merge', 'production_release', 'production_recovery']; const allThree = three.map((r) => 'POLICY.ROLE_ABOVE_CEILING:' + r).join(' | '); const old = parentOf(root, upper); const plain = parentOf(root, null)
+  for (const keyId of [ROOT_ID, 'dev-owner-root']) { for (const r of three) await no('POLICY.ROLE_ABOVE_CEILING:' + r, role(r), null, keyId); await no('POLICY.DERIVED_TASKS_ABOVE_CEILING', (c) => { c.live_authority.derived_tasks.enabled = true }, null, keyId) }
+  for (const parent of [old, plain]) { await no(allThree, upper, parent); for (const a of [...three.map((r) => (r === 'merge' ? 'merge_pull_request' : r)), 'access_credential', 'promote_policy']) await no('POLICY.ACTION_ABOVE_CEILING:' + a, active(...M1_ACTIVE, a), parent) }
+  await no(allThree, upper, parentOf(other, upper)); await no('POLICY.ACTION_ABOVE_CEILING:merge_pull_request', (c) => { delete c.live_authority; active('merge_pull_request')(c) }, plain)
+  await no('POLICY.ROLE_ABOVE_CEILING:odd_role', (c) => { c.live_authority.accounts.roles.odd_role = { account: 'dh3-odd', sid: 'S-1-5-21-9-9-9-77', handle_id: 'odd' } })
+  const first = await attempt(null); assert.equal(first.code, 0, first.err); assert.ok(first.reads > 0, 'control: the counter sees the key of a policy that is signed')
+  const dropped = await attempt(null, old); assert.equal(dropped.code, 0, dropped.err); assert.ok(dropped.reads > 0); for (const r of three) assert.ok(dropped.err.includes(`live_authority.accounts.roles.${r}\n    was ${JSON.stringify(SYNTH_ACCOUNTS.roles[r])}\n    now (absent)`), r)
+  const m1 = await attempt(active(...M1_ACTIVE), plain); assert.equal(m1.code, 0, m1.err)
 })
 test('sign-policy: the signing device shows every value of live_authority, for a first policy and for a renewal, the same lines as the host that built it', async () => {
   const b = buildBundle(); assert.equal(b.code, 0, b.err); const block = (la) => `\n${liveAuthorityLines(la).join('\n')}\n`; const la = b.bundle.contract.live_authority
@@ -481,6 +506,7 @@ test('issuer-keygen installed-root: reports the installed owner root or a fixed 
 // ------------------------------------------------------------------------------------------------ the builder of the first policy (infra/policy-bundle.mjs)
 const NODE_FILE = realpathSync.native(process.execPath); const NODE_DIGEST = executableDigest(NODE_FILE); const CODE_DIGEST = closureDigest(V3, closurePaths())
 const ISSUER_IDS = ['delivery_verifier', 'independent_reviewer', 'orchestrator', 'security_reviewer', 'task_ingress', 'trusted_publisher']
+const M1_ROLES = Object.keys(M1_ACCOUNTS.roles) // the 15 roles a policy provisions under ceiling M1
 const RT = 'runtime/dh3-controller.json'; const RT2 = 'runtime/dh3-reader.json'; const GEN = 'authority-keys/generation.json'
 /** A complete input folder with throw-away keys and one measured account. `edit(files, trusted)` changes the parsed inputs before they are written; `raw(dir)` changes the folder afterwards. */
 function bundleInputs({ root = newRoot(), edit = null, raw = null } = {}) {
@@ -495,7 +521,7 @@ function bundleInputs({ root = newRoot(), edit = null, raw = null } = {}) {
     [RT]: { schema: 'patelrep.developer-harness-v3.supervisor-measure', version: 1, node_version: process.version, exec_path: NODE_FILE, exec_sha256: NODE_DIGEST, exec_argv: [], env_names: names, env_allow_candidate: ['CUSTOM_NAME'],
       env_values: { PATH: process.platform === 'win32' ? 'C:\\Windows\\System32' : '/usr/bin' }, secret_shaped_names_omitted: 0, closure: { paths: closurePaths(), digest: CODE_DIGEST, hazards: [] } },
     'native-helpers.json': { ok: true, reviewed_ref: ref, record_sha256: hex('b'), native_helpers, worker: { native_job_helper_sha256: native_helpers.job.sha256 } },
-    'accounts.json': Object.fromEntries([...new Set(Object.values(ROLE_ACCOUNTS))].map((a, i) => [a, `S-1-5-21-1-2-3-${1001 + i}`])),
+    'accounts.json': Object.fromEntries([...new Set(M1_ROLES.map((r) => ROLE_ACCOUNTS[r]))].map((a, i) => [a, `S-1-5-21-1-2-3-${1001 + i}`])),
     'containment.json': { location: path.join(tmp, 'containment'), ledger_identity: '0b6b7f0e-3c1d-4a52-9f7a-5d1c2e3f4a5b', switch_authority: hex('6') },
     'worker-provisioned.json': { schema: 'patelrep.developer-harness-v3.worker-provisioned', name: 'dh3-w1', provisioned_at: '2026-12-26T03:20:00.000Z', accel: 'whpx', ram_mb: 5120, cpus: 4, claude_version: '2.1.331', claude_sha512: 'c'.repeat(128), claude_owner_mode: 'root:root -r-xr-xr-x',
       claude_sha512_basis: 'host-computed from the npm-integrity-verified package; guest report matched', golden_sha256: hex('1'), guest_hardening: { version: 1, vsock_disabled: true, binfmt_disabled: true, modprobe_file: '/etc/modprobe.d/90-dh3-no-host-channels.conf' }, base_image_sha512: 'd'.repeat(128), provisioning_egress: [], duration_s: 700 },
@@ -518,7 +544,8 @@ test('policy-bundle build: the bundle is the reviewed contract plus the owner fi
   const { owner_root_of_trust, owner_actions, live_authority: la, ...rest } = b.bundle.contract; assert.deepEqual(rest, loadContractFile(), 'every other field is the reviewed contract'); assert.equal(owner_root_of_trust.public_key, b.root.spki); assert.equal(owner_actions.release_reservation_disposition.issuer, 'owner')
   assert.deepEqual(b.bundle.trusted_keys, b.trusted); for (const id of ISSUER_IDS) assert.equal(la.issuer_keys[id], `key-${id}`)
   assert.deepEqual(la.derived_tasks, { enabled: false, max_depth: 0, max_per_incident: 0, scope: 'root_original_exact' }, 'forward fixes are off'); assert.deepEqual(la.runtime.env_allow, ['CUSTOM_NAME']); assert.deepEqual(la.runtime.closure.paths, closurePaths())
-  for (const [role, account] of Object.entries(ROLE_ACCOUNTS)) assert.deepEqual(la.accounts.roles[role], { account, sid: b.files['accounts.json'][account], handle_id: role.replaceAll('_', '-') })
+  assert.deepEqual([M1_ROLES.length, Object.keys(b.files['accounts.json']).length], [15, 14]); assert.deepEqual(Object.keys(la.accounts.roles).sort(), [...M1_ROLES].sort(), 'no role above the milestone ceiling')
+  for (const [role, account] of M1_ROLES.map((r) => [r, ROLE_ACCOUNTS[r]])) assert.deepEqual(la.accounts.roles[role], { account, sid: b.files['accounts.json'][account], handle_id: role.replaceAll('_', '-') })
   assert.equal(la.worker.worker_account_sid, b.files['accounts.json']['dh3-worker'])
   for (const [f, member] of Object.entries(AUTHORITY_KEY_FILES)) assert.deepEqual(la[member], b.files[`authority-keys/${f}`][member])
   const sha = (rel) => createHash('sha256').update(readFileSync(path.join(V3, rel))).digest('hex')
@@ -530,7 +557,7 @@ test('policy-bundle build: the bundle is the reviewed contract plus the owner fi
   // the same bundle under a synthetic test root (the only root a test can load): every live consumer check passes
   const bundle = structuredClone(b.bundle); bundle.contract.owner_root_of_trust.key_id = TEST_ROOT_KEY_ID; const statement = { revision: policyRevision(bundle), parent_revision: null, sequence: 1, issued_at: NOW, expires_at: NOW + DAY }
   const loaded = loadSignedPolicy({ schema: SIGNED_POLICY_SCHEMA, version: SIGNED_POLICY_VERSION, bundle, statement, signature: signStatement(statement, b.root) }, { trustRoot: testTrustRoot({ key_id: TEST_ROOT_KEY_ID, public_key: b.root.spki }), now: NOW }); assert.equal(loaded.ok, true)
-  const a = liveAuthorityFromPolicy(loaded.policy, { roles: Object.keys(ROLE_ACCOUNTS) }); assert.deepEqual(a.problems ?? [], []); assert.equal(releaseAuthority(a.authority).forwardFix.derivedTasks, false)
+  const a = liveAuthorityFromPolicy(loaded.policy, { roles: M1_ROLES, enforceCeiling: true }); assert.deepEqual(a.problems ?? [], []); assert.equal(releaseAuthority(a.authority).forwardFix.derivedTasks, false)
 })
 test('policy-bundle build: keys that are missing, extra, repeated, expired, shared between roles or test keys are refused', () => {
   const no = (code, edit) => { const r = buildBundle({ edit }); assert.equal(r.code, 3, code); assert.match(r.err, new RegExp(`REFUSED POLICY_BUNDLE\\.${code}\\b`)); assert.equal(r.bundle, null); assert.equal(r.stdout, '') }
@@ -547,9 +574,23 @@ test('policy-bundle build: a runtime, account, helper or containment fact the se
   assert.match(no('CLOSURE_NOT_COMPLETE', rt((m) => { m.closure = { paths: ['orchestrator/live'], digest: closureDigest(V3, ['orchestrator/live']), hazards: [] } })).err, /"transports"/, 'the refusal prints the list to measure')
   no('RUNTIME_REFUSED', rt((m) => { m.closure.digest = 'e'.repeat(64) })); no('RUNTIME_REFUSED', rt((m) => { m.env_names.push('NODE_OPTIONS'); m.env_allow_candidate.push('NODE_OPTIONS') })); no('RUNTIME_REFUSED', rt((m) => { m.env_values.PATH = 'relative' }))
   no('RUNTIME_OPTIONS', rt((m) => { m.exec_argv = ['--inspect'] })); no('RUNTIME_SECRET_NAME', rt((m) => { m.secret_shaped_names_omitted = 1 })); no('RUNTIME_MALFORMED', rt((m) => { m.extra = 1 })); no('RUNTIME_MALFORMED', rt((m) => { m.env_values.COMSPEC = 'x' })); no('RUNTIME_MALFORMED', rt((m) => { m.env_allow_candidate = [] })); no('RUNTIME_NOT_THE_PINNED_NODE', null, { nodeSha256: 'd'.repeat(64) })
-  no('ACCOUNTS_NOT_EXACT', (f) => { delete f['accounts.json']['dh3-notifier'] }); no('ACCOUNTS_NOT_EXACT', (f) => { f['accounts.json']['dh3-other'] = 'S-1-5-21-1-2-3-9999' }); no('BUNDLE_INVALID', (f) => { f['accounts.json']['dh3-merger'] = f['accounts.json']['dh3-publisher'] })
+  no('ACCOUNTS_NOT_EXACT', (f) => { delete f['accounts.json']['dh3-notifier'] }); no('ACCOUNTS_NOT_EXACT', (f) => { f['accounts.json']['dh3-other'] = 'S-1-5-21-1-2-3-9999' }); no('BUNDLE_INVALID', (f) => { f['accounts.json']['dh3-notifier'] = f['accounts.json']['dh3-publisher'] })
   no('HELPER_NOT_INSTALLED', (f) => { f['native-helpers.json'].native_helpers.pipe.sha256 = 'f'.repeat(64) }); no('LEDGER_IDENTITY_INVALID', (f) => { f['containment.json'].ledger_identity = 'ledger-1' }); no('CONTAINMENT_REFUSED', (f) => { f['containment.json'].location = process.platform === 'win32' ? '/not-a-windows-path' : 'C:\\not-posix' })
   for (const [k, x] of [['schema', 'patelrep.developer-harness-v3.supervisor-measure'], ['golden_sha256', 'pending'], ['golden_sha256', ['1'.repeat(64)]], ['claude_version', null], ['claude_version', '2.1.331 (Claude Code)']]) no('INPUT_INVALID', (f) => { f['worker-provisioned.json'][k] = x })
+})
+test('policy-bundle build: an account above the milestone ceiling is refused by name, also as a measured one, and the finished contract is asked once more', async (t) => {
+  const refused = (r, code, detail) => { assert.deepEqual([r.code, r.bundle, r.stdout], [3, null, '']); assert.match(r.err, new RegExp(`^REFUSED POLICY_BUNDLE\\.${code}\\n`)); if (detail) assert.equal(r.err.split('\n')[1], detail) }
+  const withAccounts = (...names) => ({ edit: (f) => { names.forEach((n, i) => { f['accounts.json'][n] = `S-1-5-21-1-2-3-${2001 + i}` }) } })
+  for (const names of [...UPPER_ACCOUNTS.map((n) => [n]), UPPER_ACCOUNTS]) refused(buildBundle(withAccounts(...names)), 'ACCOUNTS_ABOVE_CEILING', `  this code runs milestone M1 at most: leave out ${names.join(', ')}`)
+  refused(buildBundle(withAccounts('dh3-other', 'dh3-merger')), 'ACCOUNTS_ABOVE_CEILING'); for (const odd of [null, [], ['dh3-merger'], 'dh3-merger', {}, { toString: 'x' }]) refused(buildBundle({ edit: (f) => { f['accounts.json'] = odd } }), 'ACCOUNTS_NOT_EXACT')
+  for (const n of UPPER_ACCOUNTS) refused(buildBundle({ edit: (f) => { f[`runtime/${n}.json`] = structuredClone(f[RT]) } }), 'INPUTS_NOT_EXACT', `  runtime holds ${n}.json: every file there is <service account>.json`)
+  // no input reaches the last question; a copy of the builder that writes something above the ceiling into the contract does
+  const url = pathToFileURL(path.join(V3, 'infra/policy-bundle.mjs')); const src = readFileSync(url, 'utf8').replace(/ from '(\.[^']+)'/g, (_, s) => ` from '${new URL(s, url).href}'`)
+  const built = async (from, to) => { assert.equal(src.split(from).length, 2, from); const f = fresh('builder.mjs'); writeFileSync(f, src.replace(from, () => to)); const m = await import(pathToFileURL(f).href); const i = bundleInputs(); const err = []; const out = fresh('copy.json')
+    const code = m.main(['build', '--inputs', i.dir, '--out', out, FLAG], { stdout: { write: () => {} }, stderr: { write: (s) => err.push(s) }, now: NOW, installed: i.installed, root: V3 }); return { code, stdout: '', err: err.join(''), bundle: existsSync(out) ? true : null } }
+  const at = 'contract.owner_actions = {'; const same = await built(at, at); assert.equal(same.code, 0, same.err)
+  refused(await built(at, `contract.activation.active_actions = ['publish_candidate_branch', 'merge_pull_request']; ${at}`), 'ABOVE_CEILING', '  POLICY.ACTION_ABOVE_CEILING:merge_pull_request')
+  refused(await built('derived_tasks: { enabled: false,', 'derived_tasks: { enabled: true,'), 'ABOVE_CEILING', '  POLICY.DERIVED_TASKS_ABOVE_CEILING')
 })
 test('policy-bundle build: a path chosen by an input is compared with the install location before it is opened', () => {
   const no = (code, edit) => { const r = buildBundle({ edit }); assert.equal(r.code, 3, code); assert.match(r.err, new RegExp(`REFUSED POLICY_BUNDLE\\.${code}\\b`)); assert.equal(r.bundle, null) }
@@ -620,7 +661,7 @@ test('policy-bundle build: without the not-attested flag nothing is built, and n
 
 // ------------------------------------------------------------------------------------------------ static
 test('the owner tools do not reference the test trust root, the network, or a child process', () => {
-  const files = ['lib/policy-summary.mjs', 'lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs', 'ops/owner-signer/grant-cli.mjs', 'ops/custody/issuer-keygen.mjs', 'ops/custody/authority-keygen.mjs', 'infra/policy-bundle.mjs']
+  const files = ['orchestrator/milestones.mjs', 'lib/policy-summary.mjs', 'lib/strict-json.mjs', 'lib/worker-not-attested.mjs', 'ops/owner-signer/policy-cli.mjs', 'ops/owner-signer/grant-cli.mjs', 'ops/custody/issuer-keygen.mjs', 'ops/custody/authority-keygen.mjs', 'infra/policy-bundle.mjs']
   for (const f of files) {
     const text = readFileSync(path.join(V3, f), 'utf8')
     assert.doesNotMatch(text, /testTrustRoot/, f); assert.doesNotMatch(text, /node:(net|http|https|http2|dgram|tls|dns|child_process|worker_threads)|\bfetch\(|XMLHttpRequest|WebSocket/, f)

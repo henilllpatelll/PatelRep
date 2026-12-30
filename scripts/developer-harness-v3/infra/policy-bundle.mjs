@@ -12,13 +12,14 @@
 //   authority-keys\      exactly generation.json, restore_admission.json and revocation.json: the entries ops/custody/authority-keygen.mjs prints, one per authority account
 //   runtime\             one or more <service account>.json: the `measure` report of that account (run under its scheduled task), with measure_closure_paths = every code directory (the refusal prints the list)
 //   native-helpers.json  the output of `native-helpers.mjs pins`
-//   accounts.json        {<account name>: <SID>} for every account of custody.mjs ROLE_ACCOUNTS
+//   accounts.json        {<account name>: <SID>} for exactly the accounts of the custody.mjs ROLE_ACCOUNTS roles within the milestone ceiling (doc 94 D6); an account of a role above it (merge, release, recovery) refuses
 //   containment.json     {location, ledger_identity, switch_authority}
 //   worker-provisioned.json  the provisioned.json of the worker, unchanged (`dh3 provision` wrote it): the digest of the golden image and the CLI version in it
 //
 // WHAT IS DERIVED: from this tree, the contract (the reviewed authority-contract.json plus the three owner fields), the owner action, the port and shared transport pins, the role -> account map, the handles, the digest of the
 // managed settings that provisioning writes, the isolation constants of the worker, and derived_tasks (OFF: owner decision 2026-12-20, doc 81 §7); from the other inputs, the issuer key ids, the worker SID (accounts.json) and the job helper digest (native-helpers.json).
-// WHAT IS CHECKED: the loader's own loadPolicy; the consumers' own checks (validateRuntime over the facts of EACH measured account and THIS tree, provisioningProblems for every role, containmentPathProblem); Node and the
+// WHAT IS CHECKED: the loader's own loadPolicy; the consumers' own checks (validateRuntime over the facts of EACH measured account and THIS tree, provisioningProblems for every role within the ceiling,
+// policyCeilingProblems over the finished contract, containmentPathProblem); Node and the
 // three helpers are at their exact install locations, compared BEFORE any of these files is opened (a measure report is written by a service account, one of them the worker's: a path it chose must never be opened by the owner's process), and have the pinned
 // digests; the ledger identity is a UUID; no test- key id, no expired key, no text of a known secret shape (a pattern check: it does not recognise every encoding of a key).
 // ONE RUNTIME PIN FOR EVERY ACCOUNT: the reports must agree on Node, the code closure and every pinned value (a difference refuses and names both accounts); the extra environment names are the union. An account that was not
@@ -41,6 +42,7 @@ import { nativeInstallRoot } from '../orchestrator/exclusion/native-helper-drive
 import { ROLE_ACCOUNTS, provisioningProblems, secretMaterialProblems } from '../orchestrator/live/custody.mjs'
 import { SHARED_TRANSPORT_MODULES, sha256Of } from '../orchestrator/live/reviewed-transports.mjs'
 import { BASE_ENV_ALLOW, executableDigest, validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
+import { MILESTONE_CEILING, ceilingAllows, policyCeilingProblems } from '../orchestrator/milestones.mjs'
 import { PORT_TRANSPORT_TABLE } from '../transports/port-table.mjs'
 import { NODE_RELATIVE, NODE_SHA256 } from './accounts.mjs'
 import { MANAGED_SETTINGS_TEXT } from './cloud-init.mjs'
@@ -64,7 +66,9 @@ export const AUTHORITY_KEY_FILES = Object.freeze({ 'generation.json': 'generatio
 /** The record infra/provision.mjs writes when the golden image is sealed. */
 export const WORKER_RECORD_SCHEMA = 'patelrep.developer-harness-v3.worker-provisioned'
 export const NOT_ATTESTED_FLAG = '--worker-not-attested'
-const SERVICE_ACCOUNTS = Object.freeze([...new Set(Object.values(ROLE_ACCOUNTS))].sort())
+/** The roles a policy may provision (doc 94 D6) and their accounts: everything here that names an account asks one of these two. */
+const ROLES = Object.freeze(Object.keys(ROLE_ACCOUNTS).filter((role) => ceilingAllows('role', role)))
+const SERVICE_ACCOUNTS = Object.freeze([...new Set(ROLES.map((role) => ROLE_ACCOUNTS[role]))].sort())
 
 export class BundleError extends Error { constructor(code, detail = null) { super(code); this.code = code; this.detail = detail } }
 const refuse = (code, detail = null) => { throw new BundleError(code, detail) }
@@ -171,8 +175,10 @@ function workerFacts(r) {
 }
 
 function accountRecord(a) {
+  const above = isPlainObject(a) ? Object.values(ROLE_ACCOUNTS).filter((name) => Object.hasOwn(a, name) && !SERVICE_ACCOUNTS.includes(name)) : []
+  if (above.length) refuse('ACCOUNTS_ABOVE_CEILING', `this code runs milestone ${MILESTONE_CEILING} at most: leave out ${above.join(', ')}`)
   if (!exactKeys(a, SERVICE_ACCOUNTS)) refuse('ACCOUNTS_NOT_EXACT', isPlainObject(a) ? difference(Object.keys(a), SERVICE_ACCOUNTS) : null)
-  return { controller_sid: a['dh3-controller'], roles: Object.fromEntries(Object.entries(ROLE_ACCOUNTS).map(([role, account]) => [role, { account, sid: a[account], handle_id: role.replaceAll('_', '-') }])) }
+  return { controller_sid: a['dh3-controller'], roles: Object.fromEntries(ROLES.map((role) => [role, { account: ROLE_ACCOUNTS[role], sid: a[ROLE_ACCOUNTS[role]], handle_id: role.replaceAll('_', '-') }])) }
 }
 
 /**
@@ -209,7 +215,8 @@ export function buildFirstPolicy({ inputs, workerNotAttested, now = Date.now(), 
   const loaded = loadPolicy(bundle, revision); if (!loaded.ok) refuse('BUNDLE_INVALID', loaded.problems.slice(0, 5).map(safe).join(' | '))
 
   // From here every member has the loader's shape. What a consumer would refuse later is refused now, before the owner signs.
-  const provisioning = provisioningProblems(accounts, Object.keys(ROLE_ACCOUNTS)); if (provisioning.length) refuse('ACCOUNTS_REFUSED', provisioning.join(' | '))
+  const above = policyCeilingProblems(contract); if (above.length) refuse('ABOVE_CEILING', above.map(safe).join(' | '))
+  const provisioning = provisioningProblems(accounts, ROLES); if (provisioning.length) refuse('ACCOUNTS_REFUSED', provisioning.join(' | '))
   const cp = containmentPathProblem(containment.location); if (cp) refuse('CONTAINMENT_REFUSED', cp)
   if (!UUID.test(containment.ledger_identity)) refuse('LEDGER_IDENTITY_INVALID', 'ledger_identity is the UUID of the ledger')
   const la = contract.live_authority; const keyIds = [...Object.keys(trusted_keys), ...la.revocation_authority.keys.map((k) => k.key_id), la.generation_authority.key_id, la.restore_admission_authority.key_id]

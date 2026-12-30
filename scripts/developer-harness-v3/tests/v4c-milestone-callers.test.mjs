@@ -15,7 +15,7 @@ import { createActivationSource, isActivationSourceFor, isInstalledActivationSou
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { ASSEMBLY_ROLES, assembleLive, composeAssembly } from '../orchestrator/live/live-assembly.mjs'
 import { composeLive } from '../orchestrator/live/live-launcher.mjs'
-import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
+import { PORT_ROLES, liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { START_MILESTONE, activationLabel, milestoneState, refusalsOf } from '../orchestrator/milestone-state.mjs'
 import * as M from '../orchestrator/milestones.mjs'
 import { layout, P } from '../ops/dashboard/pages.mjs'
@@ -25,7 +25,7 @@ import { activationOf } from '../ops/projection/system.mjs'
 import { render } from '../ops/telegram/render.mjs'
 import { bareNotify } from './d38-helpers.mjs'
 import { RegisterBoundPortRuntime, createInertTestEnv, testActivation } from './support/inert-live-assembly.mjs'
-import { makeSignedPolicy } from './support/signed-policy.mjs'
+import { M1_ACCOUNTS, SYNTH_ACCOUNTS, makeSignedPolicy, sid } from './support/signed-policy.mjs'
 import { createEffectGate, gatedCall, isPreTransportRefusal } from '../orchestrator/effects/effect-gate.mjs'
 import { assembleTrusted, createLivePort, evaluateAssembly } from '../orchestrator/live/adapter-ports.mjs'
 import { CredentialCustody } from '../orchestrator/live/custody.mjs'
@@ -217,6 +217,43 @@ test('the registry mints exactly the ports within the ceiling: it hashes the mod
   assert.deepEqual(ABOVE.map((id) => PORT_TRANSPORT_TABLE[id].kind), Array(4).fill('ipc'), 'no port above the ceiling has local dependencies to ask for'); assert.deepEqual((await mint(good, { localDeps: {} })).problems, ['TRANSPORT.LOCAL_DEPS_MISSING:backup_restore', 'TRANSPORT.LOCAL_DEPS_MISSING:maintenance_shutdown', ...unreviewed])
 })
 
+/** A module of the repository with one text replaced, as a second module beside the real one: its imports are the real modules, so brands and signed policies are shared. */
+const changedCopy = async (t, rel, from, to) => { const dir = mkdtempSync(path.join(os.tmpdir(), 'v4c-copy-')); t.after(() => rmSync(dir, { recursive: true, force: true })); const url = pathToFileURL(path.join(V3_ROOT, rel)); const src = readFileSync(url, 'utf8'); assert.equal(src.split(from).length, 2, from)
+  const f = path.join(dir, 'copy.mjs'); writeFileSync(f, src.replace(from, () => to).replace(/ from '(\.[^']+)'/g, (_, s) => " from '" + new URL(s, url).href + "'")); return import(pathToFileURL(f).href) }
+const M1_ACTIVE = ['start_bypass_permissions_session', 'publish_candidate_branch', 'open_draft_pull_request', 'update_pull_request_metadata', 'mark_pull_request_ready', 'rerun_ci_jobs', 'dispatch_staging_candidate', 'verify_delivery_eligibility']
+test('a signed policy that grants something above the ceiling yields no authority: always under a real root, under a test root on request; no option and no role list of the caller loosens it', async (t) => {
+  assert.deepEqual(PORT_ROLES, ASSEMBLY_ROLES); assert.deepEqual(PORT_ROLES, M1_ROLES)
+  const sign = (edit = null, accounts = M1_ACCOUNTS) => { const s = makeSignedPolicy({ edit, fixture: { accounts } }); assert.ok(s.policy, s.problems?.join()); return s.policy }
+  const role = (name, account, n) => (la) => { la.accounts.roles[name] = { account, sid: sid(n), handle_id: 'above' } }; const active = (...a) => (la, c) => { c.activation.active_actions = a }
+  const within = [sign(), sign(active(...M1_ACTIVE))]
+  const above = [['ROLE_ABOVE_CEILING:merge', role('merge', 'dh3-merger', 5)], ['ROLE_ABOVE_CEILING:production_release', role('production_release', 'dh3-releaser', 6)], ['ROLE_ABOVE_CEILING:production_recovery', role('production_recovery', 'dh3-recovery', 7)], ['ROLE_ABOVE_CEILING:merge_helper', role('merge_helper', 'dh3-helper', 30)],
+    ...['merge_pull_request', 'production_release', 'production_recovery', 'access_credential', 'promote_policy'].map((a) => ['ACTION_ABOVE_CEILING:' + a, active(...M1_ACTIVE, a)]), ['ACTION_ABOVE_CEILING:merge_two', (la, c) => { c.actions.merge_two = structuredClone(c.actions.merge_pull_request); active('merge_two')(la, c) }],
+    ['DERIVED_TASKS_ABOVE_CEILING', (la) => { la.derived_tasks.enabled = true }]].map(([code, edit]) => ['POLICY.' + code, sign(edit)])
+  // under a root the real code takes for the owner's: a copy of the module in which the ids that count as test roots begin with another word
+  const real = (await changedCopy(t, 'orchestrator/live/policy-authority.mjs', "keyId.startsWith('test-')", "keyId.startsWith('trial-')")).liveAuthorityFromPolicy; const strict = (p, o) => liveAuthorityFromPolicy(p, { ...o, enforceCeiling: true })
+  for (const p of within) for (const ask of [liveAuthorityFromPolicy, strict, real]) assert.equal(ask(p).ok, true, ask(p).problems?.join())
+  for (const [code, p] of above) {
+    assert.equal(liveAuthorityFromPolicy(p).ok, true, 'a test root without the option: ' + code); assert.equal(liveAuthorityFromPolicy(p, { enforceCeiling: false }).ok, true)
+    for (const roles of [undefined, ['delivery_verifier'], ['issuer_tests'], []]) { const o = roles ? { roles } : {}; assert.deepEqual(strict(p, o), { ok: false, problems: [code] }); assert.deepEqual(real(p, o), { ok: false, problems: [code] }); for (const enforceCeiling of [false, null, 'no']) assert.deepEqual(real(p, { ...o, enforceCeiling }), { ok: false, problems: [code] }) }
+  }
+  const full = sign(null, SYNTH_ACCOUNTS); const three = ['merge', 'production_release', 'production_recovery'].map((r) => 'POLICY.ROLE_ABOVE_CEILING:' + r); assert.deepEqual(real(full, { roles: ['merge'] }), { ok: false, problems: three }, 'asking for the role does not grant it')
+  assert.deepEqual(real(within[0], { roles: ['merge'] }), { ok: false, problems: ['CUSTODY.ROLE_NOT_PROVISIONED:merge'] })
+  const both = sign((la) => { la.accounts.roles.merge = { ...SYNTH_ACCOUNTS.roles.merge }; la.accounts.roles.publisher.account = 'dh3-publish' }); assert.deepEqual(real(both).problems, [three[0], 'CUSTODY.ROLE_WRONG_ACCOUNT:publisher'], 'first, because a service reports its first problem only')
+  const src = readFileSync(path.join(V3_ROOT, 'orchestrator/live/policy-authority.mjs'), 'utf8'); const rule = 'if (rootRequiresInstalledHelpers(policy.signed.key_id) || enforceCeiling === true) problems.push(...policyCeilingProblems(policy.contract))'
+  assert.equal(src.split(rule).length, 2, 'the exact rule, once'); assert.ok(src.indexOf("['POLICY.LIVE_AUTHORITY_MISSING']") < src.indexOf(rule) && src.indexOf(rule) < src.indexOf('runtimePinProblem(la.runtime)'), 'before the pins')
+})
+
+test('ONE signed policy without the three accounts above the ceiling is enough for the registry and for the real assembly; without an account within the ceiling both refuse', async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'v4c-both-')); t.after(() => rmSync(root, { recursive: true, force: true })); mkdirSync(path.join(root, 'transports')); const file = path.join(root, 'transports/one.mjs'); const sha = (f) => createHash('sha256').update(readFileSync(f)).digest('hex')
+  writeFileSync(file, "const make = () => async () => ({ status: 200, body: {} })\nexport { make as createPortTransport, make as createLedgerRecoveryTransport, make as createMaintenanceShutdownTransport }\n")
+  const transportPins = { ports: Object.fromEntries(ALL.map((id) => [id, { module: 'transports/one.mjs', sha256: sha(file) }])), shared: Object.fromEntries(SHARED_TRANSPORT_MODULES.map((f) => [f, sha(path.join(V3_ROOT, f))])) }
+  const sign = (edit = null) => { const s = makeSignedPolicy({ edit, fixture: { accounts: M1_ACCOUNTS, transportPins } }); assert.ok(s.policy, s.problems?.join()); return s.policy }
+  const mint = (policy) => mintReviewedTransports({ policy, moduleRoot: root, endpointFor: (h) => accountEndpoint(h, { platform: 'win32' }), localDeps: { backup_restore: {}, maintenance_shutdown: {} } })
+  const assembled = (policy, transports) => assembleLive({ mode: 'live', policy, transports }).problems.filter((p) => /^(CUSTODY|POLICY|TRANSPORT|LIVE\.TRANSPORT)/.test(p))
+  const policy = sign(); assert.equal(liveAuthorityFromPolicy(policy, { enforceCeiling: true }).ok, true); const r = await mint(policy); assert.equal(r.ok, true, r.problems?.join()); assert.deepEqual(Object.keys(r.transports), WITHIN); assert.deepEqual(assembled(policy, r.transports), [])
+  const gone = sign((la) => { delete la.accounts.roles.publisher }); assert.ok((await mint(gone)).problems.includes('CUSTODY.ROLE_NOT_PROVISIONED:publisher')); assert.ok(assembled(gone, r.transports).includes('CUSTODY.ROLE_NOT_PROVISIONED:publisher'))
+})
+
 /** The faults of a route table: every entry must be a classified operation of a known port that accepts exactly the role of the entry. */
 const routesOf = (table) => Object.entries(table).flatMap(([role, ops]) => Object.entries(ops).map(([op, [port, portOp]]) => ({ role, op, port, portOp })))
 const routeProblems = (table) => routesOf(table).filter(({ role, port, portOp }) => !Object.hasOwn(LIVE_PORTS, port) || !Object.hasOwn(LIVE_PORTS[port].ops, portOp) || LIVE_PORTS[port].role !== role || !M.MILESTONES.includes(M.classOf('port', port, portOp))).map((r) => r.role + '.' + r.op)
@@ -245,7 +282,7 @@ test('static: only the two real environments name a port list, both times the ce
   assert.deepEqual([named(ports, 'evaluateAssembly'), named(ports, 'realEnv')], [2, 2], 'definition and one call'); assert.match(ports, /^export const assembleTrusted = \(parts\) => evaluateAssembly\(parts, realEnv\)$/m)
   assert.deepEqual([named(live, 'evaluateAssembly'), named(live, 'composeAssembly'), named(live, 'REAL_ENV')], [2, 2, 2], 'import or definition, and one call'); assert.match(live, /^  const ev = evaluateAssembly\(\{[^\n]*\}, env\.assemblyEnv\);/m); assert.match(live, /^  const c = composeAssembly\(\{[^\n]*\}, REAL_ENV\)$/m)
   // every use of a table counts as a walk (a loop, another name for it, handing it on), except its definition, a plain import and asking for ONE port. Not seen, because this reads text and is no parser: a list that
-  // another module derived from the table (policy-authority.mjs PORT_ROLES), and a table reached under a name put together at run time
+  // another module derived from the table (as policy-authority.mjs PORT_ROLES was, until it took the ports within the ceiling), and a table reached under a name put together at run time
   const walkers = (name) => [...code].filter(([, src]) => new RegExp('\\b' + name + '\\b').test(src.replace(new RegExp('^import (?!.*\\b' + name + ' as\\b).*$', 'gm'), '').replace(new RegExp('export const ' + name + ' =|Object\\.hasOwn\\(' + name + ',|\\b' + name + '(\\?\\.)?(\\[|\\.\\w)', 'g'), ''))).map(([f]) => f).sort()
   assert.deepEqual(walkers('LIVE_PORTS'), ['orchestrator/live/policy-authority.mjs', 'transports/account-service.mjs', 'transports/ipc-client.mjs', 'transports/port-table.mjs', 'transports/registry.mjs'])
   assert.deepEqual(walkers('PORT_TRANSPORT_TABLE'), ['infra/policy-bundle.mjs', 'transports/registry.mjs'])

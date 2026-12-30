@@ -21,6 +21,9 @@ export const SYNTH_ACCOUNTS = Object.freeze({ controller_sid: sid(1), roles: Obj
   issuer_task_ingress: Object.freeze({ account: 'dh3-iss-ingress', sid: sid(16), handle_id: 'iss-ingress' }), issuer_trusted_publisher: Object.freeze({ account: 'dh3-iss-publication', sid: sid(17), handle_id: 'iss-publication' }),
   // Gamma E-13: the owner-run acceptance principal (its own account; it owns no port)
   acceptance_client: Object.freeze({ account: 'dh3-acceptance', sid: sid(15), handle_id: 'acceptance' }) }) })
+const { merge: _merge, production_release: _release, production_recovery: _recovery, ...m1Roles } = SYNTH_ACCOUNTS.roles
+/** The accounts a policy within milestone ceiling M1 provisions (doc 94 D6): SYNTH_ACCOUNTS without the three roles above it, named here one by one and not computed by the code under test. */
+export const M1_ACCOUNTS = Object.freeze({ controller_sid: SYNTH_ACCOUNTS.controller_sid, roles: Object.freeze(m1Roles) })
 const PORTS = ['session_execution', 'review_execution', 'worker_lifecycle', 'worker_git', 'worker_tests', 'owner_notifier', 'remote_reader', 'publisher', 'ci_observer', 'staging_observer', 'merger', 'release_range', 'releaser', 'recovery', 'production_reader', 'backup_restore', 'evidence_capture', 'maintenance_shutdown']
 const LOCAL = { backup_restore: 'ops/live-recovery-transport.mjs', maintenance_shutdown: 'ops/live-maintenance-transport.mjs' }
 const ROOT_DIR = process.platform === 'win32' ? 'C:\\dh3' : '/opt/dh3'

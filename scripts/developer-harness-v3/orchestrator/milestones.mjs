@@ -100,6 +100,24 @@ export function withinCeiling(cls, ceiling) {
 export const ceilingAllows = (kind, name, sub) => withinCeiling(classOf(kind, name, sub), MILESTONE_CEILING)
 /** `action` for `identity`: opening a credential goes by the identity that opens it, everything else by the action. */
 export const ceilingAllowsAction = (action, identity) => (action === CREDENTIAL_ACTION ? ceilingAllows('credential', identity) : ceilingAllows('action', action))
+const isObject = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
+/**
+ * What the contract of a policy would GRANT above the ceiling (doc 94 D6): a provisioned role, an enabled action, forward fixes. ONE rule for the live authority, the policy builder and the signing tool. What a contract only
+ * DECLARES above it (actions, evidence types, credential scopes, the pins of all ports) stays allowed: the reviewed contract declares all of it. An unknown role or action has no class and is a problem; so is
+ * `access_credential`, which has no class as an action, because one entry would open it for every identity. A member that cannot be read is a problem too, never "nothing found". Without live_authority only the actions are asked.
+ * @param {object} contract  @returns {string[]} problems, empty = within the ceiling
+ */
+export function policyCeilingProblems(contract) {
+  const p = []; const shown = (x) => (typeof x === 'string' ? x.slice(0, 60) : typeof x); const c = isObject(contract) ? contract : { live_authority: null }; const la = c.live_authority
+  if (la !== undefined) {
+    const roles = isObject(la) && isObject(la.accounts) ? la.accounts.roles : null
+    if (isObject(roles)) { for (const r of Object.keys(roles)) if (!ceilingAllows('role', r)) p.push(`POLICY.ROLE_ABOVE_CEILING:${shown(r)}`) } else p.push('POLICY.CEILING_UNREADABLE:accounts')
+  }
+  const active = isObject(c.activation) ? c.activation.active_actions : null
+  if (Array.isArray(active)) { for (const a of active) if (!ceilingAllows('action', a)) p.push(`POLICY.ACTION_ABOVE_CEILING:${shown(a)}`) } else p.push('POLICY.CEILING_UNREADABLE:activation')
+  if (la !== undefined && !(isObject(la) && isObject(la.derived_tasks) && la.derived_tasks.enabled === false)) p.push('POLICY.DERIVED_TASKS_ABOVE_CEILING')
+  return [...new Set(p)]
+}
 /** The class of a signing domain `patelrep-developer-harness-v3-<name>\n` of a release document; null for every other domain. */
 export function documentClassOfDomain(domain) {
   const m = typeof domain === 'string' ? /^patelrep-developer-harness-v3-([a-z-]{1,60})\n$/.exec(domain) : null
