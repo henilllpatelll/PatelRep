@@ -2,7 +2,9 @@
 // cases that need an all-closed REAL register run on a disposable copy (tests/v3e-transport-infrastructure.test.mjs). Nothing here activates anything.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { GATES, gateSatisfied } from '../orchestrator/activation-gates.mjs'
 import { ACTIVATION_SOURCE_BRAND, ACTIVATION_STORE_BRAND, INSTALLED_ACTIVATION_BRAND } from '../orchestrator/effects/brands.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
@@ -12,9 +14,14 @@ import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { assembleLive, composeAssembly } from '../orchestrator/live/live-assembly.mjs'
 import { composeLive } from '../orchestrator/live/live-launcher.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
-import { START_MILESTONE, milestoneState, refusalsOf } from '../orchestrator/milestone-state.mjs'
+import { START_MILESTONE, activationLabel, milestoneState, refusalsOf } from '../orchestrator/milestone-state.mjs'
 import * as M from '../orchestrator/milestones.mjs'
+import { layout, P } from '../ops/dashboard/pages.mjs'
+import { formatMinimalNotice, formatNotification } from '../ops/notify/format.mjs'
+import { createProjection } from '../ops/projection/index.mjs'
 import { activationOf } from '../ops/projection/system.mjs'
+import { render } from '../ops/telegram/render.mjs'
+import { bareNotify } from './d38-helpers.mjs'
 import { RegisterBoundPortRuntime, testActivation } from './support/inert-live-assembly.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
 
@@ -84,4 +91,22 @@ test('displays: nothing is active today, whatever source a viewer brings, and ev
   for (const source of [undefined, null, testActivation(), {}]) { const a = activationOf(source); assert.deepEqual([a.mode, a.v3_active, a.live_execution_allowed], ['SIMULATED', false, false]); assert.match(a.banner, /SIMULATED and INACTIVE/); assert.deepEqual(Object.keys(a.milestones), ['M1', 'M2', 'M3']) }
   assert.deepEqual(activationOf().milestones.M1, { active: false, reasons: ['ACTIVATION.GATES_OPEN:17', 'MILESTONE.NO_CURRENT_RECORD:M1'] }); assert.deepEqual(activationOf(testActivation()).milestones.M2, { active: false, reasons: ['MILESTONE.ABOVE_CEILING'] })
   assert.deepEqual(activationOf().open_gate_ids, GATES.filter((g) => !gateSatisfied(g)).map((g) => g.id))
+})
+
+const INACTIVE = 'SIMULATED · Developer Harness V3 is INACTIVE'
+test('displays: every view, page, chat answer and notice carries the decided line; a page without a view claims nothing; no display file keeps a fixed claim', async () => {
+  for (const source of [undefined, null, {}, 'M1', testActivation()]) assert.equal(activationLabel(source), INACTIVE)
+  const b = bareNotify()
+  try {
+    const p = createProjection({ ledger: b.L, clock: b.clock.now }); const views = Object.keys(p).filter((k) => typeof p[k] === 'function'); assert.equal(views.length, 16, 'a new view must be looked at here')
+    for (const k of views) assert.deepEqual(p[k]('no-such-task').activation, activationOf(), k)
+    for (const [k, view] of Object.entries({ status: 'overview', tasks: 'tasks', progress: 'progress', ci: 'ci', releases: 'releases', resources: 'governors', subscription: 'governors', context: 'context', blockers: 'blockers', recovery: 'recovery', notices: 'notices', health: 'health' })) assert.ok(render[k](p[view]()).split('\n')[1].startsWith(`[${INACTIVE} · snapshot seq `), k)
+    assert.match(render.status(p.overview()), /26 open, 5 prepared, 15 closed, 1 risk-accepted, 0 awaiting acceptance \(V3 NOT active\)/); assert.match(render.status(p.overview()), /trust controls: degraded \(simulated self-reports, none independently verified\)/)
+    const h = p.health(); assert.equal(h.controller.value.mode, 'simulated'); const page = layout({ title: 'Health', body: P.health(h), view: h }); assert.ok(page.includes(`<div class="banner">${INACTIVE} · `)); assert.match(page, /Trust controls \(simulated self-reports, none independently verified\)/); assert.match(page, /risk-accepted 1 \/ awaiting acceptance 0/)
+    const login = layout({ title: 'Log in', body: P.login() }); assert.match(login, /<div class="banner">Developer Harness V3 · log in to see what is active · /); assert.doesNotMatch(login, /INACTIVE|SIMULATED|LIVE/)
+    b.emit('completion', { outcome: 'done' }); b.clock.advance(1000); await b.worker.tick(); assert.equal(b.tg.state.delivered.length, 1); assert.equal(b.tg.state.delivered[0].text.split('\n')[1], `[${INACTIVE}]`)
+  } finally { b.close() }
+  const row = { outbox_id: 1, kind: 'completion', task_id: null, payload: {} }; for (const text of [formatNotification({ row, cls: { label: 'l' } }), formatMinimalNotice({ row })]) assert.equal(text.split('\n')[1], `[${INACTIVE}]`)
+  const ops = fileURLToPath(new URL('../ops/', import.meta.url)); const files = ['telegram', 'dashboard', 'notify', 'projection'].flatMap((d) => readdirSync(path.join(ops, d)).filter((f) => f.endsWith('.mjs')).map((f) => `${d}/${f}`)); assert.ok(files.length > 14)
+  const claims = files.filter((f) => /V3 is (in)?active|V3 inactive|\[SIMULATED|SIMULATED ·|G-[A-Z-]+ (open|prepared|closed)/i.test(readFileSync(path.join(ops, f), 'utf8').replace(/^\s*(\/\/|\*|\/\*).*$/gm, ''))); assert.deepEqual(claims, [], 'the words come from activationLabel / activationOf')
 })

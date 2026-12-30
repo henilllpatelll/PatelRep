@@ -16,7 +16,7 @@
 // `last_reported`. A RESTRICTIVE state (engaged, lost, refused, untrusted) is always surfaced: showing a restriction can never grant anything. Nothing here is ever "healthy" because a field is absent, a fixture says so,
 // the controller says so, or a reader failed.
 import { GATES } from '../../orchestrator/activation-gates.mjs'
-import { START_MILESTONE, milestoneActive } from '../../orchestrator/milestone-state.mjs'
+import { START_MILESTONE, gateSatisfiedUnder, milestoneActive } from '../../orchestrator/milestone-state.mjs'
 import { restoreHistory } from '../../orchestrator/restore/restore-seal.mjs'
 import { readGenerationLog } from '../../orchestrator/exclusion/generation.mjs'
 import { fact, latestObservation } from './core.mjs'
@@ -26,10 +26,11 @@ import { safeText } from '../redact.mjs'
 export const TRUST_STATES = Object.freeze(['independently_verified', 'simulated', 'reported', 'stale', 'invalid', 'unavailable', 'unknown'])
 /** The gates that must be CLOSED before a control could ever be called independently verified (null = no independent source exists at all). */
 export const INDEPENDENCE_GATES = Object.freeze({ containment: null, restore_seal: Object.freeze(['G-ISSUER-ACCOUNTS', 'G-LEDGER-FRESHNESS-WITNESS']), exclusion: Object.freeze(['G-CONTROLLER-EXCLUSION']) })
+// [gate, text]: a limitation that ends when that gate is satisfied; it is shown with the gate's real status and never outlives it (limitationsOf)
 const LIMITATIONS = Object.freeze({
   containment: Object.freeze(['the switch location and its ACL are not provisioned; the report is the controller\'s own', 'an unreadable switch engages containment (fail closed); an absent switch only means "not set"', 'no independent attester of the switch state exists']),
-  restore_seal: Object.freeze(['this layer reports the gate\'s outcome and does not re-verify the reader\'s signature', 'the reader shares the controller\'s OS account (G-ISSUER-ACCOUNTS open)', 'interference BEFORE the reader reads is sealed in', 'no independent freshness witness account (G-LEDGER-FRESHNESS-WITNESS open)']),
-  exclusion: Object.freeze(['no OS-backed, account-bound exclusion exists: the native helper and the dh3-controller account are not provisioned (G-CONTROLLER-EXCLUSION open)', 'a fixture or simulated exclusion is never accepted by a live path']),
+  restore_seal: Object.freeze(['this layer reports the gate\'s outcome and does not re-verify the reader\'s signature', Object.freeze(['G-ISSUER-ACCOUNTS', 'the reader is not proven to run under an OS account of its own']), 'interference BEFORE the reader reads is sealed in', Object.freeze(['G-LEDGER-FRESHNESS-WITNESS', 'no independent freshness witness account'])]),
+  exclusion: Object.freeze([Object.freeze(['G-CONTROLLER-EXCLUSION', 'no OS-backed, account-bound exclusion is accepted']), 'a fixture or simulated exclusion is never accepted by a live path']),
 })
 
 /**
@@ -48,14 +49,16 @@ export function trustState({ present, valid, fresh, unavailable = false, simulat
 const believed = (t) => t === 'simulated' || t === 'reported' || t === 'independently_verified'
 const dependenciesOf = (component) => (INDEPENDENCE_GATES[component] ?? []).map((id) => ({ gate: id, status: GATES.find((g) => g.id === id)?.status ?? 'unknown' }))
 
+const limitationsOf = (component, activation) => LIMITATIONS[component].flatMap((x) => { if (typeof x === 'string') return [x]; const gate = GATES.find((g) => g.id === x[0]); return gate && gateSatisfiedUnder(gate, activation) ? [] : [`${x[1]} (${x[0]} ${gate?.status ?? 'unknown'})`] })
+
 /** Common envelope for one control: a freshness fact over the last report, the trust state, limitations and dependencies. */
-function shape(component, { obs, p, now, trust, value, positive, restrictive, detail = {}, freshMs, note = null }) {
+function shape(component, { obs, p, now, trust, value, positive, restrictive, detail = {}, freshMs, note = null, activation = null }) {
   const last = p && positive !== null ? positive : null
   return {
     component, value: restrictive || believed(trust) || positive === null ? value : 'unverified', trust, ...(restrictive || believed(trust) || positive === null ? {} : { last_reported: last }),
     report: obs ? fact({ state: safeText(p?.state ?? null, 20) || null }, { asOf: Number.isFinite(p?.checked_at) ? p.checked_at : null, freshUntil: Number.isFinite(obs.fresh_until) ? obs.fresh_until : null, now, basis: `${component} report written by the controller observer (a self-report)` }) : fact(null, { now, basis: `no ${component} report has ever been recorded` }),
     provenance: { source: 'controller_report', independent: false, recorded_at: obs?.recorded_at ?? null, observation: obs ? obs.obs_id : null, fresh_ms: freshMs },
-    ...detail, limitations: LIMITATIONS[component], depends_on: dependenciesOf(component), ...(note ? { note } : {}),
+    ...detail, limitations: limitationsOf(component, activation), depends_on: dependenciesOf(component), ...(note ? { note } : {}),
   }
 }
 const parsePayload = (obs, now, states, extra = () => true) => {
@@ -88,7 +91,7 @@ export function containmentOf(L, now, cfg = {}) {
   const t = trustState({ present: !!obs && !(pr.ok && pr.p.state === 'unknown'), valid, fresh: pr.ok && freshOf(obs, pr.p, now, cfg), unavailable: pr.ok && pr.p.state === 'unavailable', simulated: simulatedNow(cfg), component: 'containment' })
   const engaged = reportedEngaged || recordedEngaged
   const value = engaged ? 'engaged' : pr.ok && pr.p.state === 'clear' ? 'clear' : 'unknown'
-  const r = shape('containment', { obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: value === 'clear' ? 'clear' : null, restrictive: engaged, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
+  const r = shape('containment', { activation: cfg.activation, obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: value === 'clear' ? 'clear' : null, restrictive: engaged, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
     detail: { ...detail, emergency: engaged, ...(engaged ? { engaged_reason: safeText(pr.ok ? pr.p.reason : null, 120) || null, engaged_since: pr.ok && Number.isFinite(pr.p.since) ? pr.p.since : null, engaged_basis: reportedEngaged ? 'controller report' : 'the controller\'s durable record' } : {}) },
     note: conflict ? 'the report says clear but the controller\'s durable record still says engaged: shown as engaged' : engaged && !reportedEngaged ? 'engaged according to the durable record; no current report says so' : null })
   return r
@@ -107,7 +110,7 @@ export function restoreSealOf(L, now, cfg = {}) {
   const refusedNow = rs.restored && !!refused || (pr.ok && !contradicts && !superseded && pr.p.state === 'refused')
   const reportedPositive = pr.ok && pr.p.state === 'verified' && !contradicts && !superseded && rs.restored
   const value = refusedNow ? 'refused' : reportedPositive ? 'restored_sealed' : rs.restored ? 'restored_not_shown_verified' : pr.ok && pr.p.state === 'unrestored' && !contradicts ? 'not_restored' : 'unknown'
-  return shape('restore_seal', { obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: reportedPositive ? 'restored_sealed' : value === 'not_restored' ? 'not_restored' : null, restrictive: refusedNow || value === 'restored_not_shown_verified', freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS, detail,
+  return shape('restore_seal', { activation: cfg.activation, obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: reportedPositive ? 'restored_sealed' : value === 'not_restored' ? 'not_restored' : null, restrictive: refusedNow || value === 'restored_not_shown_verified', freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS, detail,
     note: contradicts ? 'the report contradicts the ledger\'s append-only restore history' : superseded ? 'the report is about an earlier restore epoch' : refusedNow ? 'a restored ledger without a verifying seal makes nothing progress' : null })
 }
 
@@ -131,7 +134,7 @@ export function exclusionOf(L, now, cfg = {}) {
   const value = lost ? 'lost' : untrusted ? 'untrusted' : held ? 'held' : pr.ok && pr.p.state === 'none' ? 'none_configured' : 'unknown'
   // acceptable by a LIVE path only for an os_lock that is held AND independently verified (trustState: viewer-verified source + closed gate). Nothing here can reach that today, and a controller-reported kind alone never does.
   const liveTrusted = held && t === 'independently_verified' && pr.p.kind === 'os_lock'
-  return shape('exclusion', { obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: held ? 'held' : null, restrictive: lost || untrusted, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
+  return shape('exclusion', { activation: cfg.activation, obs, p: pr.ok ? pr.p : null, now, trust: t, value, positive: held ? 'held' : null, restrictive: lost || untrusted, freshMs: cfg.trustFreshMs ?? TRUST_FRESH_MS,
     detail: { kind: pr.ok ? pr.p.kind : null, generation: pr.ok ? pr.p.generation : null, ledger_generation: gen, ledger_generation_authenticated: false, acceptable_for_live: liveTrusted === true, os_backed: pr.ok && pr.p.kind === 'os_lock',
       ...(sidecarLost ? { loss_record: { source: 'observer sidecar (controller-written; restrictive only)', at: lastLoss?.at ?? null, generation: lastLoss?.generation ?? null, verified: false, termination_evidence: false, unreadable: losses.overflow === true } } : {}) },
     note: takenOver ? 'the ledger records a newer controller generation than the one reported' : untrusted ? 'the exclusion object was not minted by the trusted module' : sidecarLost ? 'the holder observed its exclusion LOST without a successor (its handle can no longer write); unverified, not termination evidence' : null })
@@ -144,9 +147,12 @@ export function trustControlsOf(L, now, cfg = {}) {
   const verified = Object.values(states).every((v) => v === 'independently_verified')
   const restrictive = [c.emergency ? 'containment_engaged' : null, s.value === 'refused' || s.value === 'restored_not_shown_verified' ? `restore_seal_${s.value}` : null, x.value === 'lost' || x.value === 'untrusted' ? `exclusion_${x.value}` : null].filter(Boolean)
   // D3.9-R A7: an adverse state is NEVER healthy — any restriction makes the section BLOCKED; anything not current is DEGRADED; only all-current, unrestricted reports are `reported_ok` (still simulated / unverified)
+  // what the section rests on, in words: "simulated" while V3 is inactive or while any single report is one of a simulated control
+  const count = Object.values(states).filter((v) => v === 'independently_verified').length; const simulated = simulatedNow(cfg) || Object.values(states).includes('simulated')
+  const basis = `${simulated ? 'simulated' : 'controller'} self-reports, ${count ? `${count} of ${Object.keys(states).length}` : 'none'} independently verified`
   const status = restrictive.length ? 'blocked' : Object.values(states).some((v) => ['stale', 'invalid', 'unavailable', 'unknown'].includes(v)) ? 'degraded' : 'reported_ok'
   return { containment: c, restore_seal: s, exclusion: x,
-    overall: { status, operationally_verified: verified, independently_verified_controls: Object.values(states).filter((v) => v === 'independently_verified').length, states,
+    overall: { status, basis, operationally_verified: verified, independently_verified_controls: count, states,
       restrictive: [c.emergency ? 'containment_engaged' : null, s.value === 'refused' || s.value === 'restored_not_shown_verified' ? `restore_seal_${s.value}` : null, x.value === 'lost' || x.value === 'untrusted' ? `exclusion_${x.value}` : null].filter(Boolean),
-      note: verified ? 'every control is independently verified' : 'SIMULATED: these are controller self-reports of fixture-tested controls. None is independently verified; the real kill switch, reader / witness accounts and OS-backed exclusion are not provisioned. Nothing here shows the controller is operationally healthy.' } }
+      note: verified ? 'every control is independently verified' : `${simulated ? 'SIMULATED: these are controller self-reports of fixture-tested controls' : 'These are self-reports of the controller'}; ${count ? `only ${count} of ${Object.keys(states).length} is` : 'none is'} independently verified. Nothing here shows the controller is operationally healthy.` } }
 }

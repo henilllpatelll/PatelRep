@@ -1,5 +1,6 @@
 // Developer Harness V3 (D3.8) — notification text. PLAIN text only (no parse_mode, so no markup injection), built from an explicit WHITELIST of payload fields per event kind, every value passed
 // through safeText. A payload field that is not whitelisted is never shown. No model writes this text; it is a pure function of the outbox row.
+import { activationLabel } from '../../orchestrator/milestone-state.mjs'
 import { safeText } from '../redact.mjs'
 
 const MAX = 3500
@@ -16,10 +17,10 @@ const F = {
 }
 const shortTime = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z') : null)
 
-/** @param {{row:{outbox_id:number,kind:string,task_id:string|null,payload:object}, cls:{label:string,severity:string}, groupCount?:number, resend?:boolean}} i @returns {string} */
-export function formatNotification({ row, cls, groupCount = 1, resend = false }) {
+/** @param {{row:{outbox_id:number,kind:string,task_id:string|null,payload:object}, cls:{label:string,severity:string}, groupCount?:number, resend?:boolean, label?:string}} i `label` = activationLabel(source) of the sender; missing = inactive @returns {string} */
+export function formatNotification({ row, cls, groupCount = 1, resend = false, label = activationLabel() }) {
   const p = row.payload ?? {}; const lines = []
-  lines.push(`PatelRep engineering — ${cls.label}`, '[SIMULATED · Developer Harness V3 is inactive]')
+  lines.push(`PatelRep engineering — ${cls.label}`, `[${label}]`)
   if (row.task_id) lines.push(`task: ${safeText(row.task_id, 80)}`)
   for (const k of F[row.kind] ?? []) {
     if (p[k] === undefined || p[k] === null || typeof p[k] === 'object') continue
@@ -50,7 +51,7 @@ export function formatNotification({ row, cls, groupCount = 1, resend = false })
 const KIND_LABEL = Object.freeze({ completion: 'task completed', genuine_blocker: 'owner decision required', handoff_ready: 'handoff ready', production_incident: 'production incident', technical_suspension: 'automatic recovery exhausted',
   maintenance_alert: 'maintenance needs attention', owner_decision: 'owner decision recorded', delivery_status: 'delivery status' })
 /** The minimal notice (fallback_level 1): constant text + event id + kind label. It cannot be rejected for its CONTENT and cannot carry a credential-shaped value. */
-export function formatMinimalNotice({ row }) {
-  const label = Object.hasOwn(KIND_LABEL, row.kind) ? KIND_LABEL[row.kind] : 'event'
-  return [`PatelRep engineering — ${label}`, '[SIMULATED · Developer Harness V3 is inactive]', 'The full message could not be delivered here. See the dashboard for the details and the required action.', `#ev${row.outbox_id}`].join('\n')
+export function formatMinimalNotice({ row, label = activationLabel() }) {
+  const what = Object.hasOwn(KIND_LABEL, row.kind) ? KIND_LABEL[row.kind] : 'event'
+  return [`PatelRep engineering — ${what}`, `[${label}]`, 'The full message could not be delivered here. See the dashboard for the details and the required action.', `#ev${row.outbox_id}`].join('\n')
 }

@@ -52,6 +52,10 @@ export const milestoneState = (milestone, source = null, gates = GATES) => evalu
 export const milestoneActive = (milestone, source = null, gates = GATES) => milestoneState(milestone, source, gates).active
 /** The milestone a live controller needs to exist at all (assembly, launcher, engine). What it may do beyond that is decided again for every single operation (adapter-ports.mjs). */
 export const START_MILESTONE = MILESTONES[0]
+/** Which milestones are active, in words. */
+export const milestoneWords = (source = null) => MILESTONES.map((m) => `milestone ${m.slice(1)} ${milestoneActive(m, source) ? 'ACTIVE' : 'not active'}`).join(', ')
+/** The line every page, chat answer and notice starts with (doc 94 §7 test 9): decided when it is written, never a fixed text. Without a source, or without a current record, it says INACTIVE. */
+export const activationLabel = (source = null) => (milestoneActive(START_MILESTONE, source) ? `LIVE · Developer Harness V3: ${milestoneWords(source)}` : 'SIMULATED · Developer Harness V3 is INACTIVE')
 /** The refusal codes of a milestone state: [] ONLY for an active one, never empty for anything else (a missing or malformed state included). */
 export function refusalsOf(state) {
   if (state?.active === true) return []
