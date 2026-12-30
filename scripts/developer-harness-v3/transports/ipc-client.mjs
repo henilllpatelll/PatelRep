@@ -2,7 +2,7 @@
 // connection over a local named pipe (Windows) / unix socket, framed by transports/frame.mjs:
 //   * the controller sends NO credential: the account service owns its secret; a request whose arguments carry secret-shaped material is refused before any connection (custody.mjs secretMaterialProblems);
 //   * the server must be PROVEN to run as the provisioned account BEFORE the request is written: `peerVerifier.verify({socket, endpoint, expectedSid, role})` must answer `{ok:true}`. No verifier, a throwing
-//     verifier or any other answer refuses (TRANSPORT.PEER_VERIFIER_MISSING / TRANSPORT.PEER_NOT_VERIFIED). The real verifier needs a reviewed native helper (named-pipe server process -> token owner SID);
+//     verifier or any other answer refuses (TRANSPORT.PEER_VERIFIER_MISSING / TRANSPORT.PEER_NOT_VERIFIED). The real verifier needs a reviewed native helper (owner and access list of the pipe object -> account SID, doc 92);
 //   * every request carries a fresh 128-bit id, a deadline and a bounded frame; the answer must be exactly one response / error frame for THAT id (anything else fails closed);
 //   * cancellation (AbortSignal) and timeout send a cancel frame and close the connection (the service aborts the handler on either); a cancelled or timed-out WRITE is UNCERTAIN (`uncertain:true`): the caller's
 //     existing uncertain-effect reconciliation applies, it is never retried blindly;

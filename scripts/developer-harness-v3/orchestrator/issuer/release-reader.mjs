@@ -21,7 +21,7 @@ export const RELEASE_READER_OPS = Object.freeze(['issue_merge_receipt', 'issue_r
 const prodOf = (view) => (view.production_unreachable === false && view.production ? view.production : null)
 const runtimeOf = (p) => { const a = p.runtime.api; const w = p.runtime.web; const r = p.runtime.ready
   return { sha: a.release_sha, version: a.release_version, web_sha: w.release_sha, web_version: w.release_version, consistent: a.release_sha === w.release_sha && a.release_version === w.release_version,
-    healthy: a.status === 'ok' && a.db === 'ok' && a.environment === 'production' && r.status === 'ready' && r.database === 'compatible' && r.release_sha === a.release_sha, api_url_ok: (w.api_url ?? EXPECTED_API_URL) === EXPECTED_API_URL } }
+    healthy: a.status === 'ok' && a.db === 'ok' && a.environment === 'production' && r.status === 'ready' && r.database === 'compatible' && r.release_sha === a.release_sha, api_url_ok: w.api_url === EXPECTED_API_URL } }
 // Gamma S8 (D2): EVERY nonterminal state (queued, in_progress, waiting, pending, requested, and any state GitHub adds) is busy: a dispatch into the shared production group would cancel or displace it.
 // Any release / rollback run counts, trusted or not (an unrelated pending run is never cancelled by an automatic dispatch either).
 const busyOf = (p) => p.runs.some((r) => [WORKFLOWS.release, WORKFLOWS.rollback].includes(r.workflow) && r.status !== 'completed')
@@ -272,8 +272,9 @@ export const createReleaseReaderExtension = ({ contract = REPOSITORY_RELEASE_CON
         const rt = runtimeOf(p)
         if (rt.sha !== rel.target_sha || rt.version !== rel.version || !rt.consistent) return refuse('ISSUER.RUNTIME_NOT_THE_RELEASE')
         if (!rt.healthy) return refuse('ISSUER.RUNTIME_UNHEALTHY')
-        if (!rt.api_url_ok) return refuse('ISSUER.API_URL_DRIFT')
-        if (openIncident(p)) return refuse('ISSUER.INCIDENT_OPEN')
+        if (openIncident(p)) return refuse('ISSUER.INCIDENT_OPEN') // before the address: an address nobody could prove must not hide an incident, which is a reason for a rollback
+        // a page that does not name its API is unproven, never right; only a WRONG address is a reason for a rollback (recovery-policy.mjs)
+        if (!rt.api_url_ok) return refuse(typeof p.runtime.web.api_url === 'string' ? 'ISSUER.API_URL_DRIFT' : 'ISSUER.API_URL_UNVERIFIED')
         return document(cap, 'production_verification', { release_id: rel.release_id, target_sha: rel.target_sha, version: rel.version, stabilization: { run_id: st.run.id, outcome }, health_reads: reads.slice(-6), runtime: rt }, x, `production_verification:${rel.release_id}:e${x.t.fencing_token}`, { candidate_sha: x.t.head_sha, subject_sha: rel.target_sha })
       }
       // ---------------------------------------------------------------- recovery admission: a V3 rollback ONLY when the existing automation will not do it and it is SAFE

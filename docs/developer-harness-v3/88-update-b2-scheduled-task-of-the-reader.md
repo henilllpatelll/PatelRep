@@ -18,14 +18,16 @@ task of another service; no argument changes a row.
 | `reader` | `dh3-reader` | `transports/reader/reader-main.mjs` | `dh3-reader-service`, `…-measure`, `…-init`, `…-evidence` |
 
 - The printed plan names the account of the row, and the live check resolves the SID of that account on the host. The rules for the exported task are unchanged and are the same for both services: S4U logon, least
-  privilege, the pinned `node.exe` started directly, no trigger, no time limit, no automatic restart, every setting explicit.
+  privilege, the pinned `node.exe` started directly, no trigger, no time limit, no automatic restart, every setting explicit. (Corrected by doc 93 §4: Windows leaves two defaults out of an export, and the plan needs a
+  password for the registration.)
 - Every mode of a program has a task, because `init-fences` of the supervisor and `init` of the reader check the runtime like `serve` does.
 - The option for the offline check of a saved export is now `--account-sid` (was `--worker-sid`). As before, a live check refuses it. Two codes have a new name: `TASK.ACCOUNT_SID_INVALID` and
   `TASK.ACCOUNT_NOT_RESOLVED`. The result names the account, a repeated or unknown option is refused, and a configuration file name that the service itself refuses gets no task (one rule, `CONFIG_NAME` in
   `transports/service-common.mjs`).
 
 ## 3. Programs without a task
-The key tools, `init-ledger.mjs` and the acceptance program run once or on demand, print their result, and do not measure their own runtime. The owner starts them in a window of their account (`runas`), so they have no row.
+The key tools, `init-ledger.mjs` and the acceptance program run once or on demand, print their result, and do not measure their own runtime. The owner starts them from a sign-in of `dh3-admin` or as a scheduled task of their account, never with
+`runas` on the desktop of another user (programs on one desktop can reach each other). So they have no row.
 
 ## 4. Order of installation
 The tool belongs to the pinned closure, so this change needs a new pin, a new installation and a new isolation run, and host runs on update B alone would become stale with it. The owner decided in chat on 2026-12-26
@@ -46,7 +48,7 @@ that update B (merged as PR #350) is not installed by itself: the installation a
 - A task has no console. A refused `measure`, `init` or `evidence` leaves the exit code 2 and usually no reason. A refused `serve` writes `status.json`, but no
   mode does so before the checks of the configuration, the root and the account have passed: an older `status.json` can still be there, so look at its time first. For a refusal that does not depend on the logon, the same command in a window
   of the account shows the code; for the environment, `measure.json` of the measure task shows it.
-- No task has been registered or started. It is still unverified on this host that an S4U logon needs no extra right for a standard account, that the export names the account by its SID, and which environment the process
+- (Overtaken by doc 93 §4: the tasks of `dh3-reader` were registered and started, and the account needs the right "Log on as a batch job". Still open is only the environment of the process.) As written on 2026-12-26: no task has been registered or started. It is still unverified on this host that an S4U logon needs no extra right for a standard account, that the export names the account by its SID, and which environment the process
   gets (doc 78 §3.5).
 - A task of one mode is a registered definition that stays until the owner removes it. `init` refuses a second run as long as the state folder exists; after the owner deletes that folder (doc 87 §9) the task would
   make a new one.

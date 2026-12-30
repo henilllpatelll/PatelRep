@@ -1,14 +1,17 @@
 // Developer Harness V3 (G-WORKER-ACCOUNT stage 2, doc 78 §3.5; the reader: doc 88) — the SCHEDULED TASK that runs a service of the table SERVICES under its own account (the supervisor as `dh3-worker`, the reader as
 // `dh3-reader`): an OWNER PLAN and a READ-ONLY CHECK. The account, the program and the modes come from the table only; an argument can choose a row, never change one.
 // This tool registers nothing, starts nothing and never elevates.
-//   plan    prints `Register-ScheduledTask` for the owner's elevated window: principal = the service's account by SID, logon type S4U (no stored password), run level Limited (least privilege), the PINNED node.exe started directly
+//   plan    prints the registration for the owner's elevated window (Task Scheduler's own COM interface): principal = the service's account, logon type S4U (no stored password), least privilege, the PINNED node.exe started directly
 //           (no shell, no script host, no node option: the runtime pin requires an empty option list), the arguments `"<installed main program>" "<config>"` (+ ` <mode>` for every mode but serve), NO trigger (the
 //           owner starts it: Start-ScheduledTask), no execution time limit, a second instance ignored, no automatic restart (a refused or crashed service stays down until the owner looks), battery conditions off.
+//           Windows registers an S4U task of ANOTHER account only with that account's password (measured 2026-12-27). So the block gives the account a random password, registers, and replaces it by a second random one in
+//           every case: nobody ever sees either, and a copy that Windows might keep is useless. A task folder that does not exist is made with rights for SYSTEM and Administrators only.
 //           Lines are short so a terminal does not wrap them; every value that reaches the script passes a strict character check first (nothing is quoted around a hostile value).
 //   check   exports the registered task's XML (Export-ScheduledTask) and evaluates it STRICTLY with a pure evaluator: principal SID, logon type, run level, exactly one Exec action with the exact command and arguments,
 //           no trigger, every setting. Anything unknown (an extra action, trigger, setting, working directory, restart policy) is a problem, never skipped. `--xml-file` evaluates a saved export instead (offline).
-// UNVERIFIED on this host until the owner measures it (doc 78 §3.5 open checks): that S4U needs no extra right for a standard account (the right "Log on as a batch job" may be required), that the exported UserId is
-// the SID (a name form is refused here, so the owner would see it), and the environment an S4U logon gives the process (run `measure` under the measure task). Nothing here claims the task works.
+//           Windows leaves two values out of the export of a registered task when they are the default: RunLevel (least privilege) and Settings/Enabled (true). Only these two may be absent; written out they must be exact.
+// MEASURED on this host 2026-12-27/28 with the tasks of dh3-reader: a standard account needs the right "Log on as a batch job" for an S4U task, the exported UserId is the SID, and an export looks like the one in the tests.
+// Not checked here: that right, and who may start or end the task (doc 88 §6).
 //
 //   node scripts/developer-harness-v3/infra/service-task.mjs plan  --service worker|reader --code-sha <40 hex> --config <absolute path> [--mode <a mode of the service>] [--program-files <dir>]
 //   node scripts/developer-harness-v3/infra/service-task.mjs check --service ... --code-sha ... --config ... [--mode ...] [--program-files ...] [--xml-file <path> --account-sid <S-1-5-21-...>]
@@ -55,6 +58,10 @@ export function expectedTask(input) {
     base, codeSha: i.codeSha, config: i.config, mode: i.mode })
 }
 
+/** The rights of a task folder the plan makes: SYSTEM and Administrators, inherited by the tasks in it (the folder of this host has them since 2026-12-27). */
+export const FOLDER_SDDL = 'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'
+/** the same rights in the words in which Windows gives them back (read from the folder of this host, 2026-12-27) */
+const FOLDER_SDDL_READ = FOLDER_SDDL.replace('D:P(', 'D:PAI(')
 /** The owner's PowerShell as short lines (<= 78 characters). Nothing here is executed by this tool. */
 export function planLines(input) {
   const e = expectedTask(input)
@@ -63,7 +70,10 @@ export function planLines(input) {
     '# Paste ALL of it: one block, parsed whole, run once; a failure stops it.',
     ...ADMIN_ADVICE,
     '# On demand only: no trigger. Start it with Start-ScheduledTask.',
-    '# Not verified on this host: S4U may need "Log on as a batch job".',
+    '# The account needs the right "Log on as a batch job" to start.',
+    `# The password of ${e.account} is replaced twice by a random one`,
+    '# that nobody sees: Windows asks for it to register the task. If you',
+    '# open windows of this account, set your own password again after.',
     '& {',
     ...MODULE_LINES,
     "  $ErrorActionPreference = 'Stop'",
@@ -90,30 +100,61 @@ export function planLines(input) {
     '  $old = Get-ScheduledTask @g',
     "  if ($old) { throw 'the task already exists' }",
     `  $arg = '"{0}" "{1}"${modeArgument(e.mode)}' -f $main, $cfg`,
-    '  $ac = New-ScheduledTaskAction -Execute $node -Argument $arg',
     '  $id = "$env:COMPUTERNAME\\$($u.Name)"',
-    '  $p = @{',
-    '    UserId = $id',
-    "    LogonType = 'S4U'",
-    "    RunLevel = 'Limited'",
+    '  $s = New-Object -ComObject Schedule.Service',
+    '  $s.Connect()',
+    '  $d = $s.NewTask(0)',
+    "  $d.Principal.Id = 'Author'",
+    '  $d.Principal.UserId = $id',
+    '  # 2 = S4U (no stored password), 0 = least privilege',
+    '  $d.Principal.LogonType = 2',
+    '  $d.Principal.RunLevel = 0',
+    '  $d.Settings.Enabled = $true',
+    '  # 2 = a second start is ignored, PT0S = no time limit',
+    '  $d.Settings.MultipleInstances = 2',
+    "  $d.Settings.ExecutionTimeLimit = 'PT0S'",
+    '  $d.Settings.DisallowStartIfOnBatteries = $false',
+    '  $d.Settings.StopIfGoingOnBatteries = $false',
+    '  $ac = $d.Actions.Create(0)',
+    '  $ac.Path = $node',
+    '  $ac.Arguments = $arg',
+    "  $d.Actions.Context = 'Author'",
+    '  $f = $null',
+    "  try { $f = $s.GetFolder($tp.TrimEnd('\\')) } catch { }",
+    '  if ($null -eq $f) {',
+    `    $sd = '${FOLDER_SDDL}'`,
+    "    $f = $s.GetFolder('\\').CreateFolder($tp.Trim('\\'), $sd)",
     '  }',
-    '  $pr = New-ScheduledTaskPrincipal @p',
-    '  $s = @{',
-    "    MultipleInstances = 'IgnoreNew'",
-    '    ExecutionTimeLimit = [TimeSpan]::Zero',
-    '    AllowStartIfOnBatteries = $true',
-    '    DontStopIfGoingOnBatteries = $true',
+    '  # Every user may make a folder here, and its owner may change',
+    '  # its rights at any time. 5 = owner and rights.',
+    '  $sd = $f.GetSecurityDescriptor(5)',
+    '  $ok = @(',
+    `    'O:BA${FOLDER_SDDL}',`,
+    `    'O:BA${FOLDER_SDDL_READ}')`,
+    '  if ($ok -cnotcontains $sd) { throw "folder of others: $sd" }',
+    '  $new = {',
+    '    $b = New-Object byte[] 36',
+    '    $r = [Security.Cryptography.RandomNumberGenerator]::Create()',
+    '    try { $r.GetBytes($b) } finally { $r.Dispose() }',
+    '    $z = New-Object Security.SecureString',
+    "    $c = [Convert]::ToBase64String($b) + 'aZ7!'",
+    '    foreach ($x in $c.ToCharArray()) { $z.AppendChar($x) }',
+    '    $z',
     '  }',
-    '  $st = New-ScheduledTaskSettingsSet @s',
-    '  $t = @{',
-    '    TaskName = $tn',
-    '    TaskPath = $tp',
-    '    Action = $ac',
-    '    Principal = $pr',
-    '    Settings = $st',
+    '  try {',
+    '    $pw = & $new',
+    '    Set-LocalUser -Name $u.Name -Password $pw',
+    "    $c = New-Object Net.NetworkCredential('', $pw)",
+    '    # 2 = only a new task, never replaces one; 2 = S4U',
+    '    $f.RegisterTaskDefinition($tn, $d, 2, $id,',
+    '      $c.Password, 2) | Out-Null',
+    "    'the task is registered'",
+    '  } finally {',
+    '    # In every case: a last password that nobody has.',
+    '    $pw = $null; $c = $null',
+    '    Set-LocalUser -Name $u.Name -Password (& $new)',
     '  }',
-    '  Register-ScheduledTask @t | Out-Null',
-    "  'registered; now run the read-only check (same arguments, no SID)'",
+    "  'done; now run the read-only check (same arguments, no SID)'",
     '}',
   ]
 }
@@ -152,8 +193,8 @@ export function parseTaskXml(text) {
 }
 
 const leaf = (n) => n.children.length === 0
-const SETTINGS_REQUIRED = Object.freeze({ MultipleInstancesPolicy: 'IgnoreNew', DisallowStartIfOnBatteries: 'false', StopIfGoingOnBatteries: 'false', ExecutionTimeLimit: 'PT0S', Enabled: 'true' })
-const SETTINGS_OPTIONAL = Object.freeze({ AllowHardTerminate: 'true', StartWhenAvailable: 'false', RunOnlyIfNetworkAvailable: 'false', AllowStartOnDemand: 'true', Hidden: 'false', RunOnlyIfIdle: 'false', WakeToRun: 'false', Priority: '7',
+const SETTINGS_REQUIRED = Object.freeze({ MultipleInstancesPolicy: 'IgnoreNew', DisallowStartIfOnBatteries: 'false', StopIfGoingOnBatteries: 'false', ExecutionTimeLimit: 'PT0S' }) // must be written out: for the last three Windows' own default is another value, the first one is asked for in so many words
+const SETTINGS_OPTIONAL = Object.freeze({ Enabled: 'true', AllowHardTerminate: 'true', StartWhenAvailable: 'false', RunOnlyIfNetworkAvailable: 'false', AllowStartOnDemand: 'true', Hidden: 'false', RunOnlyIfIdle: 'false', WakeToRun: 'false', Priority: '7',
   DisallowStartOnRemoteAppSession: 'false' })
 const SETTINGS_IGNORED = Object.freeze(['IdleSettings', 'UseUnifiedSchedulingEngine']) // values do not change what runs: no idle condition is set (RunOnlyIfIdle must be false above)
 const REGISTRATION_LEAVES = Object.freeze(['Author', 'Date', 'URI', 'Description', 'Source', 'Version', 'Documentation'])
@@ -179,7 +220,7 @@ export function taskProblems(xmlText, expected) {
       for (const k of kids.keys()) if (!['UserId', 'LogonType', 'RunLevel'].includes(k)) p.push(`TASK.PRINCIPAL_UNEXPECTED:${k}`)
       if (kids.get('UserId')?.text.toLowerCase() !== expected.sid.toLowerCase()) p.push('TASK.PRINCIPAL_SID_MISMATCH')
       if (kids.get('LogonType')?.text !== 'S4U') p.push('TASK.LOGON_TYPE_NOT_S4U')
-      if (kids.get('RunLevel')?.text !== 'LeastPrivilege') p.push('TASK.RUN_LEVEL_NOT_LEAST_PRIVILEGE')
+      if (kids.has('RunLevel') && kids.get('RunLevel').text !== 'LeastPrivilege') p.push('TASK.RUN_LEVEL_NOT_LEAST_PRIVILEGE')
     }
   }
   const st = top.get('Settings')
@@ -192,7 +233,7 @@ export function taskProblems(xmlText, expected) {
       if (want === null) p.push(c.name === 'RestartOnFailure' ? 'TASK.RESTART_ON_FAILURE' : `TASK.SETTING_UNEXPECTED:${c.name}`)
       else if (!leaf(c) || c.text !== want) p.push(`TASK.SETTING_VALUE:${c.name}`)
     }
-    for (const k of Object.keys(SETTINGS_REQUIRED)) if (!seen.has(k)) p.push(`TASK.SETTING_MISSING:${k}`) // explicit, never the default
+    for (const k of Object.keys(SETTINGS_REQUIRED)) if (!seen.has(k)) p.push(`TASK.SETTING_MISSING:${k}`)
   }
   const ac = top.get('Actions')
   if (ac) {

@@ -1,16 +1,20 @@
-// Developer Harness V3 (Gamma E-4, AC-1) - dh3-pipe-helper: the reviewed native helper that OWNS both ends of every account-service named pipe, so peer identity is the
-// TOKEN-USER SID measured by the kernel, never a shared secret (Node cannot read a pipe peer's SID). Its Node driver is transports/pipe-helper.mjs. Source only: the owner builds
+// Developer Harness V3 (Gamma E-4, AC-1) - dh3-pipe-helper: the reviewed native helper that OWNS both ends of every account-service named pipe, so peer identity is measured by the
+// kernel, never a shared secret (Node cannot read a pipe peer's SID): the CLIENT's account is the token-user SID of its impersonation token, the SERVER's account is the owner and the exact
+// access list of the pipe object it made (doc 92). Its Node driver is transports/pipe-helper.mjs. Source only: the owner builds
 // (csc.exe, .NET Framework 4.x), reviews and pins the binary by sha256 in the owner-signed policy (contract.live_authority.native_helpers.pipe); until that pin exists the driver
 // refuses every call (NATIVE.HELPER_UNPINNED).
 //
 //   connect --pipe <\\.\pipe\patelrep-dh3-NAME> --expect-sid <SID> --timeout-ms <n>          (the CONTROLLER side; one connection, then it exits)
+//     0. --expect-sid must not be this process's own account (a service never runs in its client's account): refused before anything is opened;
 //     1. CreateFileW(pipe, FILE_GENERIC_READ | FILE_WRITE_DATA, OVERLAPPED, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION): the server may IDENTIFY this client, never act as it;
-//     2. GetNamedPipeServerProcessId -> OpenProcess(QUERY_LIMITED) HELD -> GetNamedPipeServerProcessId again (must be the same pid: no reuse while the handle is held) ->
-//        the process must still run -> its token-user SID must EQUAL --expect-sid; anything else refuses BEFORE a byte is written;
+//     2. GetSecurityInfo on THAT handle: the pipe object's OWNER must EQUAL --expect-sid and its access list must be PROTECTED and hold exactly the three entries `serve` sets (PipeSddl: one
+//        definition for both sides); anything else refuses BEFORE a byte is written. The kernel lets no ordinary account name another account as owner, and the list lets nobody but the owner's account
+//        and SYSTEM add an instance under the name. The server's PROCESS is never opened: Windows refuses that between two ordinary accounts in two sign-ins;
 //     3. writes the one-byte protocol hello (0x01, never application data), prints ONE line
-//        {"event":"connected","helper_sha256":..,"server_pid":..,"server_sid":..} and from then on relays raw bytes: stdin -> pipe, pipe -> stdout. Pipe end -> exit 0.
+//        {"event":"connected","helper_sha256":..,"server_pid":..,"server_proof":"pipe-owner-and-access-list","server_sid":<the owner that was READ>} and from then on relays raw bytes:
+//        stdin -> pipe, pipe -> stdout. Pipe end -> exit 0. `server_pid` is information only: a process id is no identity and nothing is decided by it.
 //   serve --pipe <\\.\pipe\patelrep-dh3-NAME> --allow-sid <SID> --max-instances <1..16>       (an ACCOUNT SERVICE side; runs until stdin ends)
-//     1. the FIRST instance is created with FILE_FLAG_FIRST_PIPE_INSTANCE (a name someone else created is refused, never joined) and a PROTECTED DACL: the allowed client account
+//     1. the FIRST instance is created with FILE_FLAG_FIRST_PIPE_INSTANCE (a name someone else created is refused, never joined), this account as OWNER and a PROTECTED DACL: the allowed client account
 //        may read / write DATA only (not FILE_CREATE_PIPE_INSTANCE), SYSTEM and this account full, nobody else; PIPE_REJECT_REMOTE_CLIENTS; a service never runs as the allowed account;
 //     2. per connection: read the hello (bounded deadline) -> ImpersonateNamedPipeClient -> OpenThreadToken(as self) -> RevertToSelf ALWAYS (a failed revert kills the process) ->
 //        the token-user SID must EQUAL --allow-sid; a refused client gets no byte and reaches nothing (an audit frame names the refusal);
@@ -25,6 +29,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -36,8 +41,8 @@ static class Dh3PipeHelper
     const uint OPEN_EXISTING = 3, FILE_FLAG_OVERLAPPED = 0x40000000, SECURITY_SQOS_PRESENT = 0x00100000, SECURITY_IDENTIFICATION = 0x00010000;
     const uint CLIENT_ACCESS = 0x0012008B; // FILE_GENERIC_READ | FILE_WRITE_DATA (no FILE_APPEND_DATA = FILE_CREATE_PIPE_INSTANCE)
     const uint PIPE_ACCESS_DUPLEX = 3, FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000, PIPE_REJECT_REMOTE_CLIENTS = 8;
-    const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, TOKEN_QUERY = 0x8, STILL_ACTIVE = 259;
-    const int ERROR_PIPE_BUSY = 231, MaxPayload = 65536, HeaderBytes = 9, HelloTimeoutMs = 5000, QueueFrames = 64;
+    const uint TOKEN_QUERY = 0x8;
+    const int ERROR_ACCESS_DENIED = 5, ERROR_PIPE_BUSY = 231, MaxPayload = 65536, HeaderBytes = 9, HelloTimeoutMs = 5000, QueueFrames = 64;
     static readonly Regex SidRe = new Regex("^S-1-5-21-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}-[0-9]{1,10}$", RegexOptions.CultureInvariant);
     static readonly Regex PipeRe = new Regex(@"^\\\\\.\\pipe\\patelrep-dh3-[a-z0-9][a-z0-9._-]{2,63}$", RegexOptions.CultureInvariant);
     static readonly IntPtr INVALID = new IntPtr(-1);
@@ -50,14 +55,13 @@ static class Dh3PipeHelper
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CreateNamedPipeW(string name, uint openMode, uint pipeMode, uint maxInstances, uint outBuffer, uint inBuffer, uint defaultTimeout, ref SECURITY_ATTRIBUTES sa);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out uint pid);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNamedPipeClientProcessId(IntPtr pipe, out uint pid);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
-    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
     [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr mem);
-    // Gamma S8 (T4): the OWNER of the pipe OBJECT, from its kernel security descriptor (SE_KERNEL_OBJECT = 6, OWNER_SECURITY_INFORMATION = 1)
+    // Gamma S8 (T4), doc 92: owner and access list of the pipe OBJECT, from its kernel security descriptor (SE_KERNEL_OBJECT = 6, OWNER_SECURITY_INFORMATION = 1 | DACL_SECURITY_INFORMATION = 4)
     [DllImport("advapi32.dll", SetLastError = true)] static extern uint GetSecurityInfo(IntPtr handle, int objectType, uint securityInfo, out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+    [DllImport("advapi32.dll")] static extern int GetSecurityDescriptorLength(IntPtr descriptor);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool ImpersonateNamedPipeClient(IntPtr pipe);
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool RevertToSelf();
     [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenThreadToken(IntPtr thread, uint access, bool openAsSelf, out IntPtr token);
@@ -92,25 +96,20 @@ static class Dh3PipeHelper
     // ---------------------------------------------------------------- client (controller side)
     static int Connect(string pipe, string expectSid, int timeoutMs)
     {
-        string selfSha = SelfSha256();
+        string selfSha = SelfSha256(); string selfSid = ProcessSid(GetCurrentProcess());
+        if (string.Equals(selfSid, expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVICE_IN_CLIENT_ACCOUNT"); // nothing was opened yet
         if (!WaitNamedPipeW(pipe, (uint)timeoutMs)) throw new Refusal("PIPE.UNREACHABLE");
         IntPtr h = CreateFileW(pipe, CLIENT_ACCESS, 0, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, IntPtr.Zero);
-        if (h == INVALID) throw new Refusal(Marshal.GetLastWin32Error() == ERROR_PIPE_BUSY ? "PIPE.BUSY" : "PIPE.UNREACHABLE");
+        // a genuine pipe always lets this client in (PipeSddl): "access denied" means that somebody else made it, so it is an identity refusal and not a missing service
+        if (h == INVALID) { int e = Marshal.GetLastWin32Error(); throw new Refusal(e == ERROR_PIPE_BUSY ? "PIPE.BUSY" : e == ERROR_ACCESS_DENIED ? "PIPE.SERVER_ACCESS_DENIED" : "PIPE.UNREACHABLE"); }
         var stream = new NamedPipeClientStream(PipeDirection.InOut, true, true, new SafePipeHandle(h, true));
-        IntPtr proc = IntPtr.Zero;
         try
         {
-            uint pid; if (!GetNamedPipeServerProcessId(h, out pid) || pid == 0) throw new Refusal("PIPE.SERVER_PID_UNREADABLE");
-            proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid); if (proc == IntPtr.Zero) throw new Refusal("PIPE.SERVER_NOT_QUERYABLE");
-            uint pid2; if (!GetNamedPipeServerProcessId(h, out pid2) || pid2 != pid) throw new Refusal("PIPE.SERVER_PID_CHANGED"); // the held handle pins the process: no pid reuse in between
-            uint code; if (!GetExitCodeProcess(proc, out code) || code != STILL_ACTIVE) throw new Refusal("PIPE.SERVER_EXITED");
-            string sid = ProcessSid(proc);
-            if (!string.Equals(sid, expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVER_NOT_EXPECTED_ACCOUNT"); // nothing was written to the pipe
-            // Gamma S8 (T4): a process id is not a durable identity (it can be reused once the creator is gone while another process holds the instance). The pipe OBJECT's owner SID is set by the kernel from
-            // the creating token and cannot be set to another account's SID without restore privilege: it must ALSO be the expected account, or nothing is written
-            if (!string.Equals(PipeOwnerSid(h), expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVER_OWNER_NOT_EXPECTED_ACCOUNT");
+            uint pid; if (!GetNamedPipeServerProcessId(h, out pid) || pid == 0) throw new Refusal("PIPE.SERVER_PID_UNREADABLE"); // reported, never used as proof
+            string ownerSid; // ProvenServerSid throws unless owner and access list are exactly the expected ones: nothing was written to the pipe
+            try { ownerSid = ProvenServerSid(h, expectSid, selfSid); } catch (Refusal) { throw; } catch (Exception) { throw new Refusal("PIPE.SERVER_SECURITY_UNREADABLE"); }
             stream.Write(new byte[] { 0x01 }, 0, 1); stream.Flush();
-            Line("{\"event\":\"connected\",\"helper_sha256\":" + Str(selfSha) + ",\"server_pid\":" + pid + ",\"server_sid\":" + Str(sid) + "}");
+            Line("{\"event\":\"connected\",\"helper_sha256\":" + Str(selfSha) + ",\"server_pid\":" + pid + ",\"server_proof\":\"pipe-owner-and-access-list\",\"server_sid\":" + Str(ownerSid) + "}");
             Stream stdin = Console.OpenStandardInput();
             var up = new Thread(() => { byte[] b = new byte[MaxPayload]; try { for (;;) { int n = stdin.Read(b, 0, b.Length); if (n <= 0) break; stream.Write(b, 0, n); stream.Flush(); } } catch (Exception) { } });
             up.IsBackground = true; up.Start();
@@ -118,7 +117,7 @@ static class Dh3PipeHelper
             for (;;) { int n; try { n = stream.Read(buf, 0, buf.Length); } catch (Exception) { break; } if (n <= 0) break; lock (OutLock) { Out.Write(buf, 0, n); Out.Flush(); } }
             return 0;
         }
-        finally { if (proc != IntPtr.Zero) CloseHandle(proc); stream.Dispose(); }
+        finally { stream.Dispose(); }
     }
 
     // ---------------------------------------------------------------- server (account service side)
@@ -127,7 +126,7 @@ static class Dh3PipeHelper
         string selfSha = SelfSha256();
         string selfSid = ProcessSid(GetCurrentProcess());
         if (string.Equals(selfSid, allowSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVICE_IN_CLIENT_ACCOUNT");
-        IntPtr sd; if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("D:P(A;;0x0012008B;;;" + allowSid + ")(A;;GA;;;SY)(A;;GA;;;" + selfSid + ")", 1, out sd, IntPtr.Zero)) throw new Refusal("PIPE.DACL_INVALID");
+        IntPtr sd; if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(PipeSddl(selfSid, allowSid), 1, out sd, IntPtr.Zero)) throw new Refusal("PIPE.DACL_INVALID");
         Sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), lpSecurityDescriptor = sd, bInheritHandle = 0 };
         var slots = new Semaphore(maxInstances, maxInstances);
         NamedPipeServerStream first = NewInstance(pipe, maxInstances); // FIRST_PIPE_INSTANCE: refused when anyone else holds the name
@@ -208,12 +207,29 @@ static class Dh3PipeHelper
     static void PutBE32(byte[] b, int o, uint v) { b[o] = (byte)(v >> 24); b[o + 1] = (byte)(v >> 16); b[o + 2] = (byte)(v >> 8); b[o + 3] = (byte)v; }
 
     // ---------------------------------------------------------------- identity helpers
-    static string PipeOwnerSid(IntPtr pipe)
+    /** THE owner and access list of every account-service pipe: `serve` sets exactly this, `connect` demands exactly this. */
+    static string PipeSddl(string serviceSid, string allowSid) { return "O:" + serviceSid + "D:P(A;;0x0012008B;;;" + allowSid + ")(A;;FA;;;SY)(A;;FA;;;" + serviceSid + ")"; }
+    /** The account that made the pipe behind this handle: its owner, as READ, when owner, protection and every entry of the access list are the expected ones. Refuses otherwise. */
+    static string ProvenServerSid(IntPtr pipe, string expectSid, string selfSid)
     {
         IntPtr owner, group, dacl, sacl, sd;
-        if (GetSecurityInfo(pipe, 6, 1, out owner, out group, out dacl, out sacl, out sd) != 0 || owner == IntPtr.Zero) throw new Refusal("PIPE.OWNER_UNREADABLE");
-        try { IntPtr s; if (!ConvertSidToStringSidW(owner, out s)) throw new Refusal("PIPE.SID_UNREADABLE"); try { return Marshal.PtrToStringUni(s); } finally { LocalFree(s); } }
+        if (GetSecurityInfo(pipe, 6, 1 | 4, out owner, out group, out dacl, out sacl, out sd) != 0 || sd == IntPtr.Zero) throw new Refusal("PIPE.SERVER_SECURITY_UNREADABLE");
+        RawSecurityDescriptor actual;
+        try { byte[] b = new byte[GetSecurityDescriptorLength(sd)]; Marshal.Copy(sd, b, 0, b.Length); actual = new RawSecurityDescriptor(b, 0); }
         finally { LocalFree(sd); }
+        if (actual.Owner == null || !string.Equals(actual.Owner.Value, expectSid, StringComparison.Ordinal)) throw new Refusal("PIPE.SERVER_NOT_EXPECTED_ACCOUNT");
+        if ((actual.ControlFlags & ControlFlags.DiscretionaryAclProtected) == 0 || actual.DiscretionaryAcl == null) throw new Refusal("PIPE.SERVER_DACL_NOT_EXPECTED");
+        List<string> found = Entries(actual.DiscretionaryAcl), want = Entries(new RawSecurityDescriptor(PipeSddl(expectSid, selfSid)).DiscretionaryAcl);
+        if (found.Count != want.Count) throw new Refusal("PIPE.SERVER_DACL_NOT_EXPECTED");
+        for (int i = 0; i < want.Count; i++) if (!string.Equals(found[i], want[i], StringComparison.Ordinal)) throw new Refusal("PIPE.SERVER_DACL_NOT_EXPECTED");
+        return actual.Owner.Value;
+    }
+    /** Every entry as its exact bytes (kind, flags, rights and account in one), sorted: the order of allow entries has no meaning. */
+    static List<string> Entries(RawAcl acl)
+    {
+        var all = new List<string>();
+        foreach (GenericAce ace in acl) { byte[] b = new byte[ace.BinaryLength]; ace.GetBinaryForm(b, 0); all.Add(Convert.ToBase64String(b)); }
+        all.Sort(StringComparer.Ordinal); return all;
     }
     static string ProcessSid(IntPtr process)
     {

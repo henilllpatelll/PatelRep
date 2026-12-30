@@ -9,7 +9,7 @@ import { guardLines } from '../infra/accounts.mjs'
 import { ROLE_ACCOUNTS } from '../orchestrator/live/custody.mjs'
 import { READER_MODES } from '../transports/reader/reader-entry.mjs'
 import { SERVICE_MODES } from '../transports/service-entry.mjs'
-import { NODE_RELATIVE, SERVICES, TASK_NS, TASK_PATH, expectedTask, main, parseTaskXml, planLines, readXmlFile, taskInputs, taskProblems } from '../infra/service-task.mjs'
+import { FOLDER_SDDL, NODE_RELATIVE, SERVICES, TASK_NS, TASK_PATH, expectedTask, main, parseTaskXml, planLines, readXmlFile, taskInputs, taskProblems } from '../infra/service-task.mjs'
 
 const SID = 'S-1-5-21-1000-2000-3000-1502'; const SHA = '5beb779150825549851085ce89362ff0fbae2743'
 const IN = { service: 'worker', accountSid: SID, codeSha: SHA, config: 'C:\\Program Files\\PatelRep\\dh3-service\\w1.json', mode: 'serve', programFiles: 'C:\\Program Files' }
@@ -28,18 +28,18 @@ function xml(over = {}) {
 }
 const probs = (x, e = E) => taskProblems(x, e)
 
-test('task plan: Register-ScheduledTask for dh3-worker by SID, S4U, least privilege, the pinned node.exe directly, no trigger, no restart, short lines', () => {
+test('task plan: one new S4U task for dh3-worker by SID, least privilege, the pinned node.exe directly, no trigger, no restart, short lines', () => {
   const lines = planLines(IN); const text = lines.join('\n')
   assert.ok(lines.every((l) => l.length <= 78), lines.find((l) => l.length > 78))
   assert.ok(/\$u = Get-LocalUser -Name 'dh3-worker'/.test(text) && /\$sid = \$u\.SID\.Value/.test(text) && !text.includes(SID), 'the SID is resolved on the owner\'s host, never typed')
-  assert.ok(/LogonType = 'S4U'/.test(text) && /RunLevel = 'Limited'/.test(text), 'no stored password, no elevation')
-  assert.ok(/New-ScheduledTaskAction -Execute \$node -Argument \$arg/.test(text) && text.includes(`$node = "$pb\\${NODE_RELATIVE}"`), 'the pinned node.exe is the executable')
+  assert.ok(/\$d\.Principal\.LogonType = 2\n/.test(text) && /\$d\.Principal\.RunLevel = 0\n/.test(text), '2 = S4U (no stored password), 0 = least privilege')
+  assert.ok(text.includes('$ac.Path = $node') && text.includes('$ac.Arguments = $arg') && (text.match(/Actions\.Create\(/g) ?? []).length === 1 && text.includes(`$node = "$pb\\${NODE_RELATIVE}"`), 'the pinned node.exe is the executable')
   assert.ok(!/\bpowershell\.exe|cmd\.exe|cscript|wscript|-Argument[^\n]*\s-e\b/i.test(lines.filter((l) => !l.startsWith('#')).join('\n')), 'no shell is involved: only the comments mention PowerShell')
   assert.ok(text.includes(`$code = "$pb\\dh3-code\\${SHA}"`) && text.includes('$main = "$main\\supervisor\\supervisor-main.mjs"') && text.includes('$arg = \'"{0}" "{1}"\' -f $main, $cfg'))
-  assert.ok(/ExecutionTimeLimit = \[TimeSpan\]::Zero/.test(text) && /MultipleInstances = 'IgnoreNew'/.test(text) && /AllowStartIfOnBatteries = \$true/.test(text) && /DontStopIfGoingOnBatteries = \$true/.test(text))
-  assert.ok(!/New-ScheduledTaskTrigger|-Trigger|RestartCount|RestartInterval|-Password|-RunLevel Highest|Highest|-User\b|-Credential/i.test(text), 'no trigger, no restart policy, no secret, no elevation')
-  assert.ok(text.includes(`$tp = '${TASK_PATH}'`) && text.includes(`$tn = '${E.name}'`) && /Register-ScheduledTask @t/.test(text))
-  assert.ok(!/Start-ScheduledTask\s+-/.test(text), 'the plan registers only; the owner starts it')
+  for (const s of ["ExecutionTimeLimit = 'PT0S'", 'MultipleInstances = 2', 'DisallowStartIfOnBatteries = $false', 'StopIfGoingOnBatteries = $false', 'Enabled = $true']) assert.ok(text.includes(`$d.Settings.${s}\n`), s)
+  assert.ok(!/Trigger(?!\.)|RestartCount|RestartInterval|Highest|RunLevel = 1|-Credential|AsPlainText|Read-Host/i.test(lines.filter((l) => !l.startsWith('#')).join('\n')), 'no trigger, no restart policy, no typed secret, no elevation')
+  assert.ok(text.includes(`$tp = '${TASK_PATH}'`) && text.includes(`$tn = '${E.name}'`))
+  assert.ok(!/Start-ScheduledTask\s+-|\.Run\(|\.RunEx\(/.test(text), 'the plan registers only; the owner starts it')
   const m = planLines({ ...IN, mode: 'measure' }).join('\n'); assert.ok(m.includes('{1}" measure\'') && m.includes("$tn = 'dh3-worker-supervisor-measure'"), 'the measure task runs the same entry in measure mode')
   assert.equal(expectedTask({ ...IN, mode: 'measure' }).args, `${E.args} measure`)
 })
@@ -69,7 +69,8 @@ test('task check: every deviation has its own fixed code (principal, logon type,
   assert.deepEqual(probs(xml({ principals: principals(SID, 'Password', 'LeastPrivilege') })), ['TASK.LOGON_TYPE_NOT_S4U']); assert.deepEqual(probs(xml({ principals: principals(SID, 'InteractiveToken', 'LeastPrivilege') })), ['TASK.LOGON_TYPE_NOT_S4U'])
   assert.deepEqual(probs(xml({ principals: principals(SID, 'S4U', 'HighestAvailable') })), ['TASK.RUN_LEVEL_NOT_LEAST_PRIVILEGE'])
   assert.deepEqual(probs(xml({ principals: principals(SID, 'S4U', 'LeastPrivilege', '<GroupId>S-1-5-32-544</GroupId>') })), ['TASK.PRINCIPAL_UNEXPECTED:GroupId'])
-  assert.deepEqual(probs(xml({ principals: `<Principals><Principal id="Author"><UserId>${SID}</UserId><LogonType>S4U</LogonType></Principal></Principals>` })), ['TASK.RUN_LEVEL_NOT_LEAST_PRIVILEGE'], 'a missing run level is not the default')
+  assert.deepEqual(probs(xml({ principals: `<Principals><Principal id="Author"><UserId>${SID}</UserId><LogonType>S4U</LogonType></Principal></Principals>` })), [], 'Windows leaves the default run level out of an export')
+  for (const r of ['<RunLevel />', '<RunLevel></RunLevel>', '<RunLevel>leastprivilege</RunLevel>']) assert.deepEqual(probs(xml({ principals: `<Principals><Principal id="Author"><UserId>${SID}</UserId><LogonType>S4U</LogonType>${r}</Principal></Principals>` })), ['TASK.RUN_LEVEL_NOT_LEAST_PRIVILEGE'], `written out it must be exact: ${r}`)
   const two = `<Principals><Principal id="A"><UserId>${SID}</UserId><LogonType>S4U</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal><Principal id="B"><UserId>S-1-5-18</UserId><LogonType>S4U</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>`
   assert.deepEqual(probs(xml({ principals: two })), ['TASK.PRINCIPAL_NOT_EXACTLY_ONE'])
   const act = (c, a, extra = '') => `<Actions Context="Author"><Exec><Command>${esc(c)}</Command><Arguments>${esc(a)}</Arguments>${extra}</Exec></Actions>`
@@ -94,7 +95,8 @@ test('task check: every deviation has its own fixed code (principal, logon type,
   assert.deepEqual(probs(xml({ settingsExtra: '<DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter>' })), ['TASK.SETTING_UNEXPECTED:DeleteExpiredTaskAfter'])
   assert.deepEqual(probs(xml({ settingsExtra: '<NetworkSettings><Name>x</Name></NetworkSettings>' })), ['TASK.SETTING_UNEXPECTED:NetworkSettings'])
   assert.deepEqual(probs(xml({ settingsExtra: '<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>' })), ['TASK.SETTING_DUPLICATE:MultipleInstancesPolicy'])
-  for (const k of ['MultipleInstancesPolicy', 'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'ExecutionTimeLimit', 'Enabled']) { const { [k]: _gone, ...rest } = SETTINGS; assert.deepEqual(probs(xml({ settings: rest })), [`TASK.SETTING_MISSING:${k}`], `${k} must be explicit`) }
+  for (const k of ['MultipleInstancesPolicy', 'DisallowStartIfOnBatteries', 'StopIfGoingOnBatteries', 'ExecutionTimeLimit']) { const { [k]: _gone, ...rest } = SETTINGS; assert.deepEqual(probs(xml({ settings: rest })), [`TASK.SETTING_MISSING:${k}`], `${k} must be explicit`) }
+  { const { Enabled: _gone, ...rest } = SETTINGS; assert.deepEqual(probs(xml({ settings: rest })), [], 'Windows leaves the default out of an export'); assert.deepEqual(probs(xml(set('Enabled', ''))), ['TASK.SETTING_VALUE:Enabled']) }
   assert.deepEqual(probs(xml().replace('<Settings>', '<Settings><Unknown>1</Unknown>')), ['TASK.SETTING_UNEXPECTED:Unknown'])
   assert.deepEqual(probs(xml().replace('</Task>', '<Data>x</Data></Task>')), ['TASK.UNEXPECTED_ELEMENT:Data']); assert.deepEqual(probs(xml().replace('<Triggers />', '<Triggers /><Triggers />')), ['TASK.DUPLICATE_ELEMENT:Triggers'])
   assert.deepEqual(probs(xml().replace('<RegistrationInfo>', '<RegistrationInfo><SecurityDescriptor>D:(A;;GA;;;WD)</SecurityDescriptor>')), ['TASK.REGISTRATION_UNEXPECTED:SecurityDescriptor'])
@@ -169,11 +171,103 @@ test('service table: the reader has its own account, program and one task per mo
   out.length = 0; assert.equal(main(['check', '--service', 'other', ...pa.slice(2)], { log, platform: 'win32', getSid: () => assert.fail('no host read'), getXml: () => assert.fail('no host read') }), 2); assert.equal(JSON.parse(out[0]).code, 'TASK.SERVICE_INVALID')
 })
 
+// The export of the task \PatelRep\dh3-reader-service that Windows made on this host on 2026-12-28 (registered through the same calls as the plan); only the SID is replaced.
+const REAL_EXPORT = `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <URI>\\PatelRep\\dh3-reader-service</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>${SID}</UserId>
+      <LogonType>S4U</LogonType>
+    </Principal>
+  </Principals>
+  <Settings>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <IdleSettings>
+      <Duration>PT10M</Duration>
+      <WaitTimeout>PT1H</WaitTimeout>
+      <StopOnIdleEnd>true</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+  </Settings>
+  <Triggers />
+  <Actions Context="Author">
+    <Exec>
+      <Command>C:\\Program Files\\PatelRep\\node-v24.24.0-win-x64\\node.exe</Command>
+      <Arguments>"C:\\Program Files\\PatelRep\\dh3-code\\02a3ae75bdf80756b997a787b9f8887baaca495b\\scripts\\developer-harness-v3\\transports\\reader\\reader-main.mjs" "C:\\Program Files\\PatelRep\\dh3-service\\reader.json"</Arguments>
+    </Exec>
+  </Actions>
+</Task>`
+test('task check on a real export (doc 93): Windows leaves the default run level and Enabled out, nothing else', () => {
+  const R = expectedTask({ ...IN, service: 'reader', codeSha: '02a3ae75bdf80756b997a787b9f8887baaca495b', config: 'C:\\Program Files\\PatelRep\\dh3-service\\reader.json' })
+  assert.deepEqual(probs(REAL_EXPORT, R), []); assert.ok(!/RunLevel|<Enabled>/.test(REAL_EXPORT))
+  assert.deepEqual(probs(REAL_EXPORT.replace('</LogonType>', '</LogonType><RunLevel>HighestAvailable</RunLevel>'), R), ['TASK.RUN_LEVEL_NOT_LEAST_PRIVILEGE'])
+  assert.deepEqual(probs(REAL_EXPORT.replace('<IdleSettings>', '<Enabled>false</Enabled><IdleSettings>'), R), ['TASK.SETTING_VALUE:Enabled'])
+  assert.deepEqual(probs(REAL_EXPORT.replace('<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>', ''), R), ['TASK.SETTING_MISSING:ExecutionTimeLimit'])
+  assert.deepEqual(probs(REAL_EXPORT, expectedTask({ ...IN, service: 'reader', config: 'C:\\Program Files\\PatelRep\\dh3-service\\reader.json' })), ['TASK.ARGUMENTS_MISMATCH'], 'another installed copy')
+})
+
+test('task plan (doc 93): the password of the account is random, given to Windows once, and replaced in every case', () => {
+  const lines = planLines(IN); const text = lines.join('\n')
+  const at = (s) => { assert.equal(text.split(s).length, 2, `exactly once: ${s}`); return text.indexOf(s) }
+  const order = [at('  $new = {\n'), at('    $pw = & $new\n'), at('    Set-LocalUser -Name $u.Name -Password $pw\n'), at('    $f.RegisterTaskDefinition($tn, $d, 2, $id,\n      $c.Password, 2) | Out-Null\n'), at("    'the task is registered'\n"), at('  } finally {\n'), at('    Set-LocalUser -Name $u.Name -Password (& $new)\n  }\n'), at("  'done; now run")]
+  assert.deepEqual(order, [...order].sort((a, b) => a - b)); assert.equal(text.match(/Set-LocalUser/g).length, 2 + lines.filter((l) => l.startsWith('#') && l.includes('Set-LocalUser')).length)
+  assert.ok(/RandomNumberGenerator\]::Create\(\)/.test(text) && /New-Object byte\[\] 36/.test(text), 'from the random source of Windows')
+  assert.ok(!/\$(pw|c|z)\b[^\n]*(Out-File|Write-|Set-Content|Export)/.test(text) && !/^\s*\$(pw|c)(\.Password)?\s*$/m.test(text), 'neither password is printed or saved')
+  assert.ok(lines.some((l) => l.startsWith('# The password of dh3-worker is replaced')) && planLines({ ...IN, service: 'reader', config: 'C:\\Program Files\\PatelRep\\dh3-service\\reader.json' }).some((l) => l.startsWith('# The password of dh3-reader is replaced')), 'the owner is told first')
+  assert.equal(FOLDER_SDDL, 'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)', 'administrators and SYSTEM only'); assert.ok(text.includes(`$sd = '${FOLDER_SDDL}'`) && at('CreateFolder(') > at('if ($null -eq $f) {'), 'a folder is made only when there is none')
+  // the end of the plan, line for line: what is not in this list is not in the plan
+  assert.deepEqual(lines.slice(lines.indexOf('  $f = $null')), [
+    '  $f = $null',
+    "  try { $f = $s.GetFolder($tp.TrimEnd('\\')) } catch { }",
+    '  if ($null -eq $f) {',
+    "    $sd = 'D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)'",
+    "    $f = $s.GetFolder('\\').CreateFolder($tp.Trim('\\'), $sd)",
+    '  }',
+    '  # Every user may make a folder here, and its owner may change',
+    '  # its rights at any time. 5 = owner and rights.',
+    '  $sd = $f.GetSecurityDescriptor(5)',
+    '  $ok = @(',
+    "    'O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)',",
+    "    'O:BAD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')",
+    '  if ($ok -cnotcontains $sd) { throw "folder of others: $sd" }',
+    '  $new = {',
+    '    $b = New-Object byte[] 36',
+    '    $r = [Security.Cryptography.RandomNumberGenerator]::Create()',
+    '    try { $r.GetBytes($b) } finally { $r.Dispose() }',
+    '    $z = New-Object Security.SecureString',
+    "    $c = [Convert]::ToBase64String($b) + 'aZ7!'",
+    '    foreach ($x in $c.ToCharArray()) { $z.AppendChar($x) }',
+    '    $z',
+    '  }',
+    '  try {',
+    '    $pw = & $new',
+    '    Set-LocalUser -Name $u.Name -Password $pw',
+    "    $c = New-Object Net.NetworkCredential('', $pw)",
+    '    # 2 = only a new task, never replaces one; 2 = S4U',
+    '    $f.RegisterTaskDefinition($tn, $d, 2, $id,',
+    '      $c.Password, 2) | Out-Null',
+    "    'the task is registered'",
+    '  } finally {',
+    '    # In every case: a last password that nobody has.',
+    '    $pw = $null; $c = $null',
+    '    Set-LocalUser -Name $u.Name -Password (& $new)',
+    '  }',
+    "  'done; now run the read-only check (same arguments, no SID)'",
+    '}',
+  ])
+})
+
 test('task plan (paste safety) and strict attributes (L2)', () => {
   const lines = planLines(IN); const code = lines.filter((l) => !l.startsWith('#'))
   assert.equal(code[0], '& {'); assert.equal(code.at(-1), '}'); assert.equal(code.filter((l) => /^\S/.test(l)).length, 2, 'every statement is inside one block'); assert.equal(code[3], "  $ErrorActionPreference = 'Stop'"); assert.ok(code[1].includes("GetFolderPath('Windows')") && code[2].includes('$env:PSModulePath = '), 'D3: the module path first')
   const text = lines.join('\n'); assert.ok(/not elevated/.test(text) && /if \(\$old\) \{ throw 'the task already exists' \}/.test(text) && /missing: \$x/.test(text), 'refuses a missing file or an existing task before registering')
-  assert.ok(text.indexOf('the task already exists') < text.indexOf('Register-ScheduledTask'))
+  assert.ok(text.indexOf('the task already exists') > 0 && text.indexOf('the task already exists') < text.indexOf('Set-LocalUser') && text.indexOf('Set-LocalUser') < text.indexOf('RegisterTaskDefinition'))
   for (const [where, x] of [['Task', xml().replace('<Task ', '<Task foo="1" ')], ['Settings', xml().replace('<Settings>', '<Settings x="1">')], ['Exec', xml().replace('<Exec>', '<Exec a="b">')], ['Principals', xml().replace('<Principals>', '<Principals a="b">')], ['Triggers', xml().replace('<Triggers />', '<Triggers a="b" />')], ['UserId', xml().replace('<UserId>', '<UserId a="b">')], ['Principal', xml().replace('<Principal id="Author">', '<Principal id="Author" runLevel="x">')]]) {
     assert.ok(probs(x).length > 0, where + ': ' + JSON.stringify(probs(x))) }
   assert.deepEqual(probs(xml().replace('<Command>', '<Command a="b">')), ['TASK.UNEXPECTED_ATTRIBUTE:Command'])
@@ -182,7 +276,7 @@ test('task plan (paste safety) and strict attributes (L2)', () => {
 
 test('task plan guard (C-M3): known-folder Program Files, no NODE_*, pinned node digest before use, -NoProfile advice', () => {
   const t = planLines(IN).join('\n'); const gl = guardLines().join('\n')
-  assert.ok(t.includes(gl) && /powershell\.exe -NoProfile/.test(t) && t.indexOf('Get-FileHash') < t.indexOf('Register-ScheduledTask'))
+  assert.ok(t.includes(gl) && /powershell\.exe -NoProfile/.test(t) && t.indexOf('Get-FileHash') > 0 && t.indexOf('Get-FileHash') < t.indexOf('RegisterTaskDefinition'))
   assert.ok(!/\$want|Program Files\\PatelRep'/.test(t) && t.includes('$cfg = "$pb\\dh3-service\\w1.json"') && /SEPARATE administrator account/.test(t), 'F5: the config path and Program Files are derived at run time from the two machine sources, not embedded at generation time')
   assert.throws(() => planLines({ ...IN, config: 'C:\\Other\\w1.json' }), (e) => e.code === 'TASK.CONFIG_PATH_INVALID', 'the service reads only <Program Files>\\PatelRep\\dh3-service\\<name>.json')
 })

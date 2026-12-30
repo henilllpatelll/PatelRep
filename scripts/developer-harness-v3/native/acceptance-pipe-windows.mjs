@@ -4,14 +4,16 @@
 // session-scoped pipe names `patelrep-dh3-accept-<session>-*`. It never changes an ACL, never creates an account and never asks for or handles a password.
 //   node acceptance-pipe-windows.mjs --helper <abs exe> --sha <hex> --work <empty dir> --out <new file.json> [--peer-sid <SID> [--wait-s <30..1800>]]
 // PHASE A (one account, always): the helper serves with an allowed-client SID that is NOT this account, so no client of this account is ever admitted. Measured: the helper digest and account SID in
-//   the listening report; every argument refusal; PIPE.UNREACHABLE; PIPE.SERVICE_IN_CLIENT_ACCOUNT; a name already held (by a second helper and by a Node listener) is refused, never joined; a client
+//   the listening report; every argument refusal; PIPE.UNREACHABLE; PIPE.SERVICE_IN_CLIENT_ACCOUNT on both sides (`connect` refuses its own account as server before it opens anything); a name already held (by a second helper and by a Node listener) is refused, never joined; a client
 //   whose SID is not allowed is refused with an audit record and receives no byte; a wrong expected-server SID refuses and writes NOTHING (the server sees a hello-less close, not a hello); a silent
 //   client and a client with a wrong hello are cut (PIPE.CLIENT_NO_HELLO); frames for unknown connections are ignored; an oversized downlink frame is fatal; the instance cap; stdin end exits 3.
 // PHASE B (`--peer-sid`, needs a SECOND account): serves for that account, prints the `runas` command the owner runs for the peer side and measures both directions: the DACL (an account that is not
 //   allowed cannot open the pipe), admission of exactly the allowed SID, a 1 MiB transfer each way with digests, the instance cap and slot reuse, and the BOUNDED write queue (a client that does not
 //   read is disconnected, never buffered without limit). The peer side is native/acceptance-pipe-peer-windows.mjs (node builtins only), copied to <work>\peer and run as the peer account.
-// Not covered by either phase (UNVERIFIED here): PIPE.SERVER_PID_*/SERVER_NOT_QUERYABLE/SERVER_EXITED, PIPE.IMPERSONATION_FAILED, PIPE.CLIENT_TOKEN_UNREADABLE, PIPE.INSTANCE_FAILED,
-//   PIPE.DOWNLINK_FRAME_UNKNOWN (needs an admitted connection: Phase B cannot reach it either) and PIPE.SERVER_OWNER_NOT_EXPECTED_ACCOUNT (needs a pipe owned by another account than its server).
+// One account can never be a genuine client (doc 92), so the server's refusals are measured with raw clients that send the hello byte; the accepted `connect` exists only between two accounts: Phase B. The real kinds of
+//   sign-in (a scheduled task serves) and PIPE.SERVER_DACL_NOT_EXPECTED are the subject of acceptance-pipe-accounts-windows.mjs (doc 92 par. 5).
+// Not covered by either phase (UNVERIFIED here): PIPE.SERVER_PID_UNREADABLE, PIPE.SERVER_SECURITY_UNREADABLE, PIPE.SERVER_DACL_NOT_EXPECTED, PIPE.IMPERSONATION_FAILED, PIPE.CLIENT_TOKEN_UNREADABLE, PIPE.INSTANCE_FAILED,
+//   and PIPE.DOWNLINK_FRAME_UNKNOWN (needs an admitted connection: Phase B cannot reach it either).
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
@@ -84,7 +86,6 @@ function startHelper(exe, args, started, framed = false) {
   h.done = new Promise((r) => child.on('close', (code, signal) => { h.exit = { code, signal }; r(h.exit) }))
   return h
 }
-const lines = (h) => h.raw.toString('latin1').split('\n').filter(Boolean)
 const dataOf = (h, id) => Buffer.concat(h.data.get(id)?.chunks ?? [])
 const audits = (h) => h.frames.filter((f) => f.type === 'A').map((f) => safeJson(f.payload)?.refused ?? null)
 async function runToExit(exe, args, ms, started) {
@@ -172,7 +173,7 @@ async function observePhaseA(exe, ctx, started) {
     serve_name_invalid: serveArgs('\\\\.\\pipe\\x', fake, '1'), serve_sid_invalid: serveArgs(pa, 'S-1-5-18', '1'), serve_max_instances_zero: serveArgs(pa, fake, '0'), serve_max_instances_17: serveArgs(pa, fake, '17'),
     serve_missing_arguments: ['serve', '--pipe', pa] }
   o.args = []; for (const [id, expected, mode] of ARG_CASES) o.args.push({ id, expected, mode, ...(await runToExit(exe, argv[id], 10_000, started)) })
-  o.unreachable = await runToExit(exe, conn(P('absent'), own, 100), 10_000, started)
+  o.unreachable = await runToExit(exe, conn(P('absent'), fake, 100), 10_000, started)
   o.in_client_account = await runToExit(exe, serveArgs(P('self'), own, '1'), 10_000, started)
 
   const p1 = P('main'); const s1 = await serveOn(exe, p1, fake, 4, started)
@@ -181,37 +182,37 @@ async function observePhaseA(exe, ctx, started) {
   o.squat_helper = await runToExit(exe, serveArgs(p1, fake, '4'), 10_000, started)
   const p4 = P('node'); const holder = net.createServer(); await new Promise((r, j) => { holder.once('error', j); holder.listen(p4, r) }).catch(() => {})
   o.squat_node = await runToExit(exe, serveArgs(p4, fake, '4'), 10_000, started); holder.close()
-  const c6 = startHelper(exe, conn(p1, own, 3000), started); await Promise.race([c6.done, sleep(10_000)]); await until(() => audits(s1).length >= 1, 3000)
-  o.not_allowed = { exit: c6.exit?.code ?? null, lines: lines(c6), total_bytes: c6.raw.length, serve_pid: s1.child.pid }
+  const raws = []; const raw = (onConnect, p = p1) => { const s = net.connect(p); s.on('error', () => {}); s.on('connect', () => onConnect?.(s)); raws.push(s); return s }
+  // a raw client of this account with the right hello: the server measures its token and must refuse it without one byte
+  const hello = async (p, h, n) => { const r = { connected: false, bytes: 0, closed: false }; const s = raw((x) => { r.connected = true; x.write(Buffer.from([0x01])) }, p); s.on('data', (d) => { r.bytes += d.length }); s.on('close', () => { r.closed = true }); await until(() => r.closed && audits(h).length >= n, 10_000); return r }
+  o.own_server_sid = { ...(await runToExit(exe, conn(p1, own, 3000), 10_000, started)), audits_after: audits(s1).length }
+  o.not_allowed = await hello(p1, s1, 1)
   o.wrong_server_sid = await runToExit(exe, conn(p1, fake, 3000), 10_000, started); await until(() => audits(s1).length >= 2, 3000)
-  const raws = []; const raw = (onConnect) => { const s = net.connect(p1); s.on('error', () => {}); s.on('connect', () => onConnect?.(s)); raws.push(s); return s }
   let t0 = Date.now(); raw(); await until(() => audits(s1).length >= 3, 12_000); o.silent = { elapsed_ms: Date.now() - t0 }
   t0 = Date.now(); raw((s) => s.write(Buffer.from([0x02]))); await until(() => audits(s1).length >= 4, 12_000); o.bad_hello = { elapsed_ms: Date.now() - t0 }
   send(s1, 'D', 99, Buffer.from('x')); send(s1, 'K', 77); send(s1, 'E', 5)
-  const c8 = startHelper(exe, conn(p1, own, 3000), started); await Promise.race([c8.done, sleep(10_000)]); await until(() => audits(s1).length >= 5, 3000)
+  await hello(p1, s1, 5)
   o.audits = audits(s1); o.alive_after_unknown_frames = s1.exit === null
   o.other_frames = s1.frames.filter((f) => f.type !== 'L' && f.type !== 'A').length; o.frames_bad = s1.bad
   try { s1.child.stdin.end() } catch { /* gone */ } await Promise.race([s1.done, sleep(5000)]); o.stdin_end = { exit: s1.exit?.code ?? null }
-  o.after_exit = await runToExit(exe, conn(p1, own, 100), 10_000, started)
-  for (const s of raws) s.destroy()
+  o.after_exit = await runToExit(exe, conn(p1, fake, 100), 10_000, started)
 
   const p2 = P('cap'); const s2 = await serveOn(exe, p2, fake, 1, started)
   const holdCap = net.connect(p2); holdCap.on('error', () => {}); await sleep(300)
-  o.cap_full = await runToExit(exe, conn(p2, own, 300), 10_000, started)
+  o.cap_full = await runToExit(exe, conn(p2, fake, 300), 10_000, started)
   await until(() => audits(s2).length >= 1, 12_000); holdCap.destroy()
-  const c9 = startHelper(exe, conn(p2, own, 3000), started); await Promise.race([c9.done, sleep(10_000)]); await until(() => audits(s2).length >= 2, 3000)
-  o.cap_reuse = { first_line_connected: safeJson(lines(c9)[0] ?? '')?.event === 'connected', audits: audits(s2) }
-  s2.child.kill()
+  const again = await hello(p2, s2, 2); o.cap_reuse = { ...again, audits: audits(s2) }
+  s2.child.kill(); for (const s of raws) s.destroy()
 
   const s3 = await serveOn(exe, P('fatal'), fake, 1, started); s3.child.stdin.write(frameBuf('D', 1, Buffer.alloc(0), MAX_PAYLOAD + 1))
   await Promise.race([s3.done, sleep(5000)]); const x = s3.frames.find((f) => f.type === 'X'); o.oversize = { x_error: x ? safeJson(x.payload)?.error ?? null : null, exit: s3.exit?.code ?? null }
-  o.stderr_total = [...o.args, o.unreachable, o.in_client_account, o.squat_helper, o.squat_node, o.wrong_server_sid, o.after_exit, o.cap_full].reduce((n, r) => n + r.stderr_bytes, 0) + [s1, s2, s3, c6, c8, c9].reduce((n, h) => n + h.stderr, 0)
+  o.stderr_total = [...o.args, o.unreachable, o.in_client_account, o.squat_helper, o.squat_node, o.own_server_sid, o.wrong_server_sid, o.after_exit, o.cap_full].reduce((n, r) => n + r.stderr_bytes, 0) + [s1, s2, s3].reduce((n, h) => n + h.stderr, 0)
   return o
 }
 
 export function evaluatePhaseA(o, ctx) {
   const checks = []; const add = (id, ok, observed) => checks.push({ id, ok: ok === true, observed: observed ?? null })
-  o = { ...o }; for (const k of ['unreachable', 'in_client_account', 'squat_helper', 'squat_node', 'wrong_server_sid', 'after_exit', 'cap_full']) o[k] ??= {} // a missing observation fails its check, it never throws
+  o = { ...o }; for (const k of ['unreachable', 'in_client_account', 'squat_helper', 'squat_node', 'own_server_sid', 'wrong_server_sid', 'after_exit', 'cap_full']) o[k] ??= {} // a missing observation fails its check, it never throws
   const L = o.listening?.json; const a = o.audits ?? []
   add('identity.account_sid_is_domain_sid', SID_RE.test(o.own_sid ?? ''), o.own_sid)
   add('dacl.protected_exact_and_owned_by_service_account', daclProblems(o.pipe_sddl, o.own_sid, o.fake_sid).length === 0, { sddl: o.pipe_sddl, problems: daclProblems(o.pipe_sddl, o.own_sid, o.fake_sid) })
@@ -223,9 +224,9 @@ export function evaluatePhaseA(o, ctx) {
   add('serve.refused_in_client_account', o.in_client_account.exit === 2 && o.in_client_account.stdout === refusalFrame('PIPE.SERVICE_IN_CLIENT_ACCOUNT'), o.in_client_account)
   add('name.held_by_second_helper_is_refused', o.squat_helper.exit === 2 && o.squat_helper.stdout === refusalFrame('PIPE.NAME_SQUATTED_OR_INVALID'), o.squat_helper)
   add('name.held_by_node_listener_is_refused', o.squat_node.exit === 2 && o.squat_node.stdout === refusalFrame('PIPE.NAME_SQUATTED_OR_INVALID'), o.squat_node)
-  const n = o.not_allowed; const rep = safeJson(n?.lines?.[0] ?? '')
-  add('client.report_names_digest_pid_and_server_sid', n?.lines?.length === 1 && same(Object.keys(rep ?? {}).sort(), ['event', 'helper_sha256', 'server_pid', 'server_sid']) && rep.event === 'connected' && rep.helper_sha256 === ctx.sha && rep.server_pid === n.serve_pid && rep.server_sid === o.own_sid, rep)
-  add('client.not_allowed_receives_no_byte', n?.exit === 0 && n.total_bytes === (n.lines?.[0]?.length ?? -1) + 1, { exit: n?.exit, total_bytes: n?.total_bytes })
+  const n = o.not_allowed
+  add('client.own_account_as_server_is_refused_before_opening', o.own_server_sid.exit === 2 && o.own_server_sid.stdout === refusalLine('PIPE.SERVICE_IN_CLIENT_ACCOUNT') && o.own_server_sid.audits_after === 0, o.own_server_sid)
+  add('client.not_allowed_receives_no_byte', n?.connected === true && n.closed === true && n.bytes === 0, n)
   add('client.not_allowed_is_audited', a[0] === 'PIPE.CLIENT_NOT_ALLOWED', a[0])
   add('client.wrong_expected_server_sid_refuses', o.wrong_server_sid.exit === 2 && o.wrong_server_sid.stdout === refusalLine('PIPE.SERVER_NOT_EXPECTED_ACCOUNT'), o.wrong_server_sid)
   add('client.wrong_expected_server_sid_wrote_nothing', a[1] === 'PIPE.CLIENT_NO_HELLO', a[1])
@@ -236,7 +237,7 @@ export function evaluatePhaseA(o, ctx) {
   add('serve.stdin_end_exits_3', o.stdin_end?.exit === 3, o.stdin_end)
   add('serve.pipe_is_gone_after_exit', o.after_exit.exit === 2 && o.after_exit.stdout === refusalLine('PIPE.UNREACHABLE'), o.after_exit)
   add('cap.full_instance_set_refuses', o.cap_full.exit === 2 && ['{"error":"PIPE.UNREACHABLE"}\n', '{"error":"PIPE.BUSY"}\n'].includes(o.cap_full.stdout), o.cap_full)
-  add('cap.slot_is_reused_after_cut', o.cap_reuse?.first_line_connected === true && o.cap_reuse.audits?.[0] === 'PIPE.CLIENT_NO_HELLO' && o.cap_reuse.audits?.[1] === 'PIPE.CLIENT_NOT_ALLOWED', o.cap_reuse)
+  add('cap.slot_is_reused_after_cut', o.cap_reuse?.connected === true && o.cap_reuse.closed === true && o.cap_reuse.bytes === 0 && o.cap_reuse.audits?.[0] === 'PIPE.CLIENT_NO_HELLO' && o.cap_reuse.audits?.[1] === 'PIPE.CLIENT_NOT_ALLOWED', o.cap_reuse)
   add('frames.oversized_downlink_is_fatal', o.oversize?.x_error === 'PIPE.DOWNLINK_FRAME_TOO_LARGE' && o.oversize.exit === 2, o.oversize)
   add('stderr.silent', o.stderr_total === 0, o.stderr_total)
   return { ok: checks.every((c) => c.ok), checks }
@@ -256,7 +257,7 @@ async function observePhaseB(exe, ctx, started, say) {
   say(ctx.instructions)
   const wait = ctx.waitS * 1000
   // xfer: admission, then 1 MiB each way
-  b.xfer = { admitted: await until(() => opens(sv.xfer).length > 0, wait, 100) }
+  b.xfer = { admitted: await until(() => opens(sv.xfer).length > 0, wait, 100), serve_pid: sv.xfer.child.pid }
   b.dacl = { frames_after_listening: sv.dacl.frames.length - 1 }
   if (b.xfer.admitted) {
     const x = sv.xfer; const id = opens(x)[0].id; const t0 = Date.now(); b.xfer.open = safeJson(opens(x)[0].payload)
@@ -291,11 +292,12 @@ export function evaluatePhaseB(b, ctx) {
   add('peer.copies_verified_before_the_peer_was_started', b.peer_copies?.ok === true && Array.isArray(b.peer_copies.problems) && b.peer_copies.problems.length === 0, b.peer_copies)
   add('listening.all_four_pipes', names.every((k) => b.listening?.[k]?.helper_sha256 === ctx.sha && b.listening[k].self_sid === ctx.own && b.listening[k].pipe === b.pipes?.[k]), b.listening)
   const r = b.xfer?.result
-  add('dacl.account_not_in_dacl_cannot_open', b.dacl?.frames_after_listening === 0 && r?.dacl?.error === 'PIPE.UNREACHABLE', { frames: b.dacl?.frames_after_listening, peer: r?.dacl })
+  add('dacl.account_not_in_dacl_cannot_open', b.dacl?.frames_after_listening === 0 && r?.dacl?.error === 'PIPE.SERVER_ACCESS_DENIED', { frames: b.dacl?.frames_after_listening, peer: r?.dacl })
   add('admission.allowed_sid_admitted', b.xfer?.admitted === true && b.xfer.open?.client_sid === ctx.peer && Number.isSafeInteger(b.xfer.open.client_pid) && b.xfer.open.client_pid > 0, b.xfer?.open)
   add('peer_to_owner.1mib_digest', b.xfer?.up_received === true && b.xfer.up_ok === true, { ms: b.xfer?.up_ms })
   add('owner_to_peer.1mib_digest', r?.down_sha256 === b.xfer?.down_expected_sha256 && r?.down_bytes === XFER_DOWN, { ms: b.xfer?.total_ms })
-  add('peer.report_names_digest_and_owner_sid', r?.report?.helper_sha256 === ctx.sha && r.report.server_sid === ctx.own, r?.report)
+  add('peer.report_names_digest_pid_proof_and_owner_sid', same(Object.keys(r?.report ?? {}).sort(), ['event', 'helper_sha256', 'server_pid', 'server_proof', 'server_sid']) && r.report.helper_sha256 === ctx.sha && r.report.server_pid === b.xfer?.serve_pid
+    && r.report.server_proof === 'pipe-owner-and-access-list' && r.report.server_sid === ctx.own, r?.report)
   add('end_frame_closes_connection', b.xfer?.closed === true, null)
   add('limit.third_connection_refused', b.limit?.admitted_two === true && b.limit.opens_while_full === 2 && ['PIPE.UNREACHABLE', 'PIPE.BUSY'].includes(b.limit.peer_report?.third?.code), b.limit)
   add('limit.slot_reused_after_close', b.limit?.reused === true, null)

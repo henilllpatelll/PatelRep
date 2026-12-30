@@ -1,12 +1,19 @@
 // V3 native helpers (stage 2, Part B) — HERMETIC checks of the pure parts of native/acceptance-pipe-windows.mjs: strict argument parsing, the frame codec, the DACL evaluator and the result evaluators for
-// Phase A and Phase B. The acceptance itself runs the compiled Windows binary and is a local owner/reviewer ceremony, never a CI suite; nothing here starts a process or opens a pipe.
+// Phase A and Phase B. The acceptance itself runs the compiled Windows binary and is a local owner/reviewer ceremony, never a CI suite; nothing of that part starts a process or opens a pipe. The last test runs the three roles of
+// tests/support/acceptance-pipe-accounts-windows.mjs over the pipe STUB (this Node executable).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ARG_CASES, HEADER, MAX_PAYLOAD, XFER_DOWN, XFER_UP, daclProblems, evaluatePhaseA, evaluatePhaseB, frameBuf, parseArgs, parseFrames, pattern, peerAclCommands, peerCopyProblems, refusalFrame, workDirCommands, workDirProblems } from '../native/acceptance-pipe-windows.mjs'
 import { parsePeerArgs } from '../native/acceptance-pipe-peer-windows.mjs'
+import * as accounts3 from './support/acceptance-pipe-accounts-windows.mjs'
+import { accountEndpoint } from '../transports/ipc-client.mjs'
+import { kernelPipeStub } from './support/pipe-stub.mjs'
 
 const SHA = 'a'.repeat(64); const OWN = 'S-1-5-21-1-2-3-1001'; const FAKE = 'S-1-5-21-1-2-3-9999'; const PEER = 'S-1-5-21-1-2-3-1002'
 const OWNER = ['--helper', 'C:\\x\\h.exe', '--sha', SHA, '--work', 'C:\\x\\w', '--out', 'C:\\x\\o.json']
@@ -108,14 +115,14 @@ test('pipe acceptance: the DACL evaluator demands a protected DACL with exactly 
 /** a complete, passing observation set for Phase A (shape documented by observePhaseA) */
 function goodA() {
   const argc = ARG_CASES.map(([id, expected, mode]) => ({ id, expected, mode, exit: 2, stdout: mode === 'frame' ? refusalFrame(expected) : line(expected), timed_out: false, stderr_bytes: 0 }))
-  const refused = (c) => ({ exit: 2, stdout: line(c), timed_out: false, stderr_bytes: 0 }); const framed = (c) => ({ ...refused(c), stdout: refusalFrame(c) }); const rep = { event: 'connected', helper_sha256: SHA, server_pid: 4242, server_sid: OWN }
+  const refused = (c) => ({ exit: 2, stdout: line(c), timed_out: false, stderr_bytes: 0 }); const framed = (c) => ({ ...refused(c), stdout: refusalFrame(c) })
   return { own_sid: OWN, fake_sid: FAKE, pipes: { main: '\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-main' }, stderr_total: 0, args: argc, pipe_sddl: SDDL,
     unreachable: refused('PIPE.UNREACHABLE'), in_client_account: framed('PIPE.SERVICE_IN_CLIENT_ACCOUNT'), squat_helper: framed('PIPE.NAME_SQUATTED_OR_INVALID'), squat_node: framed('PIPE.NAME_SQUATTED_OR_INVALID'),
     listening: { frame_id: 0, serve_pid: 4242, json: { event: 'listening', helper_sha256: SHA, pipe: '\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-main', self_sid: OWN } },
-    not_allowed: { exit: 0, lines: [JSON.stringify(rep)], total_bytes: JSON.stringify(rep).length + 1, serve_pid: 4242 }, wrong_server_sid: refused('PIPE.SERVER_NOT_EXPECTED_ACCOUNT'),
+    own_server_sid: { ...refused('PIPE.SERVICE_IN_CLIENT_ACCOUNT'), audits_after: 0 }, not_allowed: { connected: true, bytes: 0, closed: true }, wrong_server_sid: refused('PIPE.SERVER_NOT_EXPECTED_ACCOUNT'),
     silent: { elapsed_ms: 5040 }, bad_hello: { elapsed_ms: 40 }, alive_after_unknown_frames: true, other_frames: 0, frames_bad: false,
     audits: ['PIPE.CLIENT_NOT_ALLOWED', 'PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NOT_ALLOWED'], stdin_end: { exit: 3 }, after_exit: refused('PIPE.UNREACHABLE'),
-    cap_full: refused('PIPE.UNREACHABLE'), cap_reuse: { first_line_connected: true, audits: ['PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NOT_ALLOWED'] }, oversize: { x_error: 'PIPE.DOWNLINK_FRAME_TOO_LARGE', exit: 2 } }
+    cap_full: refused('PIPE.UNREACHABLE'), cap_reuse: { connected: true, bytes: 0, closed: true, audits: ['PIPE.CLIENT_NO_HELLO', 'PIPE.CLIENT_NOT_ALLOWED'] }, oversize: { x_error: 'PIPE.DOWNLINK_FRAME_TOO_LARGE', exit: 2 } }
 }
 const failing = (r) => r.checks.filter((c) => !c.ok).map((c) => c.id)
 const A_CTX = { sha: SHA }
@@ -145,8 +152,11 @@ test('pipe acceptance: Phase A passes only a complete good observation set and e
   assert.deepEqual(evaluatePhaseA(goodA(), A_CTX).checks.map((c) => c.id), evaluatePhaseA({ ...goodA(), args: [] }, A_CTX).checks.map((c) => c.id), 'the list of checks never depends on what was observed')
   assert.deepEqual(mut((o) => { o.in_client_account.stdout = line('PIPE.SERVICE_IN_CLIENT_ACCOUNT') }), ['serve.refused_in_client_account'])
   assert.deepEqual(mut((o) => { o.squat_node = { ...o.squat_node, exit: 0, stdout: '' } }), ['name.held_by_node_listener_is_refused'])
-  assert.deepEqual(mut((o) => { o.not_allowed.total_bytes += 1 }), ['client.not_allowed_receives_no_byte'])
-  assert.deepEqual(mut((o) => { o.not_allowed.lines.push('x') }), ['client.report_names_digest_pid_and_server_sid'])
+  assert.deepEqual(mut((o) => { o.not_allowed.bytes = 1 }), ['client.not_allowed_receives_no_byte']); assert.deepEqual(mut((o) => { o.not_allowed.closed = false }), ['client.not_allowed_receives_no_byte'])
+  const OWN_FIRST = ['client.own_account_as_server_is_refused_before_opening']
+  assert.deepEqual(mut((o) => { o.own_server_sid.audits_after = 1 }), OWN_FIRST, 'the pipe was opened first'); assert.deepEqual(mut((o) => { o.own_server_sid.stdout = line('PIPE.SERVER_DACL_NOT_EXPECTED') }), OWN_FIRST)
+  assert.deepEqual(mut((o) => { o.cap_reuse.bytes = 1 }), ['cap.slot_is_reused_after_cut']); assert.deepEqual(mut((o) => { o.cap_reuse.connected = false }), ['cap.slot_is_reused_after_cut'])
+  assert.deepEqual(mut((o) => { o.not_allowed.connected = false }), ['client.not_allowed_receives_no_byte'], 'a client that never connected proves nothing')
   assert.deepEqual(mut((o) => { o.audits[0] = 'PIPE.CLIENT_NO_HELLO' }), ['client.not_allowed_is_audited'])
   assert.deepEqual(mut((o) => { o.audits[1] = 'PIPE.CLIENT_NOT_ALLOWED' }), ['client.wrong_expected_server_sid_wrote_nothing'])
   assert.deepEqual(mut((o) => { o.silent.elapsed_ms = 400 }), ['client.silent_is_cut_after_hello_deadline'])
@@ -164,8 +174,8 @@ function goodB() {
   const tags = ['dacl', 'xfer', 'limit', 'slow']; const down = pattern(1, XFER_DOWN)
   return { pipes: Object.fromEntries(tags.map((t) => [t, `\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-${t}`])), listening: Object.fromEntries(tags.map((t) => [t, { event: 'listening', helper_sha256: SHA, pipe: `\\\\.\\pipe\\patelrep-dh3-accept-0123abcd-${t}`, self_sid: OWN }])),
     peer_copies: { ok: true, problems: [] }, dacl: { frames_after_listening: 0 }, bad: false, refusals: { dacl: [], xfer: [], limit: [], slow: [] },
-    xfer: { admitted: true, open: { client_sid: PEER, client_pid: 777 }, up_received: true, up_ok: true, up_ms: 50, total_ms: 120, closed: true, down_expected_sha256: 'd'.repeat(64),
-      result: { down_sha256: 'd'.repeat(64), down_bytes: down.length, report: { event: 'connected', helper_sha256: SHA, server_pid: 1, server_sid: OWN }, dacl: { error: 'PIPE.UNREACHABLE' } } },
+    xfer: { admitted: true, open: { client_sid: PEER, client_pid: 777 }, serve_pid: 1, up_received: true, up_ok: true, up_ms: 50, total_ms: 120, closed: true, down_expected_sha256: 'd'.repeat(64),
+      result: { down_sha256: 'd'.repeat(64), down_bytes: down.length, report: { event: 'connected', helper_sha256: SHA, server_pid: 1, server_proof: 'pipe-owner-and-access-list', server_sid: OWN }, dacl: { error: 'PIPE.SERVER_ACCESS_DENIED' } } },
     limit: { admitted_two: true, opens_while_full: 2, peer_report: { third: { code: 'PIPE.UNREACHABLE' } }, reused: true }, slow: { admitted: true, cut: true, frames_sent_at_cut: 72, helper_alive: true } }
 }
 const B_CTX = { sha: SHA, own: OWN, peer: PEER }
@@ -180,7 +190,7 @@ test('pipe acceptance: Phase B passes only a complete good observation set and e
   assert.deepEqual(mut((b) => { b.xfer.admitted = false }), ['admission.allowed_sid_admitted'])
   assert.deepEqual(mut((b) => { b.xfer.up_ok = false }), ['peer_to_owner.1mib_digest'])
   assert.deepEqual(mut((b) => { b.xfer.result.down_sha256 = 'e'.repeat(64) }), ['owner_to_peer.1mib_digest'])
-  assert.deepEqual(mut((b) => { b.xfer.result.report.server_sid = PEER }), ['peer.report_names_digest_and_owner_sid'])
+  for (const f of [(r) => { r.server_sid = PEER }, (r) => { r.server_pid = 2 }, (r) => { r.server_proof = 'process-token' }, (r) => { delete r.server_proof }, (r) => { r.extra = 1 }]) assert.deepEqual(mut((b) => f(b.xfer.result.report)), ['peer.report_names_digest_pid_proof_and_owner_sid'])
   assert.deepEqual(mut((b) => { b.xfer.result.dacl = { connected: true } }), ['dacl.account_not_in_dacl_cannot_open'])
   assert.deepEqual(mut((b) => { b.dacl.frames_after_listening = 1 }), ['dacl.account_not_in_dacl_cannot_open'])
   assert.deepEqual(mut((b) => { b.limit.opens_while_full = 3 }), ['limit.third_connection_refused'])
@@ -191,4 +201,71 @@ test('pipe acceptance: Phase B passes only a complete good observation set and e
   assert.deepEqual(mut((b) => { b.refusals.xfer = ['PIPE.CLIENT_NOT_ALLOWED'] }), ['frames.well_formed_and_no_refusals_for_allowed_peer'])
   assert.deepEqual(mut((b) => { b.listening.slow.self_sid = PEER }), ['listening.all_four_pipes'])
   assert.deepEqual(failing(evaluatePhaseB({ pipes: {}, listening: {} }, B_CTX)).includes('listening.all_four_pipes'), true) // a Phase B that never got going passes nothing
+})
+
+// ------------------------------------------------------------------ acceptance-pipe-accounts-windows.mjs: three accounts. The course of the roles runs over a SIMULATED kernel (state files stand for pipes); no account and no real helper is involved.
+const ACC3 = { server: 'S-1-5-21-7-7-7-3001', client: 'S-1-5-21-7-7-7-3002', stranger: 'S-1-5-21-7-7-7-3003' }
+const DENY = (code) => `{"error":"${code}"}\n`
+function simulated(dir) {
+  const session = randomBytes(4).toString('hex'); const st = (ep) => path.join(dir, ep.replace(/[^a-z0-9-]/gi, '_'))
+  const base = kernelPipeStub(dir, { sids: Object.fromEntries(['ctl', 'raw', 'name', 'acc'].map((h) => [`pt-${session}-${h}`, ACC3.server])), controllerSid: ACC3.client })
+  // the stub plus: a name somebody else holds (.held = the refusal the real helper gives, empty = accepted), a live name (.live), and an answer that is written out before the stub ends
+  const src = readFileSync(base.path, 'utf8').replace("const a = process.argv.slice(2);", () => `const a = process.argv.slice(2); const st = require('path').join(${JSON.stringify(dir)}, a[2].replace(/[^a-z0-9-]/gi, '_'));
+if (fs.existsSync(st + '.held')) { const code = fs.readFileSync(st + '.held', 'utf8')
+  if (a[0] === 'serve') { const p = Buffer.from('{"error":"PIPE.NAME_SQUATTED_OR_INVALID"}'); const h = Buffer.alloc(9); h.write('X', 0, 'latin1'); h.writeUInt32BE(p.length, 5); fs.writeSync(1, Buffer.concat([h, p])); process.exit(2) }
+  fs.writeFileSync(st + '.seen', code ? '0' : '1'); if (code) { fs.writeSync(1, JSON.stringify({ error: code }) + '\\n'); process.exit(2) }
+  fs.writeSync(1, JSON.stringify({ event: 'connected', helper_sha256: self, server_pid: 1, server_proof: 'pipe-owner-and-access-list', server_sid: a[4] }) + '\\n'); setTimeout(() => process.exit(0), 5000); return }
+if (a[0] === 'serve') { fs.writeFileSync(st + '.live', ''); process.on('exit', () => fs.unlinkSync(st + '.live')) }`).replace("sock.on('close', () => process.exit(0))", "sock.on('close', () => process.stdout.write('', () => process.exit(0)))")
+    .replace("sock.once('data', (d) => {", "let said = false; sock.once('close', () => { if (!said) frame('A', id, J({ refused: 'PIPE.CLIENT_NO_HELLO' })) }); sock.once('data', (d) => { said = true") // a client that leaves without a hello
+  const helper = { path: path.join(dir, 'helper.cjs'), sha256: createHash('sha256').update(src).digest('hex') }; writeFileSync(helper.path, src)
+  for (const r of ['server', 'client', 'stranger']) mkdirSync(path.join(dir, r))
+  const C = { session, dir, accounts: ACC3, helper, old_helper: { path: path.join(dir, 'old.exe'), sha256: 'f'.repeat(64) } }; writeFileSync(path.join(dir, 'config.json'), JSON.stringify(C))
+  const objects = () => { const ids = {}; const make = (q) => { const s = st(q.name); const own = /^O:([^D]+)D:/.exec(q.sddl)[1]; writeFileSync(`${s}.held`, own !== ACC3.server ? 'PIPE.SERVER_NOT_EXPECTED_ACCOUNT' : q.sddl === accounts3.genuineSddl(ACC3.server, ACC3.client) ? '' : 'PIPE.SERVER_DACL_NOT_EXPECTED'); ids[q.id] = s; return { error: 0, sddl: q.sddl } }
+    return { close: () => {}, ask: async (q) => {
+      if (q.op === 'make') return make(q)
+      if (q.op === 'tries') return { made: 0, errors: { [q.name.endsWith('-f') ? 1307 : 5]: q.count } }
+      if (q.op === 'until') { let tries = 0; while (existsSync(`${st(q.name)}.live`)) { tries += 1; await new Promise((r) => setTimeout(r, 10)) } return { ...make(q), tries, errors: { 5: tries } } }
+      if (q.op === 'bytes') return { connected: existsSync(`${ids[q.id]}.seen`), bytes: Number(readFileSync(`${ids[q.id]}.seen`, 'utf8')), ended: true }
+      unlinkSync(`${ids[q.id]}.held`); unlinkSync(`${ids[q.id]}.seen`); return { dropped: true } } } }
+  const W = (role) => ({ objects, launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: dir }), helper: async (p, args) => { if (p !== C.old_helper) return { exit: 2, stdout: DENY('PIPE.SERVER_ACCESS_DENIED') }
+      await new Promise((r) => { const s = net.connect(args[2]); s.once('connect', () => s.destroy()); s.once('close', r) }); return { exit: 2, stdout: DENY('PIPE.SERVER_NOT_QUERYABLE') } }, // the old helper opened the pipe, then gave up
+
+    facts: () => ({ sid: ACC3[role], logon: `S-1-5-5-0-${Object.keys(ACC3).indexOf(role) + 10}`, groups: ['S-1-1-0', 'S-1-5-32-545', role === 'client' ? 'S-1-5-4' : 'S-1-5-3'], privileges: ['SeChangeNotifyPrivilege'] }) })
+  return { C, W }
+}
+const HOST = () => ({ privileges: { SeImpersonatePrivilege: ['S-1-5-19', 'S-1-5-20', 'S-1-5-32-544', 'S-1-5-6'], SeRestorePrivilege: ['S-1-5-32-544', 'S-1-5-32-551'], SeDebugPrivilege: ['S-1-5-32-544'], SeTakeOwnershipPrivilege: ['S-1-5-32-544'], SeAssignPrimaryTokenPrivilege: ['S-1-5-19', 'S-1-5-20'] },
+  accounts: accounts3.REAL_ACCOUNTS.map((name, i) => ({ name, sid: `S-1-5-21-7-7-7-${1010 + i}`, policy_sid: `S-1-5-21-7-7-7-${1010 + i}`, user: true })), groups: { 'S-1-5-32-544': ['S-1-5-21-7-7-7-500'], 'S-1-5-32-545': accounts3.REAL_ACCOUNTS.map((_, i) => `S-1-5-21-7-7-7-${1010 + i}`), 'S-1-5-32-551': [] }, services: Array.from({ length: 30 }, (_, i) => ({ name: `svc${i}`, sid: 'S-1-5-18' })) })
+
+test('pipe accounts: the three roles run to their end over a stub that applies NO Windows rule, and each broken observation fails its own check', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'v3z-acc3-'))
+  try {
+    const { C, W } = simulated(dir); await Promise.all(['server', 'stranger', 'client'].map((r) => accounts3.ROLES[r](C, W(r)).catch((e) => { accounts3.put(C, r, 'failed', { code: String(e?.code ?? e) }) })))
+    writeFileSync(path.join(dir, 'host.json'), JSON.stringify(HOST())); const good = accounts3.collect(dir); const bad = (x) => accounts3.judge(x).checks.filter((c) => !c.ok).map((c) => c.id)
+    assert.deepEqual(bad(good), []); assert.equal(accounts3.judge(good).ok, true)
+    const mut = (f) => { const x = structuredClone(good); f(x); return bad(x) }; const R = (x) => x.client.result; const S = (x) => x.server.result; const NOBODY = { server_sid: ACC3.stranger, server_pid: 1, server_proof: 'pipe-owner-and-access-list' }
+    for (const [id, f] of [
+      ['signin.accounts', (x) => { x.server.facts.sid = ACC3.stranger }], ['signin.three_different_sign_ins', (x) => { x.client.facts.logon = x.server.facts.logon }], ['signin.server_and_stranger_are_tasks', (x) => { x.server.facts.groups = ['S-1-5-4'] }],
+      ['signin.client_was_started_with_a_password', (x) => { x.client.facts.groups = ['S-1-5-3'] }], ['signin.none_is_service_or_administrator', (x) => { x.stranger.facts.groups.push('S-1-5-6') }], ['signin.none_is_service_or_administrator', (x) => { x.client.facts.groups.push('S-1-5-32-544') }],
+      ...accounts3.FORBIDDEN_PRIVILEGES.map((p) => ['signin.no_forbidden_privilege', (x) => { x.server.facts.privileges.push(p) }]), ['signin.no_forbidden_privilege', (x) => { x.client.facts.privileges = [] }],
+      ['control.old_helper_may_not_query_the_service', (x) => { R(x).old_helper.stdout = DENY('PIPE.UNREACHABLE') }], ['request.large_answer_from_the_proven_service', (x) => { R(x).request.server = NOBODY }], ['request.large_answer_from_the_proven_service', (x) => { R(x).request.body_sha256 = 'a'.repeat(64) }],
+      ['request.only_the_two_requests_reached_the_handler', (x) => { S(x).ctl_calls = 3 }], ['request.answered_again_after_the_old_helper', (x) => { R(x).request_after.ok = false }], ['raw.several_frames_and_a_clean_end', (x) => { R(x).raw.code = 'PIPE.X' }], ['raw.several_frames_and_a_clean_end', (x) => { R(x).raw.sha256 = 'a'.repeat(64) }],
+      ['raw.service_measured_the_client', (x) => { S(x).raw_received = 3 }], ['acceptance.complete_and_bound_to_the_service', (x) => { R(x).acceptance.service.measured_sid = ACC3.stranger }], ['acceptance.complete_and_bound_to_the_service', (x) => { R(x).acceptance.body_sha256 = null }], ['raw.several_frames_and_a_clean_end', (x) => { R(x).raw.bytes -= 1 }], ['raw.several_frames_and_a_clean_end', (x) => { R(x).raw.exit = null }], ['raw.service_measured_the_client', (x) => { S(x).raw_clients[0].client_sid = ACC3.stranger }],
+      ['acceptance.complete_and_bound_to_the_service', (x) => { R(x).acceptance.calls[0].served_by = ACC3.stranger }], ['acceptance.complete_and_bound_to_the_service', (x) => { R(x).acceptance.service.measured_by = null }], ['acceptance.the_service_recorded_it', (x) => { S(x).evidence[0].outcome = 'unknown' }],
+      ['wrong_account.refused', (x) => { R(x).wrong_account.authenticated = true }], ['wrong_account.request_is_never_sent', (x) => { R(x).wrong_account_request.code = 'TRANSPORT.TIMEOUT' }], ['service.refusals_are_exactly_the_clients_without_hello', (x) => { S(x).refusals.ctl.push('PIPE.CLIENT_NOT_ALLOWED') }],
+      ['service.still_alive_at_the_end', (x) => { S(x).alive.ctl = false }], ...accounts3.LIST_CASES.map(([k]) => [`list.${k}`, (x) => { const a = R(x).lists.find((l) => l.id === k); a.authenticated = !a.authenticated }]),
+      ...accounts3.LIST_CASES.map(([k]) => [`list.${k}`, (x) => { x.server['lists-got'].got.find((l) => l.id === k).bytes += 1 }]), ...accounts3.LIST_CASES.map(([k]) => [`list.${k}`, (x) => { const m = x.server['lists-made'].made.find((l) => l.id === k); m.sddl = `${m.sddl}(A;;FR;;;BU)` }]), ['squat.before_the_start_the_service_refuses', (x) => { x.stranger['took-1'].sddl = x.stranger['took-1'].sddl.replace(`O:${ACC3.stranger}`, `O:${ACC3.server}`) }], ['squat.in_a_restart_the_stranger_waits_for_the_name', (x) => { x.stranger['took-2'].errors = {} }],
+      ['list.no_list', (x) => { x.server['lists-got'].got.find((l) => l.id === 'no_list').connected = false }],
+      ['stranger.cannot_name_the_service_as_owner', (x) => { x.stranger.ready.forged_owner.made = 1 }], ['squat.before_the_start_the_service_refuses', (x) => { x.server['started-1'] = { ok: true, code: null } }], ['squat.before_the_start_the_client_refuses', (x) => { x.stranger['dropped-1'].bytes = 1 }],
+      ['squat.afterwards_the_service_works', (x) => { x.server['started-2'].ok = false }], ['stranger.cannot_add_an_instance', (x) => { x.stranger.joined.instances = { made: 1, errors: { 5: 19 } } }], ['stranger.cannot_open_the_pipe', (x) => { x.stranger.joined.entered.exit = 0 }],
+      ['stranger.the_service_answers_on', (x) => { S(x).name_calls = 1 }], ['squat.in_a_restart_the_stranger_waits_for_the_name', (x) => { x.stranger['took-2'].tries = 0 }], ['squat.in_a_restart_the_service_refuses', (x) => { x.server['started-3'].code = 'PIPE.HELPER_EXITED' }],
+      ['squat.in_a_restart_the_client_refuses', (x) => { R(x).name_taken_in_restart.code = 'PIPE.UNREACHABLE' }], ['roles.none_failed', (x) => { x.stranger.failed = { code: 'X' } }],
+      ['host.every_real_account_was_looked_at', (x) => { x.host.accounts.pop() }], ['host.every_real_account_was_looked_at', (x) => { x.host.accounts[0].policy_sid = ACC3.server }], ['host.every_real_account_was_looked_at', (x) => { x.host.accounts[5].user = false }], ['host.no_real_account_holds_a_forbidden_privilege', (x) => { x.host.privileges.SeTcbPrivilege = [x.host.accounts[3].sid] }],
+      ['host.no_real_account_holds_a_forbidden_privilege', (x) => { x.host.privileges.SeImpersonatePrivilege.push('S-1-5-3') }], ['host.no_real_account_holds_a_forbidden_privilege', (x) => { x.host.privileges.SeDebugPrivilege.push('Henil') }], ['host.no_real_account_holds_a_forbidden_privilege', (x) => { x.host.groups['S-1-5-32-551'].push(x.host.accounts[2].sid) }],
+      ['host.no_windows_service_runs_as_a_real_account', (x) => { x.host.services[4].sid = x.host.accounts[1].sid }], ['host.no_windows_service_runs_as_a_real_account', (x) => { x.host.services[4].sid = 'unknown' }], ['host.no_windows_service_runs_as_a_real_account', (x) => { x.host.services = [] }],
+    ]) assert.deepEqual(mut(f), [id])
+    assert.ok(mut((x) => { x.host.privileges = {} }).includes('host.user_rights_were_readable')); assert.ok(mut((x) => { x.host.groups['S-1-5-32-544'].push(x.host.accounts[0].sid) }).includes('host.no_real_account_is_an_administrator')); assert.ok(mut((x) => { x.host.groups = {} }).includes('host.groups_were_readable')); assert.ok(mut((x) => { x.host.groups['S-1-5-32-544'] = [] }).includes('host.groups_were_readable'))
+    assert.deepEqual(mut((x) => { x.client.result.acceptance = { complete: true } }), ['reports.malformed'])
+    const none = accounts3.judge({ config: C, host: null, server: {}, client: {}, stranger: {} }); assert.equal(none.ok, false); assert.deepEqual(none.checks.filter((c) => c.ok).map((c) => c.id), ['roles.none_failed'], 'a run that never happened proves nothing')
+    for (const f of [(c) => { c.session = 'X' }, (c) => { c.accounts.client = c.accounts.server }, (c) => { c.accounts.client = 'S-1-5-18' }, (c) => { c.old_helper = c.helper }, (c) => { c.extra = 1 }, (c) => { c.dir = 'relative' }]) { const c = structuredClone(C); f(c); assert.equal(accounts3.configProblems(c).length > 0, true); assert.equal(accounts3.judge({ ...good, config: c }).ok, false) }
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) }
 })

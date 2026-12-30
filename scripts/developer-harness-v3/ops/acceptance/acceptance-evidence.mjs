@@ -5,24 +5,27 @@
 import { createPublicKey, verify as edVerify } from 'node:crypto'
 import { digestOf } from '../../lib/canonical.mjs'
 import { grantMessage } from '../../transports/acceptance-scope.mjs'
-import { ACCEPTANCE_EVIDENCE_SCHEMA } from './acceptance-client.mjs'
+import { ACCEPTANCE_EVIDENCE_SCHEMA, ACCEPTANCE_EVIDENCE_VERSION } from './acceptance-client.mjs'
 
 export const STILL_REQUIRED = Object.freeze(['owner attestation of the run', 'independent review of the evidence', 'register-closure PR and human merge'])
+const MEASURED_BY = 'pipe-owner-and-access-list' // the only proof of the service's account this check knows (doc 92); written here on purpose, not taken from the transport it judges
 const RECORD_FIELDS = ['gate', 'baseline', 'policy_revision', 'runtime_closure', 'transport_pins_digest', 'helper_pins_digest', 'grant_id', 'principal_sid']
 
 /**
- * @param {{envelope:{grant:object, signature:object}, record:object, bodies:object[], serviceRows:object[]|null|undefined, trustRoot:{key_id:string, public_key:string}}} o
+ * @param {{envelope:{grant:object, signature:object}, record:object, bodies:object[], serviceRows:object[]|null|undefined, trustRoot:{key_id:string, public_key:string}, serviceSid:string}} o  serviceSid = the account of the
+ *   service in the SIGNED POLICY of the grant's revision, read there by the reviewer: `expected_sid` of the record is only what the client says it expected
  * @returns {{ok:true, status:'SERVICE_EVIDENCE_CONSISTENT', gate:string, closes_gate:false, still_required:string[]}|{ok:false, code:string}}
  */
-export function checkAcceptanceEvidence({ envelope, record, bodies, serviceRows, trustRoot }) {
+export function checkAcceptanceEvidence({ envelope, record, bodies, serviceRows, trustRoot, serviceSid }) {
   const no = (code) => ({ ok: false, code })
   try {
     const g = envelope?.grant; const s = envelope?.signature
     if (!g || !s || s.alg !== 'ed25519' || typeof trustRoot?.public_key !== 'string' || s.key_id !== trustRoot.key_id) return no('ACCEPTANCE_EVIDENCE.GRANT_NOT_OWNER_SIGNED')
     let signed = false; try { signed = edVerify(null, grantMessage(g), createPublicKey({ key: Buffer.from(trustRoot.public_key, 'base64'), format: 'der', type: 'spki' }), Buffer.from(String(s.value), 'base64')) } catch { signed = false }
     if (!signed) return no('ACCEPTANCE_EVIDENCE.GRANT_NOT_OWNER_SIGNED')
-    if (record?.schema !== ACCEPTANCE_EVIDENCE_SCHEMA || record.version !== 1 || RECORD_FIELDS.some((k) => record[k] !== g[k]) || record.grant_digest !== digestOf(envelope)) return no('ACCEPTANCE_EVIDENCE.RECORD_NOT_THE_GRANT')
+    if (record?.schema !== ACCEPTANCE_EVIDENCE_SCHEMA || record.version !== ACCEPTANCE_EVIDENCE_VERSION || RECORD_FIELDS.some((k) => record[k] !== g[k]) || record.grant_digest !== digestOf(envelope)) return no('ACCEPTANCE_EVIDENCE.RECORD_NOT_THE_GRANT')
     if (record.complete !== true || !Array.isArray(record.calls) || record.calls.length !== g.calls.length) return no('ACCEPTANCE_EVIDENCE.INCOMPLETE')
+    if (record.service?.measured_by !== MEASURED_BY || typeof record.service.measured_sid !== 'string' || record.service.measured_sid !== record.service.expected_sid || record.service.measured_sid !== serviceSid) return no('ACCEPTANCE_EVIDENCE.SERVICE_NOT_PROVEN')
     // the client's record alone is never enough: the service's own rows are required
     if (!Array.isArray(serviceRows) || serviceRows.length === 0) return no('ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISSING')
     if (serviceRows.length !== g.calls.length) return no('ACCEPTANCE_EVIDENCE.SERVICE_EVIDENCE_MISMATCH')
