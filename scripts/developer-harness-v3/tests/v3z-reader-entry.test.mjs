@@ -152,8 +152,8 @@ SCENARIOS.answers = async () => {
   const calls = [call('observe_main')]; const g = grantFor(f, 'G-INTENT-EVALUATOR', calls); const o = await accept(f, g, calls); assert.deepEqual([o.complete, o.sid, o.calls], [true, RUN, [['observe_main', 'answered', null]]], JSON.stringify(o.calls))
   const v = verifyRemoteObservation(o.bodies[0].observation, { policy: f.signed.policy, now: Date.now() }); assert.equal(v.ok, true, JSON.stringify(v.problems)); assert.equal(o.bodies[0].observation.signature.key_id, KEY_ID)
   const p = o.bodies[0].observation.payload; assert.deepEqual([p.subject, p.state, p.details.sha, p.policy_revision, p.reader_identity], ['ref:main', 'present', MAIN, f.signed.revision, 'delivery_verifier']); assert.ok(f.seen.includes(`GET /repos/${REPO}/git/ref/heads/main`), 'read by the reader itself')
-  const mc = [call('read_merge_strategy')]; const m = await accept(f, grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc), mc); assert.equal(m.complete, true, JSON.stringify(m.calls)); assert.equal(m.bodies[0].settings.default_branch, 'main')
-  assert.equal((await accept(f, grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc), mc, f.RD)).complete, false, 'the controller-facing endpoint never admits the acceptance principal')
+  const mc = [call('read_merge_strategy')]; const m = await accept(f, grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc), mc); assert.deepEqual(m.calls, [['read_merge_strategy', 'refused', 'MILESTONE.ABOVE_CEILING']], 'a gate of a later milestone')
+  assert.equal((await accept(f, grantFor(f, 'G-INTENT-EVALUATOR', calls), calls, f.RD)).complete, false, 'the controller-facing endpoint never admits the acceptance principal')
   await s.close(); s = await start(f); assert.equal(s.ok, true); assert.deepEqual((await accept(f, g, calls)).calls, [['observe_main', 'refused', 'ACCEPTANCE.CALL_REPLAYED']], 'used before the restart'); await s.close()
   for (const x of ['', '-wal', '-shm']) rmSync(`${f.P.state.acceptance}${x}`, { force: true }); assert.equal((await start(f)).code, 'SERVICE.READER_NOT_INITIALIZED:acceptance', 'a lost store never makes a used grant usable again')
   // without the owner's baseline there is no acceptance surface at all
@@ -166,8 +166,8 @@ SCENARIOS.evidence = async () => {
   const out = () => runReader([cfg, 'evidence'], { readTrustRoot: () => { throw new Error('not read') }, deps: f.deps }); const missing = { exit: 2, code: 'SERVICE.READER_NOT_INITIALIZED:acceptance' }
   assert.deepEqual(await out(), missing); assert.deepEqual([existsSync(P.stateDir), existsSync(P.evidence)], [false, false], 'nothing was made')
   assert.equal(initIt(f).ok, true); const none = await out(); assert.deepEqual([none.exit, none.out.rows], [0, []])
-  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); const calls = [call('observe_main')]; const mc = [call('read_merge_strategy')]; const g = grantFor(f, 'G-INTENT-EVALUATOR', calls); const m = grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc)
-  assert.equal((await accept(f, g, calls)).complete, true); assert.equal((await accept(f, m, mc)).complete, true); const e = await out(); assert.equal(e.exit, 0, JSON.stringify(e)); assert.deepEqual(read(P.evidence), e.out)
+  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); const calls = [call('observe_main')]; const g = grantFor(f, 'G-INTENT-EVALUATOR', calls); const m = grantFor(f, 'G-INTENT-EVALUATOR', calls)
+  assert.equal((await accept(f, g, calls)).complete, true); assert.equal((await accept(f, m, calls)).complete, true); const e = await out(); assert.equal(e.exit, 0, JSON.stringify(e)); assert.deepEqual(read(P.evidence), e.out)
   assert.deepEqual([e.out.schema, e.out.version, e.out.account], ['patelrep.developer-harness-v3.reader-acceptance-rows', 1, 'dh3-reader']); assert.deepEqual(e.out.rows.map((r) => [r.grant_id, r.call_index, r.outcome]), [g, m].map((x) => [x.grant.grant_id, 0, 'answered']).sort((a, b) => (a[0] < b[0] ? -1 : 1)), 'the rows of every grant')
   assert.ok(!readFileSync(P.evidence, 'utf8').includes(MAIN), 'digests and codes only, never an answer')
   assert.equal(read(P.status).state, 'serving', 'the export leaves the status of the serving process alone'); assert.deepEqual((await accept(f, g, calls)).calls, [['observe_main', 'refused', 'ACCEPTANCE.CALL_REPLAYED']], 'the service goes on, and a used call stays used')
@@ -181,6 +181,7 @@ SCENARIOS.noledger = async () => {
   // the reader's issuer over the object that is no ledger: an operation that needs the ledger refuses (never an answer, never an exception), and a git fact is not composed either
   const f = fixture(); const git = createReaderGitFacts({ candidate: () => ({ ok: false, code: 'FACTS.NOT_COMPOSED' }) })
   const asm = assembleReader({ admission: OPEN, config: { repository: REPO, appId: 123, installationId: 77, privateKeyFile: f.P.appKey, policyPin: f.signed.revision, account: 'dh3-reader' }, keyHandle: accountKeyHandle({ keyDir: f.keyDir, keyId: KEY_ID }), stateDir: f.P.stateDir, clientVerifier: { verify: async () => ({ ok: true }) }, fetchImpl: github([]) }); assert.equal(asm.ok, true, JSON.stringify(asm.problems))
+  assert.equal((await asm.mergeSettings({})).default_branch, 'main', 'the merge settings as THIS assembly reads them (their acceptance gate is above the ceiling)')
   const issuer = asm.createIssuer({ policy: f.signed.policy, keyDir: f.keyDir, ledger: unreadableLedger(), storeFile: f.P.state.issuer, gitFacts: git, revocationWitness: new RevocationWitness(f.P.state.witness) })
   try {
     assert.equal((await asm.refresh()).ok, true); assert.equal((await issuer.handle('observe_main', {})).ok, true)

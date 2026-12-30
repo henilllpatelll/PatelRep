@@ -525,6 +525,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     if (end.verified !== true && r.job.alive()) end = await r.job.terminate({ timeoutMs: cfg.jobTimeoutMs }).catch(() => ({ verified: false }))
     if (end.verified !== true) S.tests.job = r.job // Gamma S8 (T2): a test job whose end is not host-proven keeps the tests ACTIVE (no session, no other test) until stop_worker proves the worker stopped
     const clean = await guestClean(); S.tests.lastVerified = end.verified === true && clean
+    if (r.aborted === true || signal?.aborted) throw uncertain('TESTS.ABORTED') // stopped from outside: its end was proven (or is held) above, but it is no test result, neither passed nor failed
     return { status: Number.isSafeInteger(r.status) ? r.status : null, signal: typeof r.signal === 'string' ? r.signal.slice(0, 20) : null, timed_out: r.timed_out === true, counts: parseTestCounts(r.output), reaper: { job_verified: end.verified === true, guest_clean: clean } }
   }
   async function withTests(t, fn) {

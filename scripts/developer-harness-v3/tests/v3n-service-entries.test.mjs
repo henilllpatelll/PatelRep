@@ -25,13 +25,13 @@ const entry = (mode) => new Promise((resolve) => {
 
 test('E-13 reader live entry: runtime validated against the signed pin, the reader assembly in its own account, the controller surface and — only when configured — the acceptance surface through the pinned helper; acceptance reads are the reader\'s own, observe_main never unsigned', async () => {
   const s = await entry('reader'); assert.equal(s.ok, true, brief(s)); assert.equal(s.acceptance, true)
-  assert.equal(s.merge.complete, true, JSON.stringify(s.merge)); assert.equal(s.merge.measured, s.reader_sid, 'the reader account, measured by the pinned helper')
-  assert.equal(s.merge.bodies[0].settings.default_branch, 'main'); assert.equal(typeof s.merge.bodies[0].verdict, 'object', 'the reader\'s own read and the trusted contract\'s judgment')
+  assert.equal(s.main.complete, true, JSON.stringify(s.main)); assert.equal(s.main.measured, s.reader_sid, 'the reader account, measured by the pinned helper')
+  assert.equal(s.main.bodies[0].main, 'a'.repeat(40), 'the reader\'s own read'); assert.deepEqual(s.merge.calls, [['read_merge_strategy', 'refused', 'MILESTONE.ABOVE_CEILING']], 'a gate of a later milestone')
   assert.deepEqual(s.rows, ['answered'], 'the service\'s own evidence row')
-  assert.ok(s.github.some((x) => x === 'POST /app/installations/77/access_tokens') && s.github.includes('GET /repos/henilllpatelll/PatelRep/rulesets/11'), 'read with the reader account\'s OWN App credential')
+  assert.ok(s.github.some((x) => x === 'POST /app/installations/77/access_tokens') && s.github.includes('GET /repos/henilllpatelll/PatelRep/git/ref/heads/main') && !s.github.some((x) => x.includes('/rulesets')), 'read with the reader account\'s OWN App credential')
   assert.deepEqual(s.observe.calls, [['observe_main', 'failed', 'READER.ISSUER_NOT_CONFIGURED']], 'no issuer configured: after a fresh read, observe_main is refused by the entry\'s issuer stand-in, never answered unsigned')
   assert.equal(s.controller_surface.complete, false, 'the controller-facing endpoint never admits the acceptance principal'); assert.notEqual(s.controller_surface.calls[0]?.[1], 'answered')
-  const none = await entry('reader-none'); assert.equal(none.ok, true, brief(none)); assert.equal(none.acceptance, false); assert.equal(none.merge.complete, false, 'no acceptance surface unless configured')
+  const none = await entry('reader-none'); assert.equal(none.ok, true, brief(none)); assert.equal(none.acceptance, false); assert.equal(none.main.complete, false, 'no acceptance surface unless configured')
   const np = await entry('reader-no-principal'); assert.deepEqual([np.ok, np.code], [false, 'ACCEPTANCE.PRINCIPAL_NOT_PROVISIONED'], 'configured but not servable: nothing is served')
   const bi = await entry('reader-bad-issuer'); assert.deepEqual([bi.ok, bi.code], [false, 'READER.POLICY_NOT_PINNED'], 'the reader issuer only under the pinned policy')
 })

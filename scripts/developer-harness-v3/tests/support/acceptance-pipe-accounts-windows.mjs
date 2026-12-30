@@ -27,8 +27,8 @@ import { accountEndpoint, createIpcClient } from '../../transports/ipc-client.mj
 import { SERVER_PROOF, clientIdentityOf, createPipeConnector, servePipe, servePipeAccountService, serverIdentityOf } from '../../transports/pipe-helper.mjs'
 import { HEX64, SID_RE, helperEnv, sha256, sleep } from '../../native/acceptance-pipe-peer-windows.mjs'
 
-const ROLE = 'delivery_verifier'; const BASELINE = 'c'.repeat(40); const GATE = 'G-MERGE-STRATEGY-VERIFIED'
-const CALLS = Object.freeze([{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }])
+const ROLE = 'delivery_verifier'; const BASELINE = 'c'.repeat(40); const GATE = 'G-INTENT-EVALUATOR'
+const CALLS = Object.freeze([{ port: 'acceptance_reader', op: 'observe_main', args: {} }])
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const fail = (code, tool) => Object.assign(new Error(code), { code, tool })
@@ -146,7 +146,7 @@ export async function runServer(C, W = LIVE) {
   try {
     const ctl = must(await service(N.ctl, 'ctl'), 'CTL'); open.push(ctl)
     const raw = must(await servePipe({ authority: K.authority, role: ROLE, endpoint: N.raw, launcher: W.launcher, onConnection: (c) => { seen.raw_clients.push(clientIdentityOf(c)); c.on('data', (d) => { seen.raw_received += d.length; c.end(rawAnswer()) }) } }), 'RAW'); open.push(raw)
-    const acc = must(await serveAcceptance({ authority: Q.authority, policy: Q.s.policy, role: ROLE, handlers: {}, extraHandlers: { read_merge_strategy: async () => { seen.acceptance_calls += 1; return { status: 200, body: reply('acceptance') } } },
+    const acc = must(await serveAcceptance({ authority: Q.authority, policy: Q.s.policy, role: ROLE, handlers: {}, extraHandlers: { observe_main: async () => { seen.acceptance_calls += 1; return { status: 200, body: reply('acceptance') } } },
       storeFile: path.join(C.dir, 'server', 'acceptance.sqlite'), baseline: BASELINE, launcher: W.launcher, endpointFor: () => N.acc }), 'ACC'); open.push(acc)
     put(C, 'server', 'ready', { controller: { envelope: K.s.envelope, root: K.s.plainRoot }, acceptance: { envelope: Q.s.envelope, root: Q.s.plainRoot }, grant })
 

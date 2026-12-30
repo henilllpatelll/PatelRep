@@ -105,6 +105,19 @@ export class JobChannel extends EventEmitter {
 }
 
 /**
+ * Wait for the end of a test job: its channel closed, its time ran out, or `signal` fired (a cancel, a deadline, the end of the policy or of the activation record). In the last two cases the job is told to end and the
+ * wait is over at once; whether it ended is proven by the caller through the job handle, never here. @returns {Promise<'closed'|'timeout'|'aborted'>}
+ */
+export function channelEnd(ch, { timeoutMs, signal = null }) {
+  return new Promise((resolve) => {
+    const over = (how) => { clearTimeout(t); signal?.removeEventListener('abort', stop); resolve(how) }
+    const stop = () => { ch.kill(); over('aborted') }
+    const t = setTimeout(() => { ch.kill(); over('timeout') }, timeoutMs); ch.once('close', () => over('closed'))
+    if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true })
+  })
+}
+
+/**
  * @param {{authority:object, W:object, cfg:{name:string, ram_mb:number, cpus:number, accel:string, ssh_port?:number}, L:{qemu:string, qemuImg:string}, hostDir:string, golden:{path:string, sealedFile:string},
  *          candidateBuilder?:Function, attestationFacts:Function, plan:Function}} o
  */
@@ -158,11 +171,12 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
       const job = serializedJob(j.job) // Gamma S8 (T2): the channel and the handlers share ONE serialized helper conversation and its first proof
       return { ok: true, job, child: new JobChannel(job, j.out) }
     },
-    async runInJob({ jobId, argv, cwd, timeoutMs, env }) {
+    async runInJob({ jobId, argv, cwd, timeoutMs, env, signal = null }) {
+      if (signal?.aborted) return { ok: false, code: 'TESTS.ABORTED' } // nothing was started
       const j = await inJob({ jobId, guestCommand: testCommand({ env, cwd, argv, timeoutS: Math.ceil(timeoutMs / 1000) }) }); if (!j.ok) return j
       const job = serializedJob(j.job); const ch = new JobChannel(job, j.out); let output = ''; ch.stdout.on('data', (d) => { if (output.length < 1024 * 1024) output += String(d) })
-      const timedOut = await new Promise((r) => { const t = setTimeout(() => { ch.kill(); r(true) }, timeoutMs + 20_000); ch.once('close', () => { clearTimeout(t); r(false) }) })
-      const status = ch.code; return { ok: true, job, status, signal: null, timed_out: timedOut || status === 124 || status === 137 || ch.reason === 'OUTPUT_LIMIT', output }
+      const end = await channelEnd(ch, { timeoutMs: timeoutMs + 20_000, signal })
+      const status = ch.code; return { ok: true, job, status, signal: null, aborted: end === 'aborted', timed_out: end === 'timeout' || status === 124 || status === 137 || ch.reason === 'OUTPUT_LIMIT', output }
     },
     vm: Object.freeze({
       async record() { return vm?.record ?? null },

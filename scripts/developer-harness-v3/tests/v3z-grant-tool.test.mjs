@@ -55,11 +55,14 @@ const CALLS = {
   'G-LIVE-ADAPTER': [call('worker_lifecycle', 'ensure_worker', { task_id: T }), call('worker_lifecycle', 'worker_liveness'), call('session_execution', 'run_unit', { task_id: T, execution_id: `${T}-x1`, stage: 'implementing' })],
   'G-LIVE-RECOVERY-ADAPTERS': [call('worker_lifecycle', 'stop_worker')],
 }
+/** the gates of later milestones: no grant under the ceiling M1 */
+const ABOVE = ['G-PRODUCTION-READER', 'G-MERGE-STRATEGY-VERIFIED']
 
 test('grant tool: for every gate, the signed grant is the one the owner was shown and the one the service accepts; every fact but the calls and the baseline comes from the signed policy', async () => {
   assert.deepEqual(Object.keys(CALLS).sort(), Object.keys(ACCEPTANCE_GATES).sort(), 'every gate is covered')
   const ids = new Set()
   for (const [gate, calls] of Object.entries(CALLS)) {
+    if (ABOVE.includes(gate)) { await refusedUnasked({ req: request({ gate, calls }) }, 3, 'REQUEST_INVALID', 'MILESTONE.ABOVE_CEILING'); continue } // the owner is never asked for it
     const r = await tool({ req: request({ gate, calls }) }); assert.equal(r.code, 0, `${gate}: ${r.err}`)
     const g = r.envelope.grant; const v = judge(r.envelope); assert.deepEqual([v.ok, v.principal], [true, ACC], `${gate}: ${v.code}`); ids.add(g.grant_id)
     assert.deepEqual({ ...deploymentIdentity(A) }, { policy_revision: g.policy_revision, runtime_closure: g.runtime_closure, transport_pins_digest: g.transport_pins_digest, helper_pins_digest: g.helper_pins_digest })
@@ -68,7 +71,7 @@ test('grant tool: for every gate, the signed grant is the one the owner was show
     assert.ok(r.err.includes(`SIGNED BYTES SHA256: ${sha256(grantMessage(g))}\n`), 'the digest shown is the digest of the signed bytes'); assert.ok(r.err.includes(`  ${grantMessage(g).toString('utf8').split('\n')[1]}\n`), 'the signed text was shown')
     assert.ok(r.err.includes(`type exactly:  SIGN GRANT ${sha256(grantMessage(g)).slice(0, 16)} ${gate}\n`)); assert.ok(r.err.includes(`SIGNED GRANT ${g.grant_id}\n`))
   }
-  assert.equal(ids.size, Object.keys(CALLS).length, 'every grant has its own id')
+  assert.equal(ids.size, Object.keys(CALLS).length - ABOVE.length, 'every grant has its own id')
 })
 
 test('grant tool display: accounts, window, root key and every call with its COMPLETE arguments; text from the request cannot move or hide anything; an operation that changes something says so', async () => {
@@ -109,7 +112,7 @@ test('grant tool policy: it must be signed by the root it names, unchanged and v
 })
 
 test('acceptance request: exact shape, a known gate, and only calls that gate allows, as often and with such arguments as it allows; the tool refuses every other request before the owner is asked', async () => {
-  for (const [gate, calls] of Object.entries(CALLS)) assert.equal(acceptanceRequestProblem(request({ gate, calls })), null, gate)
+  for (const [gate, calls] of Object.entries(CALLS)) assert.equal(acceptanceRequestProblem(request({ gate, calls })), ABOVE.includes(gate) ? 'MILESTONE.ABOVE_CEILING' : null, gate)
   const M = 'ACCEPTANCE.REQUEST_MALFORMED'; const bad = (over, code = M) => [request(over), code]
   const cases = [bad({ schema: 'x' }), bad({ version: 2 }), bad({ principal_sid: ACC }), bad({ not_after: NOW }), bad({ baseline: 'main' }), bad({ baseline: [BASE] }), bad({ policy_revision: [S.revision] }), bad({ gate: ['G-REMOTE-READER'] }), bad({ calls: [] }), bad({ calls: {} }),
     bad({ calls: [{ ...VIEW, args: [] }] }), bad({ calls: [{ ...VIEW, port: ['remote_reader'] }] }), bad({ calls: [{ ...VIEW, call_digest: 'a'.repeat(64) }] }), bad({ calls: [{ port: 'remote_reader', op: 'read_view' }] }), bad({ calls: Array(33).fill(VIEW) }), bad({ calls: [call('remote_reader', 'read_view', { n: -0 })] }),

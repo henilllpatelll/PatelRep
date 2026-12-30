@@ -2,6 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { EventEmitter, getEventListeners } from 'node:events'
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
@@ -15,6 +16,10 @@ import { createAccountService } from '../transports/account-service.mjs'
 import { openAdmission, serviceAdmission } from '../transports/activation-guard.mjs'
 import { FRAME_VERSION, FrameDecoder, MAX_REQUEST_FRAME_BYTES, MAX_RESPONSE_FRAME_BYTES, encodeFrame } from '../transports/frame.mjs'
 import { createIpcClient } from '../transports/ipc-client.mjs'
+import { loadPolicyForRoles } from '../transports/service-common.mjs'
+import { createSupervisorHandlers } from '../transports/supervisor/supervisor-handlers.mjs'
+import { channelEnd } from '../transports/supervisor/vm-backend.mjs'
+import { inertWorker } from './support/inert-worker.mjs'
 import { makeSignedPolicy } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -96,4 +101,40 @@ test('STATIC: only the two live entries open an admission, and only a test hands
   const users = (re) => files.filter((f) => re.test(code(f))).sort(); assert.deepEqual(users(/\bserviceAdmission\(/), ['transports/activation-guard.mjs']); assert.deepEqual(users(/\bopenAdmission\(\{ loaded: L\.loaded, authority: A, trustRoot, P \}\)/), ['transports/reader/reader-entry.mjs', 'transports/service-entry.mjs'])
   assert.deepEqual(users(/openServiceActivationStore\(/), ['transports/activation-guard.mjs']); assert.deepEqual(users(/\bcheck: (async )?\(/).filter((f) => f.startsWith('transports/')), [], 'no service brings an answer of its own')
   for (const f of ['transports/supervisor/supervisor-main.mjs', 'transports/reader/reader-main.mjs']) assert.doesNotMatch(code(f), /admission|deps/)
+})
+
+test('a role above the milestone ceiling gets no authority: refused before anything is read, whatever else is asked for with it', () => {
+  const nothing = new Proxy({}, { get: (_, k) => { throw new Error(`read: ${String(k)}`) } }); const load = (roles) => loadPolicyForRoles({ config: nothing, trustRoot: {}, P: nothing, roles })
+  for (const r of ['merge', 'production_release', 'production_recovery', 'no_such_role']) for (const roles of [[r], ['delivery_verifier', r]]) assert.deepEqual(load(roles), { ok: false, code: `MILESTONE.ABOVE_CEILING:${r}` })
+  for (const roles of [['worker_supervisor', 'review_supervisor'], ['delivery_verifier'], ['acceptance_client', 'delivery_verifier'], ['publisher'], ['notifier']]) assert.deepEqual(load(roles), { ok: false, code: 'SERVICE.TRUST_ROOT_REFUSED' }, 'at or below it: the next check decides')
+})
+
+test('the end of a test job: closed, out of time or stopped by the signal; the last two end the job, and no listener is left behind', async () => {
+  const world = () => { const ch = new EventEmitter(); ch.kills = 0; ch.kill = () => { ch.kills += 1 }; const ac = new AbortController(); return { ch, ac, left: () => getEventListeners(ac.signal, 'abort').length } }
+  const a = world(); const pa = channelEnd(a.ch, { timeoutMs: 10_000, signal: a.ac.signal }); assert.equal(a.left(), 1); a.ch.emit('close', 0, null); assert.deepEqual([await pa, a.ch.kills, a.left()], ['closed', 0, 0])
+  const b = world(); assert.deepEqual([await channelEnd(b.ch, { timeoutMs: 20, signal: b.ac.signal }), b.ch.kills, b.left()], ['timeout', 1, 0])
+  const c = world(); const pc = channelEnd(c.ch, { timeoutMs: 10_000, signal: c.ac.signal }); c.ac.abort(); assert.deepEqual([await pc, c.ch.kills], ['aborted', 1], 'at once, without waiting for the channel')
+  const d = world(); d.ac.abort(); assert.deepEqual([await channelEnd(d.ch, { timeoutMs: 10_000, signal: d.ac.signal }), d.ch.kills], ['aborted', 1], 'fired before the wait began')
+  const e = world(); const pe = channelEnd(e.ch, { timeoutMs: 10_000 }); e.ch.emit('close', 0, null); assert.equal(await pe, 'closed', 'a caller without a signal')
+  // the real backend cannot run here (it needs the installed helpers and a VM): its source must hand the signal on and refuse a call that was stopped before the job exists
+  const src = readFileSync(path.join(V3, 'transports/supervisor/vm-backend.mjs'), 'utf8'); const run = src.slice(src.indexOf('async runInJob(')); const body = run.slice(0, run.indexOf('\n    },'))
+  assert.match(body, /channelEnd\(ch, \{ timeoutMs: timeoutMs \+ 20_000, signal \}\)/); assert.match(body, /aborted: end === 'aborted', timed_out: end === 'timeout'/); assert.ok(body.indexOf("if (signal?.aborted) return { ok: false, code: 'TESTS.ABORTED' }") > 0 && body.indexOf('TESTS.ABORTED') < body.indexOf('inJob({'))
+})
+
+test('a stopped test run is no result: the unit ends on the signal, its end is proven, nothing is passed or failed, and the tests are free again', async (t) => {
+  const f = inertWorker(); t.after(() => f.close()); const node = (code) => ({ argv: [process.execPath, '-e', code], cwd: '.', timeout_ms: 60_000 }); const long = 'setTimeout(() => {}, 40_000)'
+  const h = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan: { units: { quick: node('0'), long: node(long) } }, custody: f.custody() }); const w = h.worker_supervisor
+  const ctx = () => { const ac = new AbortController(); return { ac, x: { signal: ac.signal, generation: 1 } } }; const free = async () => (await w.worker_tests.verify_tests_stopped({}, ctx().x)).body.verified
+  await w.worker_lifecycle.ensure_worker({ task_id: 't1' }, ctx().x); await w.worker_git.prepare_worktree({ task_id: 't1', snapshot_ref: null, readonly: false }, ctx().x)
+  const jobs = []; const run = f.backend.runInJob; let started = null; f.backend.runInJob = async (o) => { jobs.push(o.jobId); started?.(jobs.length); return run(o) }
+  const aborted = (certain) => (e) => { assert.deepEqual([e.code, e.certain === true], ['TESTS.ABORTED', certain]); return true }
+  // while a unit runs
+  const a = ctx(); started = () => setTimeout(() => a.ac.abort(), 300); const t0 = Date.now(); await assert.rejects(w.worker_tests.run_test_unit({ task_id: 't1', unit: 'long' }, a.x), aborted(false)); assert.ok(Date.now() - t0 < 20_000, 'not at its own timeout'); assert.equal(await free(), true, 'its end was proven')
+  // before it starts: certain, no job
+  started = null; const b = ctx(); b.ac.abort(); await assert.rejects(w.worker_tests.run_test_unit({ task_id: 't1', unit: 'quick' }, b.x), aborted(true)); await assert.rejects(w.worker_tests.run_tests({ task_id: 't1' }, b.x), aborted(true), 'nothing ran')
+  // a whole run, stopped while the first unit proves its end: that unit is no result either, and the second never starts
+  const c = ctx(); jobs.length = 0; const real = f.backend.guestProcesses; f.backend.guestProcesses = async () => { if (jobs.length) c.ac.abort(); return real() }
+  await assert.rejects(w.worker_tests.run_tests({ task_id: 't1' }, c.x), aborted(false)); f.backend.guestProcesses = real; assert.equal(jobs.length, 1, 'the second unit was not started'); assert.equal(await free(), true)
+  // and an undisturbed unit still answers
+  const u = (await w.worker_tests.run_test_unit({ task_id: 't1', unit: 'quick' }, ctx().x)).body; assert.deepEqual([u.status, u.timed_out, u.reaper.job_verified], [0, false, true])
 })

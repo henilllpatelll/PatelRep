@@ -108,11 +108,13 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
       // conversation at a time and the FIRST proof kept and answered to every later waitEmpty / terminate (the raw driver handle answers a second call NATIVE.JOB_ALREADY_FINISHED instead)
       return { ok: true, child: c, job: serializedJob({ alive: j.alive, closeWithoutProof: () => j.closeWithoutProof(), waitEmpty: (o) => (K.waitEmptyFails ? Promise.resolve({ verified: false, code: 'TEST.NO_PROOF' }) : j.waitEmpty(o)), terminate: (o) => { c.kill(); return K.terminateFails ? Promise.resolve({ verified: false, code: 'TEST.NO_PROOF' }) : j.terminate(o) } }) }
     },
-    async runInJob({ jobId, argv, cwd }) {
+    async runInJob({ jobId, argv, cwd, signal: stop = null }) {
+      if (stop?.aborted) return { ok: false, code: 'TESTS.ABORTED' } // as the real backend: nothing was started
       const j = await job(jobId); if (!j.ok) return j
       const c = track(spawn(argv[0], argv.slice(1), { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })); let output = ''; c.stdout.on('data', (d) => { output += d }); c.stderr.on('data', () => {})
-      const [status, signal] = await new Promise((r) => c.once('exit', (s, g) => r([s, g])))
-      return { ok: true, job: serializedJob(j), status, signal, timed_out: false, output } // Gamma S11: the production wrapper (vm-backend.mjs runInJob)
+      let aborted = false; const end = () => { aborted = true; c.kill() }; if (stop?.aborted) end(); else stop?.addEventListener('abort', end, { once: true })
+      const [status, signal] = await new Promise((r) => c.once('exit', (s, g) => r([s, g]))); stop?.removeEventListener('abort', end)
+      return { ok: true, job: serializedJob(j), status, signal, aborted, timed_out: false, output } // Gamma S11: the production wrapper (vm-backend.mjs runInJob)
     },
     vm: {
       async record() { return vm?.record ?? null },

@@ -70,10 +70,11 @@ try {
     if (r.ok) {
       const rs = A.provisioning.roles.delivery_verifier.sid
       out.reader_sid = rs
+      out.main = await run('G-REMOTE-READER', [{ port: 'release_range', op: 'read_main', args: {} }], `${RD}-acceptance`, rs)
       out.merge = await run('G-MERGE-STRATEGY-VERIFIED', [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }], `${RD}-acceptance`, rs)
       out.observe = await run('G-INTENT-EVALUATOR', [{ port: 'acceptance_reader', op: 'observe_main', args: {} }], `${RD}-acceptance`, rs)
-      out.controller_surface = await run('G-MERGE-STRATEGY-VERIFIED', [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }], RD, rs) // the controller-facing endpoint admits only the controller
-      if (r.acceptance) out.rows = r.acceptance.evidence(out.merge.grant_id).map((x) => x.outcome)
+      out.controller_surface = await run('G-REMOTE-READER', [{ port: 'release_range', op: 'read_main', args: {} }], RD, rs) // the controller-facing endpoint admits only the controller
+      if (r.acceptance) out.rows = r.acceptance.evidence(out.main.grant_id).map((x) => x.outcome)
       out.github = gh
     }
   } else {
