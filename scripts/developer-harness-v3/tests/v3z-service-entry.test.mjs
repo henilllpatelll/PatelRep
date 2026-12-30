@@ -373,8 +373,15 @@ test('expiry guard (C-M1): after the policy expires a request carrying deadline_
 test('expiry guard (timer race): a handler ended by the expiry timer is refused even when the clock still reads just before the expiry', async () => {
   const now = 1_000_000; const g = expiryGuard({ fence: null, notAfter: now + 20, clock: () => now, handlers: { p: {
     hang: async (a, ctx) => { await new Promise((r) => { ctx.signal.addEventListener('abort', r, { once: true }); setTimeout(r, 1000) }); return { status: 200 } }, quick: async () => ({ status: 200 }) } } })
-  await assert.rejects(g.handlers.p.hang({}), (e) => e.code === 'SERVICE.EXPIRED' && e.certain === true)
+  await assert.rejects(g.handlers.p.hang({}), (e) => e.code === 'SERVICE.EXPIRED' && !('certain' in e), 'the handler ran: never "certainly nothing happened"')
   assert.deepEqual(await g.handlers.p.quick({}), { status: 200 }, 'an answer given before the timer fires is kept')
+})
+
+test('expiry guard: a write that was carried out while the policy expired is answered as uncertain; only a handler that was never entered is a certain refusal', async () => {
+  let effects = 0; let now = 1000; const g = expiryGuard({ fence: null, notAfter: 5000, clock: () => now, handlers: { p: { write: async () => { effects += 1; now = 5000; return { status: 200, body: {} } }, own: async () => { throw Object.assign(new Error('x'), { code: 'HANDLER.REFUSED', certain: true }) } } } })
+  await assert.rejects(g.handlers.p.own({}), (e) => e.code === 'HANDLER.REFUSED' && e.certain === true, 'a refusal of the handler itself keeps its own mark')
+  await assert.rejects(g.handlers.p.write({}), (e) => e.code === 'SERVICE.EXPIRED' && !('certain' in e)); assert.equal(effects, 1)
+  await assert.rejects(g.handlers.p.write({}), (e) => e.code === 'SERVICE.EXPIRED' && e.certain === true); assert.equal(effects, 1, 'after the expiry the handler is not entered')
 })
 
 test('everything the service executes or trusts (F3) and the acceptance surface (F6): the gate checks QEMU, its DLL directory, the image and the seal; the acceptance handlers expire too', async () => {
