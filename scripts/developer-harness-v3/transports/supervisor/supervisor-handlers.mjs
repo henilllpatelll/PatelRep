@@ -84,7 +84,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   const cfg = { ...SUPERVISOR_DEFAULTS, ...config }
   if (!plain(testPlan) || !plain(testPlan.units) || !Object.keys(testPlan.units).length || Object.keys(testPlan.units).length > 200) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
   for (const [id, u] of Object.entries(testPlan.units)) if (!/^[A-Za-z0-9._-]{1,120}$/.test(id) || !plain(u) || !Array.isArray(u.argv) || !u.argv.length || !u.argv.every((x) => typeof x === 'string' && !x.includes('\0')) || !/^(\/|[A-Za-z]:\\)/.test(u.argv[0]) /* absolute: never a search-path lookup */ || !relPath(u.cwd) || !Number.isSafeInteger(u.timeout_ms) || u.timeout_ms < 1000 || u.timeout_ms > 30 * 60_000) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
-  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, controllerOps: 0, effects: 0, stops: new Set() }
+  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, controllerOps: 0, effects: 0, stops: new Set(), stopRun: null, stopCount: 0, boot: null, vmOwner: null }
   const assembler = new PromptArtifactAssembler({ maxOpen: 8 })
   const git = async (cwd, a, o = {}) => { const r = await B.git(cwd, [...HARDENING, ...a], o); if (!r || !Number.isSafeInteger(r.code) && r.code !== null) throw uncertain('GIT.UNAVAILABLE'); return r }
   const gitOk = async (cwd, a, o) => { const r = await git(cwd, a, o); if (r.code !== 0) throw uncertain('GIT.COMMAND_FAILED'); return r.stdout }
@@ -103,6 +103,34 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   }
   /** the admitted instance is gone or no longer identified: its worktrees will not survive the next boot, so its custody ends here (not-preserved work then blocks every boot: worker-custody.mjs) */
   function lost(reason) { try { custody.endInstance({ reason }) } catch { /* the journal keeps the instance live; the next load or boot ends it with the same result */ } }
+  /**
+   * The ONE worker stop (stop_worker answers it): a stop in progress is JOINED (one VM termination, one answer for every caller). Its first synchronous step, with nothing awaited before it, closes the worker to new
+   * units and tests; a boot in its critical section (custody mark until the instance is admitted) ends first, so a stop never runs beside a boot; a stop that throws leaves no admitted instance behind.
+   */
+  function stopWorker() {
+    if (S.stopRun !== null) return S.stopRun
+    // Gamma S11 (Opus F1): in the stop's FIRST synchronous step, before anything is awaited, the worker is closed to new units and tests (S.stops, refused on entry and in every reservation step) and every
+    // session is ended (a unit still preparing never reserves: SESSION_ENDED, even if the VM stop below fails). No unit can then take a slot this stop's endJob releases, and an earlier unit's late
+    // completion (whose kept proof the production job wrapper answers again) finds no newer reservation to free. Closing admission proves nothing: an unproven job keeps its slot (T2).
+    const stop = {}; S.stops.add(stop); for (const s of S.sessions.values()) s.ended = true // Gamma S11: closed and ended in one step
+    S.stopCount += 1; let over = false
+    const run = (async () => {
+      try {
+        if (S.boot !== null) await S.boot // a boot in its critical section is never cut: the stop follows it and then ends the VM it started
+        for (const s of S.sessions.values()) if (s.job?.alive()) await endJob(s)
+        // Gamma S8 (R1/C1): the instance's custody ends BEFORE the VM stops — what was not preserved at its current state is then `prior.unpreserved` and no later boot or reprovision may run over it.
+        // A stop itself destroys nothing on the disk (isolation always may stop the VM); the NEXT BOOT is gated (ensure_worker / reprovision_overlay).
+        custody.endInstance({ reason: 'STOPPED' })
+        const r = await B.vm.stop({ jobId: WORKER_VM_JOB_ID }); S.instance = null; for (const s of S.sessions.values()) s.ended = true
+        const verified = r?.verified === true && plain(r.job_result); S.lastStop = { verified, at: clock() }
+        if (verified) { S.vmOwner = null; S.active = null; S.tests.active = false; S.tests.task = null; S.tests.job = null; for (const s of S.sessions.values()) s.job = null } // T2: the whole VM's job is proven empty
+        return ok({ verified, ...(plain(r?.job_result) ? { job_result: r.job_result } : {}) })
+      } catch (e) { S.instance = null; S.lastStop = { verified: false, at: clock() }; for (const s of S.sessions.values()) s.ended = true; throw e // an unproven or failed stop: the custody has ended, so no unit may run on what is left
+      } finally { over = true; S.stops.delete(stop); S.stopRun = null } // the stop admission reopens only once THIS stop has answered (or failed); the sessions stay ended
+    })()
+    if (!over) S.stopRun = run
+    return run
+  }
   function sessionFor(a, kind) {
     const t = taskId(a); const x = execId(a); const s = S.sessions.get(x)
     if (s?.kind === 'tombstone') throw refuse('SUPERVISOR.SESSION_ENDED') // Gamma F-1: an execution ended before this supervisor ever opened it never runs anything here
@@ -553,9 +581,13 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
       put_prompt_chunk: (a) => putChunk(a),
     },
     worker_lifecycle: {
-      async ensure_worker(a) {
+      async ensure_worker(a, ctx) {
         const t = taskId(args(a, ['task_id']))
+        if (S.stops.size) throw refuse('WORKER.STOP_IN_PROGRESS') // a stop and a boot never run beside each other
+        const begun = S.stopCount
+        const meanwhile = () => { if (S.stops.size || S.stopCount !== begun) throw refuse('WORKER.STOP_IN_PROGRESS'); if (S.boot !== null) throw refuse('WORKER.BOOT_IN_PROGRESS') } // a stop running or begun since the entry, a boot in its critical section
         const rec = await B.vm.record(); const lv = rec ? await B.vm.liveness(rec) : null
+        meanwhile() // before anything below changes a state: a VM that another boot is just starting is not a VM this supervisor lost
         if (S.instance && rec && lv?.supervisor === true && lv?.qemu === true && lv?.reused === false) return ok({ ok: true })
         if (rec && rec.state !== 'exited' && (lv?.supervisor !== false || lv?.qemu !== false)) { S.instance = null; lost('INSTANCE_UNVERIFIED'); return ok({ ok: false, code: 'WORKER.IDENTITY_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: { reused: lv?.reused === true } }) } // a VM this supervisor did not admit, or cannot identify
         if (S.instance) { S.instance = null; lost('INSTANCE_LOST') } // the admitted VM is gone: its custody ends before anything boots
@@ -564,12 +596,19 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
         const n = S.starts.get(t) ?? 0; if (n >= cfg.maxStartsPerTask) return ok({ ok: false, code: 'WORKER.START_BUDGET_EXHAUSTED' })
         const g = await B.vm.golden(); const digest = g?.path ? await B.vm.hashFile(g.path) : null
         if (!g || !HEX64.test(g.sealed_sha256 ?? '') || digest !== g.sealed_sha256 || g.read_only !== true) return ok({ ok: false, code: 'WORKER.GOLDEN_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: {} })
+        // ONE synchronous step from here to the custody mark: the awaits above (record, liveness, golden hash) may have let a cancel, a stop or another boot happen. Nothing is written and no start is counted on a refusal here.
+        if (ctx?.signal?.aborted) throw refuse('WORKER.BOOT_ABORTED') // certain at the handler; the service decides what the controller is told when the activation record ended
+        meanwhile(); if (S.instance !== null) throw refuse('WORKER.BOOT_IN_PROGRESS') // an instance admitted meanwhile
         const id = randomBytes(16).toString('base64url'); S.starts.set(t, n + 1)
+        S.vmOwner = ctx?.acceptance ? 'acceptance' : 'controller' // who asked for this VM: decided by the way of the call (the acceptance service sets ctx.acceptance), never by the task id
+        let bootEnded; S.boot = new Promise((resolve) => { bootEnded = resolve }) // the critical section: from the custody mark until the instance is admitted or the boot failed (no abort check inside it)
+        try {
         custody.booted(id) // durably BEFORE the boot (the boot is what wipes the previous worktrees)
         const r = await B.vm.start({ instanceId: id, golden_sha256: digest }); if (!r?.ok) return ok({ ok: false, code: codeOf(r?.code, 'WORKER.START_FAILED') })
         const rec2 = await B.vm.record(); const lv2 = rec2 ? await B.vm.liveness(rec2) : null
         if (!rec2 || lv2?.supervisor !== true || lv2?.qemu !== true || lv2?.reused !== false) return ok({ ok: false, code: 'WORKER.IDENTITY_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: {} })
         S.instance = Object.freeze({ id, image_sha256: digest, started_at: clock() }); S.lastStop = null; return ok({ ok: true })
+        } finally { S.boot = null; bootEnded() }
       },
       async worker_attestation(a) {
         taskId(args(a, ['task_id'])); const inst = await requireInstance()
@@ -593,23 +632,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
       },
       async cleanup_guest(a) { args(a, []); try { return ok({ verified: await B.killGuestProcesses() === true }) } catch { return ok({ verified: false }) } }, // existing mapping (d33-adapters worker.cleanupGuest)
       async verify_no_worker_processes(a) { args(a, []); return ok({ verified: await quiescent() }) },
-      async stop_worker(a) {
-        args(a, [])
-        // Gamma S11 (Opus F1): in the stop's FIRST synchronous step, before anything is awaited, the worker is closed to new units and tests (S.stops, refused on entry and in every reservation step) and every
-        // session is ended (a unit still preparing never reserves: SESSION_ENDED, even if the VM stop below fails). No unit can then take a slot this stop's endJob releases, and an earlier unit's late
-        // completion (whose kept proof the production job wrapper answers again) finds no newer reservation to free. Closing admission proves nothing: an unproven job keeps its slot (T2).
-        const stop = {}; S.stops.add(stop); for (const s of S.sessions.values()) s.ended = true // Gamma S11: closed and ended in one step
-        try {
-        for (const s of S.sessions.values()) if (s.job?.alive()) await endJob(s)
-        // Gamma S8 (R1/C1): the instance's custody ends BEFORE the VM stops — what was not preserved at its current state is then `prior.unpreserved` and no later boot or reprovision may run over it.
-        // A stop itself destroys nothing on the disk (isolation always may stop the VM); the NEXT BOOT is gated (ensure_worker / reprovision_overlay).
-        custody.endInstance({ reason: 'STOPPED' })
-        const r = await B.vm.stop({ jobId: WORKER_VM_JOB_ID }); S.instance = null; for (const s of S.sessions.values()) s.ended = true
-        const verified = r?.verified === true && plain(r.job_result); S.lastStop = { verified, at: clock() }
-        if (verified) { S.active = null; S.tests.active = false; S.tests.task = null; S.tests.job = null; for (const s of S.sessions.values()) s.job = null } // T2: the whole VM's job is proven empty
-        return ok({ verified, ...(plain(r?.job_result) ? { job_result: r.job_result } : {}) })
-        } finally { S.stops.delete(stop) } // the stop admission reopens only once THIS stop has answered (or failed); the sessions stay ended
-      },
+      async stop_worker(a) { args(a, []); return stopWorker() },
       async verify_golden(a) { args(a, []); const g = await B.vm.golden(); if (!g || !HEX64.test(g.sealed_sha256 ?? '')) throw refuse('WORKER.GOLDEN_NOT_SEALED'); const sha = await B.vm.hashFile(g.path); if (!HEX64.test(sha ?? '')) throw uncertain('WORKER.GOLDEN_UNREADABLE'); return ok({ read_only: g.read_only === true, sha256: sha, sealed_sha256: g.sealed_sha256 }) },
       async rebuild_golden_candidate(a) {
         args(a, []); const g = await B.vm.golden(); const r = await B.vm.buildGoldenCandidate()
@@ -693,9 +716,13 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     return [op, async (a, ctx = {}) => {
       if (ctx?.acceptance) { if (write && !S.window) throw refuse('ACCEPTANCE.WINDOW_NOT_HELD'); return fn(a, ctx) }
       if (S.window) throw refuse('SUPERVISOR.ACCEPTANCE_WINDOW_ACTIVE')
-      S.controllerOps += 1; try { return await fn(a, ctx) } finally { S.controllerOps -= 1 }
+      S.controllerOps += 1; if (S.vmOwner !== null) S.vmOwner = 'controller' // one controller operation that passed the guard makes the VM the controller's
+      try { return await fn(a, ctx) } finally { S.controllerOps -= 1 }
     }]
   })))])))
-  return Object.freeze({ worker_supervisor: guarded(worker_supervisor), review_supervisor: guarded(review_supervisor), hostsOnly, acceptanceWindow, custody,
+  /** For the supervisor's own watch (read-only facts and the one stop it may ask for; the stop counts as a controller operation, so no acceptance window opens beside it): who owns the VM ('acceptance' | 'controller' | null), whether a boot is in its critical section. */
+  const lifecycle = Object.freeze({ vmOwner: () => S.vmOwner, bootInProgress: () => S.boot !== null,
+    stop: () => { S.controllerOps += 1; return stopWorker().finally(() => { S.controllerOps -= 1 }) } })
+  return Object.freeze({ worker_supervisor: guarded(worker_supervisor), review_supervisor: guarded(review_supervisor), hostsOnly, acceptanceWindow, lifecycle, custody,
     state: () => ({ instance: S.instance?.id ?? null, sessions: S.sessions.size, active: S.active, tests_active: S.tests.active, acceptance_window: S.window }) })
 }

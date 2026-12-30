@@ -61,7 +61,7 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
   const authority = a.authority; const pin = nativeHelperPin(authority, 'job')
   // Gamma S8 (fixture fidelity): `bootWipes` (default ON) is the real guest's root sanitizer (infra/cloud-init.mjs SANITIZER_PY): EVERY boot empties the worker home — every task worktree, the scratch, notes and
   // prompts — so a worktree never survives a VM stop and start here either; `bundleLimitReads` records the largest commits bundle the supervisor read (the early 2 MiB bound)
-  const K = Object.assign({ reusedPid: false, goldenTamper: false, readOnly: true, unsafeArgv: false, guestKill: true, startFails: false, overlayDiscards: false, bootWipes: true, waitEmptyFails: false, terminateFails: false }, knobs)
+  const K = Object.assign({ reusedPid: false, goldenTamper: false, readOnly: true, unsafeArgv: false, guestKill: true, startFails: false, overlayDiscards: false, bootWipes: true, waitEmptyFails: false, terminateFails: false, vmStopUnproven: false }, knobs)
   const custodyFile = path.join(dir, 'custody', 'worker-custody.json'); WorkerCustody.initialize(custodyFile) // the owner's provisioning of the worker account's custody journal
   const reads = { bundleMax: 0 }
   const children = new Set(); const jobs = new Set(); let vm = null; const kept = new Map()
@@ -120,13 +120,16 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
       async record() { return vm?.record ?? null },
       async liveness(rec) { const up = !!vm && rec === vm.record && vm.job.alive(); return { supervisor: up, qemu: up && !K.reusedPid ? true : !up ? false : false, qemuImage: up ? 'qemu-system-x86_64.exe' : null, reused: up && K.reusedPid } },
       async start({ instanceId }) {
+        if (vm?.job.alive()) return { ok: false, code: 'WORKER.ALREADY_RUNNING' } // as the real backend
         if (K.startFails) return { ok: false, code: 'WORKER.START_FAILED' }
         if (K.bootWipes) for (const d of ['tasks', 'scratch', 'notes']) { rmSync(path.join(dir, d), { recursive: true, force: true }); mkdirSync(path.join(dir, d)) } // the sanitizer: nothing of /home/worker survives a boot
         const j = await job('dh3-worker-vm'); if (!j.ok) return j; vm = { job: j, record: { schema: 'patelrep.developer-harness-v3.vm-supervisor', supervisor_pid: process.pid, qemu_pid: 4242, marker: `dh3:test:${instanceId}`, state: 'running' } }; return { ok: true }
       },
       /** the VM dies under the supervisor (host interruption / QEMU crash): no stop, no proof; the disk keeps what it held until the next boot */
-      crash() { if (vm) { vm.job.closeWithoutProof(); vm = null } },
-      async stop({ jobId }) { if (!vm) return { verified: false }; const r = await vm.job.terminate({ timeoutMs: 10_000 }); vm = null; return jobId === 'dh3-worker-vm' && r.verified ? { verified: true, job_result: r.proof } : { verified: false } },
+      crash() { if (vm) { vm.job.closeWithoutProof(); vm = null } }, // the SUPERVISOR PROCESS dies with its VM and starts again: the new process has no record (tests that restart the supervisor)
+      /** only the VM dies, the supervisor process lives on: as the real backend, the record stays (helper and qemu gone) until the next boot replaces it */
+      crashVm() { if (vm) vm.job.closeWithoutProof() },
+      async stop({ jobId }) { if (!vm || K.vmStopUnproven) return { verified: false }; const r = await vm.job.terminate({ timeoutMs: 10_000 }); if (jobId === 'dh3-worker-vm' && r.verified) vm = null; return jobId === 'dh3-worker-vm' && r.verified ? { verified: true, job_result: r.proof } : { verified: false } },
       async golden() { return { path: golden, sealed_sha256: K.goldenTamper ? 'f'.repeat(64) : goldenSha, read_only: K.readOnly } },
       async hashFile(f) { return sha(readFileSync(f)) },
       async buildGoldenCandidate() { const c = path.join(dir, 'candidate.qcow2'); writeFileSync(c, 'rebuilt candidate'); return { ok: true, path: c, inputs_verified: true } },

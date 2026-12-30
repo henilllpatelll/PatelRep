@@ -236,11 +236,14 @@ test('Q3 journal write failure: a failed durable mark changes nothing — the un
     renameSync(file, bak); mkdirSync(file); writeFileSync(path.join(file, 'x'), 'x') // every write of the journal now fails (a rename onto a directory), on every platform and account
     await assert.rejects(hs.session_execution.run_unit(unitArgs('q3a'), X())); assert.equal(existsSync(target), false, 'the unit never ran')
     assert.equal(stateOf(h.custody, 't1'), 'preserved', 'memory is still what is durable'); assert.equal(diskState(bak, 't1'), 'preserved'); assert.equal(h.state().active, null)
-    await assert.rejects(hs.worker_lifecycle.stop_worker({}, X())); assert.notEqual(h.state().instance, null, 'no stop happened, none is claimed')
-    assert.equal((await hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: f.goldenSha }, X())).body.code, 'WORKER.STOP_NOT_PROVEN')
     rmSync(file, { recursive: true, force: true }); renameSync(bak, file)
     assert.equal((await hs.session_execution.run_unit(unitArgs('q3b'), X())).body.unit_status, 'unit_limit'); assert.equal(existsSync(target), true)
     assert.equal(diskState(file, 't1'), 'dirty', 'the retried mark was written (never skipped as already so) before the unit ran')
+    renameSync(file, bak); mkdirSync(file); writeFileSync(path.join(file, 'x'), 'x') // the journal fails again: now the stop itself cannot write the end of the instance
+    await assert.rejects(hs.worker_lifecycle.stop_worker({}, X())); assert.equal(h.state().instance, null, 'a stop that threw leaves no admitted instance: nothing runs on what it was ending')
+    await assert.rejects(hs.session_execution.run_unit(unitArgs('q3c'), X())); assert.equal(existsSync(target), true); assert.equal(diskState(bak, 't1'), 'dirty', 'a failed stop leaves no admitted instance: no unit runs on what the custody has ended')
+    assert.equal((await hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: f.goldenSha }, X())).body.code, 'WORKER.STOP_NOT_PROVEN')
+    rmSync(file, { recursive: true, force: true }); renameSync(bak, file)
     f.backend.vm.crash(); const c2 = new WorkerCustody(file)
     assert.deepEqual(c2.inventory().prior?.unpreserved, ['t1'], 'after a restart the work is unpreserved'); assert.equal(c2.bootAllowed().ok, false)
   } finally { f.close() }

@@ -5,7 +5,7 @@ import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { RESPONSE_SCHEMAS, validateResponse } from '../orchestrator/live/live-schemas.mjs'
@@ -16,6 +16,7 @@ import { createAccountService } from '../transports/account-service.mjs'
 import { SUPERVISOR_HANDLER_PLAN } from '../transports/port-table.mjs'
 import { createSupervisorHandlers, parseTestCounts } from '../transports/supervisor/supervisor-handlers.mjs'
 import { serveSupervisors } from '../transports/supervisor/supervisor-service.mjs'
+import { isAcceptanceTask } from '../transports/acceptance-scope.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 
 const SUP = ['session_execution', 'review_execution', 'worker_lifecycle', 'worker_git', 'worker_tests']
@@ -203,4 +204,38 @@ test('Gamma E-6 live entry: a non-policy authority and an unvalidated runtime ar
   assert.deepEqual(await serveSupervisors({ authority: {}, backend: f.backend, testPlan: {}, fenceFiles: {} }), { ok: false, code: 'SUPERVISOR.AUTHORITY_NOT_POLICY' })
   const r = await serveSupervisors({ admission: OPEN, authority: f.authority, backend: f.backend, testPlan: {}, fenceFiles: {} })
   assert.equal(r.ok, false); assert.equal(r.code, 'RUNTIME.NOT_VALIDATED', 'the synthetic runtime pin is not this process')
+})
+
+// ---- step 5h part A: who owns the VM (the way of the call decides, never the task id)
+const ownerWorld = () => { const f = inertWorker(); fixtures.push(f); const h = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan: { units: { 'unit-a': { argv: [process.execPath, '--version'], cwd: '.', timeout_ms: 60_000 } } }, custody: f.custody() }); return { f, h } }
+const ctrl = () => ({ signal: new AbortController().signal, generation: 1 })
+const acc = () => ({ signal: new AbortController().signal, generation: 1_000_000, acceptance: Object.freeze({ grant_id: 'g1', gate: 'G-TEST' }) })
+const ACC_TASK = 'dh3-acceptance-0123abcd'
+
+test('5h A the owner of the VM is noted at the boot from the way of the call: an acceptance boot stays acceptance, one controller operation makes it the controller\'s, the task id decides nothing', async () => {
+  const { h } = ownerWorld(); const hs = h.worker_supervisor; assert.equal(h.lifecycle.vmOwner(), null, 'no VM, no owner')
+  const release = h.acceptanceWindow(isAcceptanceTask); assert.equal(typeof release, 'function')
+  try { assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: ACC_TASK }, acc())).body.ok, true) } finally { release() }
+  assert.equal(h.lifecycle.vmOwner(), 'acceptance', 'booted by the acceptance service')
+  const w1 = h.acceptanceWindow(isAcceptanceTask); try { await hs.worker_lifecycle.worker_attestation({ task_id: ACC_TASK }, acc()) } finally { w1() } assert.equal(h.lifecycle.vmOwner(), 'acceptance', 'more acceptance work changes nothing')
+  await hs.worker_lifecycle.worker_liveness({}, ctrl()); assert.equal(h.lifecycle.vmOwner(), 'controller', 'one controller operation that passed the guard makes it the controller\'s')
+  const w2 = h.acceptanceWindow(isAcceptanceTask); try { await hs.worker_lifecycle.worker_liveness({}, acc()) } finally { w2() } assert.equal(h.lifecycle.vmOwner(), 'controller', 'and an acceptance read does not give it back')
+  assert.equal((await hs.worker_lifecycle.stop_worker({}, ctrl())).body.verified, true); assert.equal(h.lifecycle.vmOwner(), null, 'a proven stop ends the ownership')
+  // the opposite orders: an acceptance-shaped task id booked by the controller is the controller's; a production task id booked through the acceptance surface is acceptance
+  assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: ACC_TASK }, ctrl())).body.ok, true); assert.equal(h.lifecycle.vmOwner(), 'controller')
+  await hs.worker_lifecycle.stop_worker({}, ctrl())
+  const w3 = h.acceptanceWindow(isAcceptanceTask); try { assert.equal((await hs.worker_lifecycle.ensure_worker({ task_id: 't-production' }, acc())).body.ok, true) } finally { w3() } assert.equal(h.lifecycle.vmOwner(), 'acceptance')
+  // the stop the supervisor asks for itself counts as a controller operation: no acceptance window opens beside it, and one opens again afterwards
+  const p = h.lifecycle.stop(); assert.equal(h.acceptanceWindow(isAcceptanceTask), null, 'refused while the stop runs'); assert.equal((await p).body.verified, true)
+  const w4 = h.acceptanceWindow(isAcceptanceTask); assert.equal(typeof w4, 'function', 'and possible again afterwards'); w4()
+})
+
+test('5h A only the acceptance service can put `acceptance` into the context of a handler (no other production file builds one), and the service builds it only for the owner\'s signed grant', () => {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..'); const out = []
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { if (e.name === 'tests' || e.name === 'node_modules' || e.name.startsWith('.')) continue; const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.mjs') && /\bacceptance\s*:\s*(Object\.freeze\(|\{|[A-Za-z_$])/.test(readFileSync(p, 'utf8').replace(/\/\/[^\n]*/g, '')) && /\b(generation|signal)\s*:/.test(readFileSync(p, 'utf8'))) out.push(path.relative(root, p).split(path.sep).join('/')) } }
+  walk(root)
+  const builders = out.filter((f) => /acceptance\s*:\s*Object\.freeze\(\{\s*grant_id/.test(readFileSync(path.join(root, f), 'utf8')))
+  assert.deepEqual(builders, ['transports/acceptance-service.mjs'], `files that build the acceptance context (candidates: ${out.join(', ')})`)
+  const accSrc = readFileSync(path.join(root, 'transports/acceptance-service.mjs'), 'utf8'); assert.ok(/ctx\.acceptance|acceptance: Object\.freeze\(\{ grant_id: g\.grant\.grant_id/.test(accSrc))
+  const svc = readFileSync(path.join(root, 'transports/account-service.mjs'), 'utf8'); assert.ok(!/acceptance\s*:/.test(svc.replace(/\/\/[^\n]*/g, '')), 'the controller-facing service never sets it')
 })

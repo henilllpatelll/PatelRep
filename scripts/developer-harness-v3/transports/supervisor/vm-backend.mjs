@@ -199,7 +199,8 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
       async stop({ jobId }) {
         if (!vm) return { verified: false }
         try { sshExec(W, cfg, 'sudo -n systemctl poweroff --no-block', { timeoutMs: 30_000 }) } catch { /* the job termination below is the stop */ }
-        const r = vm.job.jobId === jobId ? await vm.job.terminate({ timeoutMs: 60_000 }) : { verified: false }; vm = null
+        const r = vm.job.jobId === jobId ? await vm.job.terminate({ timeoutMs: 60_000 }) : { verified: false }
+        if (r.verified) vm = null // the record stays while the end of the VM is not proven: record() and liveness() keep telling the truth, and ensure_worker boots only after helper and qemu are measured gone
         return r.verified ? { verified: true, job_result: r.proof } : { verified: false }
       },
       async golden() { let sealed = null; try { sealed = JSON.parse(readFileSync(golden.sealedFile, 'utf8')).sha256 } catch { sealed = null } let ro = false; try { ro = (statSync(golden.path).mode & 0o222) === 0 } catch { ro = false } return { path: golden.path, sealed_sha256: sealed, read_only: ro } },

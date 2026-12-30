@@ -5,8 +5,9 @@
 // barrier and asserted reached: a FIXTURE error (a window not reached, a bounded wait expired) is never an assertion. Hermetic; NOT live acceptance (no VM, helper binary, account or network).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { terminationProof } from '../orchestrator/live/recovery-adapters.mjs'
 import { jobIdForExecution } from '../orchestrator/exclusion/native-job-contract.mjs'
 import { startNativeJob } from '../orchestrator/exclusion/native-helper-driver.mjs'
@@ -385,3 +386,120 @@ test('S12 terminator parity: terminate_session and terminate_review, like stop_s
 })
 
 
+
+// =====================================================================================================================================================================================================
+// Part A of step 5h — a stop and a boot exclude each other; a stop is ONE stop for every caller; an unproven or failed stop leaves a truthful state. ("certain" below is the answer of the HANDLER: the account service
+// decides what the controller is told when the activation record ended.)
+// =====================================================================================================================================================================================================
+const bare = () => {
+  const f = inertWorker(); const h = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan: TEST_PLAN, custody: f.custody() }); const hs = h.worker_supervisor; const be = f.backend.vm
+  const calls = { start: 0, stop: 0 }; const start = be.start; const stop = be.stop
+  be.start = (o) => { calls.start += 1; return start(o) }; be.stop = (o) => { calls.stop += 1; return stop(o) }
+  /** the NEXT call of vm[name] waits at a barrier, entered once it is reached */
+  const hold = (name) => { const g = barrier(); const s = { entered: false, release: g.release }; const real = be[name]; be[name] = async (...a) => { be[name] = real; s.entered = true; await g.promise; return real(...a) }; return s }
+  const holdHash = () => { const g = barrier(); const s = { entered: 0, release: g.release }; const real = be.hashFile; be.hashFile = async (...a) => { s.entered += 1; await g.promise; return real(...a) }; s.restore = () => { be.hashFile = real }; return s }
+  return { f, h, hs, calls, hold, holdHash, ensure: (t = 't1', ctx = X()) => rejection(hs.worker_lifecycle.ensure_worker({ task_id: t }, ctx)).then((r) => (r.answered ? { ...r.answered } : r)), stop: () => settle(hs.worker_lifecycle.stop_worker({}, X())) }
+}
+
+test('5h A stop and boot exclude each other: a stop during the golden hash (running, or finished meanwhile) leaves no VM behind and counts no start; a stop after the boot ends the VM it started', async () => {
+  for (const finished of [false, true]) {
+    const w = bare(); let hh = null; let st = null
+    try {
+      hh = w.holdHash(); const boot = w.ensure(); await until(() => hh.entered > 0, 'the boot is inside the golden hash')
+      if (!finished) st = w.hold('stop')
+      const stopP = w.stop(); if (!finished) { await until(() => st.entered, 'the stop reached the VM stop (no VM: nothing to end)') } else await bounded(stopP, 30_000, 'the stop answered')
+      hh.restore(); hh.release(); if (st) st.release(); const r = await bounded(boot, 30_000, 'the boot answered'); await bounded(stopP, 30_000, 'the stop answered')
+      assert.deepEqual([r.code, r.certain], ['WORKER.STOP_IN_PROGRESS', true], `finished=${finished}: the boot began before the stop and refuses; certain at the handler`)
+      assert.equal(w.calls.start, 0, 'no VM was started'); assert.equal(await w.f.backend.vm.record(), null); assert.equal(w.h.custody.instanceId, null, 'nothing was written to the journal'); assert.equal(w.h.state().instance, null)
+      assert.equal((await w.ensure('t1')).ok, true, 'the refused boot cost no start of its task: a later boot is allowed') // the opposite: without the stop the same boot works (and the budget is intact)
+    } finally { hh?.release(); st?.release(); w.f.close() }
+  }
+  const w = bare()
+  try { // the other order: the boot was done before the stop
+    assert.equal((await w.ensure()).ok, true); const s = await w.stop(); assert.equal(s.verified, true); assert.equal(await w.f.backend.vm.record(), null); assert.equal(w.h.custody.instanceId, null); assert.equal(w.h.state().instance, null); assert.equal(w.calls.stop, 1)
+  } finally { w.f.close() }
+})
+
+test('5h A a stop during vm.start waits for the boot and then ends the VM it started; without a stop the boot is admitted', async () => {
+  const w = bare(); let go = null; let stopHeld = null
+  try {
+    go = w.hold('start'); const boot = w.ensure(); await until(() => go.entered, 'the boot is inside vm.start (its custody mark is written)')
+    assert.notEqual(w.h.custody.instanceId, null, 'the critical section began with the custody mark'); assert.equal(w.h.lifecycle.bootInProgress(), true)
+    const stopP = w.stop(); await new Promise((r) => setTimeout(r, 80)); assert.equal(w.calls.stop, 0, 'the stop does not end a VM beside the boot that is starting it')
+    const second = await w.ensure('t2'); assert.deepEqual([second.code, second.certain], ['WORKER.STOP_IN_PROGRESS', true], 'a second boot during the stop is refused')
+    go.release(); const b = await bounded(boot, 30_000, 'the boot answered'); assert.equal(b.ok, true, 'the boot was not cut'); const s = await bounded(stopP, 30_000, 'the stop answered')
+    assert.equal(s.verified, true); assert.equal(w.calls.stop, 1); assert.equal(await w.f.backend.vm.record(), null, 'the VM the boot started was ended'); assert.equal(w.h.state().instance, null); assert.equal(w.h.custody.instanceId, null)
+    assert.equal(w.h.lifecycle.bootInProgress(), false)
+  } finally { go?.release(); stopHeld?.release(); w.f.close() }
+})
+
+test('5h A two boots at the same time start ONE VM: custody, instance and VM agree; the second is refused; a later boot request is answered ok without a second start', async () => {
+  const w = bare(); const hh = w.holdHash()
+  try {
+    const a = w.ensure('t1'); const b = w.ensure('t2'); await until(() => hh.entered === 2, 'both boots are inside the golden hash'); hh.restore(); hh.release()
+    const rs = await bounded(Promise.all([a, b]), 30_000, 'both answered'); const ok = rs.filter((r) => r.ok === true); const refused = rs.filter((r) => r.code === 'WORKER.BOOT_IN_PROGRESS' && r.certain === true)
+    assert.deepEqual([ok.length, refused.length], [1, 1], J(rs)); assert.equal(w.calls.start, 1, 'one VM was started')
+    assert.notEqual(w.h.custody.instanceId, null); assert.equal(w.h.state().instance !== null, true); assert.notEqual(await w.f.backend.vm.record(), null)
+    assert.equal((await w.ensure('t2')).ok, true); assert.equal(w.calls.start, 1, 'the opposite: a boot request when the instance is admitted starts nothing')
+  } finally { hh.release(); w.f.close() }
+})
+
+test('5h A two stops at the same time are ONE stop (one VM termination, the same answer for both); a stop after a finished stop is a stop of its own', async () => {
+  const w = bare()
+  try {
+    assert.equal((await w.ensure()).ok, true); const st = w.hold('stop'); const a = w.stop(); const b = w.stop(); await until(() => st.entered, 'the stop reached the VM stop'); st.release()
+    const [ra, rb] = await bounded(Promise.all([a, b]), 30_000, 'both answered'); assert.equal(w.calls.stop, 1, 'one termination'); assert.deepEqual(ra, rb); assert.equal(ra.verified, true)
+    const c = await w.stop(); assert.equal(w.calls.stop, 2, 'a stop after the first one is a stop of its own'); assert.equal(c.verified, false, 'no VM: nothing is proven')
+  } finally { w.f.close() }
+})
+
+test('5h A a boot aborted before its custody mark is a certain refusal that writes nothing and counts no start; an abort after vm.start does not undo the boot', async () => {
+  const w = bare(); let hh = null; let go = null
+  try {
+    for (let i = 0; i < 4; i += 1) { // more attempts than the start budget of one task (3): none of them was counted
+      const ac = new AbortController(); hh = w.holdHash(); const boot = w.ensure('t1', { signal: ac.signal, generation: 1 }); await until(() => hh.entered > 0, 'inside the hash'); ac.abort(); hh.restore(); hh.release()
+      const r = await bounded(boot, 30_000, 'answered'); assert.deepEqual([r.code, r.certain], ['WORKER.BOOT_ABORTED', true]); assert.equal(w.h.custody.instanceId, null, 'no custody mark'); assert.equal(w.calls.start, 0)
+    }
+    const ac = new AbortController(); go = w.hold('start'); const boot = w.ensure('t1', { signal: ac.signal, generation: 1 }); await until(() => go.entered, 'inside vm.start'); ac.abort(); go.release()
+    const r = await bounded(boot, 30_000, 'answered'); assert.equal(r.ok, true, 'no abort check after vm.start: the admitted instance stays (the next boot request uses it)'); assert.equal(w.calls.start, 1); assert.notEqual(w.h.state().instance, null)
+  } finally { hh?.release(); go?.release(); w.f.close() }
+})
+
+test('5h A an unproven stop keeps the VM record: no boot while the helper or qemu is measured running or cannot be measured; a boot after both are measured gone', async () => {
+  const w = bare()
+  try {
+    assert.equal((await w.ensure()).ok, true); w.f.knobs.vmStopUnproven = true
+    const s = await w.stop(); assert.equal(s.verified, false); assert.notEqual(await w.f.backend.vm.record(), null, 'the record stays while the end is not proven'); assert.equal(w.h.state().instance, null)
+    const again = await w.ensure(); assert.deepEqual([again.ok, again.code], [false, 'WORKER.IDENTITY_UNVERIFIED'], 'measured running')
+    const live = w.f.backend.vm.liveness; const as = (v) => { w.f.backend.vm.liveness = async () => v }
+    for (const v of [{ supervisor: true, qemu: false }, { supervisor: false, qemu: true }, { supervisor: false, qemu: null }, { supervisor: null, qemu: false }]) { as({ ...v, qemuImage: null, reused: false }); const r = await w.ensure(); assert.equal(r.ok, false, J(v)); assert.equal(r.code, 'WORKER.IDENTITY_UNVERIFIED', J(v)) }
+    w.f.backend.vm.liveness = live; assert.equal(w.calls.start, 1, 'no second VM was started')
+    w.f.backend.vm.crashVm(); for (let i = 0; i < 600 && (await w.f.backend.vm.liveness(await w.f.backend.vm.record())).supervisor !== false; i += 1) await new Promise((r) => setTimeout(r, 5)) // the helper of the dead job ends
+    const gone = await w.ensure(); assert.equal(gone.ok, true, `both measured gone: ${J(gone)}`); assert.equal(w.calls.start, 2)
+  } finally { w.f.close() }
+})
+
+test('5h A a stop that throws leaves no admitted instance (no unit runs afterwards), records the stop as not proven, and the next stop is a real one', async () => {
+  const w = await handlerWorld(); let st = null
+  try {
+    st = w.holdStop({ fail: true }); const stopP = w.stop(); await until(() => st.entered, 'the stop reached the VM stop'); st.release()
+    assert.equal((await bounded(stopP, 30_000, 'answered')).thrown, 'TEST.VM_STOP_FAILED'); assert.equal(w.h.state().instance, null, 'no admitted instance')
+    assert.equal((await w.unit('y1', 'LIMIT')).thrown, 'WORKER.NOT_ADMITTED', 'no unit runs after a failed stop')
+    assert.equal((await w.hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: w.f.goldenSha }, X())).body.code, 'WORKER.STOP_NOT_PROVEN', 'the stop is recorded as not proven')
+    const next = await w.stop(); assert.equal(next.verified, true, 'the next stop is a real one (not a joined failed one)'); assert.equal(await w.f.backend.vm.record(), null)
+    st = w.holdStop({ fail: true }); const again = w.stop(); await until(() => st.entered, 'the second stop reached the VM stop'); st.release(); assert.equal((await bounded(again, 30_000, 'answered')).thrown, 'TEST.VM_STOP_FAILED')
+    assert.equal((await w.hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: w.f.goldenSha }, X())).body.code, 'WORKER.STOP_NOT_PROVEN', 'a failed stop after a proven one is not proven (the earlier proof does not stand for it)')
+  } finally { st?.release(); w.f.close() }
+})
+
+test('5h A a boot that meets an instance admitted meanwhile is refused and starts nothing (the other order of two boots); the backend keeps the VM record until the end is proven (source of the one rule)', async () => {
+  const w = bare(); const gates = []; const real = w.f.backend.vm.hashFile; w.f.backend.vm.hashFile = async (...a) => { const g = barrier(); gates.push(g); await g.promise; return real(...a) }
+  try {
+    const a = w.ensure('t1'); const b = w.ensure('t2'); await until(() => gates.length === 2, 'both boots are inside the golden hash')
+    gates[0].release(); const ra = await bounded(a, 30_000, 'the first boot answered'); assert.equal(ra.ok, true); assert.equal(w.calls.start, 1)
+    gates[1].release(); const rb = await bounded(b, 30_000, 'the second boot answered'); assert.deepEqual([rb.code, rb.certain], ['WORKER.BOOT_IN_PROGRESS', true]); assert.equal(w.calls.start, 1, 'no second VM'); assert.notEqual(w.h.state().instance, null, 'the admitted instance is still the one in the journal')
+  } finally { for (const g of gates) g.release(); w.f.close() }
+  // the real backend (no helper binary here): its stop forgets the VM only for a proven end
+  const src = readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'transports', 'supervisor', 'vm-backend.mjs'), 'utf8'); const body = src.slice(src.indexOf('async stop({ jobId })'), src.indexOf('async golden()'))
+  assert.ok(body.length > 100 && body.length < 2000, 'the stop was found'); assert.equal(body.split('vm = null').length, 2, 'one place sets vm to null'); assert.ok(/if \(r\.verified\) vm = null/.test(body), 'and only for a verified end')
+})
