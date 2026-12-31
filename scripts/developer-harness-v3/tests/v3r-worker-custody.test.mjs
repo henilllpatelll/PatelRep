@@ -283,9 +283,37 @@ test('L1 A3: a failed connection to ONE task\'s worktree is never "missing": the
 })
 
 // L1 F3: `exec` of createVmBackend carries EVERY guest call and is for tests only: the production entry never names it
-test('L1 F3: the production entry calls createVmBackend without an exec member (a source test); the same reading finds the member when it is there', () => {
-  const callOf = (src) => { const a = src.indexOf('createVmBackend('); assert.ok(a > 0, 'the call is there'); let d = 0; for (let i = src.indexOf('(', a); i < src.length; i += 1) { if (src[i] === '(') d += 1; else if (src[i] === ')' && (d -= 1) === 0) return src.slice(a, i + 1) } throw new Error('no end of the call') }
-  const own = callOf(readFileSync(new URL('../transports/service-entry.mjs', import.meta.url), 'utf8'))
-  assert.ok(/attestationFacts/.test(own) && !/\bexec\b/.test(own), `the production call names no exec: ${own.slice(0, 160)}`)
-  assert.ok(/\bexec\b/.test(callOf('const b = createVmBackend({ authority, W, cfg, exec: x => x, plan })')), 'the opposite: a call that names exec is found')
+// L1 N3: the production code is every source file of this folder except tests/ and node_modules/ (no call of git: the test must also run in an installed copy). The WORD createVmBackend, not only the text "createVmBackend(", is counted: an import under another name would pass the narrow count.
+const PRODUCTION_ENTRY = 'transports/service-entry.mjs'; const PRODUCTION_DEFINITION = 'transports/supervisor/vm-backend.mjs'
+function productionSources(dir = new URL('..', import.meta.url), rel = '') {
+  const out = []; for (const e of readdirSync(new URL(rel, dir), { withFileTypes: true })) {
+    const r = `${rel}${e.name}`; if (e.isDirectory()) { if (e.name !== 'tests' && e.name !== 'node_modules') out.push(...productionSources(dir, `${r}/`)) } else if (/\.(mjs|cjs|js|mts|ts)$/.test(e.name)) out.push([r, readFileSync(new URL(r, dir), 'utf8')])
+  } return out
+}
+/** the problems of a set of production sources [[path, text]]: the word stands only in the definition and in the entry (one import, one call); the call names no exec and spreads nothing */
+function createVmBackendProblems(files) {
+  const problems = []; const holders = files.filter(([, s]) => /\bcreateVmBackend\b/.test(s)).map(([r]) => r).sort()
+  if (holders.join() !== [PRODUCTION_ENTRY, PRODUCTION_DEFINITION].sort().join()) problems.push(`the word createVmBackend stands in: ${holders.join(', ') || 'no file'}`)
+  const entry = files.find(([r]) => r === PRODUCTION_ENTRY)?.[1] ?? ''; const def = files.find(([r]) => r === PRODUCTION_DEFINITION)?.[1] ?? ''
+  if ((def.match(/\bexport function createVmBackend\(/g) ?? []).length !== 1) problems.push('the definition is not there exactly once')
+  const calls = [...entry.matchAll(/\bcreateVmBackend\s*\(/g)]
+  if ((entry.match(/\bcreateVmBackend\b/g) ?? []).length !== 2 || calls.length !== 1 || (entry.match(/^import \{ createVmBackend \} from '\.\/supervisor\/vm-backend\.mjs'$/gm) ?? []).length !== 1) problems.push('the entry is not exactly one import and one call')
+  if (calls.length === 1) { let d = 0; let call = ''; for (let i = entry.indexOf('(', calls[0].index); i < entry.length; i += 1) { if (entry[i] === '(') d += 1; else if (entry[i] === ')' && (d -= 1) === 0) { call = entry.slice(calls[0].index, i + 1); break } }
+    if (!/attestationFacts/.test(call) || /\bexec\b/.test(call) || call.includes('...')) problems.push(`the call names exec, spreads something or is not the production call: ${call.slice(0, 120)}`) }
+  return problems
+}
+test('L1 F3 + N3: createVmBackend has exactly one production caller (the service entry), which names no exec; the same reading finds a second caller, an aliased import and a call with exec', () => {
+  const files = productionSources()
+  assert.ok(files.some(([r]) => r === PRODUCTION_ENTRY) && files.some(([r]) => r === PRODUCTION_DEFINITION) && files.length > 50, `the folder was read (${files.length} files)`); assert.ok(!files.some(([r]) => /^tests\/|node_modules/.test(r)), 'tests/ and node_modules/ are not production')
+  assert.deepEqual(createVmBackendProblems(files), [], 'the production sources')
+  const entry = files.find(([r]) => r === PRODUCTION_ENTRY)[1]; const others = files.filter(([r]) => r !== PRODUCTION_ENTRY)
+  const problems = (entryText, more = []) => createVmBackendProblems([[PRODUCTION_ENTRY, entryText], ...more, ...others])
+  assert.deepEqual(problems(entry), [], 'the unchanged entry in the same arrangement')
+  assert.ok(problems(entry.replace(/plan: composedPlan \}\)/, 'plan: composedPlan, exec: x => x })')).some((p) => /names exec/.test(p)), 'a call that names exec is found')
+  assert.ok(problems(entry.replace(/plan: composedPlan \}\)/, 'plan: composedPlan, exec })')).some((p) => /names exec/.test(p)), 'a call that names exec as a shorthand is found')
+  assert.ok(problems(entry.replace(/plan: composedPlan \}\)/, '...more, plan: composedPlan })')).some((p) => /spreads/.test(p)), 'a call that spreads an object (which could carry exec) is found')
+  assert.ok(problems(`${entry}\nconst b2 = createVmBackend({ attestationFacts })\n`).some((p) => /exactly one import and one call/.test(p)), 'a second call in the entry is found')
+  assert.ok(problems(entry.replace("import { createVmBackend } from './supervisor/vm-backend.mjs'", "import { createVmBackend as mk } from './supervisor/vm-backend.mjs'").replace('createVmBackend({', 'mk({')).some((p) => /exactly one import and one call/.test(p)), 'an aliased import in the entry is found')
+  assert.ok(problems(entry, [['transports/other.mjs', 'const b = createVmBackend({ attestationFacts })']]).some((p) => /stands in/.test(p)), 'a second caller in another file is found')
+  assert.ok(problems(entry, [['lib/other.mjs', "import { createVmBackend as mk } from '../transports/supervisor/vm-backend.mjs'\nexport const b = mk({})"]]).some((p) => /stands in/.test(p)), 'an aliased import in another file is found')
 })

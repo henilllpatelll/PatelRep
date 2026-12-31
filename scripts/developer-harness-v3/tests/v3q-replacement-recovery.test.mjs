@@ -10,8 +10,9 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import path from 'node:path'
 import { runSessionStage } from '../orchestrator/session-runner.mjs'
 import { reportIncident, superviseIncident } from '../orchestrator/recovery-supervisor.mjs'
-import { commitsRef } from '../orchestrator/snapshot.mjs'
-import { buildRestorePackage, bundleFacts } from '../orchestrator/live/restore-artifact.mjs'
+import { commitsRef, snapshotDigestOf } from '../orchestrator/snapshot.mjs'
+import { buildRestorePackage, bundleFacts, commitsBundleProblem } from '../orchestrator/live/restore-artifact.mjs'
+import { checkBundleBytes } from '../runtime/artifact-transfer.mjs'
 import { SPEC, implementingTask, liveWorld, supported } from './support/live-recovery-world.mjs'
 
 const sha = (b) => createHash('sha256').update(b).digest('hex')
@@ -283,8 +284,8 @@ test('L1 G2: a base that the mirror does not hold is SNAPSHOT.REPLACEMENT_BASE_U
     for (let i = 0; i < pk.chunks.length; i += 1) await hs.worker_git.put_restore_chunk({ task_id: t, checkpoint_digest: cpd, package_sha256: pk.sha256, index: i, total: pk.chunks.length, chunk_b64: pk.chunks[i] }, ctx())
     const body = (await hs.worker_git.restore_replacement({ task_id: t, ref, package: { sha256: pk.sha256, bytes: pk.bytes, chunks: pk.chunks.length } }, ctx())).body
     assert.deepEqual(body, { ok: false, code: 'SNAPSHOT.REPLACEMENT_BASE_UNAVAILABLE' }); assert.equal(existsSync(f.worktree(t)), false, 'nothing written'); assert.equal(existsSync(f.worktree(`${t}\n#replacement-staging`)), false, 'the staging directory is removed')
-    // NOT reachable through the handler: an absent worker head and a commit that does not descend from the base are both refused earlier by commitsBundleProblem / checkBundleBytes (SNAPSHOT.REPLACEMENT_COMMITS_MISMATCH:
-    // the bundle must carry exactly the head on the base). So the real text of git is proven here for the very requests commitThere and isAncestor make.
+    // The early checks (commitsBundleProblem, checkBundleBytes) read only the bundle HEADER (the base as its only prerequisite, HEAD at the worker head), never the pack: a pack that does not hold the named head and a head that
+    // does not descend from the base DO reach commitThere and isAncestor (the two N2 tests below send such bundles through the handler). Here the real text of git is proven for the very requests those two questions make.
     const g = async (a, input) => { const r = await f.backend.git(f.mirror, a, { input }); return { code: r.code, out: r.stdout.toString('utf8') } }
     const batch = ['cat-file', '--batch-check']; const other = '2'.repeat(40)
     assert.deepEqual(await g(batch, `${other}^{commit}\n`), { code: 0, out: `${other}^{commit} missing\n` }, 'an absent commit: exit 0 and "<input> missing"')
@@ -294,5 +295,46 @@ test('L1 G2: a base that the mirror does not hold is SNAPSHOT.REPLACEMENT_BASE_U
     assert.deepEqual(await g(['rev-list', '--count', child, `^${W.main}`]), { code: 0, out: '1\n' }, 'a commit that is no ancestor: a count above 0')
     assert.deepEqual(await g(['rev-list', '--count', W.main, `^${child}`]), { code: 0, out: '0\n' }, 'an ancestor: 0')
     assert.equal((await g(['rev-list', '--count', other, `^${W.main}`])).code, 128, 'an unknown object: 128, never a count')
+  } finally { await W.close() }
+})
+
+// L1 N2: a bundle made by hand. Its HEADER passes both early checks (the base as the only prerequisite, HEAD at the named worker head) while its PACK does not match: the handler's own two questions give the answer, not the early checks and not index-pack
+const GIT_STEPS = ['clone', 'cat-file', 'update-ref', 'index-pack', 'rev-list', 'checkout', 'merge-base']
+async function craftedReplacement(W, t, { head, pack }) {
+  const { f } = W; const hs = W.handlers.worker_supervisor; const stage = f.worktree(`${t}\n#replacement-staging`)
+  await hs.worker_lifecycle.ensure_worker({ task_id: t }, ctx()); const inst = (await hs.worker_lifecycle.worker_attestation({ task_id: t }, ctx())).body.attestation.vm_instance_id
+  const cpd = 'd'.repeat(64); const bundle = Buffer.concat([Buffer.from(`# v2 git bundle\n-${W.main} base\n${head} HEAD\n\n`, 'latin1'), pack])
+  assert.equal(checkBundleBytes(bundle), null, 'the early check of the bundle bytes passes'); assert.equal(commitsBundleProblem(bundle, { base_sha: W.main, head_sha: head }), null, 'the early check of the header passes')
+  const ref = { checkpoint_digest: cpd, snapshot_digest: snapshotDigestOf({ base_sha: W.main, head_sha: null, files: [], scope: SCOPE }).digest, base_sha: W.main, head_sha: null, worker_head_sha: head, vm_instance_id: inst, scope: { ...SCOPE }, commits: { bytes: bundle.length, sha256: sha(bundle) } }
+  const pk = buildRestorePackage({ task_id: t, checkpoint_digest: cpd, files: [], commits: bundle }); assert.ok(pk.ok, pk.code)
+  for (let i = 0; i < pk.chunks.length; i += 1) await hs.worker_git.put_restore_chunk({ task_id: t, checkpoint_digest: cpd, package_sha256: pk.sha256, index: i, total: pk.chunks.length, chunk_b64: pk.chunks[i] }, ctx())
+  const steps = []; const git0 = f.backend.git
+  f.backend.git = async (cwd, a, o) => { const r = await git0(cwd, a, o); if (cwd === stage) steps.push(`${a.find((x) => GIT_STEPS.includes(x))}:${r.code}`); return r }
+  try { const body = (await hs.worker_git.restore_replacement({ task_id: t, ref, package: { sha256: pk.sha256, bytes: pk.bytes, chunks: pk.chunks.length } }, ctx())).body; return { body, steps, stage } } finally { f.backend.git = git0 }
+}
+function assertRefusedClean(W, t, r) {
+  const { f } = W
+  assert.deepEqual(r.body, { ok: false, code: 'SNAPSHOT.REPLACEMENT_COMMITS_UNVERIFIED' }); assert.equal(r.steps[0], 'cat-file:0', 'the base question was asked and answered yes'); assert.equal(r.steps[1], 'update-ref:0'); assert.equal(r.steps[2], 'index-pack:0', 'git accepted the pack: the refusal is not a failed index-pack')
+  assert.ok(!r.steps.some((s) => s.startsWith('checkout')), 'nothing was checked out'); assert.equal(existsSync(r.stage), false, 'the staging directory is removed'); assert.equal(existsSync(f.worktree(t)), false, 'nothing was written into a worktree')
+}
+test('L1 N2: a bundle whose header names a head that its pack does not hold is SNAPSHOT.REPLACEMENT_COMMITS_UNVERIFIED from the handler\'s own question about the head (not from an early check or index-pack); no worktree is written', async () => {
+  const W = await liveWorld(); try {
+    const { f } = W; const t = 't-absent-head'; const head = '1'.repeat(40)
+    assert.notEqual(f.git(f.mirror, ['cat-file', '-e', `${head}^{commit}`]).code, 0, 'the head is really not in the mirror')
+    const blob = f.git(f.mirror, ['hash-object', '-w', '--stdin'], { input: 'an object that is not the named head\n' }).stdout.toString().trim(); assert.match(blob, /^[0-9a-f]{40}$/)
+    const pack = f.git(f.mirror, ['pack-objects', '--stdout'], { input: `${blob}\n` }).stdout; assert.ok(pack.length > 12 && pack.subarray(0, 4).toString('latin1') === 'PACK', 'a real, non-empty pack')
+    const r = await craftedReplacement(W, t, { head, pack }); assertRefusedClean(W, t, r)
+    assert.deepEqual(r.steps.slice(3), ['cat-file:0'], 'the second question (the head) answered "missing" and nothing was asked after it')
+  } finally { await W.close() }
+})
+test('L1 N2: a bundle whose head is in the pack but does not descend from the base is SNAPSHOT.REPLACEMENT_COMMITS_UNVERIFIED from the handler\'s own question about the ancestry (not from an early check or index-pack); no worktree is written', async () => {
+  const W = await liveWorld(); try {
+    const { f } = W; const t = 't-no-descendant'
+    const tree = f.git(f.mirror, ['rev-parse', `${W.main}^{tree}`]).stdout.toString().trim()
+    const orphan = f.git(f.mirror, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit-tree', tree, '-m', 'a root commit: no parent']).stdout.toString().trim(); assert.match(orphan, /^[0-9a-f]{40}$/)
+    assert.equal(f.git(f.mirror, ['rev-list', '--count', W.main, `^${orphan}`]).stdout.toString().trim(), '1', 'the base is not reachable from the head')
+    const pack = f.git(f.mirror, ['pack-objects', '--revs', '--stdout'], { input: `${orphan}\n` }).stdout; assert.equal(pack.subarray(0, 4).toString('latin1'), 'PACK')
+    const r = await craftedReplacement(W, t, { head: orphan, pack }); assertRefusedClean(W, t, r)
+    assert.deepEqual(r.steps.slice(3), ['cat-file:0', 'rev-list:0'], 'the head is there (the first question says yes) and the count above 0 (the second question) refuses')
   } finally { await W.close() }
 })
