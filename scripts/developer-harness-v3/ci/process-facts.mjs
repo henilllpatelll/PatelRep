@@ -16,6 +16,9 @@ import { execFile, spawnSync } from 'node:child_process'
 import { POWERSHELL, sysEnv } from '../runtime/vm-controller.mjs'
 
 const PS_TABLE = '$a = @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,Name,CreationDate,CommandLine -OperationTimeoutSec 20 | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; name = [string]$_.Name; start = $(if ($_.CreationDate) { [string](([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()) } else { "" }); cmdline = [string]$_.CommandLine } }); ConvertTo-Json -InputObject $a -Compress -Depth 2'
+// L1 (C2) What fails closed: a failed or unparseable read, a platform other than Windows. What does NOT: a table that arrives as ok but is incomplete (the query is bounded by -OperationTimeoutSec 20 and an outer timeout; what
+// the CIM query returns when it runs into its own timeout is NOT measured, so no claim is made here) is reported as ok with fewer rows, and a row without a creation time is dropped by normalize. A missing process is
+// therefore only evidence when the caller also has a positive control (qemuIdentity asks for this process's own pid).
 const normalize = (j) => (Array.isArray(j) ? j : [j]).filter((p) => p && Number.isInteger(p.pid) && p.pid > 0 && typeof p.start === 'string' && p.start !== '').map((p) => ({ pid: p.pid, ppid: Number.isInteger(p.ppid) ? p.ppid : 0, name: String(p.name ?? ''), start: p.start, cmdline: String(p.cmdline ?? '') }))
 
 /** One read, bounded (a hung WMI provider must not stall the runner: the caller simply tries again at its next snapshot). */

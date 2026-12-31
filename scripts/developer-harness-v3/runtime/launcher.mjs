@@ -152,7 +152,8 @@ export function writeExecutionRecord(dir, rec) {
   return file
 }
 
-export const isPidAlive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+/** L1 (B1): false ONLY when the operating system itself says there is no such process (ESRCH). Every other end (success, EPERM, any other error) and a pid that is no safe whole number above 0 (never signalled: 0 and negative values address groups, and ESRCH for -1 is a fact of one platform) is "not proven gone" = true. It stays a boolean: callers negate it, and null would there mean "gone". */
+export const isPidAlive = (pid) => { if (!Number.isSafeInteger(pid) || pid <= 0) return true; try { process.kill(pid, 0); return true } catch (e) { return e?.code !== 'ESRCH' } }
 
 /**
  * Run one session.

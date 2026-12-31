@@ -85,6 +85,11 @@ export async function startIssuers(h, sp) {
 // PID REUSE (measured under load, 2026-12-31): Windows hands the pid of a process this test has PROVEN dead (its exit was awaited) to a new, often short-lived process (one lived 78 ms, 443 ms after the death).
 // A controller started in that moment finds its dead predecessor's pid alive, REFUSES (LOCK.HELD; fail closed, the lock code is right) and the next try goes through. A start that follows a proven death
 // therefore goes through startAfterDeath. (The sibling of the same name in d35-rem2-f3-runner.test.mjs is another program with other refusals.)
+// L1 (C1): the limit stays at RESTART_TRIES starts for each repeat; there is no further limit per test file (a limit of that kind would fail by load again). Every repeat writes one line "startAfterDeath: repeat" to
+// stderr and the main session counts those lines in each full run. What a repeat can hide: that a refusal happened at all (a repeat that succeeds leaves only the counted line), and a reused pid that stays
+// alive longer than the starts last ends in the real answer. A refusal that is not exactly LOCK.HELD, or whose lock names a pid that is not in `dead`, is never repeated.
+// L1 (C2): what fails closed here is the lock (a refusal is the real answer unless the pid is proven dead and reused). What does not: nothing in these tests judges whether the process table of the host
+// (ci/process-facts.mjs) is complete; an incomplete table that is reported as ok is not detected by them (L6).
 export const RESTART_TRIES = 5; export const RESTART_PAUSE_MS = 1000
 /**
  * Pure decision: is this answer a refusal that the reuse of a pid in `dead` explains? ALL must hold: exit status 3, the error output is exactly LOCK.HELD (trimmed: a surprise on stderr must be seen), the lock file

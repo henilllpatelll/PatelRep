@@ -207,3 +207,25 @@ test('every production lock caller acquires in STRICT mode and releases with its
     assert.ok(releases.length >= 1 && releases.every((l) => /\breleaseLock\([^)]*\bnonce: /.test(l)), `${rel}: every releaseLock call carries the nonce`)
   }
 })
+
+// L1 (B2): the judgement of a holder is null (unknown) unless its pid is a safe whole number above 0; isHolderAlive is not even asked then, whatever it would answer.
+const BAD_PIDS = [undefined, null, '4242', 'x', 0, -1, 1.5, 2 ** 53, 2 ** 70, {}, [], true]
+test('L1 B2 (lock): a lock whose pid is no safe whole number above 0 is never taken over, and isHolderAlive is not asked; a positive pid is judged as before', () => {
+  for (const pid of BAD_PIDS) {
+    const dir = tmp(); const lock = path.join(dir, 'x.lock'); const asked = []; const text = JSON.stringify({ execution_id: 'old', ...(pid === undefined ? {} : { pid }), acquired_at: 'x', nonce: 'oldnonce' }); writeFileSync(lock, text)
+    const r = acquireLock(lock, { execution_id: 'new', acquired_at: 'y' }, { isHolderAlive: (h) => { asked.push(h.pid); return false }, strict: true })
+    assert.deepEqual([r.ok, r.code], [false, 'LOCK.HELD'], JSON.stringify(pid)); assert.deepEqual(asked, [], `${JSON.stringify(pid)}: never asked`); assert.equal(readFileSync(lock, 'utf8'), text, 'the lock is untouched'); rmSync(dir, { recursive: true, force: true })
+  }
+  const dir = tmp(); const lock = path.join(dir, 'x.lock'); const asked = []; writeFileSync(lock, JSON.stringify(DEAD))
+  try { const r = acquireLock(lock, { execution_id: 'new', acquired_at: 'y' }, { isHolderAlive: (h) => { asked.push(h.pid); return false }, strict: true }); assert.equal(r.ok, true, 'a positive pid that is judged dead is taken over'); assert.deepEqual(asked, [999999]) } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+test('L1 B2 (mutex): a leftover takeover mutex whose pid is no safe whole number above 0 is never broken (LOCK.TAKEOVER_BUSY); one with a positive pid that is judged dead is', () => {
+  for (const pid of BAD_PIDS) {
+    const dir = tmp(); const lock = path.join(dir, 'x.lock'); const mutex = `${lock}.takeover`; const mtext = JSON.stringify({ execution_id: 'breaker', ...(pid === undefined ? {} : { pid }), acquired_at: 'x', nonce: 'mnonce' })
+    writeFileSync(lock, JSON.stringify(DEAD)); writeFileSync(mutex, mtext); const asked = []
+    const r = acquireLock(lock, { execution_id: 'new', acquired_at: 'y' }, { isHolderAlive: (h) => { asked.push(h.pid); return false } })
+    assert.deepEqual([r.ok, r.code], [false, 'LOCK.TAKEOVER_BUSY'], JSON.stringify(pid)); assert.deepEqual(asked, [999999], `${JSON.stringify(pid)}: only the lock's pid was asked`); assert.equal(readFileSync(mutex, 'utf8'), mtext, 'the mutex is untouched'); rmSync(dir, { recursive: true, force: true })
+  }
+  const dir = tmp(); const lock = path.join(dir, 'x.lock'); const mutex = `${lock}.takeover`; writeFileSync(lock, JSON.stringify(DEAD)); writeFileSync(mutex, JSON.stringify({ execution_id: 'breaker', pid: 999998, acquired_at: 'x', nonce: 'mnonce' }))
+  try { const r = acquireLock(lock, { execution_id: 'new', acquired_at: 'y' }, { isHolderAlive: () => false }); assert.equal(r.ok, true, 'a dead breaker with a positive pid is broken and the lock taken over') } finally { rmSync(dir, { recursive: true, force: true }) }
+})

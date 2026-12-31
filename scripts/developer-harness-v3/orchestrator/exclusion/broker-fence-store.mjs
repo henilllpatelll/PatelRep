@@ -30,7 +30,7 @@ const exactKeys = (o, keys) => plain(o) && Object.keys(o).sort().join(',') === k
 const HEX64 = /^[0-9a-f]{64}$/
 const genesis = (fp, ledgerIdentity) => sha(`${DURABLE_FENCE_SCHEMA}\n${fp}\n${ledgerIdentity}`)
 const link = (prev, seq, highest) => sha(`${prev}\n${seq}\n${highest}`)
-const pidAlive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e?.code === 'EPERM' } }
+const pidAlive = (pid) => { if (!Number.isSafeInteger(pid) || pid <= 0) return true; try { process.kill(pid, 0); return true } catch (e) { return e?.code !== 'ESRCH' } } // L1 (B1): false only for ESRCH; a pid that is no safe whole number above 0 is not proven gone
 const sleepSync = (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) }
 
 function writeDurable(file, text) {
