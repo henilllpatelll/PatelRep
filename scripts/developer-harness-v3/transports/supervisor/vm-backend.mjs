@@ -38,7 +38,34 @@ export const WORKER_SCRIPTS = Object.freeze({
   test: 'cd -- "$1" || exit 125; shift; exec "$@"',
   /** $1 byte cap, then argv: binary output as base64, cut at the cap (the cut fails the pipeline) */
   binary: 'set -o pipefail; m=$1; shift; "$@" | head -c "$m" | base64 -w0',
+  /**
+   * L1 (A1) $1 the path (relative to the working directory): the guest's own judgement of ONE path. Success prints `S|<type>|<size>|<mode>` (never the name). The marker DH3_STAT_ABSENT is printed only when ALL hold:
+   * stat ended with exactly 1 (the dynamic loader and a missing program end with 127, sudo and the shell with codes of their own), its error text begins with `stat: cannot stat` (GNU stat: `cannot stat` and `cannot statx`; it
+   * prints the name it was called with in front: `/usr/bin/stat: cannot stat 'none': ...`), and it ENDS with the message of ENOENT or ENOTDIR. The text of a failure ends with the system's message, never with the name (a name
+   * chosen by the worker stands in the middle), so a name cannot imitate that end. Everything else ends with 1.
+   */
+  stat: 'o=$(LC_ALL=C /usr/bin/stat -c "S|%F|%s|%a" -- "$1" 2>&1); s=$?; if [ "$s" -eq 0 ]; then printf "%s\\n" "$o"; exit 0; fi; [ "$s" -eq 1 ] || exit 1; '
+    + 'case "$o" in "/usr/bin/stat: cannot stat"*|"stat: cannot stat"*) ;; *) exit 1;; esac; '
+    + 'case "$o" in *": No such file or directory"|*": Not a directory") printf "DH3_STAT_ABSENT\\n"; exit 0;; esac; exit 1',
 })
+
+/** L1 (A5): the answer of `pgrep -c -u worker; true` as a count: only when the call ended with 0 and its output is exactly digits (at most 7); an empty or any other output is no "0 processes" but no answer (null). */
+export function processCount(r) {
+  const s = typeof r?.out === 'string' ? r.out.trim() : ''
+  return r?.code === 0 && /^\d{1,7}$/.test(s) ? { count: Number(s) } : null
+}
+
+/**
+ * L1 (A1): the host's judgement of the answer of WORKER_SCRIPTS.stat (`r`: { code, out }, as runGuest answers). 'missing' only for exit status 0 and exactly the marker; a type only for exit status 0 and exactly the form
+ * `S|<type>|<digits>|<octal digits>`; everything else (a failed ssh, sudo or shell, a timeout or a cut output = code null, any other text) is { type: 'unknown' }.
+ */
+export function statAnswer(r) {
+  if (!r || r.code !== 0 || typeof r.out !== 'string') return { type: 'unknown' }
+  if (/^DH3_STAT_ABSENT\n?$/.test(r.out)) return { type: 'missing' }
+  const m = /^S\|([a-z ]{1,40})\|(\d{1,16})\|([0-7]{1,6})\n?$/.exec(r.out); if (!m) return { type: 'unknown' }
+  const [, t, s, mode] = m
+  return { type: t === 'regular file' || t === 'regular empty file' ? 'file' : t === 'directory' ? 'dir' : t === 'symbolic link' ? 'link' : 'other', size: Number(s), executable: (parseInt(mode, 8) & 0o111) !== 0 }
+}
 const BASE_ENV = Object.freeze({ PATH: GUEST.path, HOME: GUEST.home, LC_ALL: 'C' })
 export const guestCommand = ({ cwd, env = {}, argv }) => workerCommand({ ...BASE_ENV, ...env }, WORKER_SCRIPTS.inDir, [GUEST.tasks, `${GUEST.dh3}/scratch`, cwd, ...argv])
 export const sessionCommand = ({ env, prompt, argv, timeoutS }) => `${workerCommand(env, WORKER_SCRIPTS.session, [prompt, '/usr/bin/timeout', '--kill-after=15s', `${timeoutS}s`, ...argv])}${exitLine}`
@@ -163,12 +190,14 @@ export function channelEnd(ch, { timeoutMs, signal = null }) {
 
 /**
  * @param {{authority:object, W:object, cfg:{name:string, ram_mb:number, cpus:number, accel:string, ssh_port?:number}, L:{qemu:string, qemuImg:string}, hostDir:string, golden:{path:string, sealedFile:string},
- *          candidateBuilder?:Function, attestationFacts:Function, plan:Function}} o
+ *          candidateBuilder?:Function, attestationFacts:Function, plan:Function, exec?:Function}} o  `exec(W, cfg, command, { input, timeoutMs })` answers { code, out } as sshExec does (default: sshExec).
+ *          L1 (F3): `exec` carries EVERY guest call of the backend, so it is for TESTS ONLY (they answer the guest calls with it, to test the judgement of a failed call over the real backend). Production never names it:
+ *          transports/service-entry.mjs calls createVmBackend without it, and a source test (v3r-worker-custody) keeps it that way.
  */
-export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candidateBuilder = null, attestationFacts, plan }) {
+export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candidateBuilder = null, attestationFacts, plan, exec = sshExec }) {
   if (!isPolicyAuthority(authority)) throw Object.assign(new Error('SUPERVISOR.AUTHORITY_NOT_POLICY'), { code: 'SUPERVISOR.AUTHORITY_NOT_POLICY' })
   const jobPin = nativeHelperPin(authority, 'job'); let vm = null // {job, record}
-  const ssh = (command, o = {}) => sshExec(W, cfg, command, o)
+  const ssh = (command, o = {}) => exec(W, cfg, command, o)
   const runGuest = (cwd, env, argv, { input = null, timeoutMs = 120_000 } = {}) => ssh(guestCommand({ cwd, env, argv }), { input, timeoutMs }) // Gamma S8 (T5): cd INSIDE the worker's shell
   async function inJob({ jobId, guestCommand }) {
     const out = path.join(hostDir, 'jobs', `${jobId}-${randomUUID()}.out`); writeFileSync(out, '', { mode: 0o600 })
@@ -178,7 +207,7 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
   return Object.freeze({
     paths: Object.freeze({ worktree: (t) => `${GUEST.tasks}/${safeName(t)}`, tasksRoot: () => GUEST.tasks, mirror: () => GUEST.mirror, notes: (x) => `${GUEST.dh3}/notes/${safeName(x)}.md`, scratch: (n) => `${GUEST.dh3}/scratch/${n}` }),
     async git(cwd, args, { env = {}, input = null, timeoutMs = 120_000 } = {}) { const r = runGuest(cwd, env, [GUEST.git, ...args], { input, timeoutMs }); return { code: r.code, stdout: Buffer.from(r.out, 'utf8'), stderr: '' } },
-    async stat(root, rel) { const r = runGuest(root, {}, ['/usr/bin/stat', '-c', '%F|%s|%a', '--', rel]); if (r.code !== 0) return { type: 'missing' }; const [t, s, m] = r.out.trim().split('|'); return { type: t === 'regular file' || t === 'regular empty file' ? 'file' : t === 'directory' ? 'dir' : t === 'symbolic link' ? 'link' : 'other', size: Number(s), executable: (parseInt(m, 8) & 0o111) !== 0 } },
+    async stat(root, rel) { return statAnswer(runGuest(root, {}, ['/bin/sh', '-c', WORKER_SCRIPTS.stat, 'sh', rel])) }, // L1 (A1): 'missing' only on the guest's own word that this path does not exist; every failure of the call is 'unknown'
     async read(root, rel, max) { const r = runGuest(root, {}, ['/bin/sh', '-c', 'head -c "$1" -- "$2" | base64 -w0', 'sh', String(max + 1), rel]); return r.code === 0 ? Buffer.from(r.out.trim(), 'base64') : null },
     async readGuest(file, max) { const r = runGuest('/', {}, ['/bin/sh', '-c', 'test -f "$2" || exit 0; head -c "$1" -- "$2" | base64 -w0', 'sh', String(max), file]); return r.code === 0 ? Buffer.from(r.out.trim(), 'base64') : null },
     async remove(file) { runGuest('/', {}, ['/bin/rm', '-f', '--', file]) },
@@ -204,7 +233,7 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
       return { code: r.code, stdout: out }
     },
     async keepCandidate({ candidate_sha, bundle }) { writeFileSync(path.join(hostDir, 'candidates', `${candidate_sha}.bundle`), bundle, { mode: 0o600 }) },
-    async guestProcesses() { const r = ssh('pgrep -c -u worker; true', { timeoutMs: 60_000 }); const n = Number(r.out.trim()); return r.code === 0 && Number.isSafeInteger(n) ? { count: n } : null },
+    async guestProcesses() { return processCount(ssh('pgrep -c -u worker; true', { timeoutMs: 60_000 })) },
     async killGuestProcesses() { return killWorkerProcesses(W, cfg) === true },
     async spawnSession({ jobId, argv, env, stdin, timeoutMs }) {
       const prompt = `${GUEST.dh3}/prompts/${safeName(jobId)}.txt`

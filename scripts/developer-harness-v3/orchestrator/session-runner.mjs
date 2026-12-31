@@ -176,7 +176,13 @@ async function buildPrompt(e, taskId, spec) {
       // an older tree on newer committed work: it is SUPERSEDED, never restored. Gamma closeout §3: a REPLACED worker has no worktree and therefore no head; a checkpoint whose preserved commits reproduce
       // its own worker head is exactly what restores it (nothing newer exists to overlay). Gamma S8: a GONE worktree whose checkpoint names unpublished commits it never preserved is NOT "superseded" — those
       // commits were never durably captured (CHECKPOINT.UNPUBLISHED_COMMITS_NOT_PRESERVED), and the snapshot (taken on that lost head) is never restored onto another tree.
-      const gone = liveHead === null && (await e.adapters.git.worktreeState?.(L.getTask(taskId), null)) === 'missing'
+      // L1 (F1): "gone" only on the adapter's positive word 'missing'; anything but 'present' or 'missing' (unknown, a throw, no such member) is NOT "not gone": the stage ends, the checkpoint is neither marked unusable nor skipped
+      let gone = false
+      if (liveHead === null && (newest.payload.worker_head_sha ?? null) !== null) { // G1: `gone` only decides for a checkpoint that names a worker head; a checkpoint of uncommitted work alone never needs the answer
+        let st; try { st = await e.adapters.git.worktreeState?.(L.getTask(taskId), null) } catch { st = undefined }
+        if (st !== 'present' && st !== 'missing') return { ok: false, code: 'WORKTREE.STATE_UNKNOWN' }
+        gone = st === 'missing'
+      }
       const reproducible = !!newest.payload.commits && newest.payload.commits.head_sha === newest.payload.worker_head_sha && gone
       if (v.ok && (newest.payload.worker_head_sha ?? null) !== liveHead && !reproducible) { v.ok = false; v.problems = [gone ? 'CHECKPOINT.UNPUBLISHED_COMMITS_NOT_PRESERVED' : 'CHECKPOINT.SUPERSEDED_BY_WORKER_COMMIT'] }
       if (v.ok) checkpoint = newest

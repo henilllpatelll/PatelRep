@@ -80,6 +80,16 @@ test('durable fence: two fences on ONE store never lower it (every admit re-read
   assert.ok(DURABLE_FENCE_LIMITS.lockAttempts * DURABLE_FENCE_LIMITS.lockWaitMs <= 1000, 'the wait is bounded')
 })
 
+test('L1 B1: the durable fence takes over the lock of a holder only when the system says ESRCH for its pid; EPERM, any other error and success keep the lock (the admit is refused, nothing is written)', () => {
+  const f = fenceFixture(); DurableBrokerFence.initialize(f.file, f.cfg); const x = new DurableBrokerFence(f.file, f.cfg); const real = process.kill
+  const holder = () => writeFileSync(`${f.file}.lock`, JSON.stringify({ execution_id: 'other-broker-process', pid: 4242424, nonce: 'n', acquired_at: new Date().toISOString() }))
+  const answer = (err) => { process.kill = () => { if (err === null) return true; throw Object.assign(new Error(String(err)), { code: err }) } }
+  try {
+    for (const err of ['EPERM', 'EINVAL', 'EIO', 'ERR_OUT_OF_RANGE', null]) { holder(); answer(err); assert.equal(x.admit(f.tokens[1]).code, 'GENERATION.FENCE_BUSY', String(err)); assert.equal(readDurableFence(f.file, f.cfg).highest, 0, `${err}: nothing written`) }
+    holder(); answer('ESRCH'); assert.equal(x.admit(f.tokens[1]).ok, true, 'ESRCH: the holder is proven gone'); assert.equal(readDurableFence(f.file, f.cfg).highest, 1)
+  } finally { process.kill = real }
+})
+
 test('durable fence: foreign, uninitialized, corrupt and oversized stores refuse; never read as 0', () => {
   const f = fenceFixture()
   assert.equal(new DurableBrokerFence(f.file, f.cfg).admit(f.tokens[1]).code, 'GENERATION.FENCE_UNINITIALIZED')

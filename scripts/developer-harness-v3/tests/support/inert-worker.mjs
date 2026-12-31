@@ -76,7 +76,7 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
   const backend = {
     paths: { worktree, tasksRoot: () => path.join(dir, 'tasks'), mirror: () => mirror, notes: (x) => path.join(dir, 'notes', `${sha(x).slice(0, 16)}.md`), scratch: (n) => path.join(dir, 'scratch', n) },
     git: async (cwd, args, o) => git(cwd, args, o),
-    async stat(root, rel) { const f = path.join(root, rel); let st; try { st = lstatSync(f) } catch { return { type: 'missing' } } return { type: st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : st.isDirectory() ? 'dir' : 'other', size: st.size, executable: (st.mode & 0o111) !== 0 && process.platform !== 'win32' } },
+    async stat(root, rel) { const f = path.join(root, rel); let st; try { st = lstatSync(f) } catch (e) { return { type: e?.code === 'ENOENT' || e?.code === 'ENOTDIR' ? 'missing' : 'unknown' } } return { type: st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : st.isDirectory() ? 'dir' : 'other', size: st.size, executable: (st.mode & 0o111) !== 0 && process.platform !== 'win32' } },
     async read(root, rel, max) { const b = readFileSync(path.join(root, rel)); return b.subarray(0, max + 1) },
     async readGuest(file, max) { return existsSync(file) ? readFileSync(file).subarray(0, max) : null },
     async remove(file) { rmSync(file, { force: true }) },

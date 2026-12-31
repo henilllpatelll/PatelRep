@@ -126,6 +126,19 @@ export function createSupervisorHandlers({ authority, backend, clock = Date.now,
   const assembler = new PromptArtifactAssembler({ maxOpen: 8 })
   const git = async (cwd, a, o = {}) => { const r = await B.git(cwd, [...HARDENING, ...a], o); if (!r || !Number.isSafeInteger(r.code) && r.code !== null) throw uncertain('GIT.UNAVAILABLE'); return r }
   const gitOk = async (cwd, a, o) => { const r = await git(cwd, a, o); if (r.code !== 0) throw uncertain('GIT.COMMAND_FAILED'); return r.stdout }
+  /**
+   * L1 (F2): a yes/no question to git is answered by the TEXT of a command that ended with 0, never by an exit code (sudo and the shell end with 1 for errors of their own). `commitThere`: git cat-file --batch-check answers exactly
+   * "<sha> commit <size>" (yes) or "<input> missing" (no), both with code 0; every other text and every other code is no answer (uncertain). `isAncestor`: git rev-list --count <a> ^<b> answers 0 when a is an ancestor of b.
+   */
+  const commitThere = async (cwd, sha) => {
+    if (typeof sha !== 'string' || !SHA.test(sha)) throw uncertain('GIT.COMMAND_FAILED')
+    const input = `${sha}^{commit}`; const r = await git(cwd, ['cat-file', '--batch-check'], { input: `${input}\n` }); if (r.code !== 0) throw uncertain('GIT.COMMAND_FAILED')
+    const out = r.stdout.toString('utf8'); const m = /^([0-9a-f]+) commit \d+\n$/.exec(out)
+    if (m && m[1] === sha) return true
+    if (out === `${input} missing\n`) return false
+    throw uncertain('GIT.COMMAND_FAILED')
+  }
+  const isAncestor = async (cwd, anc, desc) => { const out = (await gitOk(cwd, ['rev-list', '--count', anc, `^${desc}`])).toString('utf8'); if (!/^\d{1,12}\n$/.test(out)) throw uncertain('GIT.COMMAND_FAILED'); return Number(out) === 0 }
   const shaOut = (b) => { const s = b.toString('utf8').trim(); if (!SHA.test(s)) throw uncertain('GIT.OUTPUT_UNPARSEABLE'); return s }
   const P = (t) => B.paths.worktree(t)
 
@@ -333,7 +346,15 @@ export function createSupervisorHandlers({ authority, backend, clock = Date.now,
   async function putChunk(a) { const r = assembler.put(a); if (!r.ok) throw refuse(r.code); return ok({ received: true, artifact_sha256: r.artifact_sha256, index: r.index }) }
 
   // ---- worktree (guest git: the guest repository is candidate-controlled, so every command runs with the trusted-git HARDENING options; its answers are data)
-  async function present(t) { const r = await git(P(t), ['rev-parse', '--is-inside-work-tree']); return r.code === 0 && r.stdout.toString('utf8').trim() === 'true' }
+  // L1 (A3): "no worktree" only on positive evidence. A failed call of ssh, sudo, cd or git is no answer: when git does not say `true`, ONE stat of the task directory (asked from the tasks root) decides. Only the guest's own
+  // word that the directory does not exist is false; a directory that exists without being a worktree (a damaged or deleted .git), a failed call and everything else is an uncertain refusal, never "missing".
+  async function present(t) {
+    const r = await git(P(t), ['rev-parse', '--is-inside-work-tree']); if (r.code === 0 && r.stdout.toString('utf8').trim() === 'true') return true
+    const root = B.paths.tasksRoot(); const dir = P(t); const rel = typeof dir === 'string' && typeof root === 'string' && dir.startsWith(root) ? dir.slice(root.length + 1) : ''
+    if (!rel || /[\\/]/.test(rel)) throw uncertain('WORKTREE.STATE_UNKNOWN')
+    if ((await B.stat(root, rel)).type === 'missing') return false
+    throw uncertain('WORKTREE.STATE_UNKNOWN')
+  }
   const base = async (t) => shaOut(await gitOk(P(t), ['rev-parse', '--verify', '-q', 'refs/dh3/base^{commit}']))
   const head = async (t) => shaOut(await gitOk(P(t), ['rev-parse', '--verify', '-q', 'HEAD^{commit}']))
   /** the tree of the CURRENT working state (tracked changes and untracked, non-ignored files) through a scratch index: the repository's own index is never touched */
@@ -383,7 +404,8 @@ export function createSupervisorHandlers({ authority, backend, clock = Date.now,
     const files = []; let total = 0
     for (const p of paths) {
       if (!relPath(p)) throw refuse('CAPTURE.PATH_INVALID')
-      const st = await B.stat(P(t), p); if (st.type === 'missing') continue // deleted: not captured (a snapshot restores content, the base restores deletions)
+      const st = await B.stat(P(t), p); if (st.type === 'unknown') throw uncertain('CAPTURE.PATH_STATE_UNKNOWN') // L1 (A2): a failed call is never a shorter list; the capture is uncertain
+      if (st.type === 'missing') continue // deleted: not captured (a snapshot restores content, the base restores deletions)
       if (st.type !== 'file') throw refuse('CAPTURE.NOT_A_REGULAR_FILE') // a link or special file is never followed
       if (total + st.size > cfg.maxCaptureBytes) throw refuse('CAPTURE.TOO_LARGE')
       const bytes = await B.read(P(t), p, cfg.maxCaptureBytes - total); if (!bytes || bytes.length !== st.size) throw uncertain('CAPTURE.READ_CHANGED')
@@ -420,7 +442,7 @@ export function createSupervisorHandlers({ authority, backend, clock = Date.now,
   }
   /** the worktree's uncommitted SAFE set judged against the reference: {keep} when its digest is the checkpoint's, else a SNAPSHOT.* code (nothing changed) */
   async function judgeInPlace(t, ref) {
-    let files; try { files = (await captureFiles(t)).map((f) => ({ path: f.path, mode: f.mode, content: f.bytes })) } catch { return { code: 'SNAPSHOT.WORKTREE_UNREADABLE' } }
+    let files; try { files = (await captureFiles(t)).map((f) => ({ path: f.path, mode: f.mode, content: f.bytes })) } catch (e) { if (e?.certain === true && /^CAPTURE\./.test(String(e.code))) return { code: 'SNAPSHOT.WORKTREE_UNREADABLE' }; throw e } // L1 (A4): only a CERTAIN content refusal of the capture is an answer; a failed call goes on (it would drop a good checkpoint)
     const part = partitionFiles(files, ref.scope)
     if (part.unpreservable.length) return { code: 'SNAPSHOT.UNPRESERVABLE_WORK' } // legitimate work that never fit a snapshot is never converged away
     const d = snapshotDigestOf({ base_sha: ref.base_sha, head_sha: ref.head_sha, files: part.safe, scope: ref.scope })
@@ -552,8 +574,8 @@ export function createSupervisorHandlers({ authority, backend, clock = Date.now,
   /** files of the package, written by git from blobs through a scratch index (the repository's own index stays the head); every leading directory must be a real directory and every target a file or absent */
   async function writePackageFiles(dir, files) {
     for (const f of files) {
-      const parts = f.path.split('/'); for (let i = 1; i < parts.length; i += 1) { const st = await B.stat(dir, parts.slice(0, i).join('/')); if (st.type !== 'dir' && st.type !== 'missing') return false }
-      const st = await B.stat(dir, f.path); if (st.type !== 'file' && st.type !== 'missing') return false // never through a link, never over a directory or a special file
+      const parts = f.path.split('/'); for (let i = 1; i < parts.length; i += 1) { const st = await B.stat(dir, parts.slice(0, i).join('/')); if (st.type === 'unknown') throw uncertain('WORKTREE.PATH_STATE_UNKNOWN'); if (st.type !== 'dir' && st.type !== 'missing') return false } // L1 (A2): a failed call is not a refusal of the content
+      const st = await B.stat(dir, f.path); if (st.type === 'unknown') throw uncertain('WORKTREE.PATH_STATE_UNKNOWN'); if (st.type !== 'file' && st.type !== 'missing') return false // never through a link, never over a directory or a special file
     }
     const idx = B.paths.scratch(`${sha256(`replace\n${dir}`).slice(0, 24)}-${randomUUID()}.index`); const scratchIndex = { GIT_INDEX_FILE: idx }
     try {
@@ -587,14 +609,16 @@ export function createSupervisorHandlers({ authority, backend, clock = Date.now,
     S.effects += 1; try { // Gamma S9 (Q2): in flight from its mark until it returns
     await B.removeTree(stage) // the leftover of an interrupted restoration (never a task worktree: no session ever runs there)
     await gitOk(B.paths.tasksRoot(), ['-c', 'protocol.file.allow=always', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', B.paths.mirror(), stage])
-    if ((await git(stage, ['rev-parse', '--verify', '-q', `${ref.base_sha}^{commit}`])).code !== 0) { await B.removeTree(stage); return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_BASE_UNAVAILABLE' }) }
+    if (!await commitThere(stage, ref.base_sha)) { await B.removeTree(stage); return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_BASE_UNAVAILABLE' }) }
     await gitOk(stage, ['update-ref', 'refs/dh3/base', ref.base_sha])
     let tip = ref.base_sha
     if (pkg.commits) { // the pack of the bundle, indexed with full object checks; the commit id IS its content: the worker head must exist and descend from the base
       await gitOk(stage, ['index-pack', '--stdin', '--fix-thin', '--strict'], { input: pkg.commits.subarray(pkg.commits.indexOf('\n\n') + 2) })
-      if ((await git(stage, ['merge-base', '--is-ancestor', ref.base_sha, ref.worker_head_sha])).code !== 0) { await B.removeTree(stage); return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_COMMITS_UNVERIFIED' }) }
+      if (!await commitThere(stage, ref.worker_head_sha) || !await isAncestor(stage, ref.base_sha, ref.worker_head_sha)) { await B.removeTree(stage); return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_COMMITS_UNVERIFIED' }) }
       // Gamma S8 (C3): the restored history is judged by the same rules as at capture (defence in depth: a checkpoint from before this rule, or a store altered at rest, never restores unsafe history)
-      if (await historyProblem(stage, ref.base_sha, ref.worker_head_sha, ref.scope).catch(() => 'COMMITS.HISTORY_UNREADABLE') !== null) { await B.removeTree(stage); return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_COMMITS_UNSAFE' }) }
+      const hp = await historyProblem(stage, ref.base_sha, ref.worker_head_sha, ref.scope) // L1 (A4): a failed call goes on (uncertain); an answer that the history could not be read is no proof of unsafe history here
+      if (hp === 'COMMITS.HISTORY_UNREADABLE') throw uncertain('GIT.OUTPUT_UNPARSEABLE')
+      if (hp !== null) { await B.removeTree(stage); return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_COMMITS_UNSAFE' }) }
       tip = ref.worker_head_sha
     }
     await gitOk(stage, ['checkout', '--quiet', '-B', 'dh3/task', tip])

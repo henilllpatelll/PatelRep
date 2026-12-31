@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { runSessionStage } from '../orchestrator/session-runner.mjs'
-import { reportIncident } from '../orchestrator/recovery-supervisor.mjs'
+import { reportIncident, superviseIncident } from '../orchestrator/recovery-supervisor.mjs'
 import { commitsRef } from '../orchestrator/snapshot.mjs'
 import { buildRestorePackage, bundleFacts } from '../orchestrator/live/restore-artifact.mjs'
 import { SPEC, implementingTask, liveWorld, supported } from './support/live-recovery-world.mjs'
@@ -22,14 +22,14 @@ const SCOPE = Object.freeze({ allowed_paths: ['apps/mobile/**'], denied_paths: [
 async function ticks(e, n, until = () => false) { for (let i = 0; i < n; i += 1) { const r = await e.tick(); if (until(r)) return r } return null }
 
 /** one real unit, then the session leaves an UNPUBLISHED commit (no candidate derived) and nonempty uncommitted work (new, STAGED-only, credential-shaped, out of scope); its stop is proven and the slot released */
-async function sessionWithWork(W, C, id, { tag = 'a' } = {}) {
+async function sessionWithWork(W, C, id, { tag = 'a', commit = true } = {}) {
   const { h, f } = W; const e = C.engine
   const acq = h.ledger.acquireLease({ taskId: id, role: 'implementer', stage: 'implementing', model: 'sonnet', effort: 'medium', ttlMs: 35 * 60_000 }); assert.ok(acq.ok, acq.code)
   const task = h.ledger.getTask(id); assert.equal((await e.adapters.worker.ensure(task)).ok, true); assert.equal((await e.adapters.git.prepareWorktree(task, {})).ok, true)
   h.ledger.markExecutionRunning(acq.lease.execution_id)
   assert.equal((await e.adapters.session.runUnit({ task, lease: acq.lease, route: SPEC.route, prompt: 'work LIMIT', resume: false, readonly: false, limits: { maxTurns: 20, timeoutMs: 60_000 }, stage: 'implementing' })).status, 'unit_limit')
   const wt = f.worktree(id)
-  write(wt, `apps/mobile/committed-${tag}.txt`, `committed by the session (${tag})\n`); f.git(wt, ['add', '-A']); f.git(wt, ['commit', '-q', '-m', `session commit ${tag}`])
+  if (commit) { write(wt, `apps/mobile/committed-${tag}.txt`, `committed by the session (${tag})\n`); f.git(wt, ['add', '-A']); f.git(wt, ['commit', '-q', '-m', `session commit ${tag}`]) } // G1: commit:false = uncommitted work only (the worker head stays the base)
   const head = f.git(wt, ['rev-parse', 'HEAD']).stdout.toString().trim()
   write(wt, 'apps/mobile/feature.txt', `uncommitted feature ${tag}\n`); write(wt, 'apps/mobile/staged.txt', `staged only ${tag}\n`); f.git(wt, ['add', 'apps/mobile/staged.txt'])
   write(wt, 'apps/mobile/.env', 'API_KEY=abcdefghijklmnopqrstuvwxyz0123456789\n'); write(wt, 'README.md', 'base\nan out-of-scope edit\n')
@@ -177,5 +177,122 @@ test('Replacement recovery never discards what it cannot preserve, live mode: un
     const q = h.ledger.db.prepare("SELECT reason FROM quarantine WHERE task_id=? AND kind='worker'").get(id); assert.equal(q?.reason, 'WORK_PRESERVATION_UNVERIFIED')
     assert.ok(!W.calls.includes('worker_lifecycle.reprovision_overlay'), 'the overlay is not reprovisioned'); assert.equal(W.f.git(s.wt, ['rev-parse', 'HEAD']).stdout.toString().trim(), s.head, 'the worker and its commits are intact')
     assert.ok(h.ledger.recoveryHistory(id).some((r) => r.kind === 'uncommitted_work_not_preserved' && r.detail.problems.some((p) => /COMMITS/.test(p))), 'the reason is recorded')
+  } finally { await W.close() }
+})
+
+// L1 (A4): a FAILED call of git is never a definite SNAPSHOT.* answer: session-runner makes a restore_failed incident of that and the fallback then drops a good checkpoint (for a replaced worker the only one).
+/**
+ * the next call of the step is answered with `code` (git: an exit status; 'empty' / 'garbage' = status 0 and an output that is no answer; 'missing' = the definite "<input> missing" of cat-file; 'count1' = the definite "1" of rev-list --count;
+ * 'kind@N' = the text of that kind with exit status N (a failed exit status with a text that looks like a real answer: commit, missing, other = a commit of another id, count0, count1); gitBinary: a status or 'garbage' = status 0 and an output that is no object list); returns whether it was hit. Steps: base (the 1st cat-file --batch-check in the staging directory), head (the 2nd), ancestor (rev-list --count), history.
+ */
+function armStep(W, step, code, stage) {
+  const { f } = W; const git0 = f.backend.git; const bin0 = f.backend.gitBinary; let hit = false; let seen = 0
+  const batch = (a) => a.includes('cat-file') && a.includes('--batch-check'); const answer = (o) => { const [kind, st] = typeof code === 'string' ? code.split('@') : [null, undefined]; const sha = String(o?.input).trim().replace(/\^\{commit\}$/, ''); const text = { missing: `${String(o?.input).trim()} missing\n`, commit: `${sha} commit 1\n`, other: `${'0'.repeat(40)} commit 1\n`, count1: '1\n', count0: '0\n', empty: '', garbage: 'garbage' }[kind]; return text === undefined ? { code, stdout: Buffer.alloc(0), stderr: '' } : { code: st === undefined ? 0 : Number(st), stdout: Buffer.from(text), stderr: '' } }
+  if (step === 'history' && code === 'revlist') f.backend.git = async (cwd, a, o) => { if (!hit && cwd === stage && a.includes('rev-list') && !a.includes('--count')) { hit = true; return { code: 255, stdout: Buffer.alloc(0), stderr: '' } } return git0(cwd, a, o) } // a failed git call INSIDE the history check (it throws)
+  else if (step === 'history') f.backend.gitBinary = async (cwd, a, o) => { if (!hit && a.includes('cat-file')) { hit = true; return code === 'garbage' ? { code: 0, stdout: Buffer.from('garbage') } : { code, stdout: Buffer.alloc(0) } } return bin0(cwd, a, o) }
+  else f.backend.git = async (cwd, a, o) => { const m = cwd === stage && (step === 'base' ? batch(a) && ++seen === 1 : step === 'head' ? batch(a) && ++seen === 2 : a.includes('rev-list') && a.includes('--count')); if (!hit && m) { hit = true; return answer(o) } return git0(cwd, a, o) }
+  return () => hit
+}
+test('L1 A4 + F2: a failed or unreadable git call while the replacement is judged (the base, the head, the ancestry, the history) is uncertain: no restore incident, the checkpoint stays usable and the next attempt restores; exit status 1 with an empty output is no answer either', async () => {
+  for (const step of ['base', 'head', 'ancestor', 'history']) {
+    const W = await liveWorld({ knobs: { overlayDiscards: true } }); try {
+      const { h, f } = W; const C = await W.controller(); const e = C.engine; const id = implementingTask(h, W.main); const s = await sessionWithWork(W, C, id); const { cp } = await replaced(W, C, id)
+      const stage = f.worktree(`${id}\n#replacement-staging`); const git0 = f.backend.git; const bin0 = f.backend.gitBinary
+      for (const code of step === 'history' ? [128, null, 'garbage', 'revlist'] : [255, null, 128, 1, 'empty', 'garbage', ...(step === 'ancestor' ? ['count0@1', 'count1@1'] : ['commit@1', 'missing@1', 'other'])]) {
+        const hit = armStep(W, step, code, stage); const out = await runSessionStage(e, id, SPEC); f.backend.git = git0; f.backend.gitBinary = bin0
+        assert.ok(hit(), `${step} ${code}: the failure was injected`); assert.equal(out.status, 'failed', `${step} ${code}: ${JSON.stringify(out).slice(0, 200)}`); assert.equal(restoreIncidents(h, id), 0, `${step} ${code}: no restore incident`)
+        assert.ok(!kinds(h, id).includes('checkpoint_unusable'), `${step} ${code}: not unusable`); assert.equal(h.ledger.latestCheckpoint(id).checkpoint_id, cp.checkpoint_id); assert.equal(h.ledger.getCheckpoint(cp.checkpoint_id).verified, 1)
+      }
+      const out = await runSessionStage(e, id, SPEC); assert.equal(out.status, 'done', `${step}: ${JSON.stringify(out).slice(0, 300)}`); assertRestored(W, s, `${step}: after the failed attempts`)
+    } finally { await W.close() }
+  }
+})
+test('L1 F2 (the opposite): the TEXT of a git command that ended with 0 is the definite answer: "<input> missing" (base, head) and a count above 0 (ancestry) are a restore incident, so a real refusal is not turned into a retry', async () => {
+  for (const [step, code, expected] of [['base', 'missing', 'SNAPSHOT.REPLACEMENT_BASE_UNAVAILABLE'], ['head', 'missing', 'SNAPSHOT.REPLACEMENT_COMMITS_UNVERIFIED'], ['ancestor', 'count1', 'SNAPSHOT.REPLACEMENT_COMMITS_UNVERIFIED']]) {
+    const W = await liveWorld({ knobs: { overlayDiscards: true } }); try {
+      const { h, f } = W; const C = await W.controller(); const id = implementingTask(h, W.main); await sessionWithWork(W, C, id); const { cp } = await replaced(W, C, id)
+      const hit = armStep(W, step, code, f.worktree(`${id}\n#replacement-staging`)); const out = await runSessionStage(C.engine, id, SPEC)
+      assert.ok(hit(), `${step}: injected`); assert.deepEqual([out.status, out.incident, out.code], ['incident', 'restore_failed', expected], `${step}: the definite answer is a restore incident`)
+      reportIncident(h.ledger, id, { kind: out.incident, code: out.code, stage: 'implementing', detail: { checkpoint_id: cp.checkpoint_id } }); await superviseIncident(C.engine, id)
+      assert.equal(h.ledger.getCheckpoint(cp.checkpoint_id).verified, 0, `${step}: the definite refusal drops the checkpoint (the fallback of the supervisor)`)
+    } finally { await W.close() }
+  }
+})
+
+// L1 F1: a worktree whose state cannot be read is NOT "gone": the stage ends (no incident, nothing marked unusable or skipped) and the next try restores the preserved commits; only the adapter's positive 'missing' is "gone"
+test('L1 F1: with a newest checkpoint and no live head, a state that is neither present nor missing (unknown, a throw, no such member) ends the stage with WORKTREE.STATE_UNKNOWN; the checkpoint stays and the next try restores; missing restores, present with another head is still superseded', async () => {
+  const W = await liveWorld({ knobs: { overlayDiscards: true } }); try {
+    const { h } = W; const C = await W.controller(); const e = C.engine; const id = implementingTask(h, W.main); const s = await sessionWithWork(W, C, id); const { cp } = await replaced(W, C, id)
+    const g = e.adapters.git; const ws0 = g.worktreeState; const asked = []
+    for (const mode of ['unknown', 'throw', 'nomember']) {
+      g.worktreeState = mode === 'nomember' ? undefined : async () => { if (/buildPrompt/.test(new Error().stack)) asked.push(mode); if (mode === 'throw') throw new Error('X'); return 'unknown' }
+      const prep = []; const prepare0 = g.prepareWorktree; g.prepareWorktree = async (...a) => { prep.push(1); return prepare0.apply(g, a) }
+      const out = await runSessionStage(e, id, SPEC); g.prepareWorktree = prepare0
+      assert.deepEqual([out.status, out.code], ['failed', 'WORKTREE.STATE_UNKNOWN'], `${mode}: ${JSON.stringify(out).slice(0, 200)}`); assert.equal(prep.length, 0, `${mode}: nothing was prepared`)
+      assert.equal(restoreIncidents(h, id), 0, `${mode}: no incident`); assert.ok(!kinds(h, id).includes('checkpoint_unusable'), `${mode}: not marked unusable`); assert.equal(h.ledger.meta(`cp_unusable:${cp.checkpoint_id}`), null, `${mode}: no unusable mark`)
+      assert.equal(h.ledger.latestCheckpoint(id).checkpoint_id, cp.checkpoint_id); assert.equal(h.ledger.getCheckpoint(cp.checkpoint_id).verified, 1)
+    }
+    assert.deepEqual(asked, ['unknown', 'throw'], 'buildPrompt read the state once per stage')
+    g.worktreeState = ws0; const out = await runSessionStage(e, id, SPEC); assert.equal(out.status, 'done', `missing: ${JSON.stringify(out).slice(0, 300)}`); assertRestored(W, s, 'the next try restores the preserved commits')
+  } finally { await W.close() }
+})
+test('L1 F1 (the opposite): the adapter saying present (with a live head of null and a checkpoint of another worker head) is still SUPERSEDED, recorded once; with a live head the state is not asked', async () => {
+  const W = await liveWorld({ knobs: { overlayDiscards: true } }); try {
+    const { h } = W; const C = await W.controller(); const e = C.engine; const id = implementingTask(h, W.main); await sessionWithWork(W, C, id); const { cp } = await replaced(W, C, id)
+    e.adapters.git.worktreeState = async () => 'present'; await runSessionStage(e, id, SPEC)
+    const rec = h.ledger.recoveryHistory(id).filter((r) => r.kind === 'checkpoint_unusable'); assert.equal(rec.length, 1); assert.deepEqual(rec[0].detail.problems, ['CHECKPOINT.SUPERSEDED_BY_WORKER_COMMIT']); assert.equal(rec[0].detail.checkpoint_id, cp.checkpoint_id)
+    // with a live head that is not null nothing is asked (as before L1): the state call is only needed to tell a replaced worker from a worker that committed
+    const g = e.adapters.git; const asked = []; g.worktreeState = async () => { if (/buildPrompt/.test(new Error().stack)) asked.push(1); return 'unknown' }; g.workerHead = async () => ({ head_sha: cp.payload.worker_head_sha })
+    await runSessionStage(e, id, SPEC); assert.deepEqual(asked, [], 'a live head: the state is not asked by buildPrompt')
+  } finally { await W.close() }
+})
+
+test('L1 F4 (A4): a failed call at the SECOND judgement of a replacement restore (after the worktree was moved into place) is uncertain: no restore incident, the checkpoint stays usable, custody stays dirty, and the next try without the failure ends done', async () => {
+  const W = await liveWorld({ knobs: { overlayDiscards: true } }); try {
+    const { h, f } = W; const C = await W.controller(); const id = implementingTask(h, W.main); const s = await sessionWithWork(W, C, id); const { cp } = await replaced(W, C, id)
+    const move0 = f.backend.moveTree; const stat0 = f.backend.stat; let moved = false
+    f.backend.moveTree = async (...a) => { const r = await move0(...a); if (r === true) moved = true; return r }; f.backend.stat = async (root, rel) => (moved ? { type: 'unknown' } : stat0(root, rel))
+    const out = await runSessionStage(C.engine, id, SPEC); f.backend.moveTree = move0; f.backend.stat = stat0
+    assert.ok(moved, 'the failure was injected after the move'); assert.equal(out.status, 'failed', JSON.stringify(out).slice(0, 200)); assert.ok(!/^SNAPSHOT\./.test(String(out.code)), `no SNAPSHOT.* answer: ${out.code}`); assert.equal(restoreIncidents(h, id), 0, 'no restore incident')
+    assert.ok(!kinds(h, id).includes('checkpoint_unusable')); assert.equal(h.ledger.latestCheckpoint(id).checkpoint_id, cp.checkpoint_id); assert.equal(h.ledger.getCheckpoint(cp.checkpoint_id).verified, 1)
+    assert.equal(W.handlers.custody.inventory().tasks.find((x) => x.task_id === id)?.state, 'dirty', 'custody stays dirty')
+    const again = await runSessionStage(C.engine, id, SPEC); assert.equal(again.status, 'done', `without the failure: ${JSON.stringify(again).slice(0, 300)}`); assertRestored(W, s, 'the next try without the failure')
+  } finally { await W.close() }
+})
+
+// L1 G1: the worktree state decides only for a checkpoint that NAMES a worker head. A checkpoint of uncommitted work alone (worker head null) with a live head of null never needs the answer: it is not asked, and the checkpoint restores
+test('L1 G1: a checkpoint of uncommitted work only (no worker head) and no live head: the state is not asked (even when it would be unknown) and the checkpoint restores', async () => {
+  const W = await liveWorld({ knobs: { overlayDiscards: true } }); try {
+    const { h, f } = W; const C = await W.controller(); const e = C.engine; const id = implementingTask(h, W.main); const s = await sessionWithWork(W, C, id, { commit: false }); const { cp } = await replaced(W, C, id)
+    assert.equal(cp.payload.worker_head_sha ?? null, null, 'the checkpoint names no worker head'); assert.equal(cp.verified, 1)
+    const g = e.adapters.git; const asked = []; g.worktreeState = async () => { if (/buildPrompt/.test(new Error().stack)) asked.push(1); return 'unknown' }
+    const out = await runSessionStage(e, id, SPEC); assert.equal(out.status, 'done', JSON.stringify(out).slice(0, 300)); assert.deepEqual(asked, [], 'buildPrompt did not ask the state')
+    assert.equal(readFileSync(path.join(s.wt, 'apps/mobile/feature.txt'), 'utf8'), 'uncommitted feature a\n', 'the uncommitted work is restored'); assert.equal(f.git(s.wt, ['rev-parse', 'HEAD']).stdout.toString().trim(), W.main, 'the head is the base')
+  } finally { await W.close() }
+})
+
+// L1 G2: the definite "no" answers come from the TEXT of the REAL git, not only from texts a test makes up
+test('L1 G2: a base that the mirror does not hold is SNAPSHOT.REPLACEMENT_BASE_UNAVAILABLE through the real git; the texts of the real git for an absent head and for a commit that is no ancestor are exactly the ones the handler accepts', async () => {
+  const W = await liveWorld(); try {
+    const { f } = W; const hs = W.handlers.worker_supervisor; const t = 't-real-git'
+    await hs.worker_lifecycle.ensure_worker({ task_id: t }, ctx()); const inst = (await hs.worker_lifecycle.worker_attestation({ task_id: t }, ctx())).body.attestation.vm_instance_id
+    const { snapshotDigestOf } = await import('../orchestrator/snapshot.mjs'); const cpd = 'd'.repeat(64); const absent = '1'.repeat(40)
+    assert.notEqual(f.git(f.mirror, ['cat-file', '-e', `${absent}^{commit}`]).code, 0, 'the base is really not in the mirror')
+    const ref = { checkpoint_digest: cpd, snapshot_digest: snapshotDigestOf({ base_sha: absent, head_sha: null, files: [], scope: SCOPE }).digest, base_sha: absent, head_sha: null, worker_head_sha: null, vm_instance_id: inst, scope: { ...SCOPE }, commits: null }
+    const pk = buildRestorePackage({ task_id: t, checkpoint_digest: cpd, files: [], commits: null }); assert.ok(pk.ok, pk.code)
+    for (let i = 0; i < pk.chunks.length; i += 1) await hs.worker_git.put_restore_chunk({ task_id: t, checkpoint_digest: cpd, package_sha256: pk.sha256, index: i, total: pk.chunks.length, chunk_b64: pk.chunks[i] }, ctx())
+    const body = (await hs.worker_git.restore_replacement({ task_id: t, ref, package: { sha256: pk.sha256, bytes: pk.bytes, chunks: pk.chunks.length } }, ctx())).body
+    assert.deepEqual(body, { ok: false, code: 'SNAPSHOT.REPLACEMENT_BASE_UNAVAILABLE' }); assert.equal(existsSync(f.worktree(t)), false, 'nothing written'); assert.equal(existsSync(f.worktree(`${t}\n#replacement-staging`)), false, 'the staging directory is removed')
+    // NOT reachable through the handler: an absent worker head and a commit that does not descend from the base are both refused earlier by commitsBundleProblem / checkBundleBytes (SNAPSHOT.REPLACEMENT_COMMITS_MISMATCH:
+    // the bundle must carry exactly the head on the base). So the real text of git is proven here for the very requests commitThere and isAncestor make.
+    const g = async (a, input) => { const r = await f.backend.git(f.mirror, a, { input }); return { code: r.code, out: r.stdout.toString('utf8') } }
+    const batch = ['cat-file', '--batch-check']; const other = '2'.repeat(40)
+    assert.deepEqual(await g(batch, `${other}^{commit}\n`), { code: 0, out: `${other}^{commit} missing\n` }, 'an absent commit: exit 0 and "<input> missing"')
+    assert.match((await g(batch, `${W.main}^{commit}\n`)).out, new RegExp(`^${W.main} commit \\d+\\n$`), 'a present commit: "<sha> commit <size>"')
+    const tree = f.git(f.mirror, ['rev-parse', `${W.main}^{tree}`]).stdout.toString().trim()
+    const child = f.git(f.mirror, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit-tree', tree, '-p', W.main, '-m', 'x']).stdout.toString().trim(); assert.match(child, /^[0-9a-f]{40}$/)
+    assert.deepEqual(await g(['rev-list', '--count', child, `^${W.main}`]), { code: 0, out: '1\n' }, 'a commit that is no ancestor: a count above 0')
+    assert.deepEqual(await g(['rev-list', '--count', W.main, `^${child}`]), { code: 0, out: '0\n' }, 'an ancestor: 0')
+    assert.equal((await g(['rev-list', '--count', other, `^${W.main}`])).code, 128, 'an unknown object: 128, never a count')
   } finally { await W.close() }
 })

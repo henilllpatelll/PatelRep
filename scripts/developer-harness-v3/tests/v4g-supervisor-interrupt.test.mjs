@@ -144,8 +144,10 @@ test('prepare builds in a staging directory: a cut after the clone, after update
   f.backend.git = async (cwd, args, o) => { if (cut && args.includes(cut)) { cut = null; throw Object.assign(new Error('TEST.CUT'), { code: 'TEST.CUT' }) } return real(cwd, args, o) }
   const prep = (task) => w.worker_git.prepare_worktree({ task_id: task, snapshot_ref: null, readonly: false }, X())
   for (const step of ['update-ref', 'checkout']) { cut = step; await assert.rejects(prep('t3')); assert.equal(existsSync(f.worktree('t3')), false, `cut at ${step}`); const b = (await prep('t3')).body; assert.deepEqual([b.ok, b.head_sha], [true, null]); assert.equal(f.git(f.worktree('t3'), ['rev-parse', 'refs/dh3/base']).stdout.toString().trim(), f.git(f.mirror, ['rev-parse', 'refs/heads/main']).stdout.toString().trim()); rmSync(f.worktree('t3'), { recursive: true, force: true }) }
-  mkdirSync(f.worktree('t4')); writeFileSync(path.join(f.worktree('t4'), 'marker'), 'mine') // present() is false (no repository), the place is taken
-  await assert.rejects(prep('t4'), (e) => e.code === 'GIT.WORKTREE_NOT_PLACED' && e.certain !== true); assert.equal(readFileSync(path.join(f.worktree('t4'), 'marker'), 'utf8'), 'mine'); assert.equal(existsSync(f.backend.paths.worktree('t4\n#prepare-staging')), false); assert.ok(p === null)
+  mkdirSync(f.worktree('t4')); writeFileSync(path.join(f.worktree('t4'), 'marker'), 'mine') // L1 (A3): the place is taken by a directory that is no repository: present() does not say "missing" (the directory exists), so nothing is cloned
+  await assert.rejects(prep('t4'), (e) => e.code === 'WORKTREE.STATE_UNKNOWN' && e.certain !== true); assert.equal(readFileSync(path.join(f.worktree('t4'), 'marker'), 'utf8'), 'mine'); assert.equal(existsSync(f.backend.paths.worktree('t4\n#prepare-staging')), false, 'no clone was made')
+  const realStat = f.backend.stat; f.backend.stat = async (root, rel) => (rel === path.basename(f.worktree('t4')) ? { type: 'missing' } : realStat(root, rel)) // the old line of defence stays tested: a place taken between the judgement and the move (a race) is never overwritten
+  await assert.rejects(prep('t4'), (e) => e.code === 'GIT.WORKTREE_NOT_PLACED' && e.certain !== true); f.backend.stat = realStat; assert.equal(readFileSync(path.join(f.worktree('t4'), 'marker'), 'utf8'), 'mine'); assert.equal(existsSync(f.backend.paths.worktree('t4\n#prepare-staging')), false); assert.ok(p === null)
 })
 
 test('two overlapping scratch-index measurements of one task both give the right tree, with names of their own, and leave nothing behind', async (t) => {
@@ -391,11 +393,11 @@ const prep = (w, x, task) => w.worker_git.prepare_worktree({ task_id: task, snap
 
 test('T1 e, f, g: a prepare, an in-place restore and a replacement restore mark their worktree only after a check directly before the mark; the end seen only there changes nothing', async (t) => {
   const e = await atCheckpoint(async () => { const W = await world(t, { prepare: false }); return { ...W, run: (ctx) => prep(W.w, ctx, 't2') } })
-  assert.equal(e.free.st.callsAt, 1, 'present() is the one guest call before the mark'); assert.equal(e.cut.W.h.custody.hosting().includes('t2'), false, 'no mark for a worktree that never existed'); assert.equal(existsSync(e.cut.W.f.worktree('t2')), false)
+  assert.equal(e.free.st.callsAt, 2, 'present() of a missing worktree is two guest calls before the mark: git, then the stat of the directory (L1 A3)'); assert.equal(e.cut.W.h.custody.hosting().includes('t2'), false, 'no mark for a worktree that never existed'); assert.equal(existsSync(e.cut.W.f.worktree('t2')), false)
   const f = await atCheckpoint(() => inPlaceBuild(t)); assert.ok(f.free.st.callsAt > 3, 'the judgement is many guest calls'); assert.ok(existsSync(path.join(f.cut.W.f.worktree('t1'), 'docs/extra.txt')), 'nothing was converged away')
   assert.equal(existsSync(path.join(f.free.W.f.worktree('t1'), 'docs/extra.txt')), false, 'without the end the restore converges')
   assert.equal((await prep(f.free.W.w, f.free.W.X(), 't1')).body.ok, true, 'a finished restore leaves its task free for the next prepare')
-  const g = await atCheckpoint(() => replacementBuild(t)); assert.equal(g.free.st.callsAt, 1, 'present() is the one guest call before the mark'); assert.equal(existsSync(g.cut.W.f.worktree('t5')), false, 'nothing was written')
+  const g = await atCheckpoint(() => replacementBuild(t)); assert.equal(g.free.st.callsAt, 2, 'present() of a missing worktree is two guest calls before the mark: git, then the stat of the directory (L1 A3)'); assert.equal(existsSync(g.cut.W.f.worktree('t5')), false, 'nothing was written')
   assert.equal((await g.cut.W.run(g.cut.W.X())).body.ok, true, 'the package was not consumed by the refusal'); assert.equal((await prep(g.free.W.w, g.free.W.X(), 't5')).body.ok, true, 'a finished restore leaves its task free for the next prepare')
 })
 
@@ -699,4 +701,44 @@ for (const scenario of ['text', 'question']) test(`R5-1 rule N1 with the real st
 test('R5-7/R5-10 a block of more than 30 s while a read runs and the REAL overdue watch timer of the service asks first: the text of that read is older than 30 s when it is taken; the record active = the operation goes on after exactly one more read (never two), the record ended = it ends and nothing starts', async (t) => {
   const live = await storeBlock(t, { scenario: 'long', blockS: 40, active: true }); assert.equal(live.r.status, 200, JSON.stringify(live.r)); assert.equal(live.steps, 1, 'the step started with a young answer'); assert.equal(live.reads, 3, 'entry read, the read in flight, exactly one more')
   const end = await storeBlock(t, { scenario: 'long', blockS: 40, active: false }); assert.equal(end.r.code, 'SERVICE.ACTIVATION_ENDED', JSON.stringify(end.r)); assert.equal(end.steps, 0, 'nothing started on an old answer'); assert.equal(end.reads, 3)
+})
+
+// ---- L1: "missing" and "dead" only on positive evidence (A2, A3)
+const uncertainCode = (code) => (e) => { assert.deepEqual([e.code, e.certain === true], [code, false]); return true }
+test('L1 A2: a capture whose stat call fails is uncertain (CAPTURE.PATH_STATE_UNKNOWN), never a shorter list and never NOT_A_REGULAR_FILE; a file that is really gone is still skipped and a non-regular file is still a certain refusal', async (t) => {
+  const { f, w, X } = await world(t); threeFiles(f); const stat0 = f.backend.stat; const cap = () => w.worker_git.capture_snapshot({ task_id: 't1' }, X())
+  f.backend.stat = async (root, rel) => (rel === 'apps/mobile/b.txt' ? { type: 'unknown' } : stat0(root, rel)); await assert.rejects(cap(), uncertainCode('CAPTURE.PATH_STATE_UNKNOWN'))
+  f.backend.stat = async (root, rel) => (rel === 'apps/mobile/b.txt' ? { type: 'other' } : stat0(root, rel)); await assert.rejects(cap(), refused('CAPTURE.NOT_A_REGULAR_FILE', true))
+  f.backend.stat = stat0; assert.equal((await cap()).body.files.length, 3, 'no failure: the full list'); rmSync(path.join(f.worktree('t1'), 'README.md')) // a tracked file that is gone is listed by git and judged by stat
+  assert.deepEqual((await cap()).body.files.map((x) => x.path), ['apps/mobile/a.txt', 'apps/mobile/b.txt', 'apps/mobile/c.txt'], 'a deleted file is not captured and is no error')
+})
+
+test('L1 A2: a replacement restore whose stat of a path fails is uncertain (WORKTREE.PATH_STATE_UNKNOWN), not a refusal of the content; a path that is really a wrong type is still the content refusal; the next restore works', async (t) => {
+  const { f, h, w, X } = await world(t, { prepare: false }); const stat0 = f.backend.stat; const stage = f.worktree('t5\n#replacement-staging')
+  const main = f.git(f.mirror, ['rev-parse', 'refs/heads/main']).stdout.toString().trim(); const files = [{ path: 'apps/mobile/new.txt', mode: '100644', content: Buffer.from('brand new\n') }]; const cp = 'b'.repeat(64)
+  const digest = snapshotDigestOf({ base_sha: main, head_sha: null, files: partitionFiles(files, SCOPE).safe, scope: SCOPE }).digest
+  const ref = { checkpoint_digest: cp, snapshot_digest: digest, base_sha: main, head_sha: null, worker_head_sha: null, commits: null, vm_instance_id: h.state().instance, scope: SCOPE }
+  const send = async () => { const pk = buildRestorePackage({ task_id: 't5', checkpoint_digest: cp, files, commits: null }); assert.equal(pk.ok, true)
+    for (let i = 0; i < pk.chunks.length; i += 1) await w.worker_git.put_restore_chunk({ task_id: 't5', checkpoint_digest: cp, package_sha256: pk.sha256, index: i, total: pk.chunks.length, chunk_b64: pk.chunks[i] }, X())
+    return w.worker_git.restore_replacement({ task_id: 't5', ref, package: { sha256: pk.sha256, bytes: pk.bytes, chunks: pk.chunks.length } }, X()) }
+  for (const bad of ['apps', 'apps/mobile', 'apps/mobile/new.txt']) { // a leading directory and the target itself
+    f.backend.stat = async (root, rel) => (root === stage && rel === bad ? { type: 'unknown' } : stat0(root, rel)); await assert.rejects(send(), uncertainCode('WORKTREE.PATH_STATE_UNKNOWN')); assert.equal(existsSync(f.worktree('t5')), false, `${bad}: nothing placed`)
+  }
+  f.backend.stat = async (root, rel) => (root === stage && rel === 'apps/mobile/new.txt' ? { type: 'dir', size: 0, executable: true } : stat0(root, rel)); assert.deepEqual((await send()).body, { ok: false, code: 'SNAPSHOT.REPLACEMENT_DESTINATION_UNSAFE' }, 'a directory at the target is the content refusal'); assert.equal(existsSync(f.worktree('t5')), false)
+  f.backend.stat = stat0; const r = (await send()).body; assert.equal(r.ok, true, JSON.stringify(r)); assert.equal(readFileSync(path.join(f.worktree('t5'), 'apps/mobile/new.txt'), 'utf8'), 'brand new\n', 'the leftover staging was discarded and the restore went through')
+})
+
+test('L1 A3: "no worktree" only on positive evidence: a failed git call is "missing" only when the guest itself says the directory is not there; a directory that exists, a failed connection and a damaged .git are uncertain at every caller', async (t) => {
+  const { f, w, X } = await world(t); const s = spy(f); const g = w.worker_git; const t1 = { task_id: 't1' }; const gone = { task_id: 'gone' }
+  assert.equal((await g.worktree_state(t1, X())).body.state, 'present'); assert.equal((await g.worker_head(t1, X())).body.head_sha, null); assert.ok(!s.calls.includes('stat'), 'a worktree that git confirms needs no stat')
+  assert.equal((await g.worktree_state(gone, X())).body.state, 'missing'); assert.deepEqual((await g.worker_head(gone, X())).body, { head_sha: null }); assert.deepEqual((await g.capture_snapshot(gone, X())).body, { files: [] }); assert.ok(s.calls.includes('stat'), 'the directory itself was asked')
+  const git0 = f.backend.git; const stat0 = f.backend.stat; const callsDown = ['worktree_state', 'worker_head', 'capture_snapshot', 'derive_candidate', 'tree_digest_after_review']
+  f.backend.git = async () => ({ code: 255, stdout: Buffer.alloc(0), stderr: '' }) // ssh failed: git says nothing (P2 of the proof: this used to read as "no worktree")
+  for (const op of callsDown) await assert.rejects(g[op](t1, X()), uncertainCode('WORKTREE.STATE_UNKNOWN'), `${op}: the directory exists, git failed`)
+  assert.equal((await g.worktree_state(gone, X())).body.state, 'missing', 'git failed, but the guest says the directory is not there: positive evidence')
+  f.backend.stat = async () => ({ type: 'unknown' }) // the connection is down altogether
+  for (const op of callsDown) for (const task of [t1, gone]) await assert.rejects(g[op](task, X()), uncertainCode('WORKTREE.STATE_UNKNOWN'), `${op}: connection down`)
+  f.backend.git = git0; f.backend.stat = stat0; assert.equal((await g.worktree_state(t1, X())).body.state, 'present', 'the connection is back')
+  rmSync(path.join(f.worktree('t1'), '.git'), { recursive: true, force: true }) // a directory that is no worktree any more
+  for (const op of callsDown) await assert.rejects(g[op](t1, X()), uncertainCode('WORKTREE.STATE_UNKNOWN'), `${op}: damaged .git`)
 })
