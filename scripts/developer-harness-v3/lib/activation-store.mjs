@@ -6,7 +6,7 @@
 //     PowerShell for the rights, about 0.8 s on the owner's PC). The age is measured on the monotonic clock AND the wall clock: turning the wall clock back never keeps a text alive;
 //   * an account SERVICE must not stop its event loop for that check, so its store reads in a worker thread (activation-read-thread.mjs): refresh() starts the next read once a text is STORE_REFRESH_MS (20 s) old, and
 //     read() itself never reads, it refuses (ACTIVATION.NOT_READ) without a text younger than 30 s. A slow or hanging check therefore ends in "not active", never in an old text. Nobody waits for a read longer than
-//     STORE_READ_LIMIT_MS (10 s): then the read counts as ACTIVATION.UNREADABLE and its thread is told to end;
+//     STORE_READ_LIMIT_MS (10 s): then (after one more turn of the event loop, in which an answer that is already there still counts) the read counts as ACTIVATION.UNREADABLE and its thread is told to end;
 //   * order: the highest sequence this account accepted, per root fingerprint and milestone, in the account's own state file. A lower sequence is refused, the same sequence with another content too. Only a record that
 //     passed the full verification reaches accept(), so an unsigned file can never raise the number. A missing state is a first start; an unreadable or corrupt one refuses.
 // Residual (stated, doc 94 D4): an administrator can put an old file back where no consumer has seen a newer one; administrators are trusted throughout V3.
@@ -94,11 +94,14 @@ export function activationStoreOver(stateFile, readText, { mono = MONO, wall = W
    * One read per milestone at a time, and a new one only when the old one is really over. A read that failed by itself never replaces a text that is still young: that text runs out on its own, and until then the next
    * refresh() tries again. The wait for one read is bounded by `readLimitMs`: at the limit the read counts as unreadable and `readText` is told to end through its signal. The limit bounds the WAIT, not the work: a thread
    * blocked in a synchronous call ends only when that call returns, so the entry in `reading` stays until the read has really ended. An answer that arrives after the limit is discarded.
+   * When the event loop was blocked at the limit, the timer runs before the message of the reading thread is taken: so the limit gives the loop ONE turn (setImmediate) before it rules the read unreadable, and an answer that already lies
+   * there counts (its age still counts from before the read); a read that was answered meanwhile is left alone (its signal is not aborted, nothing is settled twice).
    */
   const start = (milestone) => {
     const at = stamp(); const ac = new AbortController(); const settle = (result) => { if (!(UNJUDGED.includes(result?.code) && fresh(texts.get(milestone)))) texts.set(milestone, { ...at, result }) }
-    const job = (async () => readText(milestone, { signal: ac.signal }))().catch(() => no('ACTIVATION.UNREADABLE')).then((result) => { reading.delete(milestone); return result })
-    let limit; const bound = new Promise((end) => { limit = setTimeout(() => { ac.abort(); end(no('ACTIVATION.UNREADABLE')) }, readLimitMs) }) // not unref'd on purpose: it holds the process while an issuer waits for its first read before READY (the thread itself is unref'd); a stopped service may therefore end up to 10 s later
+    let answered = false // 5h B-3 (R5-1): the read has an answer (the message of its thread was taken)
+    const job = (async () => readText(milestone, { signal: ac.signal }))().catch(() => no('ACTIVATION.UNREADABLE')).then((result) => { answered = true; reading.delete(milestone); return result })
+    let limit; const bound = new Promise((end) => { limit = setTimeout(() => { setImmediate(() => { if (!answered) { ac.abort(); end(no('ACTIVATION.UNREADABLE')) } }) }, readLimitMs) }) // not unref'd on purpose: it holds the process while an issuer waits for its first read before READY (the thread itself is unref'd); a stopped service may therefore end up to 10 s later
     const answer = Promise.race([job, bound]).then((result) => { clearTimeout(limit); settle(result) })
     reading.set(milestone, answer); return answer
   }
@@ -111,11 +114,15 @@ export function activationStoreOver(stateFile, readText, { mono = MONO, wall = W
       const at = stamp(); let result; try { result = readText(milestone) } catch { result = no('ACTIVATION.UNREADABLE') }
       texts.set(milestone, { ...at, result }); return result
     },
-    /** Awaited before read() in a service: nothing while the text is young, a read beside the running work from 20 s on, a read to wait for when there is no text to serve. Never throws. The blocking store needs none. */
+    /** Awaited before read() in a service: nothing while the text is young, a read beside the running work from 20 s on, a read to wait for when there is no text to serve (one more when that read's text is already older than 30 s). Never throws. The blocking store needs none. */
     async refresh(milestone) {
       if (!later || !MILESTONES.includes(milestone)) return
       const known = texts.get(milestone); if (younger(known, STORE_REFRESH_MS)) return
-      const job = reading.get(milestone) ?? start(milestone); if (!fresh(known)) await job
+      const job = reading.get(milestone) ?? start(milestone); if (fresh(known)) return
+      await job
+      // 5h B-3 (R5-7): a loop that was blocked for more than STORE_MAX_AGE_MS makes the text of that read older than 30 s when it is taken (its age counts from before the read), and read() would not serve it. Then ONE more read is
+      // waited for (the running one or a new one), never more than one. A read that hangs is unreadable and young (10 s old), so it is not waited for a second time.
+      if (!fresh(texts.get(milestone))) await (reading.get(milestone) ?? start(milestone))
     },
     /** May this VERIFIED record count, given everything this account accepted before? Records it when it is the newest. */
     accept({ root_fingerprint, milestone, sequence, digest } = {}) {

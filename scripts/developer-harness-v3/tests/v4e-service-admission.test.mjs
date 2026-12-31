@@ -247,11 +247,11 @@ test('a stopped test run is no result: the unit ends on the signal, its end is p
   const ctx = () => { const ac = new AbortController(); return { ac, x: { signal: ac.signal, generation: 1 } } }; const free = async () => (await w.worker_tests.verify_tests_stopped({}, ctx().x)).body.verified
   await w.worker_lifecycle.ensure_worker({ task_id: 't1' }, ctx().x); await w.worker_git.prepare_worktree({ task_id: 't1', snapshot_ref: null, readonly: false }, ctx().x)
   const jobs = []; const run = f.backend.runInJob; let started = null; f.backend.runInJob = async (o) => { jobs.push(o.jobId); started?.(jobs.length); return run(o) }
-  const aborted = (certain) => (e) => { assert.deepEqual([e.code, e.certain === true], ['TESTS.ABORTED', certain]); return true }
+  const aborted = (certain, code = 'TESTS.ABORTED') => (e) => { assert.deepEqual([e.code, e.certain === true], [code, certain]); return true }
   // while a unit runs
   const a = ctx(); started = () => setTimeout(() => a.ac.abort(), 300); const t0 = Date.now(); await assert.rejects(w.worker_tests.run_test_unit({ task_id: 't1', unit: 'long' }, a.x), aborted(false)); assert.ok(Date.now() - t0 < 20_000, 'not at its own timeout'); assert.equal(await free(), true, 'its end was proven')
   // before it starts: certain, no job
-  started = null; const b = ctx(); b.ac.abort(); await assert.rejects(w.worker_tests.run_test_unit({ task_id: 't1', unit: 'quick' }, b.x), aborted(true)); await assert.rejects(w.worker_tests.run_tests({ task_id: 't1' }, b.x), aborted(true), 'nothing ran')
+  started = null; const b = ctx(); b.ac.abort(); await assert.rejects(w.worker_tests.run_test_unit({ task_id: 't1', unit: 'quick' }, b.x), aborted(true, 'SUPERVISOR.OPERATION_ABORTED')); await assert.rejects(w.worker_tests.run_tests({ task_id: 't1' }, b.x), aborted(true, 'SUPERVISOR.OPERATION_ABORTED'), 'nothing ran')
   // a whole run, stopped while the first unit proves its end: that unit is no result either, and the second never starts
   const c = ctx(); jobs.length = 0; const real = f.backend.guestProcesses; f.backend.guestProcesses = async () => { if (jobs.length) c.ac.abort(); return real() }
   await assert.rejects(w.worker_tests.run_tests({ task_id: 't1' }, c.x), aborted(false)); f.backend.guestProcesses = real; assert.equal(jobs.length, 1, 'the second unit was not started'); assert.equal(await free(), true)

@@ -133,6 +133,16 @@ test('Recovery continuity refusals: missing file, mismatched content, unpreserva
   assert.deepEqual(await w.call('worker_git', 'worktree_state', { task_id: t }), { state: 'missing' }, 'the boot wiped every worktree, as the real guest does')
 })
 
+test('Recovery continuity quiescence: a guest process left over, with no unit, test or worktree effect running, refuses an in-place restore BEFORE anything is judged (certain, no git call, nothing changed); a clean guest restores', async () => {
+  const w = worker(); const t = await prepared(w); const { wt, head } = seedWork(w.f, t); const { ref } = await checkpointOf(w, t, head)
+  const guest = w.f.backend.guestProcesses; const git = w.f.backend.git; let gits = 0; w.f.backend.git = async (...a) => { gits += 1; return git(...a) }
+  w.f.backend.guestProcesses = async () => ({ count: 1 }) // a process the supervisor does not track: only the quiescence check sees it (5h B-3: the idle re-check does not)
+  const state = treeState(w.f, wt); const n = gits
+  await assert.rejects(w.port('worker_git').prepare_worktree(restoreArgs(t, ref), { generation: 1 }), (e) => e.code === 'SUPERVISOR.SESSION_ACTIVE' && e.certain === true)
+  assert.equal(gits, n, 'nothing was judged: no git call'); assert.deepEqual(treeState(w.f, wt), state, 'nothing changed')
+  w.f.backend.guestProcesses = guest; assert.equal((await w.call('worker_git', 'prepare_worktree', restoreArgs(t, ref))).ok, true, 'the same restore works on a clean guest')
+})
+
 test('Recovery continuity interrupted restoration: a crash inside the convergence never touches a checkpointed file and the restore completes on retry; a VM change or an unverified convergence is never answered as restored', async () => {
   const w = worker(); const t = await prepared(w); const { wt, head } = seedWork(w.f, t); const { ref } = await checkpointOf(w, t, head)
   const git0 = w.f.backend.git; let crash = 'checkout'

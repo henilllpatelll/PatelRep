@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { ADMIN_SIDS, installedTrustRootPath, testTrustRoot } from '../authority/trust-root.mjs'
 import { canonicalize, digestOf } from '../lib/canonical.mjs'
 import * as Store from '../lib/activation-store.mjs'
@@ -210,6 +211,45 @@ test('a service store: a hanging read does not replace a text that is still youn
   pass(Store.STORE_MAX_AGE_MS - Store.STORE_REFRESH_MS); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_READ', 'at 30 seconds it is over'); await store.refresh('M1'); assert.equal(reads.length, 2, 'still the same hanging read, and nobody waits for it'); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_READ')
 })
 
+/**
+ * 5h B-3 (R5-1): a REAL thread answers while the main thread is REALLY blocked for longer than the limit of the wait (scaled: the limit is 100 ms). The block lasts until the thread has posted its answer (it sets `flag` right
+ * before), so the answer certainly lies there when the loop gets its turn; the limit timer is overdue at the same time. `total` moves both clocks (a block that is longer than it was in real time).
+ */
+/** the block runs inside a setImmediate callback (as after a guest call that was started in a turn of the loop): when it ends, the next round of the loop gives the TIMERS first, so the overdue limit of the wait comes BEFORE the message of the thread is taken */
+const THREAD_MS = Number(process.env.V3_TEST_THREAD_DELAY_MS ?? 20) // the delay inside a reading thread before it posts (the proof of R5-11 sets 500)
+const inTurn = (fn) => new Promise((res) => { setImmediate(() => { res(fn()) }) })
+const threadStore = (t, { readLimitMs = 100, hang = false, bump = [] } = {}) => {
+  const flag = new Int32Array(new SharedArrayBuffer(4)); const nap = new Int32Array(new SharedArrayBuffer(4)); const clock = { total: 0 }; const reads = []
+  const readText = (milestone, o) => new Promise((res) => {
+    const i = reads.length; reads.push({ signal: o?.signal }); Atomics.store(flag, 0, 0); if (hang) return
+    // R5-11: ONLY the first read (the one that is in flight during the real block, and the block waits for its flag) uses a thread; every other read answers at once, so no read races against the scaled limit. `bump[i]` = a jump of both clocks before read i answers
+    if (i > 0) { clock.total += bump[i] ?? 0; res({ ok: true, text: 'x' }); return }
+    const w = new Worker("const{parentPort,workerData}=require('worker_threads');setTimeout(()=>{Atomics.store(new Int32Array(workerData),0,1);parentPort.postMessage('t')}," + THREAD_MS + ")", { eval: true, workerData: flag.buffer }); w.unref(); w.once('message', () => { clock.total += bump[0] ?? 0; res({ ok: true, text: 'x' }) })
+  })
+  const store = Store.activationStoreOver(path.join(tmp(t), 's.json'), readText, { mono: () => performance.now() + clock.total, wall: () => Date.now() + clock.total, later: true, readLimitMs })
+  const block = () => { const t0 = Date.now(); Atomics.wait(nap, 0, 0, readLimitMs * 3); const end = Date.now() + 10_000; while (!hang && Atomics.load(flag, 0) === 0 && Date.now() < end) Atomics.wait(nap, 0, 0, 5); Atomics.wait(nap, 0, 0, 50); return Date.now() - t0 }
+  return { store, reads, clock, block }
+}
+
+test('R5-1 an answer that already lies there when the limit of the wait is reached in a blocked loop counts: good text, its age from before the read, the read is not told to end; the same read does not count when the text is older than 30 s afterwards', async (t) => {
+  const A = threadStore(t); const t0 = performance.now(); const p = A.store.refresh('M1'); const blocked = await inTurn(A.block); assert.ok(blocked > 300, 'the loop was blocked for more than the limit'); await p
+  assert.equal(A.store.read('M1').ok, true, JSON.stringify(A.store.read('M1'))); assert.equal(A.store.read('M1').text, 'x'); assert.equal(A.reads.length, 1); assert.equal(A.reads[0].signal.aborted, false, 'a read that was answered is not told to end')
+  const real = performance.now() - t0; A.clock.total = Store.STORE_MAX_AGE_MS - real - 1000; assert.equal(A.store.read('M1').text, 'x', 'served up to 30 s after the start of the read (here 1 s before)'); A.clock.total += 2000; assert.equal(A.store.read('M1').code, 'ACTIVATION.NOT_READ', 'not served after 30 s (here 1 s after)')
+  await sleep(300); assert.equal(A.reads[0].signal.aborted, false, 'nothing is told to end later, nothing is settled twice')
+  // R5-7: the text of the awaited read is older than 30 s when it is taken (a block longer than 30 s): refresh() waits for ONE more read, and that one is served
+  const B = threadStore(t, { bump: [Store.STORE_MAX_AGE_MS + 1000] }); const q = B.store.refresh('M1'); await inTurn(B.block); await q
+  assert.equal(B.reads.length, 2, 'exactly one more read'); assert.equal(B.store.read('M1').text, 'x', 'the second read is served (nothing older than 30 s ever is)')
+  // never more than one more read: when the second text is too old as well, refresh() ends with no text to serve
+  const C = threadStore(t, { bump: [Store.STORE_MAX_AGE_MS + 1000, Store.STORE_MAX_AGE_MS + 1000, 0] }); const r = C.store.refresh('M1'); await inTurn(C.block); await r
+  assert.equal(C.reads.length, 2, 'no third read'); assert.equal(C.store.read('M1').code, 'ACTIVATION.NOT_READ', 'a text older than 30 s is never served')
+})
+
+test('R5-1 a read that really hangs is unreadable at the limit plus one turn also after a real block: counted as unreadable and told to end; a read answered in time is never told to end', async (t) => {
+  const H = threadStore(t, { hang: true }); const p = H.store.refresh('M1'); await inTurn(H.block); await p
+  assert.equal(H.store.read('M1').code, 'ACTIVATION.UNREADABLE'); assert.equal(H.reads[0].signal.aborted, true, 'the read was told to end'); assert.equal(H.reads.length, 1, 'a hanging read (unreadable, young) is not waited for a second time')
+  const { store, reads } = hangingStore(t, 25); const first = store.refresh('M1'); reads[0].end({ ok: true, text: 'a' }); await first; await sleep(150); assert.equal(reads[0].signal.aborted, false, 'answered before the limit: the limit does nothing'); assert.equal(store.read('M1').text, 'a')
+})
+
 test('a source refreshes its store, swallows its failure and still decides by itself', async (t) => {
   const { store, jobs } = laterStore(t); const s = sourceOf(store); assert.equal(s.state('M1').code, 'ACTIVATION.NOT_READ'); const p = s.refresh('M1'); jobs[0].end({ ok: true, text: signed(record({ sequence: 4 })) }); await p; assert.equal(s.current('M1').sequence, 4)
   for (const refresh of [undefined, () => { throw new Error('x') }, async () => { throw new Error('x') }]) { const odd = { read: () => ({ ok: true, text: signed(record()) }), accept: () => ({ ok: true }), refresh }; ACTIVATION_STORE_BRAND.add(odd); const o = sourceOf(odd); assert.equal(await o.refresh('M1'), undefined); assert.equal(o.current('M1').sequence, 1) }
@@ -286,6 +326,6 @@ test('STATIC: who may make a store or a source, read the file, or name a time', 
   assert.equal(code_('lib/activation-store.mjs').match(/Date\./g).length, 1); assert.match(code_('lib/activation-store.mjs'), /openActivationStore = \(\{ stateFile \} = \{\}\) => activationStoreOver\(stateFile, \(milestone\) => readRecordFile\(activationRecordPath\(milestone\)\)\)/, 'the installed store hands in no clock and no rights reader')
   assert.match(code_('lib/activation-store.mjs'), /openServiceActivationStore = \(\{ stateFile \} = \{\}\) => activationStoreOver\(stateFile, readInThread, \{ later: true \}\)/); assert.match(code_('lib/activation-store.mjs'), /new Worker\(new URL\('\.\/activation-read-thread\.mjs', import\.meta\.url\), \{ workerData: \{ milestone \} \}\)/, 'the thread is one fixed file, told a milestone and nothing else')
   assert.match(code_('lib/activation-store.mjs'), /const readInThread = \(milestone, \{ signal \} = \{\}\) => new Promise[^]*signal\?\.addEventListener\('abort', \(\) => \{ w\.terminate\(\)\.catch\(\(\) => \{\}\) \}, \{ once: true \}\)/, 'the thread ends when the limit of the wait is reached')
-  assert.match(code_('lib/activation-store.mjs'), /setTimeout\(\(\) => \{ ac\.abort\(\); end\(no\('ACTIVATION\.UNREADABLE'\)\) \}, readLimitMs\)/, 'the wait for one read is bounded')
+  assert.match(code_('lib/activation-store.mjs'), /setTimeout\(\(\) => \{ setImmediate\(\(\) => \{ if \(!answered\) \{ ac\.abort\(\); end\(no\('ACTIVATION\.UNREADABLE'\)\) \} \}\) \}, readLimitMs\)/, 'the wait for one read is bounded, after one turn that takes an answer that already lies there')
   assert.equal(code_('lib/activation-read-thread.mjs').trim().split('\n').at(-1), 'parentPort.postMessage(readRecordFile(activationRecordPath(workerData?.milestone)))')
 })

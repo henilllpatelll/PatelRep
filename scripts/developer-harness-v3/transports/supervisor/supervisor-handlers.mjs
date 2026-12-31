@@ -7,6 +7,7 @@
 //     used before; a work session's context is renewable, a review session's never;
 //   * exact bodies (orchestrator/live/live-schemas.mjs); a refusal before any effect is CERTAIN (the controller sees `refused`); a failure after an effect started is uncertain (the controller reconciles).
 // Host and guest facilities are the D3.3 worker architecture behind a narrow `backend` (transports/supervisor/vm-backend.mjs binds the real VM; the tests use a disposable fixture). Nothing here holds a secret.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { HARDENING } from '../../authority/trusted-git.mjs'
 import { digestOf } from '../../lib/canonical.mjs'
@@ -38,6 +39,11 @@ export const SUPERVISOR_DEFAULTS = Object.freeze({ maxStartsPerTask: 3, defaultM
 /** Gamma S10: the ONE spawn refusal the backend contract establishes as "nothing of this unit started, and nothing can start later": vm-backend.mjs answers it when the prompt could not be delivered, BEFORE
  *  any job, helper or session command exists. Every other refusal may follow a started job and its command (the native helper's own NATIVE.* / PROCESS.* / EXCLUSION.* refusals: native-helper-driver.mjs) */
 const SPAWN_NOT_STARTED = Object.freeze(['SUPERVISOR.PROMPT_DELIVERY_FAILED'])
+/** 5h B-3 (N2): the backend members that are NEVER refused because an operation ended: the host-side worker control (vm, paths), the launch planning (`plan`: exempt because the microtask-order tests of S11 hold a unit exactly inside it and need its exact depth; it loses
+ *  nothing, because for a work unit nothing is awaited between plan and the reservation step, which judges stop, ended session and abort in one synchronous step, and for a review the next call is guarded. A real plan
+ *  later must make no loop of guest calls and runs outside the guard), the cleanup and measurement of the guest's processes and the two calls that start a job (a refusal there would leave a started job unaccounted for,
+ *  or a unit's slot held). Every other member of the backend is a GUEST CALL and is guarded (guardBackend), also one added later. */
+export const BACKEND_EXEMPT = Object.freeze(['vm', 'paths', 'plan', 'killGuestProcesses', 'guestProcesses', 'spawnSession', 'runInJob'])
 const plain =(x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
 const refuse = (code) => Object.assign(new Error(code), { code, certain: true })
 const uncertain = (code) => Object.assign(new Error(code), { code })
@@ -77,14 +83,46 @@ export function parseTestCounts(text) {
  * @param {{authority:object, backend:object, clock?:()=>number, testPlan:{units:Record<string,{argv:string[], cwd:string, timeout_ms:number}>}, config?:object}} o
  * @returns {{worker_supervisor:object, review_supervisor:object, state:()=>object}} the handler sets of the two services (both in the dh3-worker account, sharing ONE registry)
  */
-export function createSupervisorHandlers({ authority, backend: B, clock = Date.now, testPlan, config = {}, custody = null } = {}) {
+export function createSupervisorHandlers({ authority, backend, clock = Date.now, testPlan, config = {}, custody = null } = {}) {
   if (!isPolicyAuthority(authority)) throw refuse('SUPERVISOR.AUTHORITY_NOT_POLICY') // identities, pins and accounts come from the signed policy only
   // Gamma S8 (R1/C1): the worker account's durable custody journal (worker-custody.mjs) is mandatory: no boot, reprovision or worktree effect is possible without it
   if (!(custody instanceof WorkerCustody)) throw refuse('SUPERVISOR.CUSTODY_NOT_CONFIGURED')
   const cfg = { ...SUPERVISOR_DEFAULTS, ...config }
   if (!plain(testPlan) || !plain(testPlan.units) || !Object.keys(testPlan.units).length || Object.keys(testPlan.units).length > 200) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
   for (const [id, u] of Object.entries(testPlan.units)) if (!/^[A-Za-z0-9._-]{1,120}$/.test(id) || !plain(u) || !Array.isArray(u.argv) || !u.argv.length || !u.argv.every((x) => typeof x === 'string' && !x.includes('\0')) || !/^(\/|[A-Za-z]:\\)/.test(u.argv[0]) /* absolute: never a search-path lookup */ || !relPath(u.cwd) || !Number.isSafeInteger(u.timeout_ms) || u.timeout_ms < 1000 || u.timeout_ms > 30 * 60_000) throw refuse('SUPERVISOR.TEST_PLAN_INVALID')
-  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, acceptanceWrites: 0, controllerOps: 0, effects: 0, stops: new Set(), stopRun: null, stopCount: 0, boot: null, bootCount: 0 }
+  const S = { instance: null, sessions: new Map(), contexts: new Map(), active: null, tests: { active: false, task: null, runs: 0, lastVerified: true, job: null }, starts: new Map(), lastStop: null, window: false, acceptanceWrites: 0, controllerOps: 0, effects: 0, changing: new Set(), stops: new Set(), stopRun: null, stopCount: 0, boot: null, bootCount: 0 }
+  // 5h B-3 (N2): NO handler names the raw backend; B is the guard object. Every guarded call gives the event loop one turn (so the service's question, abort, deadline and the watch can run) and is refused once the operation
+  // ended or the worker stopped or changed. The raw member is looked up at the time of the call (tests reassign members; the real backend object is frozen, so no Proxy). The store belongs to ONE request (guarded() below).
+  const als = new AsyncLocalStorage()
+  const refusalOf = (st, code) => Object.assign(new Error(code), { code, ...(custody.epoch === st.epoch ? { certain: true } : {}) }) // certain only while no worktree mark was made since the entry, judged when it is thrown
+  /** 5h B-3 (V3-1): the turn of the event loop and the recheck of ONE request, WITHOUT the gate: the one definition `guest` and the two handlers that are no guest call (ensure_worker, reprovision_overlay) use */
+  async function turn(st) { await new Promise((r) => setImmediate(r)); if (st.recheck !== null) await st.recheck() }
+  async function guest(call) {
+    const st = als.getStore(); if (st === undefined) return call() // no request (the supervisor's own watch, timers): direct
+    const gate = () => {
+      if (st.refused === null) st.refused = S.stops.size ? 'WORKER.STOP_IN_PROGRESS' : (S.instance?.id ?? null) !== st.instance ? 'WORKER.INSTANCE_CHANGED' : st.signal?.aborted ? 'SUPERVISOR.OPERATION_ABORTED' : null
+      if (st.refused !== null) throw refusalOf(st, st.refused) // the first refusal of the request stays its refusal
+    }
+    // 5h B-3 (Y3): the turn, the recheck and the gate are repeated until the answer of the operation is young AT THIS MOMENT: another operation's blocking call may have run in the microtask gap after the recheck returned
+    // (no timer runs meanwhile), so an answer that was young when it came in can be old now. A request without recheck (acceptance surface, direct calls) has no answer to judge: one round, the turn and the signal only.
+    gate()
+    do { await turn(st); gate() } while (st.recheck !== null && !st.young())
+    return call() // nothing awaited between the last check (gate and young) and the call
+  }
+  /** 5h B-3 (Y4): SYNCHRONOUS, true when the operation may enter a reservation or mark step in this very stretch: no request or no recheck (nothing to judge), otherwise its answer is young at this moment (not aborted, no question open).
+   *  Every place of T1 follows its checkpoint with `while (!settled()) await checkpoint()` INLINE, never through an awaited helper (that would open a new gap between the question and the step) */
+  const settled = () => { const st = als.getStore(); return st === undefined || st.recheck === null || st.young() }
+  /** 5h B-3 (T1): a guarded call that does nothing (the turn, the recheck and the gate of `guest`), awaited directly before a synchronous reservation or mark step, with no guest call and no other blocking call
+   *  between them: while a blocking call runs no timer does, so the end of the record is only visible after a turn and a fresh answer */
+  const checkpoint = () => guest(() => undefined)
+  const B = {}
+  for (const k of Object.keys(backend)) {
+    // 5h B-3 (T4): fail closed, a data member that is no exempt member would pass the guard unseen
+    if (typeof backend[k] !== 'function') { if (!BACKEND_EXEMPT.includes(k)) throw refuse('SUPERVISOR.BACKEND_MEMBER_UNGUARDED'); Object.defineProperty(B, k, { enumerable: true, get: () => backend[k] }) }
+    else if (BACKEND_EXEMPT.includes(k)) Object.defineProperty(B, k, { enumerable: true, value: (...x) => backend[k](...x) })
+    else Object.defineProperty(B, k, { enumerable: true, value: (...x) => guest(() => backend[k](...x)) })
+  }
+  Object.freeze(B)
   const assembler = new PromptArtifactAssembler({ maxOpen: 8 })
   const git = async (cwd, a, o = {}) => { const r = await B.git(cwd, [...HARDENING, ...a], o); if (!r || !Number.isSafeInteger(r.code) && r.code !== null) throw uncertain('GIT.UNAVAILABLE'); return r }
   const gitOk = async (cwd, a, o) => { const r = await git(cwd, a, o); if (r.code !== 0) throw uncertain('GIT.COMMAND_FAILED'); return r.stdout }
@@ -106,6 +144,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   /**
    * The ONE worker stop (stop_worker answers it): a stop in progress is JOINED (one VM termination, one answer for every caller). Its first synchronous step, with nothing awaited before it, closes the worker to new
    * units and tests; a boot in its critical section (custody mark until the instance is admitted) ends first, so a stop never runs beside a boot; a stop that throws leaves no admitted instance behind.
+   * 5h B-3: a stop calls only backend members that are never refused (vm, killGuestProcesses, guestProcesses: BACKEND_EXEMPT), so it needs no store of its own and never inherits a request's abort.
    * 5h B-2: `reason` (the supervisor's own watch passes ACTIVATION_ENDED) is the reason the custody journal records for the instance; a stop that joins a running stop keeps that stop's reason.
    */
   function stopWorker(reason = null) {
@@ -192,6 +231,9 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     if (a.prompt !== null || !validArtifactDescriptor(a.prompt_artifact)) throw refuse('SUPERVISOR.ARGS_INVALID')
     const t = assembler.take(x, a.prompt_artifact); if (!t.ok) throw refuse(t.code); return { prompt: t.prompt, sha: t.sha256 }
   }
+  const notAborted = (signal) => { if (signal?.aborted) throw refuse('SUPERVISOR.OPERATION_ABORTED') }
+  /** no unit, no test and no worktree effect runs (5h B-3, N4: judged with no await, in the step before an in-place or replacement restore changes anything; the turn of the loop lets one start meanwhile) */
+  const idleNow = () => { if (S.active !== null || S.tests.active || S.effects !== 0) throw refuse('SUPERVISOR.SESSION_ACTIVE') }
   /** the unit slot is free: no unit active, no test run (sessions and tests mutually exclusive). Gamma S9 (Q2): ONE definition, checked on entry and again, with no await, in the step that takes the slot */
   function slotFree() {
     if (S.stops.size) throw refuse('WORKER.STOP_IN_PROGRESS') // Gamma S11 (Opus F1): a worker stop in progress admits no unit (on entry and again in the reservation step: a unit prepared before the stop never reserves during it)
@@ -204,12 +246,16 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     if (s.instance !== S.instance.id) throw refuse('WORKER.INSTANCE_CHANGED')
     const pr = await promptOf(a, s.execution_id)
     const timeoutMs = a.timeout_ms === null ? cfg.maxUnitMs : a.timeout_ms; if (!Number.isSafeInteger(timeoutMs) || timeoutMs < cfg.minUnitMs || timeoutMs > cfg.maxUnitMs) throw refuse('SUPERVISOR.ARGS_INVALID')
+    await checkpoint() // 5h B-3 (T1a): BEFORE plan, never between plan and the reservation (the S11 sweeps hold a work unit inside plan and need the depth after it)
     const argv = await planArgv(s, a)
     const before = review ? await workState(s.task_id) : null
+    if (review) await checkpoint() // 5h B-3 (T1b): a review reads the work state with guest calls, which block
+    while (!settled()) await checkpoint() // 5h B-3 (Y4a, Y4b): for a work unit directly after plan (nothing awaited when the answer is young); no await between this line and the start of the job
     // Gamma S9 (Q2): the awaits above may have let another unit or a test start: re-checked with NO await before the slot is taken, and the slot is taken in the same step as the dirty mark (a confirmation
     // that has not yet seen the mark sees the slot held)
     slotFree()
     if (s.ended) throw refuse('SUPERVISOR.SESSION_ENDED') // Gamma S10: a termination answered while this unit was still before its reservation ended the session: the unit never starts (that answer stays true)
+    notAborted(ctx.signal) // 5h B-3 (N3): an operation that ended marks no worktree dirty and starts nothing
     custody.dirtyAll() // Gamma S8 (R1): a unit runs as the guest worker, which can write in every hosted worktree — durably dirty BEFORE it starts
     // Gamma S10: the reservation ENDS the earlier unit's proof in the same synchronous step, before the backend is asked: from here until THIS unit's own end is proven, no earlier proof answers a termination
     // (endJob), releases the slot, makes the worker quiescent or admits a test, unit or preservation. The earlier proof stays local to this reservation. While the slot names this execution it is THIS
@@ -292,9 +338,8 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   const head = async (t) => shaOut(await gitOk(P(t), ['rev-parse', '--verify', '-q', 'HEAD^{commit}']))
   /** the tree of the CURRENT working state (tracked changes and untracked, non-ignored files) through a scratch index: the repository's own index is never touched */
   async function workState(t) {
-    const idx = B.paths.scratch(`${sha256(t).slice(0, 24)}.index`); const env = { GIT_INDEX_FILE: idx }
-    await gitOk(P(t), ['read-tree', 'HEAD'], { env }); await gitOk(P(t), ['add', '-A'], { env })
-    const tree = shaOut(await gitOk(P(t), ['write-tree'], { env })); await B.remove(idx).catch(() => {})
+    const idx = B.paths.scratch(`${sha256(t).slice(0, 24)}-${randomUUID()}.index`); const env = { GIT_INDEX_FILE: idx } // 5h B-3 (N5): a name of its own for each call (two operations on one task may now overlap)
+    let tree; try { await gitOk(P(t), ['read-tree', 'HEAD'], { env }); await gitOk(P(t), ['add', '-A'], { env }); tree = shaOut(await gitOk(P(t), ['write-tree'], { env })) } finally { await B.remove(idx).catch(() => {}) }
     return { head: await head(t), tree }
   }
   async function prepare(a) {
@@ -302,19 +347,30 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     await requireInstance()
     // Gamma recovery continuity: a checkpoint reference is restored BY VERIFICATION IN PLACE (restoreInPlace below). No snapshot byte crosses the account boundary in either direction.
     if (a.snapshot_ref !== null) return restoreInPlace(t, a.snapshot_ref)
+    // 5h B-3 (R2): the first guest call comes BEFORE the mark (it refuses an operation that already ended, certain: nothing is marked for a worktree that never existed); then, in ONE synchronous step, the check of the
+    // same task's unit, the mark and the effect count
+    const there = await present(t)
+    await checkpoint() // 5h B-3 (T1): nothing blocks between this check and the synchronous step below
+    while (!settled()) await checkpoint() // 5h B-3 (Y4e)
     if (S.active !== null && S.sessions.get(S.active)?.task_id === t) throw refuse('SUPERVISOR.SESSION_ACTIVE')
+    if (S.changing.has(t)) throw refuse('SUPERVISOR.SESSION_ACTIVE') // 5h B-3 (T2): one worktree, one effect: a second prepare would share the staging directory of the first
     custody.register(t) // Gamma S8 (R1): hosted and dirty, durably, before the clone or reset changes anything
+    S.changing.add(t)
     S.effects += 1; try { // Gamma S9 (Q2): this worktree effect is IN FLIGHT from its mark until it returns (quiescent: no preservation is confirmed beside it)
-    if (!await present(t)) {
+    if (!there) {
       const main = shaOut(await gitOk(B.paths.mirror(), ['rev-parse', '--verify', '-q', 'refs/heads/main^{commit}']))
-      await gitOk(B.paths.tasksRoot(), ['-c', 'protocol.file.allow=always', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', B.paths.mirror(), P(t)])
-      await gitOk(P(t), ['update-ref', 'refs/dh3/base', main]); await gitOk(P(t), ['checkout', '--quiet', '-B', 'dh3/task', main])
+      // 5h B-3 (N6): built in a staging directory and moved into place in one step, so an operation that is cut off never leaves a worktree without refs/dh3/base (a leftover staging directory is removed by the next prepare)
+      const stage = B.paths.worktree(`${t}\n#prepare-staging`)
+      await B.removeTree(stage)
+      await gitOk(B.paths.tasksRoot(), ['-c', 'protocol.file.allow=always', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', B.paths.mirror(), stage])
+      await gitOk(stage, ['update-ref', 'refs/dh3/base', main]); await gitOk(stage, ['checkout', '--quiet', '-B', 'dh3/task', main])
+      if (await B.moveTree(stage, P(t)) !== true) { await B.removeTree(stage).catch(() => {}); throw uncertain('GIT.WORKTREE_NOT_PLACED') } // never over an existing path
     } else {
       await gitOk(P(t), ['reset', '--quiet', '--hard', 'HEAD']); await gitOk(P(t), ['clean', '-q', '-ffdx'])
     }
     const b = await base(t); const h = await head(t)
     return ok({ ok: true, head_sha: h === b ? null : h, base_sha: b, tree_digest: h === b ? null : shaOut(await gitOk(P(t), ['rev-parse', '--verify', 'HEAD^{tree}'])), snapshot_digest: null })
-    } finally { S.effects -= 1 }
+    } finally { S.effects -= 1; S.changing.delete(t) }
   }
   /**
    * The UNCOMMITTED files of the task worktree, judged against its HEAD (not against the repository's own index: a change the session staged but did not commit is uncommitted work too — Gamma recovery
@@ -356,7 +412,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   }
   /** every path whose working state differs from HEAD (tracked, staged or not; deletions; untracked non-ignored), measured through a scratch index (the repository's own index is not read for it) */
   async function changedVsHead(t) {
-    const idx = B.paths.scratch(`${sha256(`restore\n${t}`).slice(0, 24)}.index`); const scratchEnv = { GIT_INDEX_FILE: idx }
+    const idx = B.paths.scratch(`${sha256(`restore\n${t}`).slice(0, 24)}-${randomUUID()}.index`); const scratchEnv = { GIT_INDEX_FILE: idx }
     try {
       await gitOk(P(t), ['read-tree', 'HEAD'], { env: scratchEnv }); await gitOk(P(t), ['add', '-A'], { env: scratchEnv })
       return parseRaw(await gitOk(P(t), ['diff', '--cached', '--raw', '-z', '--no-abbrev', '--no-renames', 'HEAD'], { env: scratchEnv }))
@@ -389,7 +445,11 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     if (b !== ref.base_sha) return ok({ ok: false, code: 'SNAPSHOT.BASE_MISMATCH' })
     if ((h === b ? null : h) !== ref.worker_head_sha) return ok({ ok: false, code: 'SNAPSHOT.HEAD_MISMATCH' })
     const before = await judgeInPlace(t, ref); if (before.code) return ok({ ok: false, code: before.code }) // nothing has been changed
+    await checkpoint() // 5h B-3 (T1f): nothing blocks between this check and the mark
+    while (!settled()) await checkpoint() // 5h B-3 (Y4f)
+    idleNow() // 5h B-3 (N4): nothing started during the judgement above
     custody.register(t) // Gamma S8 (R1): the convergence below changes the worktree
+    S.changing.add(t) // 5h B-3 (T2)
     S.effects += 1; try { // Gamma S9 (Q2): in flight from its mark until it returns
     await converge(t, before.keep)
     const after = await judgeInPlace(t, ref); const changed = await changedVsHead(t)
@@ -397,7 +457,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     if (after.code || after.quarantined !== 0 || ignored.length || changed.length !== after.keep.size || changed.some((c) => !after.keep.has(c.path) || c.status === 'D')) return ok({ ok: false, code: 'SNAPSHOT.CONVERGENCE_UNVERIFIED' })
     if (!await requireInstance().then((i) => i.id === ref.vm_instance_id, () => false)) return ok({ ok: false, code: 'WORKER.INSTANCE_CHANGED' }) // the VM changed while restoring: never answered as restored
     return ok({ ok: true, head_sha: h === b ? null : h, base_sha: b, tree_digest: h === b ? null : shaOut(await gitOk(P(t), ['rev-parse', '--verify', 'HEAD^{tree}'])), snapshot_digest: after.digest, checkpoint_digest: ref.checkpoint_digest })
-    } finally { S.effects -= 1 }
+    } finally { S.effects -= 1; S.changing.delete(t) }
   }
 
   // ---- Gamma closeout §3 (owner decision 2026-12-16): REPLACEMENT-WORKER RESTORATION, ONLY where in-place verification is unavailable — the guest worktree is GONE (a replaced worker: in-place answers
@@ -495,7 +555,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
       const parts = f.path.split('/'); for (let i = 1; i < parts.length; i += 1) { const st = await B.stat(dir, parts.slice(0, i).join('/')); if (st.type !== 'dir' && st.type !== 'missing') return false }
       const st = await B.stat(dir, f.path); if (st.type !== 'file' && st.type !== 'missing') return false // never through a link, never over a directory or a special file
     }
-    const idx = B.paths.scratch(`${sha256(`replace\n${dir}`).slice(0, 24)}.index`); const scratchIndex = { GIT_INDEX_FILE: idx }
+    const idx = B.paths.scratch(`${sha256(`replace\n${dir}`).slice(0, 24)}-${randomUUID()}.index`); const scratchIndex = { GIT_INDEX_FILE: idx }
     try {
       await gitOk(dir, ['read-tree', 'HEAD'], { env: scratchIndex })
       const info = []; for (const f of files) info.push(`${f.mode} ${shaOut(await gitOk(dir, ['hash-object', '-w', '--stdin'], { input: f.content }))}\t${f.path}\0`)
@@ -509,6 +569,9 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     const inst = await requireInstance(); if (inst.id !== ref.vm_instance_id) throw refuse('WORKER.INSTANCE_CHANGED') // only on the replacement instance the controller attested for this session
     if (!await quiescent()) throw refuse('SUPERVISOR.SESSION_ACTIVE') // termination proven and the worker exclusively idle before anything is written
     if (await present(t)) { restoreAssembler.discardTask(t); return ok({ ok: false, code: 'REPLACEMENT.WORKTREE_PRESENT' }) } // a worktree that exists is restored in place or not at all: never overwritten
+    await checkpoint() // 5h B-3 (T1g): from here to the mark everything is synchronous
+    while (!settled()) await checkpoint() // 5h B-3 (Y4g)
+    idleNow() // 5h B-3 (N4): nothing started since the quiescence check, and the package is not consumed by a refusal
     const pk = restoreAssembler.take(t, ref.checkpoint_digest, a.package); if (!pk.ok) return ok({ ok: false, code: pk.code })
     const pkg = parseRestorePackage(pk.bytes, { task_id: t, checkpoint_digest: ref.checkpoint_digest }); if (!pkg.ok) return ok({ ok: false, code: pkg.code })
     // authorized task artifacts only: the controller's SAFE set for this scope (credential-shaped, out-of-scope, oversize or malformed content is refused, never written), together exactly the checkpoint
@@ -520,6 +583,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
       || commitsBundleProblem(pkg.commits, { base_sha: ref.base_sha, head_sha: ref.worker_head_sha }) !== null)) return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_COMMITS_MISMATCH' })
     const stage = B.paths.worktree(`${t}\n#replacement-staging`)
     custody.register(t) // Gamma S8 (R1): the restored worktree is hosted (dirty until the controller's preservation is confirmed again)
+    S.changing.add(t) // 5h B-3 (T2)
     S.effects += 1; try { // Gamma S9 (Q2): in flight from its mark until it returns
     await B.removeTree(stage) // the leftover of an interrupted restoration (never a task worktree: no session ever runs there)
     await gitOk(B.paths.tasksRoot(), ['-c', 'protocol.file.allow=always', 'clone', '--quiet', '--no-hardlinks', '--no-checkout', B.paths.mirror(), stage])
@@ -543,7 +607,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     if (b !== ref.base_sha || (h === b ? null : h) !== ref.worker_head_sha || after.code || after.quarantined !== 0 || changed.length !== after.keep.size || changed.some((c) => !after.keep.has(c.path) || c.status === 'D')) return ok({ ok: false, code: 'SNAPSHOT.REPLACEMENT_UNVERIFIED' })
     if (!await requireInstance().then((i) => i.id === ref.vm_instance_id, () => false)) return ok({ ok: false, code: 'WORKER.INSTANCE_CHANGED' })
     return ok({ ok: true, head_sha: h === b ? null : h, base_sha: b, tree_digest: h === b ? null : shaOut(await gitOk(P(t), ['rev-parse', '--verify', 'HEAD^{tree}'])), snapshot_digest: after.digest, checkpoint_digest: ref.checkpoint_digest })
-    } finally { S.effects -= 1 }
+    } finally { S.effects -= 1; S.changing.delete(t) }
   }
   async function putRestoreChunk(a) { const r = restoreAssembler.put(a); if (!r.ok) throw refuse(r.code); return ok({ received: true, package_sha256: r.package_sha256, index: r.index }) }
   async function derive(a) {
@@ -555,8 +619,9 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     const patch = await gitOk(P(t), ['diff', '--binary', '--full-index', ...diff, b, h], { maxBytes: 128 * 1024 * 1024 }) // the same bytes the trusted verifier digests (authority/git-facts.mjs)
     // the candidate leaves the guest only as a git bundle, checked HOST-side before it is kept (runtime/artifact-transfer.mjs); the trusted verifier re-derives every fact from it
     const bundle = await B.bundle(P(t), { from: b, to: h }); if (checkBundleBytes(bundle) !== null) return ok({ ok: false, code: 'CANDIDATE.BUNDLE_REFUSED' }) // checkBundleBytes: a problem code, or null
+    const tree = shaOut(await gitOk(P(t), ['rev-parse', '--verify', `${h}^{tree}`])) // 5h B-3 (T3): read BEFORE the write on the host, which is the last backend call (no refusal can follow it as certain)
     await B.keepCandidate({ task_id: t, candidate_sha: h, bundle })
-    return ok({ ok: true, base_sha: b, candidate_sha: h, tree_digest: shaOut(await gitOk(P(t), ['rev-parse', '--verify', `${h}^{tree}`])), patch_digest: sha256(patch), changed_paths: changes.map((c) => c.path), changes: changes.map((c) => ({ status: c.status, path: c.path })) })
+    return ok({ ok: true, base_sha: b, candidate_sha: h, tree_digest: tree, patch_digest: sha256(patch), changed_paths: changes.map((c) => c.path), changes: changes.map((c) => ({ status: c.status, path: c.path })) })
   }
 
   // ---- tests (an allowlisted plan: commands are owner configuration, never candidate-controlled; each unit runs in its own native job)
@@ -570,9 +635,12 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     if (r.aborted === true || signal?.aborted) throw uncertain('TESTS.ABORTED') // stopped from outside: its end was proven (or is held) above, but it is no test result, neither passed nor failed
     return { status: Number.isSafeInteger(r.status) ? r.status : null, signal: typeof r.signal === 'string' ? r.signal.slice(0, 20) : null, timed_out: r.timed_out === true, counts: parseTestCounts(r.output), reaper: { job_verified: end.verified === true, guest_clean: clean } }
   }
-  async function withTests(t, fn) {
+  async function withTests(t, signal, fn) {
+    await checkpoint() // 5h B-3 (T1c): nothing blocks between this check and the synchronous step below
+    while (!settled()) await checkpoint() // 5h B-3 (Y4c): nothing is awaited between this line and the start of the job (fn, runTestUnit, runInJob)
     if (S.stops.size) throw refuse('WORKER.STOP_IN_PROGRESS') // Gamma S11 (Opus F1): no test command during a worker stop (after its custody end the dirty mark below would record nothing)
     if (S.active !== null) throw refuse('SUPERVISOR.SESSION_ACTIVE'); if (S.tests.active) throw refuse('SUPERVISOR.TESTS_ACTIVE')
+    notAborted(signal) // 5h B-3 (N3)
     custody.dirtyAll() // Gamma S8 (R1): test commands run as the guest worker and can write in every hosted worktree
     S.tests.active = true; S.tests.task = t; S.tests.runs += 1; try { return await fn() } finally { if (S.tests.job === null) { S.tests.active = false; S.tests.task = null } }
   }
@@ -622,6 +690,9 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
         const n = S.starts.get(t) ?? 0; if (n >= cfg.maxStartsPerTask) return ok({ ok: false, code: 'WORKER.START_BUDGET_EXHAUSTED' })
         const g = await B.vm.golden(); const digest = g?.path ? await B.vm.hashFile(g.path) : null
         if (!g || !HEX64.test(g.sealed_sha256 ?? '') || digest !== g.sealed_sha256 || g.read_only !== true) return ok({ ok: false, code: 'WORKER.GOLDEN_UNVERIFIED', incident: 'WORKER_CONTAMINATED', detail: {} })
+        // 5h B-3 (V3-1): the hash is a stream (timers run), but a blocking call of ANOTHER operation (cleanup_guest, a liveness measurement) can run in the round in which it ends: the answer of this request must be young at the step itself. INLINE and no gate (ensure_worker clears S.instance itself);
+        // nothing is awaited between this line and custody.booted
+        while (!settled() && !ctx?.signal?.aborted) await turn(als.getStore())
         // ONE synchronous step from here to the custody mark: the awaits above (record, liveness, golden hash) may have let a cancel, a stop or another boot happen. Nothing is written and no start is counted on a refusal here.
         if (ctx?.signal?.aborted) throw refuse('WORKER.BOOT_ABORTED') // certain at the handler; the service decides what the controller is told when the activation record ended
         if (moved()) continue // a boot (or an instance it admitted) began meanwhile: wait for it and judge anew; nothing was written and no start is counted
@@ -667,14 +738,16 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
         if (!r?.ok || typeof r.path !== 'string' || r.path === g?.path) return ok({ ok: false, candidate_sha256: null, inputs_verified: r?.inputs_verified === true }) // a candidate never replaces the sealed golden by itself
         const sha = await B.vm.hashFile(r.path); return ok({ ok: HEX64.test(sha ?? '') && r.inputs_verified === true, candidate_sha256: HEX64.test(sha ?? '') ? sha : null, inputs_verified: r.inputs_verified === true })
       },
-      async reprovision_overlay(a) {
+      async reprovision_overlay(a, ctx) {
         taskId(args(a, ['task_id', 'golden_sha256'])); if (!HEX64.test(a.golden_sha256 ?? '')) throw refuse('SUPERVISOR.ARGS_INVALID')
         if (S.instance !== null || S.lastStop?.verified !== true) return ok({ ok: false, code: 'WORKER.STOP_NOT_PROVEN' }) // INT-04: never over a VM whose stop is not host-proven
         const boots = S.bootCount // 5h B-1 (A1): the awaits below may let a boot begin; createOverlay would then replace the disk under a VM that is just starting (a boot already in its critical section was refused above: its mark cleared the proof)
         const g = await B.vm.golden(); const sha = g?.path ? await B.vm.hashFile(g.path) : null
         if (!g || sha !== g.sealed_sha256 || sha !== a.golden_sha256) return ok({ ok: false, code: 'WORKER.GOLDEN_MISMATCH' })
+        while (!settled() && !ctx?.signal?.aborted) await turn(als.getStore()) // 5h B-3 (V3-1): the hash is a stream, but a blocking call of ANOTHER operation can run in the round in which it ends; the answer must be young at the step itself (inline, nothing is awaited before the start of createOverlay)
         const gate = custody.bootAllowed(); if (!gate.ok) return ok({ ok: false, code: gate.code }) // Gamma S8 (R1): never a fresh overlay (and its boot) over work the ended instance did not preserve
         if (S.bootCount !== boots) return ok({ ok: false, code: 'WORKER.BOOT_IN_PROGRESS' })
+        notAborted(ctx?.signal) // 5h B-3 (N3): the hash of the golden can take minutes; no new overlay once the operation ended
         S.lastStop = null; const r = await B.vm.createOverlay({ golden_sha256: sha }); return ok(r?.ok === true ? { ok: true } : { ok: false, code: codeOf(r?.code, 'WORKER.OVERLAY_FAILED') })
       },
     },
@@ -694,9 +767,11 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
     worker_tests: {
       async run_tests(a, ctx) {
         const t = taskId(args(a, ['task_id'])); await requireInstance(); if (!await present(t)) throw refuse('TESTS.WORKTREE_MISSING')
-        return withTests(t, async () => {
+        return withTests(t, ctx.signal, async () => {
           const res = { passed: 0, failed: 0, skipped: 0 }; const lines = []; let firstFail = null
           for (const unit of Object.keys(testPlan.units)) {
+            if (lines.length > 0) await checkpoint() // 5h B-3 (T1d): before every unit but the first (nothing blocks between the reservation and the first); a refusal here is uncertain (the epoch moved) and the tests are released
+            if (lines.length > 0) while (!settled()) await checkpoint() // 5h B-3 (Y4d)
             const u = await runTestUnit(t, unit, ctx.signal); const c = u.counts
             const bad = u.status !== 0 || u.timed_out || !c || c.fail > 0 || c.cancelled > 0
             res.passed += c?.pass ?? 0; res.failed += c ? c.fail + c.cancelled : 1; res.skipped += c ? c.skipped + c.todo : 0
@@ -713,7 +788,7 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
       async run_test_unit(a, ctx) {
         const t = taskId(args(a, ['task_id', 'unit'])); if (typeof a.unit !== 'string' || !Object.hasOwn(testPlan.units, a.unit)) throw refuse('TESTS.UNIT_NOT_IN_PLAN')
         await requireInstance(); if (!await present(t)) throw refuse('TESTS.WORKTREE_MISSING')
-        return withTests(t, async () => ok(await runTestUnit(t, a.unit, ctx.signal)))
+        return withTests(t, ctx.signal, async () => ok(await runTestUnit(t, a.unit, ctx.signal)))
       },
     },
   }
@@ -744,10 +819,19 @@ export function createSupervisorHandlers({ authority, backend: B, clock = Date.n
   const guarded = (set) => Object.freeze(Object.fromEntries(Object.entries(set).map(([port, ops]) => [port, Object.freeze(Object.fromEntries(Object.entries(ops).map(([op, fn]) => {
     const write = LIVE_PORTS[port]?.ops?.[op]?.effect !== 'read'
     return [op, async (a, ctx = {}) => {
-      if (ctx?.acceptance) { if (write && !S.window) throw refuse('ACCEPTANCE.WINDOW_NOT_HELD'); if (write) S.acceptanceWrites += 1; return fn(a, ctx) } // an acceptance write that runs is counted in the step that enters its handler (never a read, never a refused write)
-      if (S.window) throw refuse('SUPERVISOR.ACCEPTANCE_WINDOW_ACTIVE')
-      S.controllerOps += 1
-      try { return await fn(a, ctx) } finally { S.controllerOps -= 1 }
+      // 5h B-3 (N2): the store of THIS request, in both branches; a refusal the guard noted is thrown at the end whatever the handler returned or threw (a handler that swallows a failed call must not answer as if it had succeeded)
+      // 5h B-3 (Y3): a recheck without the synchronous young() cannot judge the age of its answer: no handler runs, nothing is counted (a plain error, before S.controllerOps and S.acceptanceWrites move; it cannot be swallowed by a handler)
+      if (typeof ctx?.recheck === 'function' && typeof ctx?.young !== 'function') throw new Error('supervisor guard: recheck without young')
+      // 5h B-3 (R4-3): the same for a recheck without a signal (the loops of guest() and of the places read ctx.signal.aborted: without it they could never end)
+      if (typeof ctx?.recheck === 'function' && typeof ctx?.signal?.aborted !== 'boolean') throw new Error('supervisor guard: recheck without signal')
+      const st = { signal: ctx?.signal, recheck: typeof ctx?.recheck === 'function' ? ctx.recheck : null, young: typeof ctx?.young === 'function' ? ctx.young : null, instance: S.instance?.id ?? null, epoch: custody.epoch, refused: null }
+      const run = async (work) => { let out; try { out = await work() } catch (e) { if (st.refused !== null) throw refusalOf(st, st.refused); throw e } if (st.refused !== null) throw refusalOf(st, st.refused); return out }
+      return als.run(st, () => {
+        if (ctx?.acceptance) { if (write && !S.window) throw refuse('ACCEPTANCE.WINDOW_NOT_HELD'); if (write) S.acceptanceWrites += 1; return run(() => fn(a, ctx)) } // an acceptance write that runs is counted in the step that enters its handler (never a read, never a refused write)
+        if (S.window) throw refuse('SUPERVISOR.ACCEPTANCE_WINDOW_ACTIVE')
+        S.controllerOps += 1
+        return run(() => fn(a, ctx)).finally(() => { S.controllerOps -= 1 })
+      })
     }]
   })))])))
   /**
