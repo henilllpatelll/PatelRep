@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { classifyChangedFile } from './release-engineer-auto-merge-policy.mjs'
-import { checkTrustedAppAutomation, codeOf, EXPECTED_CONSUMERS, splitJobs } from './trusted-app-automation-contract.mjs'
+import { checkTrustedAppAutomation, codeOf, CONTINUATION_GUARDED, EXPECTED_CONSUMERS, OWNER_ONLY_FIRST_STEP, splitJobs } from './trusted-app-automation-contract.mjs'
 
 const read = (file) => readFileSync(file, 'utf8').replace(/\r\n/g, '\n')
 const workflow = read('.github/workflows/claude-release-engineer-auto-merge.yml')
@@ -291,6 +291,28 @@ const CONTRACT_MUTATIONS = [
   ['YAML alias for a job-level value', 'ci.yml', ['\njobs:\n', '\njobs:\n  evil:\n    runs-on: ubuntu-latest\n    environment: *prodenv\n    steps:\n      - run: "true"\n'], 'UNPARSEABLE_WORKFLOW:ci.yml'],
   ['re-entry authorization guard removed','production-incident-reentry.yml', [/ {6}- name: Require the repository owner for this attempt\n(?: {8,}.*\n)+/, ''], 'INITIATOR_GUARD:production-incident-reentry.yml/authorize'],
   ['manual release owner guard made non-fatal', 'production-release.yml', ['      - name: Require the repository owner for a manual production dispatch\n', '      - name: Require the repository owner for a manual production dispatch\n        continue-on-error: true\n'], 'MANUAL_DISPATCH_OWNER_GUARD:production-release.yml'],
+  // Operator-only workflows and the event-continued Dependency Orchestrator.
+  ['feature orchestrator guard removed', 'claude-feature-orchestrator.yml', [/ {6}- name: Require the repository owner for this attempt\n(?: {8,}.*\n)+/, ''], 'INITIATOR_GUARD:claude-feature-orchestrator.yml/dispatch'],
+  ['staging migrate guard removed', 'staging-db-migrate.yml', [/ {6}- name: Require the repository owner for this attempt\n(?: {8,}.*\n)+/, ''], 'INITIATOR_GUARD:staging-db-migrate.yml/migrate-staging'],
+  ['staging migrate guard compares the original actor only', 'staging-db-migrate.yml', ['TRIGGERING_ACTOR: ${{ github.triggering_actor }}', 'TRIGGERING_ACTOR: ${{ github.actor }}'], 'INITIATOR_GUARD:staging-db-migrate.yml/migrate-staging'],
+  ['staging migrate guard made conditional', 'staging-db-migrate.yml', ['      - name: Require the repository owner for this attempt\n', "      - name: Require the repository owner for this attempt\n        if: github.run_attempt == 1\n"], 'INITIATOR_GUARD:staging-db-migrate.yml/migrate-staging'],
+  ['a step runs before the staging migrate guard', 'staging-db-migrate.yml', ['      - name: Require the repository owner for this attempt\n', '      - run: "true"\n      - name: Require the repository owner for this attempt\n'], 'INITIATOR_GUARD:staging-db-migrate.yml/migrate-staging'],
+  ['staging migrate job allowed to fail', 'staging-db-migrate.yml', ['    environment: staging\n', '    environment: staging\n    continue-on-error: true\n'], 'INITIATOR_GUARD:staging-db-migrate.yml/migrate-staging'],
+  ['second, unguarded job in the feature orchestrator', 'claude-feature-orchestrator.yml', ['\njobs:\n', '\njobs:\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n      - run: "true"\n'], 'INITIATOR_GUARD_INVENTORY:claude-feature-orchestrator.yml'],
+  ['workflow shell default in the feature orchestrator', 'claude-feature-orchestrator.yml', ['\njobs:\n', '\ndefaults:\n  run:\n    shell: bash {0}\n\njobs:\n'], 'INITIATOR_GUARD_DEFAULTS:claude-feature-orchestrator.yml'],
+  ['job shell default in the staging migrate job', 'staging-db-migrate.yml', ['    environment: staging\n', '    environment: staging\n    defaults:\n      run:\n        shell: bash {0}\n'], 'INITIATOR_GUARD_DEFAULTS:staging-db-migrate.yml/migrate-staging'],
+  ...['resolve', 'research', 'execute', 'merge'].map((job) => [`dependency orchestrator guard removed from ${job}`, 'dependency-orchestrator.yml', [new RegExp(`(\\n  ${job}:\\n(?:(?!      - name: Require the repository owner).*\\n)*?)      - name: Require the repository owner for a manual start or a re-run\\n(?: {8,}.*\\n)+`), '$1'], `INITIATOR_GUARD:dependency-orchestrator.yml/${job}`]),
+  ['staging migrate step runs after a refusal', 'staging-db-migrate.yml', ['      - name: Show pending staging migrations\n', '      - name: Show pending staging migrations\n        if: always()\n'], 'INITIATOR_GUARD_BYPASS:staging-db-migrate.yml/migrate-staging'],
+  ['staging migrate step runs after a refusal (folded condition)', 'staging-db-migrate.yml', ['      - name: Show pending staging migrations\n', "      - name: Show pending staging migrations\n        if: >-\n          github.ref != '' &&\n          !cancelled ()\n"], 'INITIATOR_GUARD_BYPASS:staging-db-migrate.yml/migrate-staging'],
+  ['feature orchestrator step runs after a refusal', 'claude-feature-orchestrator.yml', ['      - name: Prove dispatch from exact main\n', '      - name: Prove dispatch from exact main\n        if: failure()\n'], 'INITIATOR_GUARD_BYPASS:claude-feature-orchestrator.yml/dispatch'],
+  ['dependency orchestrator token step runs after a refusal', 'dependency-orchestrator.yml', ['      - name: Create merge App token\n', "      - name: Create merge App token\n        if: always() && github.ref != ''\n"], 'INITIATOR_GUARD_BYPASS:dependency-orchestrator.yml/merge'],
+  ['checkpoint upload widened', 'dependency-orchestrator.yml', ['          path: ${{ runner.temp }}/orchestrator-state\n', '          path: ${{ runner.temp }}\n'], 'INITIATOR_GUARD_BYPASS:dependency-orchestrator.yml/execute'],
+  ['shell start file for the guard', 'staging-db-migrate.yml', ['    environment: staging\n', '    environment: staging\n    env:\n      BASH_ENV: ./x\n'], 'INITIATOR_GUARD_ENVIRONMENT:staging-db-migrate.yml'],
+  ['search path written before the guard', 'dependency-orchestrator.yml', ['          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep\n', '          test "$GITHUB_REPOSITORY" = henilllpatelll/PatelRep\n          echo x >> "$GITHUB_PATH"\n'], 'INITIATOR_GUARD_ENVIRONMENT:dependency-orchestrator.yml'],
+  ['guard runs in another container', 'claude-feature-orchestrator.yml', ['    timeout-minutes: 10\n', '    timeout-minutes: 10\n    container: example/image\n'], 'INITIATOR_GUARD_ENVIRONMENT:claude-feature-orchestrator.yml/dispatch'],
+  ['dependency orchestrator accepts re-runs of continuations', 'dependency-orchestrator.yml', ['if [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi', 'exit 0'], 'INITIATOR_GUARD:dependency-orchestrator.yml/resolve'],
+  ['dependency orchestrator lets a manual start through', 'dependency-orchestrator.yml', ['workflow_run|schedule) if [', 'workflow_run|schedule|workflow_dispatch) if ['], 'INITIATOR_GUARD:dependency-orchestrator.yml/resolve'],
+  ['dependency orchestrator guard made non-fatal', 'dependency-orchestrator.yml', ['      - name: Require the repository owner for a manual start or a re-run\n', '      - name: Require the repository owner for a manual start or a re-run\n        continue-on-error: true\n'], 'INITIATOR_GUARD:dependency-orchestrator.yml/resolve'],
 ]
 
 for (const [name, file, [from, to], code] of CONTRACT_MUTATIONS) {
@@ -315,6 +337,7 @@ function guardScript(file, stepName) {
   const lines = text.slice(at).split('\n')
   const run = lines.findIndex((l) => l === '        run: |')
   const body = []
+  assert.ok(run > 0 && !lines.slice(1, run).some((l) => l.startsWith('      - ')), `${file}: ${stepName} has its own run block`)
   for (const line of lines.slice(run + 1)) { if (!line.startsWith('          ')) break; body.push(line.slice(10)) }
   return body.join('\n')
 }
@@ -354,12 +377,63 @@ test('initiator guard (release and rollback): exact outcome for every initiator,
   }
 })
 
-test('owner-only guard (feature rollout, migration evidence, release record): only the owner passes', () => {
-  for (const file of ['feature-rollout.yml', 'production-migration-evidence.yml', 'production-release-record.yml', 'production-incident-reentry.yml']) {
+test('owner-only guard (every operator-only workflow): only the owner passes', () => {
+  for (const file of ['feature-rollout.yml', 'production-migration-evidence.yml', 'production-release-record.yml', 'production-incident-reentry.yml', 'claude-feature-orchestrator.yml', 'staging-db-migrate.yml']) {
     const script = guardScript(file, 'Require the repository owner for this attempt')
     for (const [name, env, status] of OWNER_ONLY_CASES) assert.equal(runGuard(script, env), status, `${file}: ${name}`)
   }
 })
+
+test('the reviewed guard tables: every job of the operator workflows and the exact position of the continuation guard', () => {
+  assert.deepEqual(OWNER_ONLY_FIRST_STEP, { 'production-incident-reentry.yml': ['authorize'], 'claude-feature-orchestrator.yml': ['dispatch'], 'staging-db-migrate.yml': ['migrate-staging'] })
+  assert.deepEqual(CONTINUATION_GUARDED, { 'dependency-orchestrator.yml': { resolve: 0, research: 0, execute: 1, merge: 1 } })
+})
+
+const CONTINUATION_STEP = 'Require the repository owner for a manual start or a re-run'
+/** Every initiator x event x attempt of the Dependency Orchestrator; continuations must keep working for every actor GitHub reports. */
+const CONTINUATION_CASES = [
+  ['owner starts a batch', { EVENT_NAME: 'workflow_dispatch', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: OWNER, OWNER }, 0],
+  ['owner re-runs a manual run', { EVENT_NAME: 'workflow_dispatch', RUN_ATTEMPT: '2', TRIGGERING_ACTOR: OWNER, OWNER }, 0],
+  ['owner re-runs a continuation', { EVENT_NAME: 'workflow_run', RUN_ATTEMPT: '2', TRIGGERING_ACTOR: OWNER, OWNER }, 0],
+  ...[OWNER, APP, 'dependabot[bot]', 'github-actions[bot]'].map((actor) => [`continuation after a run of ${actor}`, { EVENT_NAME: 'workflow_run', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: actor, OWNER }, 0]),
+  ['scheduled tick', { EVENT_NAME: 'schedule', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: OWNER, OWNER }, 0],
+  ['scheduled tick reported for another account', { EVENT_NAME: 'schedule', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: 'github-actions[bot]', OWNER }, 0],
+  ...[APP, 'dependabot[bot]', 'github-actions[bot]', 'patelrep-v3-publisher[bot]', 'someone', ''].map((actor) => [`manual start by "${actor}"`, { EVENT_NAME: 'workflow_dispatch', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: actor, OWNER }, 1]),
+  ['App re-runs a continuation (single job or whole)', { EVENT_NAME: 'workflow_run', RUN_ATTEMPT: '2', TRIGGERING_ACTOR: APP, OWNER }, 1],
+  ['App re-runs a scheduled tick', { EVENT_NAME: 'schedule', RUN_ATTEMPT: '3', TRIGGERING_ACTOR: APP, OWNER }, 1],
+  ['App re-runs the owner\'s manual run', { EVENT_NAME: 'workflow_dispatch', RUN_ATTEMPT: '2', TRIGGERING_ACTOR: APP, OWNER }, 1],
+  ['event this workflow does not have', { EVENT_NAME: 'repository_dispatch', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: APP, OWNER }, 1],
+  ['event name unavailable', { EVENT_NAME: '', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: APP, OWNER }, 1],
+  ['attempt unavailable', { EVENT_NAME: 'workflow_run', RUN_ATTEMPT: '', TRIGGERING_ACTOR: APP, OWNER }, 1],
+  ['owner identity unavailable', { EVENT_NAME: 'workflow_run', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: '', OWNER: '' }, 1],
+]
+
+test('continuation guard (dependency orchestrator): manual starts and re-runs are the owner\'s, first-attempt continuations pass', () => {
+  const file = 'dependency-orchestrator.yml'
+  const script = guardScript(file, CONTINUATION_STEP)
+  for (const [name, env, status] of CONTINUATION_CASES) assert.equal(runGuard(script, env), status, name)
+  // The contract compares every job's step with one text; this proves that text is the one executed above, in all four jobs.
+  assert.equal(ALL_WORKFLOWS[file].split(`      - name: ${CONTINUATION_STEP}\n`).length - 1, 4)
+  assert.equal(splitJobs(ALL_WORKFLOWS[file]).length, 4)
+})
+
+test('continuation guard: every event the dependency orchestrator reacts to is either owner-started or listed as a continuation', () => {
+  const on = /^on:\n([\s\S]*?)\npermissions:/m.exec(codeOf(ALL_WORKFLOWS['dependency-orchestrator.yml']))[1]
+  assert.deepEqual([...on.matchAll(/^ {2}([a-z_]+):/gm)].map((m) => m[1]).sort(), ['schedule', 'workflow_dispatch', 'workflow_run'])
+})
+
+for (const [name, from, to, env] of [
+  ['attempt limit removed', 'if [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi', 'exit 0', { EVENT_NAME: 'workflow_run', RUN_ATTEMPT: '2', TRIGGERING_ACTOR: APP, OWNER }],
+  ['manual start listed as a continuation', 'workflow_run|schedule)', 'workflow_run|schedule|workflow_dispatch)', { EVENT_NAME: 'workflow_dispatch', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: APP, OWNER }],
+  ['owner presence check removed', 'test -n "$OWNER"\n', '', { EVENT_NAME: 'workflow_dispatch', RUN_ATTEMPT: '1', TRIGGERING_ACTOR: '', OWNER: '' }],
+]) {
+  test(`behavioral mutation is detected (continuation guard): ${name}`, () => {
+    const script = guardScript('dependency-orchestrator.yml', CONTINUATION_STEP)
+    assert.equal(runGuard(script, env), 1, 'the real guard refuses')
+    assert.ok(script.includes(from), 'mutation anchor present')
+    assert.equal(runGuard(script.replace(from, () => to), env), 0, 'the mutant admits it, so the case above is load-bearing')
+  })
+}
 
 test('manual-dispatch guard (first job): an App-initiated manual production dispatch is refused', () => {
   for (const file of ['production-release.yml', 'production-rollback.yml']) {

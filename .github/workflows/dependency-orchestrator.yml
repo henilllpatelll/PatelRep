@@ -75,6 +75,22 @@ jobs:
       batch_status: ${{ steps.plan.outputs.batch_status }}
       research_prs: ${{ steps.plan.outputs.research_prs }}
     steps:
+      # A manual start and every re-run are owner decisions. The FIRST attempt of an upstream completion or a scheduled tick continues a
+      # batch, whoever caused that event. Every job repeats this check: a single-job re-run reuses the results of the earlier jobs.
+      - name: Require the repository owner for a manual start or a re-run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          case "$EVENT_NAME" in
+            workflow_run|schedule) if [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi ;;
+          esac
+          echo "::error::Only the repository owner may start this workflow by hand or re-run any of its jobs."
+          exit 1
       # Trusted control plane: scripts and policy come from main, frozen to one SHA for the whole run.
       - uses: actions/checkout@v7
         with:
@@ -124,6 +140,20 @@ jobs:
     outputs:
       cost_usd: ${{ steps.cost.outputs.cost_usd }}
     steps:
+      - name: Require the repository owner for a manual start or a re-run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          case "$EVENT_NAME" in
+            workflow_run|schedule) if [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi ;;
+          esac
+          echo "::error::Only the repository owner may start this workflow by hand or re-run any of its jobs."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve.outputs.trusted_sha }}
@@ -198,6 +228,20 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
           case "$GITHUB_EVENT_NAME" in workflow_dispatch|workflow_run|schedule) ;; *) echo "::error::unexpected event $GITHUB_EVENT_NAME"; exit 1 ;; esac
+      - name: Require the repository owner for a manual start or a re-run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          case "$EVENT_NAME" in
+            workflow_run|schedule) if [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi ;;
+          esac
+          echo "::error::Only the repository owner may start this workflow by hand or re-run any of its jobs."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve.outputs.trusted_sha }}
@@ -303,6 +347,20 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_WORKFLOW_REF" = "$EXPECTED_WORKFLOW_REF"
           case "$GITHUB_EVENT_NAME" in workflow_dispatch|workflow_run|schedule) ;; *) echo "::error::unexpected event $GITHUB_EVENT_NAME"; exit 1 ;; esac
+      - name: Require the repository owner for a manual start or a re-run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          test -n "$OWNER"
+          if [ "$TRIGGERING_ACTOR" = "$OWNER" ]; then exit 0; fi
+          case "$EVENT_NAME" in
+            workflow_run|schedule) if [ "$RUN_ATTEMPT" = 1 ]; then exit 0; fi ;;
+          esac
+          echo "::error::Only the repository owner may start this workflow by hand or re-run any of its jobs."
+          exit 1
       # Trusted merge code at the EXACT frozen control-plane SHA. Candidate code is never checked out.
       - uses: actions/checkout@v7
         with:
