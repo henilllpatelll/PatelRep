@@ -131,6 +131,7 @@ test('controller crash mid-unit: the restarted controller finds the unit LOST, r
     await drive(h)
     assert.deepEqual(calls, ['a', 'b', 'c'], 'b was started but never reported; after the restart it runs first, a is not repeated')
     assert.equal(h.ledger.getTask(id).handoff_ready, 1)
-    assert.ok(h.ledger.recoveryHistory(id).some((r) => r.kind === 'test_unit_interrupted' && r.detail.lost === true && r.detail.unit === 'b'))
+    const lost = h.ledger.recoveryHistory(id).find((r) => r.kind === 'test_unit_interrupted' && r.detail.lost === true && r.detail.unit === 'b'); assert.ok(lost)
+    assert.equal(lost.detail.held_by_activation, undefined, 'a unit lost with the controller carries no mark'); assert.equal(unitsOf(h.ledger, lost.detail.group_id).find((u) => u.unit_id === 'b').interruptions, 1, 'an unmarked lost unit is counted as an interruption')
   } finally { h.close() }
 })

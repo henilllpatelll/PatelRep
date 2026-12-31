@@ -2,7 +2,7 @@
 
 Status: code and tests on this branch; NOT installed, NOT pinned. No activation record exists and no gate waits for acceptance, so no milestone is active. V2 and DH-01 remain authoritative and V3 stays **INACTIVE**.
 This document activates nothing, closes no gate and authorizes no action. The ceiling (section 3, D2) is raised only by a reviewed change of pinned code, and a milestone becomes active only with the owner's signed record as well.
-The independent security review of the whole package has not happened yet. Paths are below `scripts/developer-harness-v3/`.
+The result of the independent security review belongs in the pull request. Paths are below `scripts/developer-harness-v3/`.
 
 ## 1. Problem
 - V3 is built in three milestones. Milestone 1 (M1) goes from a prompt to a verified staging preview and a Telegram message. Milestone 2 (M2) merges after the owner accepted the result. Milestone 3 (M3) releases to
@@ -25,7 +25,11 @@ refuses everything.
 | M3 (7) | G-RELEASE-WORKFLOW-V3-MODE, G-RELEASER-CREDENTIAL, G-RECOVERY-CREDENTIAL, G-PRODUCTION-READER, G-DERIVED-TASK-AUTHORITY, **G-RELEASE-RECOVERY-AUTHORITY (new)**, **G-PRODUCTION-AUTHORIZATION-CHECKPOINT (new)** |
 | capability (3) | G-UNATTENDED-LONG-WAIT, G-LEDGER-FRESHNESS-WITNESS, G-PARALLEL-REASONING |
 
-A capability gate never holds up a milestone. Its capability stays refused by a check of its own while the gate is open.
+A capability gate never holds up a milestone. Its capability stays refused by a check of its own while the gate is open. Today:
+- G-LEDGER-FRESHNESS-WITNESS: `restore_backup` is refused by its own gate check (see the relaxation below).
+- G-PARALLEL-REASONING: the resource governor admits one reasoning session at a time (`runtime/resource-governor.mjs`), whatever the number of slots in the ledger.
+- G-UNATTENDED-LONG-WAIT: no live adapter offers a new billing fact, and the engine takes one only from a simulated adapter (`orchestrator/engine.mjs`, `reverifyBilling`), so with a live adapter a stale billing fact stays a wait until the owner supplies a new one.
+- A test that ties these limits to the two gates is planned.
 
 **Everything else**
 
@@ -33,7 +37,7 @@ A capability gate never holds up a milestone. Its capability stays refused by a 
 |---|---|---|---|
 | Roles (18) | the supervisors of worker and review, delivery_verifier, publisher, notifier, controller, acceptance_client, the eight issuer roles | merge | production_release, production_recovery |
 | Contract actions | every `allowed` action, start_bypass_permissions_session, publish_candidate_branch, open_draft_pull_request, update_pull_request_metadata, mark_pull_request_ready, rerun_ci_jobs, dispatch_staging_candidate, verify_delivery_eligibility | merge_pull_request | production_release, production_recovery |
-| `access_credential`, by identity | trusted_publisher, delivery_verifier | merger | production_releaser, recovery |
+| `access_credential`, by identity (enforced through the role table and `policyCeilingProblems`) | trusted_publisher, delivery_verifier | merger | production_releaser, recovery |
 | Evidence types | all others | merge_receipt | release_decision, release_admission, release_receipt, recovery_admission, recovery_receipt, production_verification |
 | Signed documents | none | merge receipt | the six of release and recovery |
 | Issuer operations | all others | issue_merge_receipt, observe_merge_strategy | issue_release_decision, issue_release_admission, issue_release_receipt, issue_production_verification, issue_recovery_admission, issue_recovery_receipt, observe_production, observe_merge_order |
@@ -71,7 +75,7 @@ policy. No option, configuration or record raises it.
 - A read that failed by itself does not replace a text that is still young. A definite answer (no file, wrong rights) counts at once.
 - **Order:** every account keeps the highest sequence it accepted, per root and milestone, in its own state file. A lower sequence is refused, and so is the same sequence with another content. Only a fully verified record
   can raise it. A missing state file is a first start; a corrupt one refuses.
-- **Turning off:** the owner deletes the file or installs a `deactivate` record with a higher sequence.
+- **Turning off:** the way to withdraw is a `deactivate` record with a higher sequence. Deleting the file stops the milestone only for the moment: a copy of the record that is put back stays valid until `not_after`.
 - **Residual:** an administrator can put an old file back where no consumer has seen a newer one. Administrators are trusted throughout V3.
 
 **D5. A branded object, not an option.** `orchestrator/live/activation-record.mjs` verifies the text against the signed policy and the trust root and gives out a branded SOURCE. The source asks the store, the verification and
@@ -121,6 +125,7 @@ the clock again on every call. The clock is taken when the module is loaded and 
 - A record is bound to its policy and ends with it. When earlier evidence may be used again for an unchanged closure is not decided.
 - Before the re-pin that precedes the signature, every M1 gate must be `closed`, `risk_accepted` or `awaiting_acceptance`. Several of them still need code of later packages.
 - The repository settings that keep merge and production behind the owner are read live at the activation and recorded as evidence.
+- No service serves the delivery handlers yet, so no delivery action has a transport today. For M1 the owner repeats by hand a staging run that is missing or displaced, and a CI run that failed for a reason outside the code. A later package tells the owner the reason and the action. The first CI run starts with the pull request, and the first staging run starts after CI through the repository's own workflow (`.github/workflows/staging-candidate.yml`, trigger `workflow_run`).
 
 ## 6. Unchanged
 The checks of each port (gates, credential role, generation fence, containment, single-use admission), the operating system lock, the runtime pin, the evaluator, the six-hour rule for billing facts and the contract. `authority/**` and
@@ -163,8 +168,8 @@ belongs in the pull request, not here.
 - The acceptance surface of the supervisors under a policy of M1, and any broker service: no broker has a start path yet, so only its handlers are tested.
 
 ## 8. Operating notes and limits
-- **Replace, never delete and copy.** A new record is moved over the old file in one step. A short absence is a definite answer and aborts running work.
-- **Up to about 40 seconds apart.** A text is at most 30 seconds old. A service starts its next read at 20 seconds or at the next question after that, and waits for a read at most 10 seconds (an answer that is already there when the event loop gets its turn after the 10 seconds still counts; these bounds hold while the event loop runs, a blocked loop adds the length of the block); a running handler is asked again every 5 seconds. So a record that ends is noticed by a running handler about 35 seconds after the last read that saw it began when reads answer quickly, and at the latest about 40 seconds when a read hangs (the read may begin just before the text runs out). After a deletion the controller and a service can notice at different moments. In between, the controller may charge a task with one failure. The end of the time window is judged by the clock, so there
+- **Replace, never delete and copy.** A new record is moved over the old file in one step. A short absence is a definite answer and aborts running work. A deleted file is no withdrawal (see D4, "Turning off"): withdraw with a `deactivate` record of a higher sequence.
+- **Up to about 40 seconds apart.** A text is at most 30 seconds old. A service starts its next read at 20 seconds or at the next question after that, and waits for a read at most 10 seconds (an answer that is already there when the event loop gets its turn after the 10 seconds still counts; these bounds hold while the event loop runs, a blocked loop adds the length of the block); a running handler is asked again every 5 seconds. So a record that ends is noticed by a running handler about 35 seconds after the last read that saw it began when reads answer quickly, and at the latest about 40 seconds when a read hangs (the read may begin just before the text runs out). After a deletion the controller and a service can notice at different moments. In between, the controller may charge a task with one failure. What is refused in that time, or in a gap that begins and ends inside one step, is judged like any other refusal: one failure is charged, a test unit is repeated and counted as an interruption (repeated often enough, that suspends the task), and a check of the golden image that gets no answer goes to the owner. A test unit whose result stayed unknown because the activation could not be shown to be active (the record ended, or it could not be read, or it was stale) is different: it is repeated without being counted, for at most ten starts of the unit. A kill that is proven as a resource kill is always counted. The end of the time window is judged by the clock, so there
   both notice at once. The handlers of the supervisor ask the service's `young()` before every step they take (a guest call, a reservation, a mark; the service only offers it) when the request comes through the service. Calls to the handlers that do not come through the service (the acceptance surface, direct calls, timers) do not ask `young()`. For a request through the service, a new step of a running handler starts less than 35 seconds after the start of the last read that saw the record active, and less than 5 seconds after the end of its time window, also when the loop is blocked: a step starts only on an answer whose question was asked less than 5 seconds before, and that question is answered from a text that is at most 30 seconds old, counted from the start of its read, and judges the time window by the clock. Once its last text is older than 30 seconds, a service or issuer refuses everything until a hanging rights check returns, except that an issuer still answers `status`; the check is ended after at most 120 seconds.
 - **The installed folder must stay administrator-only all the time**, not only at the start: the small file of the reading thread is loaded for each read. This is the same trust in administrators as in D4.
 - **The reader's M1 view also reads the status of production and the production runs.** It gives no way to act on them. If that part cannot be read, the whole view is refused.

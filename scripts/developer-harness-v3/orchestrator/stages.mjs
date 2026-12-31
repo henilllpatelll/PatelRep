@@ -412,7 +412,7 @@ async function finalizeReview(e, taskId, kind, reviewId) {
   const issued = await A.issuer.review(kind, taskId, reviewId)
   e.hook('after_evidence_issued', { taskId })
   if (!issued.ok) { const h = heldByEndedActivation(e, taskId, stageKey, { status: 'failed', code: issued.code }); if (h) return h } // the paid review stays submitted
-  if (!issued.ok) { if (!/^(CLIENT|IPC)\./.test(issued.code ?? '')) L.setReviewStatus(reviewId, 'invalidated'); return failStage(e, taskId, stageKey, { status: 'failed', code: issued.code, fingerprint: `evidence:${issued.code}` }) }
+  if (!issued.ok) { if (!/^(CLIENT|IPC|ACTIVATION)\./.test(issued.code ?? '') && issued.code !== 'MILESTONE.ABOVE_CEILING') L.setReviewStatus(reviewId, 'invalidated'); return failStage(e, taskId, stageKey, { status: 'failed', code: issued.code, fingerprint: `evidence:${issued.code}` }) } // CLIENT, IPC and ACTIVATION codes and exactly MILESTONE.ABOVE_CEILING (the issuer's admission, before anything is signed): the review stays submitted and the next try asks the issuer again
   const acc = acceptEvidence(L, issued.envelope, { policy: e.policy })
   if (!acc.ok) { L.setReviewStatus(reviewId, 'invalidated'); return failStage(e, taskId, stageKey, { status: 'failed', code: acc.problems[0], fingerprint: `evidence-accept:${acc.problems[0]}` }) }
   e.hook('after_evidence_accepted', { taskId })

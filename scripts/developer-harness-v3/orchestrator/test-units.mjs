@@ -15,7 +15,7 @@ import { createHash } from 'node:crypto'
 import { executeCleanup, planTaskCleanup } from './cleanup.mjs'
 import { activationEnded, safeCode } from './suspension.mjs'
 
-export const UNIT_DEFAULTS = Object.freeze({ runnerHeapMb: 1024, freeFloorMb: 3072, clearSamples: 3, sampleIntervalMs: 15_000, maxWaitMs: 4 * 3600_000, maxAmbiguousReruns: 2, maxResourceInterruptions: 6, evidenceWindowMs: 60_000 })
+export const UNIT_DEFAULTS = Object.freeze({ runnerHeapMb: 1024, freeFloorMb: 3072, clearSamples: 3, sampleIntervalMs: 15_000, maxWaitMs: 4 * 3600_000, maxAmbiguousReruns: 2, maxResourceInterruptions: 6, evidenceWindowMs: 60_000, maxUncountedStarts: 10 })
 const UNIT_ID = /^[A-Za-z0-9._-]{1,120}$/
 const INTERRUPTED = ['interrupted_resource', 'interrupted_ambiguous']
 
@@ -68,22 +68,31 @@ const STATUS = { passed: 'passed', genuine_failure: 'failed', verified_resource_
 // D3.5 second-round remediation: an INTERRUPTED unit keeps the ownership facts of the run that was cut off (the recorded workload identity, the root pid, the recording runner, its heartbeat). They
 // are the only way a later invocation can establish that the old process tree is gone BEFORE the unit is re-run; replacing them with the outcome alone made that proof impossible.
 const KEPT_ON_INTERRUPTION = ['started_at', 'pid', 'runner', 'heartbeat', 'workload']
-export function recordOutcome(L, groupId, unitId, cls, raw = {}) {
+export function recordOutcome(L, groupId, unitId, cls, raw = {}, { counted = true } = {}) {
   const status = STATUS[cls.kind]; if (!status) throw new Error('UNITS.BAD_CLASSIFICATION')
   const result = { kind: cls.kind, evidence: cls.evidence ?? null, counts: raw.counts ?? null, ended_at: L.now() }
   if (INTERRUPTED.includes(status)) {
     const cur = L.db.prepare("SELECT result_json FROM test_units WHERE group_id=? AND unit_id=? AND status='running'").get(groupId, unitId)
     if (cur) { let prior = {}; try { prior = JSON.parse(cur.result_json) } catch { /* unreadable: nothing to keep */ } for (const k of KEPT_ON_INTERRUPTION) if (prior[k] !== undefined && result[k] === undefined) result[k] = prior[k] }
   }
-  L.db.prepare(`UPDATE test_units SET status=?, interruptions=interruptions+?, result_json=?, updated_at=? WHERE group_id=? AND unit_id=? AND status='running'`).run(status, INTERRUPTED.includes(status) ? 1 : 0, JSON.stringify(result), L.now(), groupId, unitId)
+  L.db.prepare(`UPDATE test_units SET status=?, interruptions=interruptions+?, result_json=?, updated_at=? WHERE group_id=? AND unit_id=? AND status='running'`).run(status, INTERRUPTED.includes(status) && counted ? 1 : 0, JSON.stringify(result), L.now(), groupId, unitId)
 }
 
-/** A runner (or controller) that died mid-unit leaves the unit `running`: it is classified as LOST from the evidence available now, never as a failure. */
+/** The unit's outcome stayed unknown because the activation ended while it ran: the row keeps this mark (still `running`) until the unit is recorded or started again. It lives in result_json, never in KEPT_ON_INTERRUPTION. */
+const HELD_MARK = 'held_by_activation'
+export const markHeld = (L, groupId, unitId) => L.db.prepare(`UPDATE test_units SET result_json=json_set(result_json, '$.${HELD_MARK}', json('true')), updated_at=? WHERE group_id=? AND unit_id=? AND status='running'`).run(L.now(), groupId, unitId)
+
+/**
+ * A runner (or controller) that died mid-unit leaves the unit `running`: it is classified as LOST from the evidence available now, never as a failure. A loss is EXCUSED (recorded the same way, adds to no interruption count)
+ * only when the unit is marked as held by the end of the activation AND the classification is ambiguous (a kill proven by a reaper record is always counted; so is a signal with low memory, which is never marked) AND the unit was started at most `maxUncountedStarts` times (column `attempts`):
+ * a unit that ends together with the activation at every start still reaches the suspension. Returns `marked` (the mark was there) and `held` (the loss was excused).
+ */
 export function markLost(L, groupId, { samples = [], reaper = null } = {}, cfg = UNIT_DEFAULTS) {
   const out = []
   for (const u of unitsOf(L, groupId).filter((x) => x.status === 'running')) {
-    const cls = classifyUnit({ status: null, lost: true, startedAt: u.result.started_at ?? u.updated_at, endedAt: null, samples, reaper }, cfg)
-    recordOutcome(L, groupId, u.unit_id, cls); out.push({ unit: u.unit_id, ...cls })
+    const cls = classifyUnit({ status: null, lost: true, startedAt: u.result.started_at ?? u.updated_at, endedAt: null, samples, reaper }, cfg); const marked = u.result[HELD_MARK] === true
+    const held = marked && cls.kind === 'ambiguous_interruption' && u.attempts <= cfg.maxUncountedStarts
+    recordOutcome(L, groupId, u.unit_id, cls, {}, { counted: !held }); out.push({ unit: u.unit_id, ...cls, marked, held })
   }
   return out
 }
@@ -164,7 +173,7 @@ export async function runTestUnits(e, taskId, task, cand) {
     if (v?.verified !== true) { L.recordRecovery(taskId, 'test_unit_workload_unverified', { group_id: groupId, unit: u.unit_id, code: safeCode(v?.code ?? (typeof A.tests.verifyUnitStopped === 'function' ? 'WORKLOAD_STOP_UNPROVEN' : 'NO_WORKLOAD_VERIFIER')) }); return waitFor(e, taskId, { groupId, unit: u.unit_id, code: 'RESOURCE.TEST_UNIT_WORKLOAD_UNVERIFIED' }) }
   }
   const lost = markLost(L, groupId, { samples: recentSamples(L, taskId, 'test_unit'), reaper: await A.tests.reaperRecord?.() ?? null }, cfg)
-  for (const x of lost) L.recordRecovery(taskId, 'test_unit_interrupted', { group_id: groupId, unit: x.unit, kind: x.kind, lost: true, evidence: x.evidence })
+  for (const x of lost) L.recordRecovery(taskId, 'test_unit_interrupted', { group_id: groupId, unit: x.unit, kind: x.kind, lost: true, ...(x.marked ? { held_by_activation: x.held } : {}), evidence: x.evidence })
   const token0 = task.fencing_token
   for (let guard = 0; guard < units.length * (cfg.maxResourceInterruptions + cfg.maxAmbiguousReruns + 2); guard += 1) {
     const stale0 = staleRun(L, taskId, { token: token0, candidate: cand }); if (stale0) return { stale: true, code: stale0 } // boundary: nothing new starts for cancelled or superseded work
@@ -182,9 +191,11 @@ export async function runTestUnits(e, taskId, task, cand) {
     e.hook('after_unit_started', { taskId, unit: u.unit_id })
     let raw
     try { raw = await A.tests.runUnit({ task, candidate: cand, unit: u.unit_id }) } catch { raw = { status: null, lost: true } }
-    if (!Number.isInteger(raw?.status) && activationEnded(e)) return { held: true, code: 'TESTS.UNIT_OUTCOME_UNKNOWN' } // it stays `running`: the resumed run proves its workload stopped first
-    await sampleFree(e, taskId)
-    const cls = classifyUnit({ ...raw, startedAt, endedAt: L.now(), samples: recentSamples(L, taskId, 'test_unit'), reaper: raw?.reaper ?? null }, cfg)
+    const judge = async () => { await sampleFree(e, taskId); return classifyUnit({ ...raw, startedAt, endedAt: L.now(), samples: recentSamples(L, taskId, 'test_unit'), reaper: raw?.reaper ?? null }, cfg) }
+    // it stays `running`, no outcome is recorded: the resumed run proves its workload stopped first. The answer is classified as in the normal branch and the unit is marked ONLY when it is ambiguous, so the resume records it without counting it.
+    // A signal alone is marked too (after the end the supervisor stops the worker, so a kill signal is the normal trace of the end); a kill proven by a reaper record, or by a signal with low memory, stays unmarked and is counted at the resume.
+    if (!Number.isInteger(raw?.status) && activationEnded(e)) { let kind = null; try { kind = (await judge()).kind } catch { kind = null } if (kind === 'ambiguous_interruption') markHeld(L, groupId, u.unit_id); return { held: true, code: 'TESTS.UNIT_OUTCOME_UNKNOWN' } }
+    const cls = await judge()
     recordOutcome(L, groupId, u.unit_id, cls, raw)
     e.hook('after_unit_recorded', { taskId, unit: u.unit_id, kind: cls.kind })
     const stale1 = staleRun(L, taskId, { token: token0, candidate: cand }); if (stale1) { L.recordRecovery(taskId, 'test_run_stale', { group_id: groupId, unit: u.unit_id, code: stale1 }); return { stale: true, code: stale1 } } // boundary: the unit's outcome stays a fact about the OLD candidate
