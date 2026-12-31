@@ -13,7 +13,7 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { holderAlive } from '../ci/resumable-runner.mjs'
 import * as FACTS from '../ci/process-facts.mjs'
@@ -31,6 +31,38 @@ const kill = (pid) => { try { process.kill(pid) } catch { /* gone */ } }
 // D3.9-R2 (R6): a timeout says WHAT was being waited for and what the runner recorded (its snapshot diagnostics, its output tail) — the cause is classified, never an anonymous "timeout"; the bound itself is unchanged
 async function waitFor(fn, ms = 60_000, why = null) { const t = Date.now(); for (;;) { const v = fn(); if (v) return v; if (Date.now() - t > ms) { let d = ''; try { d = why ? `: ${why()}` : '' } catch (e) { d = `: (diagnostics unreadable: ${String(e?.message).slice(0, 80)})` } throw new Error(`timeout after ${ms} ms${d}`.slice(0, 4000)) } await sleep(50) } }
 
+// OVERLAP (measured under load, 2026-12-31): a pid is not an identity. The old process of the fixture's tree is a pid AND its start time; Windows hands the pid of a process that is gone to a new, often short-lived process
+// (223 of 362 pids proven dead looked alive again within 3 s). Pure decision, ONE function: it is put into the fixture's text (`${overlapOf}`, so it uses nothing outside its own body) and tested directly below.
+// `old` = [{ pid, start }] written by the test from the process table while the tree was alive; `readTable` returns the process table ({ ok, procs }), is called ONCE and only when some old pid looks alive; `isAlive(pid)`.
+// overlap = looks alive AND the table has an entry with the SAME start time (or the table cannot be read, or the old entry has no start: fails closed, it counts). reused = looks alive, but the entry has another
+// start time or there is no entry any more: another process. This holds because both tests PROVE every old process dead before the re-run starts (root and test process after the runner was killed, the grandchild when the
+// operator stops it; they wait until they were seen not alive), so a pid that looks alive at the re-run cannot be the old process any more, and "no entry" is a process that came and went (the usual new owner of a pid is
+// short-lived, 78 ms measured). What guards against a re-run that starts too early is the HELD part of both tests (exit 75, one run in runs.log while the grandchild lives); overlap is the second check, with the identity. `reused` is for reading only.
+function overlapOf(old, readTable, isAlive) {
+  const looks = (Array.isArray(old) ? old : []).filter((o) => o && Number.isInteger(o.pid) && isAlive(o.pid)); const overlap = []; const reused = []
+  if (!looks.length) return { overlap, reused }
+  let table = null; try { table = readTable() } catch { table = null }
+  const readable = !!table && table.ok === true && Array.isArray(table.procs)
+  for (const o of looks) {
+    if (!readable || typeof o.start !== 'string' || o.start === '') { overlap.push(o.pid); continue }
+    const entry = table.procs.find((p) => p.pid === o.pid)
+    if (entry && String(entry.start) === o.start) overlap.push(o.pid); else reused.push(o.pid)
+  }
+  return { overlap, reused }
+}
+const PROCESS_FACTS_URL = pathToFileURL(path.join(HERE, '..', 'ci', 'process-facts.mjs')).href
+/** The old processes of a tree that is ALIVE now, as [{ pid, start }] from the process table (read by this test itself, not taken from the record of the runner), written for the fixture. An old process that is not in the table fails here. */
+function recordOld(f, pids) {
+  const t = readProcessTableSync(); assert.ok(t.ok, `the process table cannot be read (${t.code}): the old processes of the tree cannot be recorded`)
+  const entries = pids.map((pid) => { const e = t.procs.find((p) => p.pid === pid); assert.ok(e, `the old process ${pid} is not in the process table, but it must be alive here`); return { pid, start: e.start } })
+  writeFileSync(path.join(f.root, 'old-pids.json'), JSON.stringify(entries)); return entries
+}
+/** What the fixture's re-run (`run`: its line of runs.log) read from old-pids.json: the recorded processes, each with its pid AND a start time. */
+function assertOldRead(run, recorded) {
+  assert.ok(recorded.length > 0 && recorded.every((o) => Number.isInteger(o.pid) && typeof o.start === 'string' && o.start !== ''), `every old process is recorded with its start time: ${JSON.stringify(recorded)}`)
+  assert.deepEqual(run.old, recorded, 'the re-run read the old processes with their start times')
+}
+
 function fixture() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'dh35-f3-')); const tests = path.join(root, 'tests'); mkdirSync(tests)
   const FX = JSON.stringify(root.replace(/\\/g, '/'))
@@ -43,7 +75,12 @@ const log = FX + '/runs.log'
 const before = existsSync(log) ? readFileSync(log, 'utf8').split('\\n').filter(Boolean).length : 0
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
 const old = existsSync(FX + '/old-pids.json') ? JSON.parse(readFileSync(FX + '/old-pids.json', 'utf8')) : []
-appendFileSync(log, JSON.stringify({ run: before + 1, pid: process.pid, overlap: old.filter(alive) }) + '\\n')
+${overlapOf}
+let facts = null
+if (old.some((o) => alive(o.pid))) { try { facts = await import(${JSON.stringify(PROCESS_FACTS_URL)}) } catch { facts = null } } // the process table is read only when an old pid looks alive; no table = all of them count
+let table = null // true = the process table was read, false = it could not be read, null = not needed (no old pid looked alive)
+const { overlap, reused } = overlapOf(old, () => { const t = facts ? facts.readProcessTableSync() : null; table = !!(t && t.ok); return t }, alive)
+appendFileSync(log, JSON.stringify({ run: before + 1, pid: process.pid, overlap, reused, table, old }) + '\\n')
 test('b holds on its first run (with a real long-lived grandchild) and passes at once on a rerun', async () => {
   if (before === 0) {
     const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true })
@@ -167,10 +204,11 @@ realTest('F3 / second-round: the runner dies but its workload survives (parent-o
   const f = fixture(); let tree
   try {
     const x = await interrupted(f); tree = x.tree
+    const recorded = recordOld(f, [tree.root, tree.test, tree.grandchild]) // while all three are alive: pid AND start time (the fixture reads the file only on a re-run)
     kill(tree.runner); await x.r1.done // ONLY the runner is killed
+    await waitFor(() => !alive(tree.root) && !alive(tree.test), 30_000, () => `the root (${tree.root}) or the test process (${tree.test}) of the old tree was still alive 30 s after the runner was killed`) // proven dead BEFORE the re-run: an old pid that looks alive then is another process
     assert.equal(unit(f, 'b.test.mjs').status, 'running', 'the dead runner left the unit running')
     assert.ok(alive(tree.grandchild), `the detached workload process really survived the runner (pid ${tree.grandchild})`)
-    writeFileSync(path.join(f.root, 'old-pids.json'), JSON.stringify([tree.root, tree.test, tree.grandchild]))
     const held = await startAfterDeath(f, 'a,b', ['--workload-wait-min', '0.02'], [tree.runner])
     assert.equal(held.code, 75, held.out); assert.match(held.out, /UNIT_WORKLOAD_NOT_PROVEN_STOPPED/); assert.match(held.out, /"why":"WORKLOAD_STILL_RUNNING"/)
     assert.doesNotMatch(held.out, /terminated_task_owned|task-owned process/, 'the runner never reports (or performs) a termination of a recovered process')
@@ -179,7 +217,7 @@ realTest('F3 / second-round: the runner dies but its workload survives (parent-o
     const res = await startAfterDeath(f, 'a,b', [], [tree.runner, tree.grandchild])
     assert.equal(res.code, 0, res.out)
     const rr = runs(f); assert.equal(rr.length, 2, 'the unit was re-run exactly once, after the survivor was gone')
-    assert.deepEqual(rr[1].overlap, [], `the re-run started while the OLD workload was still alive: ${JSON.stringify(rr[1].overlap)}`)
+    assert.deepEqual(rr[1].overlap, [], `the re-run started while the OLD workload was still alive: overlap ${JSON.stringify(rr[1].overlap)}, reused ${JSON.stringify(rr[1].reused)}, table read ${rr[1].table}`); assertOldRead(rr[1], recorded)
     assert.match(res.out, /WORKLOAD b\.test\.mjs → observed_stopped/); assert.doesNotMatch(res.out, /terminated_task_owned|task-owned process/)
     assert.equal(JSON.parse(res.out.trim().split('\n').at(-1)).ok, true)
   } finally { cleanup(f, tree ? [tree.root, tree.test, tree.grandchild, tree.runner] : [], tree?.at) }
@@ -400,14 +438,16 @@ realTest('REAL processes, ORDINARY interrupted-child path: the runner is alive, 
     const r1 = startRunner(f, 'a,b', ['--workload-wait-min', '0.02'])
     const rec = await waitFor(() => { const u = unit(f, 'b.test.mjs'); const g = existsSync(f.gc) ? Number(readFileSync(f.gc, 'utf8')) : null; return u?.status === 'running' && g && u.result.workload?.descendants?.some((d) => d.pid === g) ? u : null }, 90_000)
     tree = { root: rec.result.pid, grandchild: Number(readFileSync(f.gc, 'utf8')), runner: r1.p.pid, at: Date.now() }
+    const recorded = recordOld(f, [tree.root, tree.grandchild]) // both alive here: pid AND start time (the fixture reads the file only on a re-run)
     kill(tree.root) // the "reaper" interrupts the test child; the RUNNER stays alive
+    await waitFor(() => !alive(tree.root), 30_000, () => `the root (${tree.root}) of the old tree was still alive 30 s after it was killed`) // proven dead BEFORE the re-run: an old pid that looks alive then is another process
     const res = await r1.done
     assert.equal(res.code, 75, res.out); assert.match(res.out, /UNIT_WORKLOAD_NOT_PROVEN_STOPPED/); assert.match(res.out, /"why":"WORKLOAD_STILL_RUNNING"/)
     const u = unit(f, 'b.test.mjs'); assert.match(u.status, /^interrupted_/); assert.ok(validWorkload(u.result.workload), 'the interrupted unit kept its workload identity (pre-fix: replaced by the outcome alone)'); assert.ok(u.result.workload.descendants.some((d) => d.pid === tree.grandchild))
     assert.equal(alive(tree.grandchild), true, 'the survivor was NOT terminated'); assert.equal(runs(f).length, 1, 'the unit was NOT re-run on top of the surviving workload (pre-fix: re-run at once)')
     kill(tree.grandchild); await waitFor(() => !alive(tree.grandchild))
     const again = await startAfterDeath(f, 'a,b', [], [tree.runner, tree.grandchild])
-    assert.equal(again.code, 0, again.out); assert.match(again.out, /WORKLOAD b\.test\.mjs → observed_stopped/); assert.equal(runs(f).length, 2); assert.deepEqual(runs(f)[1].overlap, [])
+    assert.equal(again.code, 0, again.out); assert.match(again.out, /WORKLOAD b\.test\.mjs → observed_stopped/); assert.equal(runs(f).length, 2); assert.deepEqual(runs(f)[1].overlap, [], `overlap ${JSON.stringify(runs(f)[1].overlap)}, reused ${JSON.stringify(runs(f)[1].reused)}, table read ${runs(f)[1].table}`); assertOldRead(runs(f)[1], recorded)
   } finally { cleanup(f, tree ? [tree.root, tree.grandchild, tree.runner] : [], tree?.at) }
 })
 
@@ -538,4 +578,36 @@ test('pid reuse (real): cleanup kills a pid created no later than the recorded m
     cleanup(fx(), [earlier.pid], Date.now() + 60_000); await waitFor(() => !alive(earlier.pid), 15_000, () => 'the process created before the recorded moment was not killed')
     cleanup(fx(), [unrecorded.pid]); await waitFor(() => !alive(unrecorded.pid), 15_000, () => 'without a recorded moment the process was not killed')
   } finally { for (const c of [later, earlier, unrecorded]) c.kill() } // the test's own child handles: never a pid that was proven dead and may be another process by now
+})
+
+// ------------------------------------------------------------------------------------------------------- an old process is a pid AND its start time (the overlap check of the fixture)
+test('overlap (pure): an old process counts only when it looks alive AND its entry has the SAME start time; no readable table (or no recorded start) counts as overlap, another start time or no entry does not', () => {
+  const table = { ok: true, procs: [{ pid: 10, start: 'a' }, { pid: 11, start: 'b' }, { pid: 14, start: 'e' }] }; const living = new Set([10, 11, 12, 14]); const isAlive = (pid) => living.has(pid)
+  let reads = 0; const readOf = (t) => () => { reads += 1; return t }; const read = readOf(table)
+  assert.deepEqual(overlapOf([{ pid: 10, start: 'a' }, { pid: 11, start: 'OTHER' }, { pid: 12, start: 'c' }, { pid: 13, start: 'd' }], read, isAlive), { overlap: [10], reused: [11, 12] }, 'same start = overlap; another start and no entry = another process; a pid that is not alive is neither')
+  assert.equal(reads, 1, 'the table is read once')
+  for (const t of [{ ok: false, code: 'PROCESS_FACTS.UNAVAILABLE' }, null, undefined, { ok: true }, { ok: true, procs: 'x' }]) assert.deepEqual(overlapOf([{ pid: 10, start: 'a' }, { pid: 11, start: 'OTHER' }, { pid: 13, start: 'd' }], readOf(t), isAlive), { overlap: [10, 11], reused: [] }, `table not readable: every old pid that looks alive counts (${JSON.stringify(t)})`)
+  assert.deepEqual(overlapOf([{ pid: 10, start: 'a' }], () => { throw new Error('boom') }, isAlive), { overlap: [10], reused: [] }, 'a table read that throws is a table that cannot be read')
+  for (const start of [undefined, null, '', 5]) assert.deepEqual(overlapOf([{ pid: 11, start }], read, isAlive), { overlap: [11], reused: [] }, `an old entry without a recorded start time cannot be told from the process (fails closed): ${JSON.stringify(start)}`)
+  reads = 0; assert.deepEqual(overlapOf([{ pid: 13, start: 'd' }, { pid: 15, start: 'f' }], read, isAlive), { overlap: [], reused: [] }); assert.equal(reads, 0, 'nothing looks alive: the table is not read')
+  assert.deepEqual(overlapOf([], read, isAlive), { overlap: [], reused: [] }); assert.deepEqual(overlapOf(undefined, read, isAlive), { overlap: [], reused: [] }); assert.deepEqual(overlapOf([null, { pid: 'x', start: 'a' }, 10], read, isAlive), { overlap: [], reused: [] }, 'entries of the wrong shape are not processes')
+  assert.deepEqual(overlapOf([{ pid: 14, start: 'e' }, { pid: 14, start: 'e2' }], read, isAlive), { overlap: [14], reused: [14] }, 'each entry is judged by its own start time')
+})
+
+test('overlap (real): a REAL living process with its own start time is an overlap; the same pid with another start time is another process; a table that cannot be read counts it', async () => {
+  const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  try {
+    await waitFor(() => alive(c.pid) && (!PROCESS_FACTS_SUPPORTED || readProcessTableSync().procs?.some((p) => p.pid === c.pid)), 30_000, () => 'the child is not in the process table')
+    const unreadable = () => ({ ok: false, code: 'PROCESS_FACTS.UNAVAILABLE' })
+    assert.deepEqual(overlapOf([{ pid: c.pid, start: 'any' }], unreadable, alive), { overlap: [c.pid], reused: [] }, 'no readable table: the living process counts')
+    if (!PROCESS_FACTS_SUPPORTED) { assert.deepEqual(overlapOf([{ pid: c.pid, start: 'any' }], readProcessTableSync, alive), { overlap: [c.pid], reused: [] }, 'off Windows there is no process table: it counts'); return }
+    const mine = readProcessTableSync().procs.find((p) => p.pid === c.pid); assert.ok(mine && mine.start, 'the child has a start time')
+    assert.deepEqual(overlapOf([{ pid: c.pid, start: mine.start }], readProcessTableSync, alive), { overlap: [c.pid], reused: [] }, 'the same pid with its right start time is the old process')
+    assert.deepEqual(overlapOf([{ pid: c.pid, start: `${mine.start}x` }], readProcessTableSync, alive), { overlap: [], reused: [c.pid] }, 'the same pid with another start time is another process')
+    const f = { root: mkdtempSync(path.join(os.tmpdir(), 'dh35-f3-rec-')) } // the file the fixture reads: pid AND start time, taken from the process table by the test itself
+    try {
+      assert.deepEqual(recordOld(f, [c.pid]), [{ pid: c.pid, start: mine.start }]); assert.deepEqual(JSON.parse(readFileSync(path.join(f.root, 'old-pids.json'), 'utf8')), [{ pid: c.pid, start: mine.start }], 'the file holds the pid and its start time')
+      assert.throws(() => recordOld(f, [c.pid, 2_000_000_000]), /is not in the process table/, 'an old process that is not in the table fails the test there, never an empty start')
+    } finally { rmSync(f.root, { recursive: true, force: true }) }
+  } finally { c.kill() }
 })

@@ -24,6 +24,9 @@ export const ORCH = path.join(HERE, '..', 'orchestrator')
 export const tmp = (p = 'dh34-') => mkdtempSync(path.join(os.tmpdir(), p))
 // The environment of every child that must pass the runtime check of the signed policy: only names the check allows (no NODE_*), PATH = the folder of this Node program (an absolute search path).
 export const CHILD_ENV = { PATH: path.dirname(process.execPath), SYSTEMROOT: process.env.SYSTEMROOT, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP }
+// The environment of the simulated controllers that the tests start without issuers: CHILD_ENV plus NODE_NO_WARNINGS, so that a warning of the Node version (node:sqlite is experimental in some) never reaches stderr, where a refusal must be exactly LOCK.HELD.
+// CHILD_ENV itself stays as it is: the runtime pin of the issuers is measured with it (the multi-process test keeps it).
+export const CONTROLLER_ENV = { ...CHILD_ENV, NODE_NO_WARNINGS: '1' }
 let pinned = null
 /** The runtime pin that fits a child started with CHILD_ENV and this Node program (the way tests/support/reader-fixture.mjs pins its process). The environment is the one the child sees: the system adds names of its own (Windows: USERNAME, WINDIR, ...). */
 export const childRuntimePin = () => {
@@ -77,4 +80,31 @@ export async function startIssuers(h, sp) {
     procs.push(p)
   }
   return { client: sp.client(), stop: () => procs.forEach((p) => { try { p.stdin.end() } catch { /* gone */ } p.kill() }) }
+}
+
+// PID REUSE (measured under load, 2026-12-31): Windows hands the pid of a process this test has PROVEN dead (its exit was awaited) to a new, often short-lived process (one lived 78 ms, 443 ms after the death).
+// A controller started in that moment finds its dead predecessor's pid alive, REFUSES (LOCK.HELD; fail closed, the lock code is right) and the next try goes through. A start that follows a proven death
+// therefore goes through startAfterDeath. (The sibling of the same name in d35-rem2-f3-runner.test.mjs is another program with other refusals.)
+export const RESTART_TRIES = 5; export const RESTART_PAUSE_MS = 1000
+/**
+ * Pure decision: is this answer a refusal that the reuse of a pid in `dead` explains? ALL must hold: exit status 3, the error output is exactly LOCK.HELD (trimmed: a surprise on stderr must be seen), the lock file
+ * (`lock`: its parsed content or null, read AFTER the refusal; a refused controller changes nothing) names a pid that is in `dead` (pids whose exit the test has awaited). Anything else is the real answer.
+ */
+export function repeatAfterDeath(answer, lock, dead) {
+  if (!answer || answer.status !== 3 || typeof answer.err !== 'string' || answer.err.trim() !== 'LOCK.HELD') return false
+  if (!lock || typeof lock !== 'object' || !Number.isInteger(lock.pid) || !Array.isArray(dead)) return false
+  return dead.includes(lock.pid)
+}
+/** The parsed lock file, or null when it is missing or not an object. */
+export function readLockFile(lockFile) { try { const v = JSON.parse(readFileSync(lockFile, 'utf8')); return v && typeof v === 'object' ? v : null } catch { return null } }
+/**
+ * Start (a controller) after a proven death: calls `start()` (a value or a promise of one `{ status, err, ... }`), and starts again, at most RESTART_TRIES starts in all with `pauseMs` between them, ONLY while
+ * repeatAfterDeath holds. Every other answer is returned at once; after the last try the last answer is returned, so a controller that really refuses a dead holder still fails the test.
+ */
+export async function startAfterDeath(start, lockFile, dead, { tries = RESTART_TRIES, pauseMs = RESTART_PAUSE_MS, log = (m) => process.stderr.write(m) } = {}) { // (the options exist for the pure test of the loop)
+  for (let n = 1; ; n += 1) {
+    const answer = await start()
+    if (n >= tries || !repeatAfterDeath(answer, readLockFile(lockFile), dead)) return answer
+    log(`startAfterDeath: repeat ${n} of ${tries - 1} (the refusal is explained by a pid reused after its death)\n`); await new Promise((r) => setTimeout(r, pauseMs))
+  }
 }

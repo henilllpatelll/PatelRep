@@ -9,7 +9,7 @@ import path from 'node:path'
 import { createHarness } from '../orchestrator/sim/harness.mjs'
 import { Ledger } from '../orchestrator/ledger/ledger.mjs'
 import { loadWorld, saveWorld } from '../orchestrator/sim/sim-world.mjs'
-import { CHILD_ENV, ORCH, tmp } from './d34-helpers.mjs'
+import { CONTROLLER_ENV, ORCH, startAfterDeath, tmp } from './d34-helpers.mjs'
 import { H, drive, settle, execs, owner } from './d34-rem-helpers.mjs'
 
 const reviewers = (h, id) => execs(h, id).filter((e) => /reviewer/.test(e.role))
@@ -68,14 +68,16 @@ test('F6: a reviewer that modified the candidate AFTER its deliverable was persi
 
 // ---------------------------------------------------------------- real SIGKILL at every review boundary
 const MAIN = path.join(ORCH, 'sim', 'controller-main.mjs')
-const controller = (root, over = {}) => { const f = path.join(root, `ctl-${Math.random().toString(36).slice(2)}.json`); writeFileSync(f, JSON.stringify({ root, scenario: {}, max_ticks: 400, ...over })); const r = spawnSync(process.execPath, [MAIN, f], { encoding: 'utf8', timeout: 240_000, env: CHILD_ENV }); return { status: r.status, err: r.stderr } }
+const controller = (root, over = {}) => { const f = path.join(root, `ctl-${Math.random().toString(36).slice(2)}.json`); writeFileSync(f, JSON.stringify({ root, scenario: {}, max_ticks: 400, ...over })); const r = spawnSync(process.execPath, [MAIN, f], { encoding: 'utf8', timeout: 240_000, env: CONTROLLER_ENV }); return { status: r.status, err: r.stderr, pid: r.pid } }
+// the start that follows a proven death (`dead`: pids whose exit this test has awaited): see startAfterDeath in d34-helpers.mjs (a pid reused after the death makes the new controller refuse for a moment)
+const restart = (root, dead, over = {}) => startAfterDeath(() => controller(root, over), path.join(root, 'controller.lock'), dead)
 const rolesOf = (root) => { const L = Ledger.open(path.join(root, 'ledger.sqlite')); try { return Object.fromEntries(L.db.prepare('SELECT role, COUNT(*) n FROM executions GROUP BY role').all().map((r) => [r.role, r.n])) } finally { L.close() } }
 for (const [point, nth] of [['after_review_deliverable_persisted', 1], ['after_review_deliverable_persisted', 2], ['after_session_terminated', 3], ['after_session_terminated', 4], ['after_lease_closed', 3], ['after_lease_closed', 4], ['after_review_readonly_verified', 1], ['after_review_readonly_verified', 2], ['after_review_submitted', 1], ['after_review_submitted', 2]]) {
-  test(`F6: SIGKILL at ${point} #${nth}, restart — the review is NOT bought twice and the handoff completes`, () => {
+  test(`F6: SIGKILL at ${point} #${nth}, restart — the review is NOT bought twice and the handoff completes`, async () => {
     const root = tmp('dh34-f6-'); const h0 = createHarness({ root }); const id = h0.submit(); h0.close()
     const base = tmp('dh34-f6b-'); const hb = createHarness({ root: base }); hb.submit(); hb.close(); assert.equal(controller(base).status, 0); const baseline = rolesOf(base)
-    controller(root, { crash_at: `${point}:${nth}` }); assert.ok(existsSync(path.join(root, 'crashed-at.txt')) && readFileSync(path.join(root, 'crashed-at.txt'), 'utf8') === `${point}:${nth}`, 'the crash point was reached')
-    const last = controller(root); assert.equal(last.status, 0, last.err.slice(0, 300)); const L = Ledger.open(path.join(root, 'ledger.sqlite')); try { assert.equal(L.getTask(id).handoff_ready, 1) } finally { L.close() }
+    const first = controller(root, { crash_at: `${point}:${nth}` }); assert.ok(existsSync(path.join(root, 'crashed-at.txt')) && readFileSync(path.join(root, 'crashed-at.txt'), 'utf8') === `${point}:${nth}`, 'the crash point was reached')
+    const last = await restart(root, [first.pid]); assert.equal(last.status, 0, last.err.slice(0, 300)); const L = Ledger.open(path.join(root, 'ledger.sqlite')); try { assert.equal(L.getTask(id).handoff_ready, 1) } finally { L.close() }
     const got = rolesOf(root); assert.equal(got.independent_reviewer, baseline.independent_reviewer); assert.equal(got.security_reviewer, baseline.security_reviewer); assert.deepEqual(got, baseline)
   })
 }
