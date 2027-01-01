@@ -95,4 +95,6 @@ test('doc 93 read_runtime reads the page of the web app and the JSON of the othe
   assert.deepEqual(await runtime(() => webPage(id)), { api: { url: E.api, reachable: true, identity: { status: 'ok' } }, web: { url: E.web, reachable: true, identity: id } })
   assert.deepEqual(asked, { [E.api]: ['application/json', 'error', undefined], [E.web]: ['text/html', 'error', undefined] })
   assert.deepEqual((await runtime(() => reply(200, id))).web, { url: E.web, reachable: false }, 'a page without the tags states no release')
+  assert.deepEqual((await runtime(() => reply(404, id))).web, { url: E.web, reachable: false, status: 404 }, 'a page that answers another status is named with its address and that status')
+  assert.deepEqual((await runtime(() => { throw new Error('down') })).web, { url: E.web, reachable: false }, 'a fetch that fails is named with its address and states no release')
 })
