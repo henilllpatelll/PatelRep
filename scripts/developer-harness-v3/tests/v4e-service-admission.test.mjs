@@ -80,17 +80,39 @@ test('a question that is never answered: the service itself answers at the deadl
   assert.deepEqual(await Promise.all([raw(Date.now() + 80, false), raw(Number.MAX_SAFE_INTEGER, true)]), [['SERVICE.REFUSED.DEADLINE_PASSED', true], ['SERVICE.REFUSED.CANCELLED', true]]); assert.deepEqual([s.seen.fence, s.seen.ran], [0, 0])
 })
 
+test('a deadline that the clock of the service has passed while the question was open is seen at the answer, although its timer has not fired: refused with certainty, no fence, no handler', async (t) => {
+  let skew = 0; let asked = 0; const open = deferred(); const s = await served(t, () => { asked += 1; return open.promise }, undefined, { clock: () => Date.now() + skew })
+  const p = s.write({ timeoutMs: 60_000 }); const done = assert.rejects(p, refused('SERVICE.REFUSED.DEADLINE_PASSED')); await until(() => asked === 1)
+  skew = 120_000; open.resolve(null); await done
+  assert.deepEqual([s.seen.fence, s.seen.ran, s.svc.inflight()], [0, 0, 0]); assert.equal(asked, 1, 'the question was asked once and the stand-in clock was the one used')
+})
+
 test('a handler that ends while it is asked again: that answer changes nothing and nobody asks once more', async (t) => {
   const second = deferred(); const work = deferred(); const s = await served(t, (n) => (n === 1 ? null : second.promise), async () => { await work.promise; return { status: 200, body: { done: true } } }, { recheckMs: 20 })
   const p = s.write(); await until(() => s.seen.asked.length === 2); work.resolve(); assert.deepEqual((await p).body, { done: true }); second.resolve(null); await new Promise((r) => { setTimeout(r, 80) }); assert.equal(s.seen.asked.length, 2)
 })
 
+test('the watch asks nothing once the request is over, whatever turn of the microtask queue the last answer lands in', async (t) => {
+  for (let k = 0; k <= 40; k += 1) { // the handler ends k turns after the answer `null` of the second question: for some k the answer is taken just after the end
+    const second = deferred(); const work = deferred(); const s = await served(t, (n) => (n === 1 ? null : second.promise), async () => { await work.promise; return { status: 200, body: { done: true } } }, { recheckMs: 20 })
+    const p = s.write(); await until(() => s.seen.asked.length === 2); second.resolve(null); for (let i = 0; i < k; i += 1) await Promise.resolve(); work.resolve()
+    assert.deepEqual((await p).body, { done: true }, `k=${k}`); await new Promise((r) => { setTimeout(r, 70) }); assert.equal(s.seen.asked.length, 2, `nobody asks once more after the end (k=${k})`)
+  }
+})
+
 test('a record that ends while a handler runs: the handler is aborted, its answer never stands, its own error does', async (t) => {
-  const stopped = (end) => async (_args, { signal }) => { await new Promise((r) => { signal.addEventListener('abort', r, { once: true }) }); return end() }; const ended = (n) => (n < 3 ? null : 'ACTIVATION.NOT_ACTIVE')
-  const half = await served(t, ended, stopped(() => ({ status: 200, body: { passed: false } })), { recheckMs: 20 }); await assert.rejects(half.write(), refused('SERVICE.ACTIVATION_ENDED', true)); assert.equal(half.seen.asked.length, 3, 'asked before, once more, and then it was over')
-  const own = await served(t, ended, stopped(() => { throw Object.assign(new Error('x'), { code: 'TESTS.ABORTED' }) }), { recheckMs: 20 }); await assert.rejects(own.write(), refused('TESTS.ABORTED', true))
-  const sure = stopped(() => { throw Object.assign(new Error('x'), { code: 'TESTS.ABORTED', certain: true }) }) // a handler that calls its error certain: after the end it is not (it ran), before the end it is
-  const sureEnded = await served(t, ended, sure, { recheckMs: 20 }); await assert.rejects(sureEnded.write(), refused('TESTS.ABORTED', true))
+  const ended = (n) => (n < 3 ? null : 'ACTIVATION.NOT_ACTIVE')
+  // the deadline of the request is far away (60 s): the handler must be aborted by the END of the record itself, seen on the handler's own signal within a bounded wait and asserted; the handler is released in a finally, so the test ends at once when it is not
+  const endedRun = async (end) => {
+    const release = deferred(); let own = null
+    const handler = async (_args, { signal }) => { own = signal; await new Promise((r) => { signal.addEventListener('abort', r, { once: true }); release.promise.then(r) }); return end() }
+    const s = await served(t, ended, handler, { recheckMs: 20 }); const answer = s.write({ timeoutMs: 60_000 }).then(() => null, (e) => e)
+    try { await until(() => own?.aborted === true, 4000).catch(() => {}); assert.equal(own?.aborted === true, true, 'the handler is aborted by the end of the record, not by the deadline') } finally { release.resolve() }
+    const error = await answer; assert.ok(error, 'the request is refused'); return { s, error }
+  }
+  const half = await endedRun(() => ({ status: 200, body: { passed: false } })); refused('SERVICE.ACTIVATION_ENDED', true)(half.error); assert.equal(half.s.seen.asked.length, 3, 'asked before, once more, and then it was over')
+  const own = await endedRun(() => { throw Object.assign(new Error('x'), { code: 'TESTS.ABORTED' }) }); refused('TESTS.ABORTED', true)(own.error)
+  const sureEnded = await endedRun(() => { throw Object.assign(new Error('x'), { code: 'TESTS.ABORTED', certain: true }) }); refused('TESTS.ABORTED', true)(sureEnded.error) // a handler that calls its error certain: after the end it is not (it ran), before the end it is
   const sureOpen = await served(t, () => null, async () => { throw Object.assign(new Error('x'), { code: 'TESTS.REFUSED', certain: true }) }, { recheckMs: 20 }); await assert.rejects(sureOpen.write(), refused('TESTS.REFUSED', false))
   const long = await served(t, () => null, async () => { await new Promise((r) => { setTimeout(r, 150) }); return { status: 200, body: { done: true } } }, { recheckMs: 20 }); assert.deepEqual((await long.write()).body, { done: true }); const n = long.seen.asked.length; assert.ok(n > 2, 'asked again while it ran'); await new Promise((r) => { setTimeout(r, 60) }); assert.equal(long.seen.asked.length, n, 'and never after it')
 })
@@ -100,7 +122,7 @@ test('the admission: only a real source, nothing is read above the ceiling, ever
   const log = []; const source = { refresh: async (m) => { log.push(`refresh ${m}`) }, current: (m) => { log.push(`current ${m}`); return null }, state: () => null }; ACTIVATION_SOURCE_BRAND.add(source); const a = serviceAdmission(source); assert.ok(Object.isFrozen(a))
   for (const [port, op] of [['merger', 'merge_pull'], ['production_reader', 'read_runs'], ['releaser', 'dispatch_workflow'], ['worker_git', 'unknown'], ['unknown', 'x'], [undefined, undefined]]) assert.equal(await a.check(port, op), 'MILESTONE.ABOVE_CEILING', `${port}.${op}`); assert.deepEqual(log, [])
   assert.equal(await a.check('worker_git', 'worker_head'), 'ACTIVATION.NOT_ACTIVE'); assert.equal(log[0], 'refresh M1'); assert.ok(log.includes('current M1'))
-  const broken = { refresh: async () => { throw new Error('x') }, current: () => null }; ACTIVATION_SOURCE_BRAND.add(broken); assert.equal(await serviceAdmission(broken).check('worker_git', 'worker_head'), 'ACTIVATION.UNAVAILABLE')
+  const broken = { refresh: async () => { throw new Error('x') }, current: () => null }; ACTIVATION_SOURCE_BRAND.add(broken); const brokenAnswer = serviceAdmission(broken).check('worker_git', 'worker_head'); await assert.doesNotReject(brokenAnswer, 'a source that throws: the question never throws'); assert.equal(await brokenAnswer, 'ACTIVATION.UNAVAILABLE')
   for (const [id, p] of Object.entries(LIVE_PORTS)) if (p.role !== 'controller') for (const g of [...(p.gates ?? []), ...Object.values(p.ops).flatMap((x) => x.gates ?? [])]) assert.notEqual(classOf('gate', g), CAPABILITY, `${id}: a capability gate of a served port would need a question of its own`)
 })
 

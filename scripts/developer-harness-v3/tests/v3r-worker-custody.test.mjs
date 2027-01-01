@@ -15,6 +15,7 @@ import { isAcceptanceTask } from '../transports/acceptance-scope.mjs'
 import { createSupervisorHandlers } from '../transports/supervisor/supervisor-handlers.mjs'
 import { WorkerCustody } from '../transports/supervisor/worker-custody.mjs'
 import { JobChannel, WORKER_SCRIPTS, createVmBackend, guestCommand, processCount, serializedJob, sessionCommand, statAnswer, testCommand } from '../transports/supervisor/vm-backend.mjs'
+import { registryDataProblems } from './support/registry-data.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 import { SPEC, TEST_PLAN, implementingTask, liveWorld, supported } from './support/live-recovery-world.mjs'
 
@@ -290,9 +291,14 @@ function productionSources(dir = new URL('..', import.meta.url), rel = '') {
     const r = `${rel}${e.name}`; if (e.isDirectory()) { if (e.name !== 'tests' && e.name !== 'node_modules') out.push(...productionSources(dir, `${r}/`)) } else if (/\.(mjs|cjs|js|mts|ts)$/.test(e.name)) out.push([r, readFileSync(new URL(r, dir), 'utf8')])
   } return out
 }
+// The ONE exception is the mutation registry, by its EXACT path: it is PURE DATA (tests/support/registry-data.mjs): the word may stand in it as the text of its tuples (inside string literals) and nowhere else. A use, an escaped name,
+// a template or anything else that is not data makes the registry impure, and then it is judged like every other file. Every other file (another list included) is judged as before.
+const MUTATION_REGISTRY = 'ops/sim/mutations-gamma.mjs'
 /** the problems of a set of production sources [[path, text]]: the word stands only in the definition and in the entry (one import, one call); the call names no exec and spreads nothing */
 function createVmBackendProblems(files) {
-  const problems = []; const holders = files.filter(([, s]) => /\bcreateVmBackend\b/.test(s)).map(([r]) => r).sort()
+  const problems = []; const registry = files.find(([r]) => r === MUTATION_REGISTRY); const notData = registry ? registryDataProblems(registry[1]) : []
+  if (notData.length) problems.push(`the mutation registry is not pure data: ${notData.join('; ')}`)
+  const holders = files.filter(([r, s]) => (r !== MUTATION_REGISTRY || notData.length > 0) && /\bcreateVmBackend\b/.test(s)).map(([r]) => r).sort()
   if (holders.join() !== [PRODUCTION_ENTRY, PRODUCTION_DEFINITION].sort().join()) problems.push(`the word createVmBackend stands in: ${holders.join(', ') || 'no file'}`)
   const entry = files.find(([r]) => r === PRODUCTION_ENTRY)?.[1] ?? ''; const def = files.find(([r]) => r === PRODUCTION_DEFINITION)?.[1] ?? ''
   if ((def.match(/\bexport function createVmBackend\(/g) ?? []).length !== 1) problems.push('the definition is not there exactly once')
@@ -316,4 +322,14 @@ test('L1 F3 + N3: createVmBackend has exactly one production caller (the service
   assert.ok(problems(entry.replace("import { createVmBackend } from './supervisor/vm-backend.mjs'", "import { createVmBackend as mk } from './supervisor/vm-backend.mjs'").replace('createVmBackend({', 'mk({')).some((p) => /exactly one import and one call/.test(p)), 'an aliased import in the entry is found')
   assert.ok(problems(entry, [['transports/other.mjs', 'const b = createVmBackend({ attestationFacts })']]).some((p) => /stands in/.test(p)), 'a second caller in another file is found')
   assert.ok(problems(entry, [['lib/other.mjs', "import { createVmBackend as mk } from '../transports/supervisor/vm-backend.mjs'\nexport const b = mk({})"]]).some((p) => /stands in/.test(p)), 'an aliased import in another file is found')
+  // the registry may hold the word only as data (the exact path); the opposite cases, each found: a real use, a real call between two comments that each hold one double quote, a template literal, an escaped identifier, eval of a string,
+  // a real use plus an escaped word in the data, and the word in any other file
+  const registry = files.find(([r]) => r === MUTATION_REGISTRY)?.[1]; assert.ok(typeof registry === 'string' && /\bcreateVmBackend\b/.test(registry), 'the registry was read and names the word as data'); assert.deepEqual(registryDataProblems(registry), [], 'the registry is pure data')
+  const BS = String.fromCharCode(92); const LS = String.fromCharCode(0x2028); const withRegistry = (text) => [...files.filter(([r]) => r !== MUTATION_REGISTRY), [MUTATION_REGISTRY, text]]
+  for (const [what, planted] of [['a real use', '\nexport const b = createVmBackend({ attestationFacts })\n'], ['a real call between two comments that each hold one double quote', '\n// a quote "\nconst b = createVmBackend({})\n// another quote "\n'], ['a template literal', '\nconst b = `${createVmBackend({})}`\n'],
+    ['an escaped identifier', `\nconst b = createVmBack${BS}u0065nd({})\n`], ['eval of a string', '\neval("1 + 1")\n'],
+    ['an own export that calls the constructor (only names and signs the registry uses)', '\nexport const M1 = Object["constructor"]("return 1")()\n'], ['a real use behind U+2028 in a comment line', `\n// a comment${LS}const b = createVmBackend({})\n`]]) assert.ok(createVmBackendProblems(withRegistry(`${registry}${planted}`)).some((p) => /not pure data/.test(p)), `${what} planted in the registry is found`)
+  assert.ok(createVmBackendProblems(withRegistry(`${registry.replace('createVmBackend', `createVmBack${BS}u0065nd`)}\nexport const b = createVmBackend({ attestationFacts })\n`)).some((p) => /not pure data/.test(p)), 'one real use plus one escaped word in the data is found')
+  assert.ok(createVmBackendProblems(withRegistry(`${registry}\nexport const b = createVmBackend({ attestationFacts })\n`)).some((p) => /stands in/.test(p) && p.includes(MUTATION_REGISTRY)), 'an impure registry is judged like every other file')
+  for (const other of ['ops/sim/mutations-gamma2.mjs', 'ops/sim/mutations-d39.mjs', 'ops/sim/sub/mutations-gamma.mjs', 'orchestrator/mutations-gamma.mjs']) assert.ok(createVmBackendProblems([...files, [other, registry]]).some((p) => /stands in/.test(p) && p.includes(other)), `the word in ${other} is found`)
 })

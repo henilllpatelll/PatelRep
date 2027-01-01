@@ -109,7 +109,7 @@ test('effect gate: without a simulation it needs a real activation source, and w
   assert.deepEqual([await g.ensure(), g.admit('publish_candidate_branch'), g.admit('merge_pull_request'), g.admit('production_release'), g.admit('promote_policy')].map((x) => x.code), [ACTIVATION_ENDED, ACTIVATION_ENDED, ...Array(3).fill('MILESTONE.ABOVE_CEILING')])
   for (const unknown of [undefined, null, '', 'force_push', '__proto__', 'constructor', 7, {}]) assert.equal(g.admit(unknown).code, 'EFFECT_GATE.ACTION_UNKNOWN', String(unknown))
   assert.equal(asked(), 0, 'the reader is not asked for the restore seal while nothing is active')
-  const broken = { current: () => { throw new Error('x') } }; ACTIVATION_SOURCE_BRAND.add(broken); assert.equal(make({ activation: broken }).admit('publish_candidate_branch').code, ACTIVATION_ENDED, 'a source that cannot answer has ended')
+  const broken = { current: () => { throw new Error('x') } }; ACTIVATION_SOURCE_BRAND.add(broken); let brokenAnswer; assert.doesNotThrow(() => { brokenAnswer = make({ activation: broken }).admit('publish_candidate_branch') }, 'a source that throws is a refusal, never an escaping error'); assert.equal(brokenAnswer.code, ACTIVATION_ENDED, 'a source that cannot answer has ended')
   let ran = 0; assert.throws(() => gatedCall(g, 'publish_candidate_branch', () => { ran += 1 }), (e) => e.notSent === true && e.code === ACTIVATION_ENDED); assert.equal(ran, 0)
   engage(); assert.deepEqual([(await g.ensure()).code, g.admit('publish_candidate_branch').code], ['CONTAINMENT.ENGAGED', 'CONTAINMENT.ENGAGED'], 'the emergency switch is named first')
 })
@@ -184,7 +184,8 @@ test('the composition: ONE list decides what is minted, whose accounts are neede
   for (const provisioning of [narrow, record]) { const c = compose(WITHIN, provisioning); assert.equal(c.r.ok, true, c.r.problems?.join()); const a = c.r.assembly
     assert.deepEqual([c.made, a.plan, a.custody.roles()], [WITHIN, WITHIN, M1_ROLES]); for (const role of ['merge', 'production_release', 'production_recovery']) assert.throws(() => a.credentialFor(role), /CUSTODY\.ROLE_NOT_PROVISIONED/, role) }
   const wide = compose(ALL, record); assert.equal(wide.r.ok, true, wide.r.problems?.join()); assert.deepEqual([wide.made, wide.r.assembly.plan, wide.r.assembly.custody.roles().length], [ALL, ALL, 9], 'a test list of all ports needs and holds the other three')
-  assert.deepEqual(compose(ALL, narrow).r.problems, ['merge', 'production_release', 'production_recovery'].map((role) => 'CUSTODY.ROLE_NOT_PROVISIONED:' + role))
+  let wideNarrow; assert.doesNotThrow(() => { wideNarrow = compose(ALL, narrow) }, 'accounts missing for the list are a refusal of the composition, never a throw')
+  assert.deepEqual(wideNarrow.r.problems, ['merge', 'production_release', 'production_recovery'].map((role) => 'CUSTODY.ROLE_NOT_PROVISIONED:' + role))
   const s = makeSignedPolicy({ fixture: { accounts: narrow } }); assert.ok(s.policy, s.problems?.join()); assert.deepEqual(assembleLive({ mode: 'live', policy: s.policy }).problems.filter((p) => /^(CUSTODY|POLICY)\./.test(p)), [], 'the real assembly asks no account above the ceiling')
 })
 

@@ -72,8 +72,8 @@ test('a stop in the middle of a capture refuses it (STOP_IN_PROGRESS, certain); 
   const B = await world(t); assert.equal((await B.w.worker_git.confirm_preserved({ task_id: 't1', preservation: { base_sha: B.p.base_sha, head_sha: null, worker_head_sha: null, snapshot_digest: null, checkpoint_digest: null, commits: null, scope: SCOPE } }, B.X())).body.preserved, true, 'preserved: the next boot is allowed'); threeFiles(B.f); const s2 = spy(B.f); let hold = null; let go; const gate = new Promise((r) => { go = r })
   s2.hooks.at = (n, k) => { if (k === 'stat' && hold === null) { hold = true; return gate } }
   const cap = B.w.worker_git.capture_snapshot({ task_id: 't1' }, B.X()); const caught = cap.then(() => null, (e) => e); await until(() => hold === true)
-  const sb = (await B.w.worker_lifecycle.stop_worker({}, B.X())).body; assert.equal(sb.verified, true, JSON.stringify(sb)); assert.equal((await B.w.worker_lifecycle.ensure_worker({ task_id: 't1' }, B.X())).body.ok, true); go()
-  const e = await caught; assert.equal(e?.code, 'WORKER.INSTANCE_CHANGED')
+  const sb = (await B.w.worker_lifecycle.stop_worker({}, B.X())).body; assert.equal(sb.verified, true, JSON.stringify(sb)); assert.equal((await B.w.worker_lifecycle.ensure_worker({ task_id: 't1' }, B.X())).body.ok, true); const made = s2.calls.length; go()
+  const e = await caught; assert.equal(e?.code, 'WORKER.INSTANCE_CHANGED'); assert.equal(s2.calls.length, made, 'no further guest call of the request was made on the new instance: the one that was running ended, the next was refused before it started')
   const C = await world(t); threeFiles(C.f); assert.equal((await C.w.worker_git.capture_snapshot({ task_id: 't1' }, C.X())).body.files.length, 3)
 })
 
@@ -143,7 +143,7 @@ test('prepare builds in a staging directory: a cut after the clone, after update
   const { f, w, X, p } = await world(t, { prepare: false }); const real = f.backend.git; let cut = null
   f.backend.git = async (cwd, args, o) => { if (cut && args.includes(cut)) { cut = null; throw Object.assign(new Error('TEST.CUT'), { code: 'TEST.CUT' }) } return real(cwd, args, o) }
   const prep = (task) => w.worker_git.prepare_worktree({ task_id: task, snapshot_ref: null, readonly: false }, X())
-  for (const step of ['update-ref', 'checkout']) { cut = step; await assert.rejects(prep('t3')); assert.equal(existsSync(f.worktree('t3')), false, `cut at ${step}`); const b = (await prep('t3')).body; assert.deepEqual([b.ok, b.head_sha], [true, null]); assert.equal(f.git(f.worktree('t3'), ['rev-parse', 'refs/dh3/base']).stdout.toString().trim(), f.git(f.mirror, ['rev-parse', 'refs/heads/main']).stdout.toString().trim()); rmSync(f.worktree('t3'), { recursive: true, force: true }) }
+  for (const step of ['update-ref', 'checkout']) { cut = step; await assert.rejects(prep('t3')); assert.equal(existsSync(f.worktree('t3')), false, `cut at ${step}`); const b = await prep('t3').then((r) => r.body, (e) => { if (e?.code === 'GIT.COMMAND_FAILED') return { ok: false, code: e.code }; throw e }); assert.deepEqual([b.ok, b.head_sha], [true, null], `the next prepare works (${b.code}): a leftover staging directory is removed first`); assert.equal(f.git(f.worktree('t3'), ['rev-parse', 'refs/dh3/base']).stdout.toString().trim(), f.git(f.mirror, ['rev-parse', 'refs/heads/main']).stdout.toString().trim()); rmSync(f.worktree('t3'), { recursive: true, force: true }) }
   mkdirSync(f.worktree('t4')); writeFileSync(path.join(f.worktree('t4'), 'marker'), 'mine') // L1 (A3): the place is taken by a directory that is no repository: present() does not say "missing" (the directory exists), so nothing is cloned
   await assert.rejects(prep('t4'), (e) => e.code === 'WORKTREE.STATE_UNKNOWN' && e.certain !== true); assert.equal(readFileSync(path.join(f.worktree('t4'), 'marker'), 'utf8'), 'mine'); assert.equal(existsSync(f.backend.paths.worktree('t4\n#prepare-staging')), false, 'no clone was made')
   const realStat = f.backend.stat; f.backend.stat = async (root, rel) => (rel === path.basename(f.worktree('t4')) ? { type: 'missing' } : realStat(root, rel)) // the old line of defence stays tested: a place taken between the judgement and the move (a race) is never overwritten
@@ -186,16 +186,18 @@ const answered = (v) => (async () => v)
 async function withJump(fn) { const real = performance.now; let jump = 0; performance.now = () => real.call(performance) + jump; try { return await fn((ms) => { jump += ms }) } finally { performance.now = real } }
 const spyIntervals = () => { const set = globalThis.setInterval; const clear = globalThis.clearInterval; const live = new Set(); globalThis.setInterval = (...a) => { const i = set(...a); live.add(i); return i }; globalThis.clearInterval = (i) => { live.delete(i); return clear(i) }; return { live, restore: () => { globalThis.setInterval = set; globalThis.clearInterval = clear } } }
 const ended = (e) => e.code === 'SERVICE.ACTIVATION_ENDED'
+/** the one error that a test names as a result: it becomes a value to compare (the end of the activation, or a given code), every other error stays an error */
+const endedAsValue = (p, code = 'SERVICE.ACTIVATION_ENDED') => p.catch((e) => { if (e?.code === code) return { code: e.code }; throw e })
 
 test('N1: a refusal that came after a jump of time without ticks is asked again and the operation goes on; the third refusal counts; a refusal without a jump counts at once', async (t) => {
   await withJump(async (jump) => {
     const wait = (s) => until(() => s.seen.asked >= 3)
     const a = await serve(t, { check: (n) => { if (n === 2) { jump(4000); return 'ACTIVATION.UNREADABLE' } return null }, handlers: handlerOf(async (args, ctx) => { await until(() => ctx.signal.aborted || a.seen.asked >= 3); await sleep(60); return { status: 200, body: { ran: true } } }) })
-    assert.deepEqual(await a.call(), { status: 200, body: { ran: true } }); assert.equal(a.seen.asked >= 3, true, 'asked again'); void wait
+    assert.deepEqual(await endedAsValue(a.call()), { status: 200, body: { ran: true } }); assert.equal(a.seen.asked >= 3, true, 'asked again'); void wait
     const b = await serve(t, { check: (n) => { if (n >= 2) { jump(4000); return 'ACTIVATION.UNREADABLE' } return null }, handlers: handlerOf(async (args, ctx) => { await new Promise((r) => ctx.signal.addEventListener('abort', r, { once: true })); return { status: 200, body: { ran: true } } }) })
     await assert.rejects(b.call(), ended); assert.equal(b.seen.asked, 4, 'the entry question and three refusals, the third one counts')
     const e = await serve(t, { check: (n) => { if (n === 1) { jump(4000); return 'ACTIVATION.UNREADABLE' } return null }, handlers: handlerOf(async () => ({ status: 200, body: { ran: true } })) })
-    assert.deepEqual(await e.call(), { status: 200, body: { ran: true } }, 'the entry question is asked again too'); assert.equal(e.seen.asked, 2)
+    assert.deepEqual(await endedAsValue(e.call(), 'SERVICE.REFUSED.INACTIVE:ACTIVATION.UNREADABLE'), { status: 200, body: { ran: true } }, 'the entry question is asked again too'); assert.equal(e.seen.asked, 2)
     const c = await serve(t, { check: (n) => (n === 2 ? 'ACTIVATION.UNREADABLE' : null), handlers: handlerOf(async (args, ctx) => { await new Promise((r) => ctx.signal.addEventListener('abort', r, { once: true })); return { status: 200, body: { ran: true } } }) })
     await assert.rejects(c.call(), ended); assert.equal(c.seen.asked, 2, 'no block: the first refusal counts')
   })
@@ -390,15 +392,17 @@ async function replacementBuild(t) {
   return { ...W, args, run: (ctx) => w.worker_git.restore_replacement(args, ctx) }
 }
 const prep = (w, x, task) => w.worker_git.prepare_worktree({ task_id: task, snapshot_ref: null, readonly: false }, x)
+/** the one refusal that a test names as a result: a task that is still marked as changing answers SESSION_ACTIVE; it becomes a value to compare, every other error stays an error */
+const okOrActive = (p) => p.then((r) => r.body.ok, (e) => { if (e?.code === 'SUPERVISOR.SESSION_ACTIVE') return e.code; throw e })
 
 test('T1 e, f, g: a prepare, an in-place restore and a replacement restore mark their worktree only after a check directly before the mark; the end seen only there changes nothing', async (t) => {
   const e = await atCheckpoint(async () => { const W = await world(t, { prepare: false }); return { ...W, run: (ctx) => prep(W.w, ctx, 't2') } })
   assert.equal(e.free.st.callsAt, 2, 'present() of a missing worktree is two guest calls before the mark: git, then the stat of the directory (L1 A3)'); assert.equal(e.cut.W.h.custody.hosting().includes('t2'), false, 'no mark for a worktree that never existed'); assert.equal(existsSync(e.cut.W.f.worktree('t2')), false)
   const f = await atCheckpoint(() => inPlaceBuild(t)); assert.ok(f.free.st.callsAt > 3, 'the judgement is many guest calls'); assert.ok(existsSync(path.join(f.cut.W.f.worktree('t1'), 'docs/extra.txt')), 'nothing was converged away')
   assert.equal(existsSync(path.join(f.free.W.f.worktree('t1'), 'docs/extra.txt')), false, 'without the end the restore converges')
-  assert.equal((await prep(f.free.W.w, f.free.W.X(), 't1')).body.ok, true, 'a finished restore leaves its task free for the next prepare')
+  assert.equal(await okOrActive(prep(f.free.W.w, f.free.W.X(), 't1')), true, 'a finished restore leaves its task free for the next prepare')
   const g = await atCheckpoint(() => replacementBuild(t)); assert.equal(g.free.st.callsAt, 2, 'present() of a missing worktree is two guest calls before the mark: git, then the stat of the directory (L1 A3)'); assert.equal(existsSync(g.cut.W.f.worktree('t5')), false, 'nothing was written')
-  assert.equal((await g.cut.W.run(g.cut.W.X())).body.ok, true, 'the package was not consumed by the refusal'); assert.equal((await prep(g.free.W.w, g.free.W.X(), 't5')).body.ok, true, 'a finished restore leaves its task free for the next prepare')
+  assert.equal(await okOrActive(g.cut.W.run(g.cut.W.X())), true, 'the package was not consumed by the refusal'); assert.equal(await okOrActive(prep(g.free.W.w, g.free.W.X(), 't5')), true, 'a finished restore leaves its task free for the next prepare')
 })
 
 test('T1 through the whole service: present() takes 120 s (a jump of time) and the admission then refuses: no test starts; the same call without the jump starts it', async (t) => {
@@ -417,10 +421,12 @@ test('T1 through the whole service: present() takes 120 s (a jump of time) and t
 test('T2: a second prepare of a task whose worktree is being built is refused (SESSION_ACTIVE, certain); the first places a worktree WITH its base; another task works at the same time; the second works after the end of the first', async (t) => {
   const { f, w, X } = await world(t, { prepare: false }); const s = spy(f); let seen = false; let second = null; let other = null
   s.hooks.at = async (n, k, a) => { if (!seen && a[1]?.includes('checkout')) { seen = true; second = await prep(w, X(), 't2').then(() => null, (e) => e); other = await prep(w, X(), 't3').then((r) => r.body, (e) => e) } } // between the checkout and the move of the first
-  const first = (await prep(w, X(), 't2')).body; assert.equal(first.ok, true); assert.ok(seen)
+  let firstError = null; const first = await prep(w, X(), 't2').then((r) => r.body, (e) => { if (e?.code !== 'GIT.COMMAND_FAILED') throw e; firstError = e; return { ok: false } }); assert.ok(seen) // only the failed git command that a second prepare of the same task causes is held back so that the refusal of the second is judged first; any other error is thrown at once
   assert.deepEqual([second?.code, second?.certain === true], ['SUPERVISOR.SESSION_ACTIVE', true], 'the second prepare of the same task is refused'); assert.equal(other?.ok, true, 'another task is never refused by it')
+  if (firstError) throw firstError // an error of the first prepare itself stays an error; what it did to the second one is judged before it
+  assert.equal(first.ok, true)
   const main = f.git(f.mirror, ['rev-parse', 'refs/heads/main']).stdout.toString().trim(); assert.equal(f.git(f.worktree('t2'), ['rev-parse', 'refs/dh3/base']).stdout.toString().trim(), main, 'the placed worktree has its base')
-  assert.equal(existsSync(f.backend.paths.worktree('t2\n#prepare-staging')), false); s.hooks.at = null; assert.equal((await prep(w, X(), 't2')).body.ok, true, 'after the end of the first the second works')
+  assert.equal(existsSync(f.backend.paths.worktree('t2\n#prepare-staging')), false); s.hooks.at = null; assert.equal(await okOrActive(prep(w, X(), 't2')), true, 'after the end of the first the second works')
 })
 
 test('T3: the candidate write on the host is the last backend call of derive: an end during it is no refusal; an end before it stops it as a certain refusal with nothing kept', async (t) => {
@@ -450,6 +456,40 @@ test('N3 (test run): an end that becomes visible in the microtask gap right afte
   const free = await run(null); assert.equal(free.out.r?.status, 200); assert.ok(free.readsAtPresent >= 1)
   const cut = await run(free.readsAtPresent + 2) // the second gate read of the check that follows present(): the next read is the reservation step's own
   assert.deepEqual([cut.out.e?.code, cut.out.e?.certain === true], ['SUPERVISOR.OPERATION_ABORTED', true]); assert.equal(cut.W.h.custody.epoch, cut.epoch0, 'nothing marked'); assert.equal(cut.W.h.state().tests_active, false)
+})
+
+test('N3 (whole test run): an end that becomes visible in the microtask gap right after the check is still seen by the reservation step (nothing marked); without it the whole run starts', async (t) => {
+  const plan = { units: { u: { argv: [process.execPath, '-e', '0'], cwd: '.', timeout_ms: 60_000 } } }
+  const run = async (flipAt) => { // the same signal as above, but through run_tests: the reservation of the whole run gets the signal of the request too
+    const W = await world(t, { testPlan: plan }); let reads = 0; let ended = false; let readsAtPresent = null; const epoch0 = W.h.custody.epoch
+    const git = W.f.backend.git; W.f.backend.git = async (cwd, a, o) => { if (a.includes('--is-inside-work-tree')) readsAtPresent = reads; return git(cwd, a, o) }
+    const signal = { get aborted() { reads += 1; if (reads === flipAt) queueMicrotask(() => { ended = true }); return ended }, addEventListener() {}, removeEventListener() {} }
+    const out = await W.w.worker_tests.run_tests({ task_id: 't1' }, { signal, generation: 1 }).then((r) => ({ r }), (e) => ({ e })); return { W, out, readsAtPresent, epoch0 }
+  }
+  const free = await run(null); assert.equal(free.out.r?.status, 200); assert.ok(free.readsAtPresent >= 1)
+  const cut = await run(free.readsAtPresent + 2)
+  assert.deepEqual([cut.out.e?.code, cut.out.e?.certain === true], ['SUPERVISOR.OPERATION_ABORTED', true]); assert.equal(cut.W.h.custody.epoch, cut.epoch0, 'nothing marked'); assert.equal(cut.W.h.state().tests_active, false)
+})
+
+test('N4 (unit and effect): a unit that takes its slot, or another task\'s prepare that marks its worktree, during the judgement of an in-place restore refuses the restore (SESSION_ACTIVE) and nothing is changed', async (t) => {
+  const setup = async () => {
+    const W = await world(t); put(W.f, 't1', 'apps/mobile/new.txt', 'brand new\n'); put(W.f, 't1', 'docs/extra.txt', 'to be converged away\n')
+    const files = [{ path: 'apps/mobile/new.txt', mode: '100644', content: Buffer.from('brand new\n') }]; const digest = snapshotDigestOf({ base_sha: W.p.base_sha, head_sha: null, files: partitionFiles(files, SCOPE).safe, scope: SCOPE }).digest
+    const ref = { checkpoint_digest: 'a'.repeat(64), snapshot_digest: digest, base_sha: W.p.base_sha, head_sha: null, worker_head_sha: null, vm_instance_id: W.h.state().instance, scope: SCOPE }
+    return { ...W, restore: () => W.w.worker_git.prepare_worktree({ task_id: 't1', snapshot_ref: ref, readonly: false }, W.X()), status: () => W.f.git(W.f.worktree('t1'), ['status', '--porcelain', '-uall']).stdout.toString() }
+  }
+  { // a unit of the same task takes the slot while the restore judges
+    const A = await setup(); const s = spy(A.f); let unit = null; let first = true; let spawned = 0; const sp = A.f.backend.spawnSession; A.f.backend.spawnSession = async (o) => { const r = await sp(o); setImmediate(() => { spawned += 1 }); return r } // counted one turn after the session exists, when the supervisor holds its job
+    s.hooks.at = async (n, k) => { if (k === 'stat' && first) { first = false; unit = A.w.session_execution.run_unit({ ...unitArgs('x1'), prompt: 'HANG' }, A.X()).then(() => null, (e) => e); await until(() => A.h.state().active !== null) } }
+    const before = A.status(); await assert.rejects(A.restore(), refused('SUPERVISOR.SESSION_ACTIVE', true)); assert.equal(first, false, 'the unit really started inside the judgement'); assert.equal(A.status(), before, 'nothing changed'); assert.ok(existsSync(path.join(A.f.worktree('t1'), 'docs/extra.txt')))
+    s.hooks.at = null; await until(() => spawned >= 1) /* the unit has really started its session before it is ended (a state, not a time) */; assert.equal((await A.w.worker_lifecycle.terminate_session({ execution_id: 'x1' }, A.X())).body.verified, true); await unit
+  }
+  { // another task's prepare has marked its worktree and is still building while the restore judges
+    const B = await setup(); const s = spy(B.f); let phase = 0; let other = null; let release; const held = new Promise((r) => { release = r })
+    s.hooks.at = async (n, k) => { if (phase === 0 && k === 'stat') { phase = 1; other = B.w.worker_git.prepare_worktree({ task_id: 't2', snapshot_ref: null, readonly: false }, B.X()).then((r) => r.body.ok, (e) => e); await until(() => phase === 2); return }; if (phase === 1 && B.h.custody.hosting().includes('t2')) { phase = 2; await held } }
+    const before = B.status(); await assert.rejects(B.restore(), refused('SUPERVISOR.SESSION_ACTIVE', true)); assert.equal(phase, 2, 'the other prepare really held its mark inside the judgement'); assert.equal(B.status(), before, 'nothing changed'); assert.ok(existsSync(path.join(B.f.worktree('t1'), 'docs/extra.txt')))
+    release(); assert.equal(await other, true, 'the other prepare ends normally'); s.hooks.at = null; assert.equal((await B.restore()).body.ok, true, 'alone, the restore converges')
+  }
 })
 
 test('T2 restores: while an in-place restore or a replacement restore of a task runs after its mark, a prepare of that task is refused (SESSION_ACTIVE, certain, nothing marked by it), a prepare of another task works, and the restore ends ok', async (t) => {
@@ -506,7 +546,8 @@ async function raced(t, { first = 'A', active = true, aTest = true, blockEvery =
   return { f, h, sv, run, ...res }
 }
 
-for (const first of ['A', 'B']) test(`Y1 a block of another operation in the gap (${first} asks first): the record ended meanwhile = A starts no test and marks nothing; the record still active = A starts only with an answer younger than recheckMs, after it asked again`, async (t) => {
+for (const first of ['A', 'B'])
+  test(`Y1 a block of another operation in the gap (${first} asks first): the record ended meanwhile = A starts no test and marks nothing; the record still active = A starts only with an answer younger than recheckMs, after it asked again`, async (t) => {
   const end = await raced(t, { first, active: false })
   assert.equal(end.ra.code, 'SUPERVISOR.OPERATION_ABORTED', JSON.stringify(end.ra)); /* a thrown error keeps its own code */ assert.equal(end.run.jobs, 0, 'no test started'); assert.equal(end.h.custody.epoch, end.run.epoch0, 'nothing was marked'); assert.equal(end.h.state().tests_active, false)
   assert.deepEqual([end.run.errA?.code, end.run.errA?.certain], ['SUPERVISOR.OPERATION_ABORTED', true])
@@ -616,7 +657,8 @@ async function sharedBlock(t, { question, first, active }) {
   })
   return { ...out, h }
 }
-for (const question of ['later', 'entry']) for (const first of ['R', 'C']) test(`R4-1 the block of another operation between the shared answer and its use (${question} question, ${first} asks first): the record ended = C starts nothing and marks nothing; still active = C asks again and starts with an answer younger than recheckMs`, async (t) => {
+for (const question of ['later', 'entry']) for (const first of ['R', 'C'])
+  test(`R4-1 the block of another operation between the shared answer and its use (${question} question, ${first} asks first): the record ended = C starts nothing and marks nothing; still active = C asks again and starts with an answer younger than recheckMs`, async (t) => {
   const end = await sharedBlock(t, { question, first, active: false })
   assert.equal(end.blocks, 1, 'R blocked once'); assert.equal(end.rc.code, 'SUPERVISOR.OPERATION_ABORTED', JSON.stringify(end.rc)); assert.equal(end.jobs, 0, 'no test started'); assert.equal(end.h.custody.epoch, end.epoch0, 'nothing marked'); assert.equal(end.h.state().tests_active, false); assert.equal(end.old, 0, 'no guest call with an old answer')
   const live = await sharedBlock(t, { question, first, active: true })
@@ -637,7 +679,8 @@ async function ownBlock(t, { at, active, by = 120_000 }) {
   })
   return { ...out, h }
 }
-for (const at of [1, 2]) test(`R4-1 a block INSIDE the operation's own question (question ${at}; an honest question longer than recheckMs) that answers null: the answer is not young, it is asked again; the record ended = nothing starts and nothing is marked; still active = it goes on after one more question`, async (t) => {
+for (const at of [1, 2])
+  test(`R4-1 a block INSIDE the operation's own question (question ${at}; an honest question longer than recheckMs) that answers null: the answer is not young, it is asked again; the record ended = nothing starts and nothing is marked; still active = it goes on after one more question`, async (t) => {
   const end = await ownBlock(t, { at, active: false })
   assert.equal(end.rc.code, 'SUPERVISOR.OPERATION_ABORTED', JSON.stringify(end.rc)); assert.equal(end.jobs, 0, 'no test started'); assert.equal(end.h.custody.epoch, end.epoch0, 'nothing marked'); assert.equal(end.h.state().tests_active, false); assert.ok(end.asked >= at + 1, `asked again: ${end.asked}`)
   const live = await ownBlock(t, { at, active: true })
@@ -694,7 +737,8 @@ async function storeBlock(t, { scenario, age = 22, blockS, active }) {
   })
   return out
 }
-for (const scenario of ['text', 'question']) test(`R5-1 rule N1 with the real store (${scenario}): a guest call that blocks the loop for longer than the limit of the read while the record is active does not end the operation (also when the text is older than 30 s afterwards); the record ended = it ends and nothing starts`, async (t) => {
+for (const scenario of ['text', 'question'])
+  test(`R5-1 rule N1 with the real store (${scenario}): a guest call that blocks the loop for longer than the limit of the read while the record is active does not end the operation (also when the text is older than 30 s afterwards); the record ended = it ends and nothing starts`, async (t) => {
   for (const blockS of [12, 40]) { const live = await storeBlock(t, { scenario, blockS, active: true }); assert.equal(live.r.status, 200, `${blockS} s: ${JSON.stringify(live.r)}`); assert.equal(live.steps, 1, 'the step started with a young answer') }
   const end = await storeBlock(t, { scenario, blockS: 12, active: false }); assert.equal(end.r.code, 'SERVICE.ACTIVATION_ENDED', JSON.stringify(end.r)); assert.equal(end.steps, 0, 'nothing started on an old answer')
 })
@@ -741,4 +785,18 @@ test('L1 A3: "no worktree" only on positive evidence: a failed git call is "miss
   f.backend.git = git0; f.backend.stat = stat0; assert.equal((await g.worktree_state(t1, X())).body.state, 'present', 'the connection is back')
   rmSync(path.join(f.worktree('t1'), '.git'), { recursive: true, force: true }) // a directory that is no worktree any more
   for (const op of callsDown) await assert.rejects(g[op](t1, X()), uncertainCode('WORKTREE.STATE_UNKNOWN'), `${op}: damaged .git`)
+})
+
+test('L1 A3: a worktree path that is not a direct child of the tasks root is never "missing", whatever the guest says about it: outside the root, or one level deeper, is uncertain (WORKTREE.STATE_UNKNOWN)', async (t) => {
+  const { f, w, X } = await world(t); const g = w.worker_git; const paths = f.backend.paths; const place0 = paths.worktree; const git0 = f.backend.git; const stat0 = f.backend.stat; let asked = 0
+  f.backend.git = async () => ({ code: 255, stdout: Buffer.alloc(0), stderr: '' }); f.backend.stat = async () => { asked += 1; return { type: 'missing' } } // git says nothing, and the guest says "not there" for every path it is asked about
+  try {
+    assert.equal((await g.worktree_state({ task_id: 'gone' }, X())).body.state, 'missing', 'a path directly under the root that the guest says is not there is missing'); assert.equal(asked, 1)
+    const root = paths.tasksRoot()
+    for (const [name, where] of [['outside the root', path.join(path.dirname(root), 'elsewhere', 'x')], ['one level deeper', path.join(root, 'a', 'b')], ['the root itself', root]]) {
+      paths.worktree = () => where; asked = 0
+      for (const op of ['worktree_state', 'worker_head', 'capture_snapshot']) await assert.rejects(g[op]({ task_id: 'gone' }, X()), uncertainCode('WORKTREE.STATE_UNKNOWN'), `${op}: ${name}`)
+      assert.equal(asked, 0, `${name}: the guest is not even asked`)
+    }
+  } finally { paths.worktree = place0; f.backend.git = git0; f.backend.stat = stat0 }
 })

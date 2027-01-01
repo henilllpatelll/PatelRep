@@ -7,6 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { ADMIN_SIDS, installedTrustRootPath, testTrustRoot } from '../authority/trust-root.mjs'
@@ -19,7 +20,8 @@ import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.m
 import * as S from '../orchestrator/milestone-state.mjs'
 import * as M from '../orchestrator/milestones.mjs'
 import { ACCEPTANCE_GATES, ACCEPTANCE_GRANT_DOMAIN, deploymentIdentity } from '../transports/acceptance-scope.mjs'
-import { keyPair, makeSignedPolicy } from './support/signed-policy.mjs'
+import { loadSignedPolicy } from '../authority/contract.mjs'
+import { keyPair, makeSignedPolicy, signStatement } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const START = Date.now(); const HOUR = 3600_000
@@ -181,11 +183,15 @@ test('a service store never reads in read(): it serves what refresh() brought, f
 })
 
 test('a service store: a deleted record counts at once, a read that failed by itself only once the young text is over', async (t) => {
-  const { store, jobs, pass } = laterStore(t); const next = async (how) => { const p = store.refresh('M1'); how(jobs.at(-1)); await p; await sleep(1) }; const good = { ok: true, text: 'a' }; const again = Store.STORE_REFRESH_MS
+  const { store, jobs, pass } = laterStore(t); const next = async (how) => { const p = store.refresh('M1'); how(jobs.at(-1)); await assert.doesNotReject(p, 'refresh() never throws, also when the read itself fails'); await sleep(1) }; const good = { ok: true, text: 'a' }; const again = Store.STORE_REFRESH_MS
   await next((j) => j.end(good)); pass(again); await next((j) => j.end({ ok: false, code: 'ACTIVATION.NOT_INSTALLED' })); assert.equal(store.read('M1').code, 'ACTIVATION.NOT_INSTALLED', 'known to be gone'); pass(again); await next((j) => j.end(good)); assert.equal(store.read('M1').text, 'a')
   pass(again)
-  for (const how of [(j) => j.end({ ok: false, code: 'ACTIVATION.ACL_UNREADABLE' }), (j) => j.end({ ok: false, code: 'ACTIVATION.UNREADABLE' }), (j) => j.fail()]) { const n = jobs.length; await next(how); assert.equal(jobs.length, n + 1, 'tried again at the next question'); assert.equal(store.read('M1').text, 'a') }
-  pass(Store.STORE_MAX_AGE_MS - again); const p = store.refresh('M1'); jobs.at(-1).fail(); await p; assert.equal(store.read('M1').code, 'ACTIVATION.UNREADABLE', 'the text ran out, never longer than 30 seconds')
+  const stray = []; const kept = process.listeners('unhandledRejection'); process.removeAllListeners('unhandledRejection'); process.on('unhandledRejection', (e) => { stray.push(String(e?.message ?? e)) }) // a failed read is judged by the store: a rejection nobody handles is a finding of this test, not a crash of the runner
+  try {
+    for (const how of [(j) => j.end({ ok: false, code: 'ACTIVATION.ACL_UNREADABLE' }), (j) => j.end({ ok: false, code: 'ACTIVATION.UNREADABLE' }), (j) => j.fail()]) { const n = jobs.length; await next(how); assert.equal(jobs.length, n + 1, 'tried again at the next question'); assert.equal(store.read('M1').text, 'a') }
+    pass(Store.STORE_MAX_AGE_MS - again); const p = store.refresh('M1'); jobs.at(-1).fail(); await assert.doesNotReject(p, 'refresh() never throws, also when the read that it waits for fails'); await sleep(20)
+  } finally { process.removeAllListeners('unhandledRejection'); for (const l of kept) process.on('unhandledRejection', l) }
+  assert.deepEqual(stray, [], 'a read that fails leaves no rejection that nobody handles'); assert.equal(store.read('M1').code, 'ACTIVATION.UNREADABLE', 'the text ran out, never longer than 30 seconds')
   const blocking = memory(t, { M1: 'x' }); await blocking.refresh('M1'); assert.equal(blocking.read('M1').text, 'x', 'the blocking store needs no refresh')
 })
 
@@ -197,7 +203,8 @@ const hangingStore = (t, readLimitMs = 25) => {
 
 test('a service store: the wait for a read that hangs ends at the limit as an unreadable record, the read is told to end, and no second read starts before the first is really over', async (t) => {
   assert.equal(Store.STORE_READ_LIMIT_MS, 10_000); const { store, reads, pass } = hangingStore(t); const t0 = performance.now()
-  await store.refresh('M1'); assert.ok(performance.now() - t0 < 5000, 'the question did not wait for the read to end'); assert.equal(reads.length, 1); assert.equal(reads[0].signal.aborted, true, 'the thread is told to end')
+  const waitEnds = new AbortController(); const got = await Promise.race([store.refresh('M1').then(() => 'answered'), sleep(5000, 'still waiting', { signal: waitEnds.signal }).catch(() => 'still waiting')]); waitEnds.abort(); assert.equal(got, 'answered', 'the wait for a read that hangs ends at its limit')
+  assert.ok(performance.now() - t0 < 5000, 'the question did not wait for the read to end'); assert.equal(reads.length, 1); assert.equal(reads[0].signal.aborted, true, 'the thread is told to end')
   assert.equal(store.read('M1').code, 'ACTIVATION.UNREADABLE', 'counted as unreadable, not as "not read"')
   pass(Store.STORE_REFRESH_MS); await store.refresh('M1'); assert.equal(reads.length, 1, 'the first read has not ended: no second one'); assert.equal(store.read('M1').code, 'ACTIVATION.UNREADABLE')
   reads[0].end({ ok: true, text: 'late' }); await sleep(5); assert.equal(store.read('M1').code, 'ACTIVATION.UNREADABLE', 'an answer after the limit is discarded')
@@ -252,13 +259,25 @@ test('R5-1 a read that really hangs is unreadable at the limit plus one turn als
 
 test('a source refreshes its store, swallows its failure and still decides by itself', async (t) => {
   const { store, jobs } = laterStore(t); const s = sourceOf(store); assert.equal(s.state('M1').code, 'ACTIVATION.NOT_READ'); const p = s.refresh('M1'); jobs[0].end({ ok: true, text: signed(record({ sequence: 4 })) }); await p; assert.equal(s.current('M1').sequence, 4)
-  for (const refresh of [undefined, () => { throw new Error('x') }, async () => { throw new Error('x') }]) { const odd = { read: () => ({ ok: true, text: signed(record()) }), accept: () => ({ ok: true }), refresh }; ACTIVATION_STORE_BRAND.add(odd); const o = sourceOf(odd); assert.equal(await o.refresh('M1'), undefined); assert.equal(o.current('M1').sequence, 1) }
+  for (const refresh of [undefined, () => { throw new Error('x') }, async () => { throw new Error('x') }]) { const odd = { read: () => ({ ok: true, text: signed(record()) }), accept: () => ({ ok: true }), refresh }; ACTIVATION_STORE_BRAND.add(odd); const o = sourceOf(odd); const answer = o.refresh('M1'); await assert.doesNotReject(answer, 'a source swallows a refresh of its store that throws'); assert.equal(await answer, undefined); assert.equal(o.current('M1').sequence, 1) }
 })
 
 test('today: the store of a service reads the installed place in its thread and refuses too', async (t) => {
   assert.throws(() => Store.openServiceActivationStore(), { code: 'ACTIVATION.STATE_NOT_CONFIGURED' }); const hold = setInterval(() => {}, 1000); t.after(() => clearInterval(hold)) // the thread alone keeps no process alive
   const store = Store.openServiceActivationStore({ stateFile: path.join(tmp(t), 'activation.json') }); const s = sourceOf(store); assert.equal(s.state('M1').code, 'ACTIVATION.NOT_READ'); await s.refresh('M1')
   assert.deepEqual(store.read('M1'), Store.readRecordFile(Store.activationRecordPath('M1')), 'the thread answers what the blocking read answers'); assert.equal(s.current('M1'), null); assert.equal(S.milestoneActive('M1', s), false)
+})
+
+test('a service store: the thread of a read that reaches its limit is told to end, the thread of a read that answers is left alone', async (t) => {
+  const wt = createRequire(import.meta.url)('node:worker_threads'); const RealWorker = wt.Worker; const made = [] // a stand-in for the thread: the real one ends before any limit when nothing blocks it
+  class StandIn { constructor() { this.ended = 0; this.on = {}; made.push(this) } once(event, fn) { this.on[event] = fn; return this } unref() {} terminate() { this.ended += 1; return Promise.resolve(0) } }
+  wt.Worker = StandIn; syncBuiltinESMExports(); t.after(() => { wt.Worker = RealWorker; syncBuiltinESMExports() })
+  t.mock.timers.enable({ apis: ['setTimeout'] }) // only the timer of the limit; the turn that the limit gives the loop is a real one
+  const store = Store.openServiceActivationStore({ stateFile: path.join(tmp(t), 'activation.json') }); const hanging = store.refresh('M1'); assert.equal(made.length, 1, 'one thread reads'); assert.equal(made[0].ended, 0, 'within its limit the thread is left alone')
+  t.mock.timers.tick(Store.STORE_READ_LIMIT_MS); await hanging
+  assert.equal(made[0].ended, 1, 'at the limit the thread is told to end'); assert.equal(store.read('M1').code, 'ACTIVATION.UNREADABLE')
+  const other = Store.openServiceActivationStore({ stateFile: path.join(tmp(t), 'other.json') }); const answering = other.refresh('M1'); assert.equal(made.length, 2); made[1].on.message({ ok: false, code: 'ACTIVATION.NOT_INSTALLED' }); await answering; t.mock.timers.tick(Store.STORE_READ_LIMIT_MS); await new Promise((r) => { setImmediate(r) }); await new Promise((r) => { setImmediate(r) })
+  assert.equal(made[1].ended, 0, 'a read that answered before its limit is never ended'); assert.equal(other.read('M1').code, 'ACTIVATION.NOT_INSTALLED')
 })
 
 const ord = (over = {}) => ({ root_fingerprint: hex('1'), milestone: 'M1', sequence: 3, digest: hex('d'), ...over })
@@ -289,6 +308,31 @@ test('an unreadable, corrupt or locked state refuses; only a missing one is a fi
   writeFileSync(path.join(dir, 'plain'), 'x'); assert.equal(fileStore(path.join(dir, 'plain', 'x.json')).accept(ord()).ok, false, 'a state that cannot be written'); for (const bad of [undefined, '', 'relative.json', 7, null]) assert.throws(() => fileStore(bad), { code: 'ACTIVATION.STATE_NOT_CONFIGURED' })
 })
 
+test('a lock whose holder cannot be judged is never broken: a refused signal test answers busy and leaves the lock as it was', (t) => {
+  const file = path.join(tmp(t), 'activation.json'); const s = fileStore(file); const lock = JSON.stringify({ execution_id: 'activation-state', pid: process.pid, acquired_at: new Date().toISOString(), nonce: 'n' }); writeFileSync(`${file}.lock`, lock)
+  const realKill = process.kill; let asked = 0
+  process.kill = (pid, sig, ...rest) => { if (pid === process.pid && sig === 0) { asked += 1; throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) } return realKill.call(process, pid, sig, ...rest) }
+  try { assert.equal(s.accept(ord()).code, 'ACTIVATION.STATE_BUSY') } finally { process.kill = realKill }
+  assert.ok(asked >= 1, 'the stand-in for the signal test was really asked'); assert.equal(readFileSync(`${file}.lock`, 'utf8'), lock, 'the lock of a holder of unknown state is not taken over'); assert.equal(s.accept(ord()).code, 'ACTIVATION.STATE_BUSY', 'and with the real signal test a live holder still holds it')
+})
+
+test('the order is decided again under the lock: a newer entry that appears after the first look is never overwritten', (t) => {
+  const file = path.join(tmp(t), 'state', 'activation.json'); const s = fileStore(file); const newer = { ...ord({ sequence: 9 }), accepted_at: 1 }
+  const nodeFs = createRequire(import.meta.url)('node:fs'); const realOpen = nodeFs.openSync; const realWrite = nodeFs.writeFileSync; let planted = 0
+  nodeFs.openSync = (target, flags, ...rest) => { if (planted === 0 && String(target) === `${file}.lock` && flags === 'wx') { planted += 1; realWrite(file, JSON.stringify({ version: 1, entries: [newer] })) } return realOpen(target, flags, ...rest) }
+  syncBuiltinESMExports()
+  let answer; try { answer = s.accept(ord({ sequence: 3 })) } finally { nodeFs.openSync = realOpen; syncBuiltinESMExports() }
+  assert.equal(planted, 1, 'the stand-in was really used: the newer entry appeared between the first look and the lock'); assert.equal(answer.code, 'ACTIVATION.SEQUENCE_ROLLBACK')
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).entries, [newer], 'the newer entry is still the only one')
+})
+
+test('an authority of the same policy revision but another sequence belongs to no policy: the revision does not name the sequence', () => {
+  const text = signed(record()); const st = { ...W.envelope.statement, sequence: 2 }
+  const later = loadSignedPolicy({ ...W.envelope, statement: st, signature: signStatement(st, W.root) }, { trustRoot: W.trustRoot, now: START }); assert.ok(later.ok, later.problems?.join())
+  const a = liveAuthorityFromPolicy(later.policy); assert.ok(a.ok, a.problems?.join()); assert.equal(a.authority.revision, W.policy.revision, 'the same revision'); assert.equal(a.authority.sequence, 2)
+  assert.equal(code(text, { authority: a.authority }), 'ACTIVATION.AUTHORITY_MISMATCH')
+})
+
 // ---- the file
 test('the record lies beside the owner root under its milestone name, and nobody chooses the place', () => {
   assert.equal(Store.activationRecordPath('M1'), path.win32.join(path.win32.dirname(installedTrustRootPath()), 'activation', 'M1.json')); for (const m of ['M4', '../M1', '', undefined, 'constructor']) assert.equal(Store.activationRecordPath(m), null)
@@ -304,7 +348,7 @@ test('the file is read only from an administrator-only chain without a reparse p
   for (const p of seen[0]) { assert.match(Store.readRecordFile(file, rights((q) => (q === p ? { owner: 'S-1-5-21-1-2-3-4' } : {}))).code, /^ACTIVATION\.ACL:ACL\.OWNER_NOT_ADMIN/, p)
     assert.match(Store.readRecordFile(file, rights((q) => (q === p ? { aces: [{ sid: 'S-1-5-32-545', allow: true, rights: 0x2, inherit_only: false }] } : {}))).code, /^ACTIVATION\.ACL:ACL\.NON_ADMIN_WRITE/, p)
     assert.match(Store.readRecordFile(file, rights((q) => (q === p ? { reparse: true } : {}))).code, /^ACTIVATION\.ACL:ACL\.REPARSE_POINT/, p) }
-  assert.equal(Store.readRecordFile(file, () => null).code, 'ACTIVATION.ACL_UNREADABLE'); assert.equal(Store.readRecordFile(path.join(folder, 'M2.json'), rights()).code, 'ACTIVATION.NOT_INSTALLED'); assert.equal(Store.readRecordFile(folder, rights()).code === undefined, false, 'a directory is no record')
+  assert.equal(Store.readRecordFile(file, () => null).code, 'ACTIVATION.ACL_UNREADABLE'); assert.equal(Store.readRecordFile(path.join(folder, 'M2.json'), rights()).code, 'ACTIVATION.NOT_INSTALLED'); assert.equal(Store.readRecordFile(folder, rights()).code === undefined, false, 'a directory is no record'); assert.equal(Store.readRecordFile(folder, rights()).code, 'ACTIVATION.NOT_A_FILE', 'a directory is refused as what it is, not as a failed read')
   writeFileSync(file, 'x'.repeat(R.ACTIVATION_RECORD_MAX_BYTES)); assert.equal(Store.readRecordFile(file, rights()).text.length, R.ACTIVATION_RECORD_MAX_BYTES, 'both modules know the same size'); writeFileSync(file, 'x'.repeat(R.ACTIVATION_RECORD_MAX_BYTES + 1)); assert.equal(Store.readRecordFile(file, rights()).code, 'ACTIVATION.TOO_LARGE')
   symlinkSync(folder, path.join(dir, 'PatelRep', 'dh3-trust', 'link'), 'junction'); assert.equal(Store.readRecordFile(path.join(dir, 'PatelRep', 'dh3-trust', 'link', 'M1.json'), rights()).code, 'ACTIVATION.REPARSE_POINT')
   for (const bad of ['relative.json', '\\\\server\\share\\M1.json', `${dir}\\..\\M1.json`, null, undefined, 7]) assert.equal(Store.readRecordFile(bad, rights()).code, 'ACTIVATION.PATH_INVALID', String(bad))

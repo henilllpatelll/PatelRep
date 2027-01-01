@@ -501,6 +501,23 @@ test('5h A an unproven stop keeps the VM record: no boot while the helper or qem
   } finally { w.f.close() }
 })
 
+test('5h C a VM stop that is not proven releases no slot: the slot of a session whose end is unproven stays with a stop that is not verified and with an answer whose proof is no plain record; a proven stop releases it', async () => {
+  const held = async () => { const w = await handlerWorld(); w.f.knobs.waitEmptyFails = true; w.f.knobs.terminateFails = true; const u = await w.unit('c-1', 'do it'); fixture(u.unit_status === 'failed' && u.code === 'SESSION.TERMINATION_UNVERIFIED' && w.h.state().active === 'c-1', `the unit's end is unproven and keeps the slot (${J(u).slice(0, 160)})`); return w }
+  let w = await held()
+  try {
+    w.f.knobs.vmStopUnproven = true; const s = await w.stop(); assert.equal(s.verified, false); assert.equal(w.h.state().active, 'c-1', 'an unverified VM stop leaves the slot of the unproven session held')
+  } finally { w.f.close() }
+  w = await held()
+  try {
+    const real = w.f.backend.vm.stop; let used = 0; w.f.backend.vm.stop = async (o) => { used += 1; await real(o); return { verified: true, job_result: 'not a plain record' } }
+    const s = await w.stop(); assert.equal(used, 1, 'the stand-in was really used'); assert.equal(s.verified, false, 'a verified answer with a proof that is no plain record is no proof'); assert.equal(w.h.state().active, 'c-1', 'and it releases nothing')
+  } finally { w.f.close() }
+  w = await held()
+  try {
+    w.f.knobs.waitEmptyFails = false; w.f.knobs.terminateFails = false; const s = await w.stop(); assert.equal(s.verified, true, J(s)); assert.equal(w.h.state().active, null, 'a proven stop releases the slot')
+  } finally { w.f.close() }
+})
+
 test('5h A a stop that throws leaves no admitted instance (no unit runs afterwards), records the stop as not proven, and the next stop is a real one', async () => {
   const w = await handlerWorld(); let st = null
   try {
@@ -605,7 +622,7 @@ test('5h B-1 C2 a request that waits for a boot ends its wait with its own abort
   try {
     go = w.hold('start'); let aDone = false; const a = w.ensure('t1').then((r) => { aDone = true; return r }); await until(() => go.entered, 'the first boot is inside vm.start')
     const ac = new AbortController(); const b = w.ensure('t2', { signal: ac.signal, generation: 1 }); await sleep(60); ac.abort()
-    const rb = await bounded(b, 5_000, 'b answers while the boot is still held'); assert.deepEqual([rb.code, rb.certain], ['WORKER.BOOT_ABORTED', true]); assert.equal(aDone, false, 'the boot is still held')
+    const rb = await bounded(b, 5_000, 'b answers while the boot is still held').catch((e) => { if (String(e?.message).startsWith('FIXTURE_TIMEOUT')) return { code: String(e.message).slice(0, 80) }; throw e }); assert.deepEqual([rb.code, rb.certain], ['WORKER.BOOT_ABORTED', true]); assert.equal(aDone, false, 'the boot is still held')
     const done = new AbortController(); done.abort(); const rc = await bounded(w.ensure('t3', { signal: done.signal, generation: 1 }), 5_000, 'c answers at once'); assert.equal(rc.code, 'WORKER.BOOT_ABORTED', 'a signal already aborted when the wait begins'); assert.equal(aDone, false)
     go.release(); const ra = await bounded(a, 30_000, 'a'); assert.equal(ra.ok, true, 'the boot was not touched'); assert.equal(w.calls.start, 1); assert.notEqual(w.h.state().instance, null)
   } finally { go?.release(); w.f.close() }
@@ -726,7 +743,7 @@ test('5h B-1 B2/S1 stopVmJob: another job id touches nothing; the poweroff is as
   assert.deepEqual(await stopVmJob(f1.entry, 'dh3-worker-vm', f1.poweroff), { verified: false }); assert.deepEqual(f1.log, { poweroff: 1, terminate: 2, close: 2 }, 'the poweroff is asked once for each VM record')
   const f2 = fake({ alive: false }); await stopVmJob(f2.entry, 'dh3-worker-vm', f2.poweroff); assert.deepEqual(f2.log, { poweroff: 0, terminate: 1, close: 1 }, 'no poweroff when the helper is gone')
   const f3 = fake(); assert.deepEqual(await stopVmJob(f3.entry, 'dh3-exec-x', f3.poweroff), { verified: false }); assert.deepEqual(f3.log, { poweroff: 0, terminate: 0, close: 0 }, 'a job id that is not the VM job touches nothing')
-  const f4 = fake({ terminate: async () => { throw new Error('boom') } }); assert.deepEqual(await stopVmJob(f4.entry, 'dh3-worker-vm', f4.poweroff), { verified: false }); assert.deepEqual(f4.log, { poweroff: 1, terminate: 1, close: 1 }, 'a throwing terminate is closed too')
+  const f4 = fake({ terminate: async () => { throw new Error('boom') } }); const stop4 = stopVmJob(f4.entry, 'dh3-worker-vm', f4.poweroff); await assert.doesNotReject(stop4, 'a throwing terminate is no error of the stop'); assert.deepEqual(await stop4, { verified: false }); assert.deepEqual(f4.log, { poweroff: 1, terminate: 1, close: 1 }, 'a throwing terminate is closed too')
   const f5 = fake({ terminate: async () => ({ verified: true, proof: { p: 1 } }) }); assert.deepEqual(await stopVmJob(f5.entry, 'dh3-worker-vm', f5.poweroff), { verified: true, job_result: { p: 1 } }); assert.deepEqual(f5.log, { poweroff: 1, terminate: 1, close: 0 }, 'a proof closes nothing')
   const f6 = fake(); const thrower = () => { f6.log.poweroff += 1; throw new Error('ssh') }; assert.deepEqual(await stopVmJob(f6.entry, 'dh3-worker-vm', thrower), { verified: false }); await stopVmJob(f6.entry, 'dh3-worker-vm', thrower); assert.equal(f6.log.poweroff, 1, 'a failed poweroff is not repeated and is no answer'); assert.equal(f6.log.terminate, 2)
   assert.deepEqual(await stopVmJob(null, 'dh3-worker-vm', () => { throw new Error('no VM') }), { verified: false })

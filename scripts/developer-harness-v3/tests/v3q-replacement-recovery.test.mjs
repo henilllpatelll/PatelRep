@@ -338,3 +338,15 @@ test('L1 N2: a bundle whose head is in the pack but does not descend from the ba
     assert.deepEqual(r.steps.slice(3), ['cat-file:0', 'rev-list:0'], 'the head is there (the first question says yes) and the count above 0 (the second question) refuses')
   } finally { await W.close() }
 })
+test('L1 C3: a restored history that breaks the capture rules is SNAPSHOT.REPLACEMENT_COMMITS_UNSAFE: a commit that changes a path outside the scope is refused after the pack and the ancestry are proven; the stage is removed and no worktree is written', async () => {
+  const W = await liveWorld(); try {
+    const { f } = W; const t = 't-unsafe-history'
+    const blob = f.git(f.mirror, ['hash-object', '-w', '--stdin'], { input: 'outside of the scope\n' }).stdout.toString().trim(); assert.match(blob, /^[0-9a-f]{40}$/)
+    const rootEntries = f.git(f.mirror, ['ls-tree', W.main]).stdout.toString(); const tree = f.git(f.mirror, ['mktree'], { input: `${rootEntries}100644 blob ${blob}\tdh3-outside-scope.txt\n` }).stdout.toString().trim(); assert.match(tree, /^[0-9a-f]{40}$/)
+    const commit = f.git(f.mirror, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit-tree', tree, '-p', W.main, '-m', 'a change outside the scope']).stdout.toString().trim(); assert.match(commit, /^[0-9a-f]{40}$/)
+    const pack = f.git(f.mirror, ['pack-objects', '--revs', '--stdout'], { input: `${commit}\n^${W.main}\n` }).stdout; assert.equal(pack.subarray(0, 4).toString('latin1'), 'PACK')
+    const r = await craftedReplacement(W, t, { head: commit, pack })
+    assert.deepEqual(r.body, { ok: false, code: 'SNAPSHOT.REPLACEMENT_COMMITS_UNSAFE' }); assert.deepEqual(r.steps.slice(0, 3), ['cat-file:0', 'update-ref:0', 'index-pack:0'], 'the base, the reference and the pack were accepted: the refusal comes from the judgement of the history')
+    assert.ok(r.steps.includes('rev-list:0'), 'the ancestry of the head was proven first'); assert.ok(!r.steps.some((s) => s.startsWith('checkout')), 'nothing was checked out'); assert.equal(existsSync(r.stage), false, 'the staging directory is removed'); assert.equal(existsSync(f.worktree(t)), false, 'nothing was written into a worktree')
+  } finally { await W.close() }
+})

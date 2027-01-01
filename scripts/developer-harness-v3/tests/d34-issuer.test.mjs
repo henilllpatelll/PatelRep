@@ -361,7 +361,7 @@ const deferred = () => { let resolve; const promise = new Promise((r) => { resol
 test('step 5g: an issuer process WITHOUT a stand-in starts through the real admission up to READY with no record, answers status, refuses every signing operation (nothing stored); the same configuration with the test stand-in signs', async () => {
   const root = tmp(); const sp = signedTestPolicy(root); const { h, id } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy, clock: new FixtureClock(Date.now()) }); const run = h.ledger.latestTestRun(id)
   const R = sp.authority.provisioning.roles; const connector = createPipeConnector({ authority: sp.authority, launcher: process.execPath }); const at = (op, params = {}) => callIssuer({ connector, endpoint: sp.endpointFor(R.issuer_tests.handle_id), expectedSid: R.issuer_tests.sid, op, params })
-  const bare = issuerConfig(h, sp, 'orchestrator', { test_admission_module: undefined }); const first = await bootIssuer(h, bare, 'no-record')
+  const bare = issuerConfig(h, sp, 'orchestrator', { test_admission_module: undefined }); let first; try { first = await bootIssuer(h, bare, 'no-record') } catch (e) { if (/^issuer exited \d+ ISSUER\.[A-Z0-9_.:]+/.test(e?.message)) assert.fail(`without a record the issuer still starts up to READY: ${e.message}`); throw e }
   try {
     const status = await at('status'); assert.equal(status.ok, true); assert.deepEqual(status.operations, ['issue_test_results'], 'status answers without a record, and names the operations')
     assert.deepEqual(await sp.client().testResults(id, run.run_id), { ok: false, code: 'ACTIVATION.NOT_ACTIVE' })
@@ -377,7 +377,7 @@ test('step 5g: an issuer process WITHOUT a stand-in starts through the real admi
 
 test('step 5g: an issuer needs a state file of its own for the activation records, a test admission exists only inside a test, and a refused start leaves no stored revision', async () => {
   const root = tmp(); const sp = signedTestPolicy(root); const { h } = await runUntil('after_test_run_recorded', {}, { root, makePolicy: sp.makePolicy })
-  const start = (over, drop = []) => { const c = issuerConfig(h, sp, 'orchestrator', over); for (const k of drop) delete c[k]; const f = path.join(h.dirs.root, 'g5.json'); writeFileSync(f, JSON.stringify(c)); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000, env: CHILD_ENV }) }
+  const start = (over, drop = [], cwd = undefined) => { const c = issuerConfig(h, sp, 'orchestrator', over); for (const k of drop) delete c[k]; const f = path.join(h.dirs.root, 'g5.json'); writeFileSync(f, JSON.stringify(c)); return spawnSync(process.execPath, [path.join(ORCH, 'issuer', 'issuer-main.mjs'), f], { encoding: 'utf8', timeout: 20000, env: CHILD_ENV, cwd }) }
   const refused = (r, re, why) => { assert.equal(r.status, 2, why); assert.match(r.stderr, re, why) }
   refused(start({}, ['activation_state_file']), /ISSUER\.CONFIG_MISSING:activation_state_file/, 'the state file is required')
   const shared = path.join(h.dirs.issuer, `shared-${randomBytes(3).toString('hex')}.json`)
@@ -385,7 +385,8 @@ test('step 5g: an issuer needs a state file of its own for the activation record
   assert.equal(existsSync(shared), false, 'nothing was stored')
   refused(start({ allow_test_keys: false, key_id: 'real-orchestrator' }, ['helper_launcher', 'endpoint_dir', 'test_trust_root']), /ISSUER\.TEST_OPTION_REFUSED/, 'a test admission alone, without the flag')
   refused(start({ key_id: 'real-orchestrator' }), /ISSUER\.TEST_OPTION_REQUIRES_TEST_KEY/, 'the flag with a real key id and a test admission')
-  refused(start({ test_admission_module: 'tests/support/issuer-admission.mjs' }), /ISSUER\.TEST_ADMISSION_REFUSED/, 'a relative path'); refused(start({ test_admission_module: path.join(h.dirs.root, 'nothing.mjs') }), /ISSUER\.TEST_ADMISSION_REFUSED/, 'a module that does not exist')
+  const v3root = path.join(ORCH, '..'); assert.ok(existsSync(path.join(v3root, 'tests', 'support', 'issuer-admission.mjs')), 'the relative path below names the real stand-in from this working directory')
+  refused(start({ test_admission_module: 'tests/support/issuer-admission.mjs' }, [], v3root), /ISSUER\.TEST_ADMISSION_REFUSED/, 'a relative path, also one that names the real stand-in from the working directory'); refused(start({ test_admission_module: path.join(h.dirs.root, 'nothing.mjs') }), /ISSUER\.TEST_ADMISSION_REFUSED/, 'a module that does not exist')
   const lookalike = path.join(h.dirs.root, 'lookalike-admission.mjs'); writeFileSync(lookalike, 'export const createAdmission = () => ({ check: async () => null })\n')
   refused(start({ test_admission_module: lookalike }), /ISSUER\.SERVE_REFUSED:IPC\.ADMISSION_MISSING/, 'an object that only looks like an admission is not one')
   const state = path.join(h.dirs.issuer, `g5-${randomBytes(3).toString('hex')}.json`)
@@ -408,7 +409,7 @@ async function issuerServer(t, admission, o = {}) {
 
 test('step 5g: the issuer server starts only with a real admission and asks it before the core for every operation but status; only `null` goes on, whatever else is answered is a refusal with a clean code', async (t) => {
   const sp = signedTestPolicy(tmp()); const base = { authority: sp.authority, role: 'issuer_tests', core: { handle: () => ({ ok: true }) }, launcher: process.execPath, endpointFor: sp.endpointFor }
-  for (const x of [undefined, null, {}, { check: async () => null }, Object.freeze({ check: async () => null }), 'check', async () => null, Object.create(admissionOf(async () => null)), admissionOf(true)]) assert.deepEqual(await startIssuerServer({ ...base, admission: x }), { ok: false, code: 'IPC.ADMISSION_MISSING' })
+  for (const x of [undefined, null, {}, { check: async () => null }, Object.freeze({ check: async () => null }), 'check', async () => null, Object.create(admissionOf(async () => null)), admissionOf(true)]) { const r = await startIssuerServer({ ...base, admission: x }); if (r?.ok === true) await r.close(); assert.deepEqual(r, { ok: false, code: 'IPC.ADMISSION_MISSING' }) }
   const asked = []; let answer = null; const s = await issuerServer(t, admissionOf(async (op) => { asked.push(op); if (typeof answer === 'function') return answer(); return answer }))
   assert.deepEqual(await s.ask('issue_test_results', { task_id: 'x' }), { ok: true, op: 'issue_test_results' }); assert.deepEqual(asked, ['issue_test_results']); assert.deepEqual(s.seen, ['issue_test_results'])
   asked.length = 0; s.seen.length = 0; answer = 'ACTIVATION.NOT_ACTIVE'; assert.deepEqual(await s.ask('status'), { ok: true, op: 'status' }, 'status is never asked'); assert.deepEqual([asked, s.seen], [[], ['status']])

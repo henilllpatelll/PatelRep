@@ -13,6 +13,7 @@ import { ACTIVATION_ENDED, activationEnded } from '../orchestrator/suspension.mj
 import { WORKER_HOLD_META, preserveWorkerWide } from '../orchestrator/worker-custody.mjs'
 import { UNIT_DEFAULTS, markHeld, markLost, openGroup, startUnit, unitsOf } from '../orchestrator/test-units.mjs'
 import { InertAssemblyEngine, testActivation } from './support/inert-live-assembly.mjs'
+import { pendingIncident, reportIncident, superviseIncident, superviseOrphan } from '../orchestrator/recovery-supervisor.mjs'
 import { createEffectGate } from '../orchestrator/effects/effect-gate.mjs'
 import { createOwnerNotifier } from '../orchestrator/live/escalation.mjs'
 import { api, ghOps, intentsOf, rh, st } from './d37-helpers.mjs'
@@ -27,6 +28,8 @@ async function drive(h, tick, stop, max = 400) {
   for (let i = 0; i < max; i += 1) { if (stop()) return true; const r = await tick(); if (!r.progressed) h.clock.advance(Math.max(1000, (r.next_wakeup ?? 0) - h.clock.now() + 1)) }
   return stop()
 }
+/** the approvals of the test run and of the independent review run out (7 h) once the security review is accepted: the handoff has to re-attest them, and that issuer call is the one the record ends in */
+const expireAfterSecurityReview = (h) => { let fired = false; h.engine.hookFn = (name) => { if (name === 'after_evidence_accepted' && !fired && n(h, "SELECT COUNT(*) c FROM evidence WHERE evidence_type='security_review'") === 1) { fired = true; h.clock.advance(7 * 3600_000) } } }
 const units = (h) => { h.adapters.tests.units = async () => ['unit-a', 'unit-b']; h.adapters.tests.runUnit = async () => ({ status: 0, counts: { tests: 1, pass: 1, fail: 0 } }); h.adapters.tests.verifyUnitStopped = async () => ({ verified: true }) }
 
 /** name -> [adapter group, method, what a refusing port makes the adapter answer, {prepare, nth call that ends the activation, attempts: supervisor attempts that may have been counted BEFORE the end}] */
@@ -41,17 +44,19 @@ const CASES = {
   'issuer of the test evidence': ['issuer', 'testResults', () => ({ ok: false, code: 'ISSUER.REFUSED' }), { paid: true }],
   'digest after a review': ['git', 'treeDigestAfterReview', () => null, { paid: true }],
   'issuer of the review': ['issuer', 'review', () => ({ ok: false, code: 'ISSUER.REFUSED' }), { paid: true }],
+  'issuer at the re-attestation of the handoff': ['issuer', 'testResults', () => ({ ok: false, code: 'ISSUER.REFUSED' }), { nth: 2, prepare: expireAfterSecurityReview, paid: true }],
   'golden image check': ['worker', 'verifyGolden', () => null, { attempts: 1, prepare: (h) => { h.adapters.worker.verifyGolden = async () => ({ read_only: true, sha256: '5'.repeat(64), sealed_sha256: '5'.repeat(64) }); h.adapters.worker.reprovisionOverlay = async () => ({ ok: true }); const f = h.adapters.worker.ensure; let first = true; h.adapters.worker.ensure = async (...a) => { if (first) { first = false; return { ok: false, incident: 'worker_contaminated', code: 'WORKER.ATTESTATION_MISMATCH', detail: {} } } return f(...a) } } }],
 }
 const baseline = (async () => { const { h, s } = world(); try { const id = h.submit(); assert.ok(await drive(h, () => h.engine.tick(), () => h.ledger.getTask(id).handoff_ready === 1)); return s.sessions } finally { h.close() } })()
 
 for (const [name, [group, method, refusal, o = {}]] of Object.entries(CASES)) {
-  for (const mode of ['engine', 'scheduler']) test(`the record ends during: ${name} (${mode})`, async () => {
+  for (const mode of ['engine', 'scheduler'])
+  test(`the record ends during: ${name} (${mode})`, async () => {
     const { h, s } = world()
     try {
       o.prepare?.(h); const id = h.submit(); const real = h.adapters[group][method]; let seen = 0
       h.adapters[group][method] = (...a) => { seen += 1; if (s.on && seen === (o.nth ?? 1)) { s.on = false; return refusal() } if (!s.on) { s.calls += 1; return refusal() } return real.apply(h.adapters[group], a) }
-      const sched = new Scheduler(h.engine); const tick = () => (mode === 'engine' ? h.engine.tick() : sched.round())
+      const sched = new Scheduler(h.engine); const tick = async () => { try { return await (mode === 'engine' ? h.engine.tick() : sched.round()) } catch (err) { if (err?.code === CODE) assert.fail(`a tick threw ${CODE}: an ended record never escapes a tick`); throw err } }
       assert.ok(await drive(h, tick, () => !s.on), 'the call was reached'); await tick(); s.calls = 0; const sessions = s.sessions; const execs = n(h, 'SELECT COUNT(*) c FROM executions'); const waits = () => JSON.stringify(h.ledger.db.prepare('SELECT * FROM waits').all()); const w0 = waits()
       for (let i = 0; i < 12; i += 1) { const r = await tick(); assert.deepEqual([r.progressed, r.held, r.code], [false, true, ACTIVATION_ENDED]); assert.ok(r.next_wakeup > h.clock.now()); h.clock.advance(10 * 60_000) }
       assert.deepEqual([s.calls, s.sessions, n(h, 'SELECT COUNT(*) c FROM executions')], [0, sessions, execs], 'two hours without an activation (less than the 6 h of the billing fact): no adapter call, no session')
@@ -66,6 +71,19 @@ for (const [name, [group, method, refusal, o = {}]] of Object.entries(CASES)) {
   })
 }
 
+test('a step that throws as the record ends is no failure of the task: the round charges and backs off nothing, and the task completes afterwards (scheduler)', async () => {
+  const { h, s } = world()
+  try {
+    const id = h.submit(); const real = h.adapters.git.deriveCandidate; let threw = 0
+    h.adapters.git.deriveCandidate = (...a) => { if (s.on && threw === 0) { s.on = false; threw += 1; throw new Error('boom: not a code') } return real.apply(h.adapters.git, a) }
+    const sched = new Scheduler(h.engine); const round = () => sched.round()
+    assert.ok(await drive(h, round, () => !s.on), 'the call was reached'); assert.equal(threw, 1, 'the step really threw once, outside any catch of its own')
+    for (let i = 0; i < 4; i += 1) { const r = await round(); assert.deepEqual([r.progressed, r.held, r.code], [false, true, ACTIVATION_ENDED]); h.clock.advance(10 * 60_000) }
+    assert.equal(kinds(h, 'scheduler_step_exception'), 0, 'no step exception is recorded'); assert.equal(n(h, "SELECT COUNT(*) c FROM meta WHERE key LIKE 'step_exc:%'"), 0, 'no back-off is persisted'); assert.equal(n(h, 'SELECT COUNT(*) c FROM suspensions'), 0)
+    s.on = true; assert.ok(await drive(h, round, () => h.ledger.getTask(id).handoff_ready === 1), `completes afterwards (${h.ledger.getTask(id).state})`)
+  } finally { h.close() }
+})
+
 test('control: the same refusals while the activation holds are still charged, and a missing digest accuses nobody', async () => {
   const { h } = world()
   try {
@@ -77,7 +95,8 @@ test('control: the same refusals while the activation holds are still charged, a
 })
 
 // Fix round P1: an issuer that answers with an ACTIVATION code (it reads the record itself) signed nothing, so the paid review stays submitted; ONE failure is charged and the next try asks the issuer for the SAME review.
-for (const code of ['ACTIVATION.UNAVAILABLE', 'ACTIVATION.NOT_ACTIVE:finalize_review', 'MILESTONE.ABOVE_CEILING']) test(`an issuer that refuses with ${code} while the engine's activation holds keeps the paid review, charges one failure and is asked again for the same review`, async () => {
+for (const code of ['ACTIVATION.UNAVAILABLE', 'ACTIVATION.NOT_ACTIVE:finalize_review', 'MILESTONE.ABOVE_CEILING'])
+  test(`an issuer that refuses with ${code} while the engine's activation holds keeps the paid review, charges one failure and is asked again for the same review`, async () => {
   const { h, s } = world()
   try {
     const id = h.submit(); const real = h.adapters.issuer.review; const asked = []
@@ -91,7 +110,8 @@ for (const code of ['ACTIVATION.UNAVAILABLE', 'ACTIVATION.NOT_ACTIVE:finalize_re
 })
 
 // Opposite: a refusal that is no transport and no activation code is substantive and invalidates the review as before.
-for (const code of ['ISSUER.REFUSED', 'MILESTONE.ABOVE_CEILING_X', 'MILESTONE.NOT_REACHABLE']) test(`an issuer that refuses with ${code} invalidates the review as always`, async () => {
+for (const code of ['ISSUER.REFUSED', 'MILESTONE.ABOVE_CEILING_X', 'MILESTONE.NOT_REACHABLE'])
+  test(`an issuer that refuses with ${code} invalidates the review as always`, async () => {
   const { h, s } = world()
   try {
     const id = h.submit(); const real = h.adapters.issuer.review; const asked = []
@@ -156,7 +176,8 @@ const KILL = (h) => ({ status: null, signal: 'SIGKILL', reaper: { kind: 'low_mem
 for (const [name, answer, low, marked] of [
   ['a signal with a reaper record', KILL, false, false], ['a signal with free memory below the floor', () => ({ status: null, signal: 'SIGKILL' }), true, false],
   ['a signal alone with enough memory', () => ({ status: null, signal: 'SIGKILL' }), false, true], ['no answer at all (lost)', () => ({ status: null, lost: true }), false, true],
-]) test(`the record ends during a unit that answers with ${name}: ${marked ? 'marked, excused at the resume' : 'not marked, counted at the resume'}`, async () => {
+])
+  test(`the record ends during a unit that answers with ${name}: ${marked ? 'marked, excused at the resume' : 'not marked, counted at the resume'}`, async () => {
   const { h, s } = world()
   try {
     units(h); const id = h.submit(); const run = h.adapters.tests.runUnit; const mem = { free: 6200 }; const real = h.adapters.resources.sample.bind(h.adapters.resources); const tick = () => h.engine.tick(); let ended = false
@@ -182,6 +203,59 @@ test('a unit that ends together with the record at every start still ends in the
   } finally { h.close() }
 })
 
+/** a task whose closed lease is held unverified, with a pending `unverified_termination` incident; every call of the worker adapter is counted (the fixture worker proves the stop as soon as it is asked) */
+const heldLease = (h) => {
+  const L = h.ledger; const id = h.submit(); L.transition(id, 'queued'); L.transition(id, 'planning')
+  const lease = L.acquireLease({ taskId: id, role: 'planner', stage: 'planning', model: 'sonnet', effort: 'high' }).lease; L.closeLease(lease, { terminationVerified: false, endReason: 'X' })
+  const asked = { n: 0 }; for (const [group, fns] of Object.entries(h.adapters)) for (const name of Object.keys(fns)) { if (group !== 'worker' || typeof fns[name] !== 'function') continue; const real = fns[name]; fns[name] = (...a) => { asked.n += 1; return real.apply(fns, a) } }
+  reportIncident(L, id, { kind: 'unverified_termination', stage: 'planning' })
+  return { id, lease: L.liveLeases().find((l) => l.task_id === id), asked }
+}
+const attempts = (h) => n(h, 'SELECT COALESCE(SUM(attempts),0) c FROM recovery_attempts')
+
+test('an orphaned lease is not reconciled while the record is gone: no worker call, no attempt, and the slot stays held until the record is back', async () => {
+  const { h, s } = world()
+  try {
+    const { id, lease, asked } = heldLease(h); assert.ok(lease, 'the lease is live and held'); const before = attempts(h); const reported = kinds(h, 'incident_reported'); s.on = false
+    assert.deepEqual(await superviseOrphan(h.engine, lease), { cleared: false, code: ACTIVATION_ENDED, next_at: h.clock.now() + h.engine.cfg.resourceRecheckMs })
+    assert.equal(asked.n, 0, 'no call of the worker adapter'); assert.equal(attempts(h), before, 'no attempt is counted'); assert.equal(kinds(h, 'incident_reported'), reported); assert.ok(h.ledger.leaseOfTask(id), 'the slot stays held')
+    s.on = true; const r = await superviseOrphan(h.engine, lease); assert.equal(r.cleared, true, 'once the record is back the same lease is reconciled'); assert.ok(asked.n > 0)
+  } finally { h.close() }
+})
+
+test('a pending incident is left as it is while the record is gone: no attempt is used up, and it is handled once the record is back', async () => {
+  const { h, s } = world()
+  try {
+    const { id, asked } = heldLease(h); const before = attempts(h); s.on = false
+    assert.deepEqual(await superviseIncident(h.engine, id), { progressed: false }); assert.equal(asked.n, 0, 'no call of the worker adapter'); assert.equal(attempts(h), before, 'no attempt is used up'); assert.equal(pendingIncident(h.ledger, id)?.kind, 'unverified_termination', 'the incident stays pending'); assert.ok(h.ledger.leaseOfTask(id))
+    s.on = true; assert.equal((await superviseIncident(h.engine, id)).action, 'termination_verified'); assert.equal(h.ledger.leaseOfTask(id), null, 'handled afterwards, with its first attempt')
+  } finally { h.close() }
+})
+
+test('a record that ends inside the proof that a unit left running is stopped: no unproven-workload note and no wait clock are started, and the task completes once the record is back', async () => {
+  const { h, s } = world()
+  try {
+    units(h); const id = h.submit(); const run = h.adapters.tests.runUnit; const tick = () => h.engine.tick(); let first = true
+    h.adapters.tests.runUnit = (...a) => { if (a[0].unit === 'unit-b' && first) { first = false; s.on = false; return { status: null, lost: true } } return run(...a) }
+    assert.ok(await drive(h, tick, () => !s.on)); assert.equal((await tick()).code, ACTIVATION_ENDED); assert.equal(h.ledger.db.prepare("SELECT status FROM test_units WHERE unit_id='unit-b'").get().status, 'running', 'a unit is left running')
+    let proofs = 0; h.adapters.tests.verifyUnitStopped = async () => { proofs += 1; if (proofs === 1) { s.on = false; return { verified: false } } return { verified: true } }
+    s.on = true; assert.ok(await drive(h, tick, () => !s.on), 'the proof was reached'); assert.equal(proofs, 1); const r = await tick(); assert.deepEqual([r.progressed, r.held, r.code], [false, true, ACTIVATION_ENDED])
+    assert.equal(kinds(h, 'test_unit_workload_unverified'), 0, 'no note that the workload is unproven'); assert.equal(n(h, "SELECT COUNT(*) c FROM meta WHERE key LIKE 'unit_wait_since:%'"), 0, 'no wait clock starts'); assert.equal(n(h, 'SELECT COUNT(*) c FROM suspensions'), 0)
+    s.on = true; assert.ok(await drive(h, tick, () => h.ledger.getTask(id).handoff_ready === 1), `completes (${h.ledger.getTask(id).state})`)
+  } finally { h.close() }
+})
+
+test('a record that ends inside a unit that still answers a real exit status: that result counts, no further unit starts while the record is gone, and the task completes afterwards', async () => {
+  const { h, s } = world()
+  try {
+    units(h); const id = h.submit(); const run = h.adapters.tests.runUnit; const tick = () => h.engine.tick(); const started = []; let ended = false
+    h.adapters.tests.runUnit = (...a) => { started.push([a[0].unit, s.on]); if (a[0].unit === 'unit-a' && !ended) { ended = true; s.on = false; return { status: 0, counts: { tests: 1, pass: 1, fail: 0 } } } return run(...a) }
+    assert.ok(await drive(h, tick, () => !s.on), 'the first unit ended the record'); const r = await tick(); assert.deepEqual([r.progressed, r.held, r.code], [false, true, ACTIVATION_ENDED])
+    assert.deepEqual(started, [['unit-a', true]], 'no second unit was started while the record was gone'); assert.deepEqual(h.ledger.db.prepare('SELECT unit_id, status FROM test_units ORDER BY unit_id').all().map((u) => [u.unit_id, u.status]), [['unit-a', 'passed'], ['unit-b', 'pending']])
+    s.on = true; assert.ok(await drive(h, tick, () => h.ledger.getTask(id).handoff_ready === 1), `completes (${h.ledger.getTask(id).state})`); assert.equal(started.filter(([u]) => u === 'unit-a').length, 1, 'the unit that ended with a real status is not run again')
+  } finally { h.close() }
+})
+
 // Fix round P3 (opposite of the cases above): the adapter does NOT come back honest. The activation ends inside the call, the held tick judges nothing, and once the record is back the SAME bad result is judged as always.
 const P3 = {
   'a contaminated worker is reported and replaced': ['worker', 'ensure', () => ({ ok: false, incident: 'worker_contaminated', code: CODE, detail: {} }), () => ({ ok: false, incident: 'worker_contaminated', code: 'WORKER.ATTESTATION_MISMATCH', detail: {} }), { once: true, prepare: (h) => { h.adapters.worker.verifyGolden = async () => ({ read_only: true, sha256: '5'.repeat(64), sealed_sha256: '5'.repeat(64) }); h.adapters.worker.reprovisionOverlay = async () => ({ ok: true }) } },
@@ -195,7 +269,8 @@ const P3 = {
   'a substantive refusal of the issuer invalidates the review': ['issuer', 'review', () => ({ ok: false, code: 'ISSUER.REFUSED' }), () => ({ ok: false, code: 'ISSUER.REFUSED' }), {},
     (h) => n(h, "SELECT COUNT(*) c FROM reviews WHERE status='invalidated'") > 0, (h) => { assert.equal(n(h, "SELECT COUNT(*) c FROM reviews WHERE status='invalidated'"), 1); assert.equal(kinds(h, 'stage_failure'), 1) }],
 }
-for (const [name, [group, method, refusal, badResult, o, done, check]] of Object.entries(P3)) for (const mode of ['engine', 'scheduler']) test(`the result stays bad after the record is back: ${name} (${mode})`, async () => {
+for (const [name, [group, method, refusal, badResult, o, done, check]] of Object.entries(P3)) for (const mode of ['engine', 'scheduler'])
+  test(`the result stays bad after the record is back: ${name} (${mode})`, async () => {
   const { h, s } = world()
   try {
     o.prepare?.(h); h.submit(); const real = h.adapters[group][method]; let seen = 0; let ended = false; let badGiven = 0
@@ -219,7 +294,8 @@ test('uncommitted work: a refused capture after a proven stop keeps the slot hel
   } finally { h.close() }
 })
 
-for (const [method, answer] of [['cleanupGuest', () => ({ verified: false })], ['worktreeState', () => 'unknown']]) test(`the record ends inside the recovery of an orphaned slot (${method}): no attempt is counted, the slot is not given away`, async () => {
+for (const [method, answer] of [['cleanupGuest', () => ({ verified: false })], ['worktreeState', () => 'unknown']])
+  test(`the record ends inside the recovery of an orphaned slot (${method}): no attempt is counted, the slot is not given away`, async () => {
   const { h, s } = world()
   try {
     const id = h.submit(); const stop = h.adapters.worker.terminateSession; let first = true; h.adapters.worker.terminateSession = (...a) => { if (first) { first = false; return { verified: false } } return stop(...a) }

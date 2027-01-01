@@ -392,7 +392,7 @@ test('real handlers: bootInProgress shows a boot in its critical section, and a 
 test('real handlers: a stop decided while a boot is in its critical section waits for it and is pending for the VM that boot started', async () => {
   const W = await world({ boot: false }); const real = W.f.backend.vm; let release; const gate = new Promise((r) => { release = r }); const start = real.start; real.start = async (a) => { await gate; return start(a) }
   let called = false; const w = W.watch({ ...W.h.lifecycle, stop: () => { called = true; return W.h.lifecycle.stop() } }); W.f.knobs.vmStopUnproven = true
-  const boot = W.ensure(); await flush(); await flush(); assert.equal(W.h.lifecycle.bootInProgress(), true); assert.equal(await real.record(), null); await W.drive(w, 0, 75, 146); const tick = W.begin(w, 151); while (!called) await flush(); release(); await tick; await boot
+  const boot = W.ensure(); await flush(); await flush(); assert.equal(W.h.lifecycle.bootInProgress(), true); assert.equal(await real.record(), null); await W.drive(w, 0, 75, 146); const tick = W.begin(w, 151); const limit = Date.now() + 10_000; while (!called && Date.now() < limit) await flush(); const decided = called; release(); assert.equal(decided, true, 'the watch decides the stop while the boot runs'); await tick; await boot
   assert.deepEqual(W.statuses, [STOP_UNPROVEN], 'the stop ended the VM of that boot, unproven: pending for it'); const n = await real.record(); assert.notEqual(n, null); W.f.knobs.vmStopUnproven = false
   await W.drive(w, 156); assert.deepEqual(W.statuses, [STOP_UNPROVEN, null], 'measured gone'); assert.equal(W.stops, 1)
 })
