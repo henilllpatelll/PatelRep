@@ -574,8 +574,9 @@ test('pid reuse (real): cleanup kills a pid created no later than the recorded m
   try {
     await waitFor(() => { const t = readProcessTableSync(); return !PROCESS_FACTS_SUPPORTED || (t.ok && [later, earlier, unrecorded].every((c) => t.procs.some((p) => p.pid === c.pid))) }, 30_000)
     cleanup(fx(), [later.pid], Date.now() - 60_000) // recorded BEFORE it existed: here its pid stands for a reused one
-    assert.equal(alive(later.pid), PROCESS_FACTS_SUPPORTED, PROCESS_FACTS_SUPPORTED ? 'a process created after the recorded moment was NOT killed' : 'off Windows cleanup kills as before')
     cleanup(fx(), [earlier.pid], Date.now() + 60_000); await waitFor(() => !alive(earlier.pid), 15_000, () => 'the process created before the recorded moment was not killed')
+    // a killed child stays visible to process.kill(pid, 0) until its parent has collected it: off Windows wait for the death of `later`; on Windows ask only after `earlier` is seen dead, not right after the kill
+    if (PROCESS_FACTS_SUPPORTED) assert.equal(alive(later.pid), true, 'a process created after the recorded moment was NOT killed'); else await waitFor(() => !alive(later.pid), 15_000, () => 'off Windows cleanup kills as before')
     cleanup(fx(), [unrecorded.pid]); await waitFor(() => !alive(unrecorded.pid), 15_000, () => 'without a recorded moment the process was not killed')
   } finally { for (const c of [later, earlier, unrecorded]) c.kill() } // the test's own child handles: never a pid that was proven dead and may be another process by now
 })
