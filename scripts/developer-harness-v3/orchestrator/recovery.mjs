@@ -13,6 +13,7 @@ import { Ledger } from './ledger/ledger.mjs'
 import { armHeldExclusion, checkExclusion } from './exclusion/trusted-exclusion.mjs'
 import { isPolicyAuthority } from './live/policy-authority.mjs'
 import { preserveWorkerWide } from './worker-custody.mjs'
+import { ACTIVATION_ENDED, activationEnded } from './suspension.mjs'
 import { superviseOrphan } from './recovery-supervisor.mjs' // Gamma S11 (a module cycle: used only at call time)
 
 /**
@@ -80,6 +81,7 @@ export async function reconcileSlot(e, { reason = 'HOST_RESTARTED', taskId = nul
   // the supersession below starts a new fencing epoch: the checkpoint preserved before the stop is CARRIED into it (persistCheckpoint `carry`: the worktree is gone with the stopped VM, the checkpoint holds it)
   if (preservedBeforeStop) { const p = L.latestCheckpoint(holder.task_id, { verifiedOnly: true }); cap = { files: 0, snapshot: null, quarantined: [], workerHead: p?.payload?.worker_head_sha ?? null, worktree: 'missing', commits: null }; L.recordRecovery(holder.task_id, 'work_preserved_before_worker_stop', { basis, checkpoint: p?.checkpoint_id ?? null }) }
   else if (live && cap?.error && basis === 'worker_stop') L.recordRecovery(holder.task_id, 'work_retained_on_worker_disk', { code: cap.error.slice(0, 60), note: 'NOT preserved by the controller: kept on the stopped worker\'s disk; the worker refuses every boot over it until it is preserved or the owner releases it' })
+  if (cap?.error && activationEnded(e)) return { cleared: false, code: ACTIVATION_ENDED, decision: d.action } // the capture was refused, not the work lost: superseded only once it can be read again
   e.hook('before_lease_supersede', { taskId: holder.task_id })
   const r = L.supersedeLease({ guestCleanupVerified: verified, reason: lc, leaseId: holder.lease_id, alsoOnSuperseded: () => {
     if (!cap) return null

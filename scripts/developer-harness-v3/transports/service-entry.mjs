@@ -5,17 +5,20 @@
 //   3. SIGNED POLICY     verifyAcceptedSignedPolicy (never an older revision; writes nothing) + the owner's revision pin, then liveAuthorityFromPolicy for the two supervisor roles;
 //   4. RUNTIME           validateRuntime against the policy's runtime pin (Node, executable digest, options, environment names and executable-resolution values, closure);
 //   5. FENCES, CUSTODY   both durable generation fences exist, are valid and are bound to the policy's generation authority and ledger identity (read-only check); the worker custody journal loads (serveSupervisors);
-//   6. SERVE             serveSupervisors (the policy-pinned native pipe helper admits only the controller account), and ONLY THEN the accepted policy revision is committed (service-common.mjs holdService). A failed commit closes
+//   6. ACTIVATION        every operation needs the owner's current activation record, asked by this account itself (activation-guard.mjs openAdmission); without one the service runs and refuses every request;
+//   7. SERVE             serveSupervisors (the policy-pinned native pipe helper admits only the controller account), and ONLY THEN the accepted policy revision is committed (service-common.mjs holdService). A failed commit closes
 //                        what was served and refuses: a refused start never advances the stored revision, and a served start always has.
-// Everything the process reads or writes lives under ONE account root named in the config (`<profile>\AppData\Local\PatelRep\dh3`, doc 78) in `service\`: the signed policy, its accepted-revision state, the two fence
+// Everything the process reads or writes lives under ONE account root named in the config (`<profile>\AppData\Local\PatelRep\dh3`, doc 78) in `service\`: the signed policy, its accepted-revision state, the order state of the activation records, the two fence
 // stores, the custody journal, the status file and the host scratch directories. Nothing in the config chooses one of those paths. This entry never creates a directory except in `init-custody` and never overwrites
 // state: `init-custody` and `init-fences` refuse an existing store.
 // STATUS FILE: Task Scheduler gives the process no usable stdin/stdout, so `service\status.json` (bounded, fixed keys, a fixed code) records serving / refused / stopped. It is written only when `service\` already exists as a
 // real directory (a wrong root never makes directories), best effort (a status that cannot be written never changes what was decided), and a hard stop by Task Scheduler leaves `serving` behind: read it with its pid.
+// `serving` with a code (SUPERVISOR.STOP_UNPROVEN) means the activation watch (supervisor/activation-watch.mjs) stopped the worker because the activation record ended and has not yet proven the end of the VM; `serving` with no code means
+// that the WATCH has nothing pending (it does not say that no stop anywhere is unproven); `stopped` replaces an earlier code.
 // SESSION PLANNING AND ATTESTATION FACTS HAVE NO PRODUCTION IMPLEMENTATION (gate G-LIVE-ADAPTER): the backend this entry composes answers `plan` with `{ok:false, code:'SUPERVISOR.PLAN_NOT_COMPOSED'}` and
 // `attestationFacts` with null. supervisor-handlers.mjs refuses both before anything runs (run_unit: `B.plan` not ok -> certain refusal with that code; worker_attestation: facts not a plain record ->
 // WORKER.ATTESTATION_FACTS_UNAVAILABLE), so a served process can start the VM but can plan no session and attest nothing until a reviewed implementation replaces these two functions.
-// Test seams (`deps`: backend, launcher, endpointFor, clock) are parameters of the functions below, never configuration keys; supervisor-main.mjs passes none. Residuals stated: the config file's own location and ACL are the
+// Test seams (`deps`: admission, backend, launcher, endpointFor, clock) are parameters of the functions below, never configuration keys; supervisor-main.mjs passes none. Residuals stated: the config file's own location and ACL are the
 // owner's (this process reads it, it does not prove who wrote it); the environment a scheduled S4U logon gives the process is UNVERIFIED until `measure` has run under the task; administrators can still replace
 // anything under the account root or the installed code; nothing here pins the .NET runtime of the native helpers.
 import { lstatSync, mkdirSync, rmSync } from 'node:fs'
@@ -24,6 +27,7 @@ import { hostCollectors } from '../infra/accounts.mjs'
 import { layout } from '../infra/layout.mjs'
 import { DurableBrokerFence, readDurableFence } from '../orchestrator/exclusion/broker-fence-store.mjs'
 import { validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
+import { openAdmission } from './activation-guard.mjs'
 import { LIMITS, V3_ROOT, exactKeys, fixedCode, holdService, loadPolicyForRoles, measureService, plain, readStrictJsonFile, realDir, rootProblem, runServiceMain, strictConfigProblem, verifyAccountRoot, verifyConfigFile, writeServiceStatus } from './service-common.mjs'
 import { SUPERVISOR_ROLES, serveSupervisors } from './supervisor/supervisor-service.mjs'
 import { WorkerCustody } from './supervisor/worker-custody.mjs'
@@ -35,7 +39,7 @@ export const SERVICE_STATUS_SCHEMA = 'patelrep.developer-harness-v3.supervisor-s
 export const SERVICE_MODES = Object.freeze(['serve', 'measure', 'init-custody', 'init-fences'])
 const REQUIRED = Object.freeze(['policy_pin', 'root', 'schema', 'unit_plan', 'version', 'vm', 'worker_id'])
 const OPTIONAL = Object.freeze(['measure_closure_paths', 'policy_bootstrap'])
-const DEPS = Object.freeze(['backend', 'checkIntervalMs', 'clock', 'collect', 'endpointFor', 'launcher'])
+const DEPS = Object.freeze(['admission', 'backend', 'checkIntervalMs', 'clock', 'collect', 'endpointFor', 'launcher'])
 const WORKER_ID = /^[a-z0-9][a-z0-9-]{0,31}$/
 
 /**
@@ -55,7 +59,7 @@ function ownConfigProblem({ worker_id: worker, vm, unit_plan: plan }) {
 export function servicePaths(root, platform = process.platform) {
   const J = platform === 'win32' ? path.win32.join : path.posix.join
   const dir = J(root, 'service')
-  return Object.freeze({ root, dir, policy: J(dir, 'policy.json'), policyState: J(dir, 'policy-state.json'), custody: J(dir, 'custody.json'), status: J(dir, 'status.json'), measure: J(dir, 'measure.json'),
+  return Object.freeze({ root, dir, policy: J(dir, 'policy.json'), policyState: J(dir, 'policy-state.json'), activationState: J(dir, 'activation-state.json'), custody: J(dir, 'custody.json'), status: J(dir, 'status.json'), measure: J(dir, 'measure.json'),
     sealed: J(dir, 'golden-sealed.json'), host: J(dir, 'host'), hostDirs: Object.freeze([J(dir, 'host', 'jobs'), J(dir, 'host', 'candidates')]),
     fences: Object.freeze({ worker_supervisor: J(dir, 'fence-worker_supervisor.json'), review_supervisor: J(dir, 'fence-review_supervisor.json') }) })
 }
@@ -115,10 +119,11 @@ async function serve({ config, trustRoot, deps, P, refuse }) {
     try { backend = composeBackend({ authority: A, config, P }) } catch { return refuse('SERVICE.BACKEND_REFUSED') }
     try { const g = await backend.vm.golden(); const h = g?.path && g.sealed_sha256 ? await backend.vm.hashFile(g.path) : null; if (!g || g.sealed_sha256 !== A.workerPin.image_sha256 || h !== A.workerPin.image_sha256) return refuse('SERVICE.GOLDEN_NOT_POLICY_IMAGE') } catch { return refuse('SERVICE.GOLDEN_NOT_POLICY_IMAGE') }
   }
+  const adm = deps.admission ? { ok: true, admission: deps.admission } : openAdmission({ loaded: L.loaded, authority: A, trustRoot, P }); if (!adm.ok) return refuse(adm.code)
   // M1: the policy's expiry is enforced while serving: `notAfter` makes expiryGuard refuse every operation after it, before a handler runs, and holdService closes the services.
   const expiresAt = L.loaded.policy.signed.expires_at; const clock = deps.clock ?? Date.now // the REAL clock: expiryGuard refuses explicitly, so no MAX timestamp can reach a journal
-  const s = await serveSupervisors({ authority: A, backend, testPlan: config.unit_plan, fenceFiles: P.fences, custodyFile: P.custody, acceptance: null, launcher: deps.launcher ?? null, clock, notAfter: expiresAt,
-    ...(deps.endpointFor ? { endpointFor: deps.endpointFor } : {}) })
+  const s = await serveSupervisors({ authority: A, admission: adm.admission, backend, testPlan: config.unit_plan, fenceFiles: P.fences, custodyFile: P.custody, acceptance: null, launcher: deps.launcher ?? null, clock, notAfter: expiresAt,
+    status: (code) => writeStatus(P, 'serving', code, L.loaded.policy.revision), ...(deps.endpointFor ? { endpointFor: deps.endpointFor } : {}) })
   if (!s.ok) return refuse(String(s.code ?? '').startsWith('CUSTODY.') ? `SERVICE.CUSTODY_REFUSED:${s.code}` : `SERVICE.SERVE_REFUSED:${s.code}`)
   const held = await holdService({ served: s, loaded: L.loaded, status: (...a) => writeStatus(P, ...a), refuse, clock, checkIntervalMs: deps.checkIntervalMs }) // ONLY NOW the stored revision advances
   return held.ok ? Object.freeze({ ...held, handlers: s.handlers }) : held

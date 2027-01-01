@@ -4,14 +4,14 @@
 // recovery management, notification — is plain code with injected clocks and adapters. A finished session NEVER completes a task; D3.4 ends at a verified
 // delivery HANDOFF (`handoff_ready`), because publishing, CI, staging and merging belong to D3.6+.
 //
-// MODE: only `simulated` exists in D3.4. `live` refuses to construct until every activation gate in activation-gates.mjs is closed.
+// MODE: only `simulated` exists in D3.4. `live` refuses to construct until the first milestone is active (milestone-state.mjs: its gates and a current owner-signed record).
 import { admit } from '../runtime/resource-governor.mjs'
 import { GOVERNOR_DEFAULTS, admitAiWork, lifecycleFor } from '../runtime/subscription-governor.mjs'
 import { enqueueOutbox, claimOutbox, ackOutbox, retryEligible } from './ledger/intents.mjs'
 import { routeStage } from './routing.mjs'
 import { RENEWAL_DEFAULTS } from './context-renewal.mjs'
 import { RETRY_DEFAULTS } from './ledger/intents.mjs'
-import { liveExecutionAllowed } from './activation-gates.mjs'
+import { START_MILESTONE, milestoneActive, milestoneState, refusalsOf } from './milestone-state.mjs'
 import path from 'node:path'
 import { Ledger } from './ledger/ledger.mjs'
 import { liveAssemblyAttestation } from './live/live-assembly.mjs'
@@ -21,7 +21,7 @@ import { reconcileSlot } from './recovery.mjs'
 import { unitFloorReady } from './test-units.mjs'
 import { pendingIncident, resetTermination, superviseIncident, superviseOrphan } from './recovery-supervisor.mjs'
 import { dependencyStep, sweepDependencyBasis } from './dependency-basis.mjs'
-import { TECH_DEFAULTS, budgetExceeded, classifyBlocker, resumeSuspended, sessionsUsed, suspendTechnically, suspensionAllowsRun } from './suspension.mjs'
+import { ACTIVATION_ENDED, TECH_DEFAULTS, activationWait, budgetExceeded, classifyBlocker, resumeSuspended, sessionsUsed, suspendTechnically, suspensionAllowsRun } from './suspension.mjs'
 
 export const ENGINE_DEFAULTS = Object.freeze({ cliVersion: '2.1.331', leaseTtlMs: 35 * 60_000, /* >= the 30-minute work-unit ceiling + margin: a unit must never outlive its lease */ maxUnitsPerStage: 40, renewal: RENEWAL_DEFAULTS, retry: RETRY_DEFAULTS, technical: TECH_DEFAULTS,
   resourceRecheckMs: 30_000, subscriptionRecheckMs: 15 * 60_000, networkRecheckMs: 60_000 })
@@ -38,22 +38,28 @@ export function extraUsageStaleButOff(gov, now, ttl = GOVERNOR_DEFAULTS.extra_us
 
 /** The real live admission (module-private: nothing outside this module can replace it). */
 function admitRealLive({ adapters, ledger, mode }) {
-  const g = liveExecutionAllowed()
-  if (mode !== 'live' || !g.allowed) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${g.open.length} activation gates open`)
-  const att = liveAssemblyAttestation(adapters)
+  const att = liveAssemblyAttestation(adapters) // null for anything but a real assembly: then no activation source exists and the real register refuses first
+  const refusals = refusalsOf(milestoneState(START_MILESTONE, att?.activation))
+  if (mode !== 'live' || refusals.length) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${refusals.join() || 'MODE_NOT_LIVE'}`)
   if (!att || !isLiveEngineAdapters(adapters) || adapters.simulated !== false) throw new Error('ENGINE.LIVE_ADAPTERS_NOT_ASSEMBLED')
   const lf = ledger?.file ?? null
   if (Ledger.isTempLedgerPath(lf)) throw new Error('ENGINE.LIVE_LEDGER_IS_FIXTURE')
   if (att.ledgerFile !== path.resolve(String(lf))) throw new Error('ENGINE.ASSEMBLY_NOT_FOR_THIS_LEDGER')
 }
 
+/** Is the milestone this engine was admitted under still active, under the activation source of ITS assembly? (module-private like admitRealLive: the exact Engine never asks anything else) */
+const realActivationHolds = ({ adapters }) => milestoneActive(START_MILESTONE, liveAssemblyAttestation(adapters)?.activation)
+
 export class Engine {
+  #binding = null
   /**
    * V3 activation (Track C, INT-03) — live admission. A live engine runs ONLY the adapter set of the REAL live assembly (live/live-assembly.mjs `assembleLive`), bound to THIS ledger, under the REAL activation
    * register; there is no test branch, no register taken from an attestation and no temporary-ledger exception here. Order matters: the real gates refuse first, whatever was passed. (The inert end-to-end tests
    * use a subclass in tests/support/inert-live-assembly.mjs that replaces this static method; a boundary test confines Engine subclasses to tests.)
    */
   static admitLive(o) { return admitRealLive(o) }
+  /** The same question for a test subclass (tests/support only), which brings its own answer as it brings its own admission. */
+  static activationHolds(o) { return realActivationHolds(o) }
   constructor({ ledger, policy, adapters, cfg = {}, rng = Math.random, hook = null, snapshotRoot, mode = 'simulated' }) {
     // Gamma C-2 (A-14 engine half): the PRODUCTION admission is not overridable. The exact Engine always runs the module-private real admission (a reassigned static changes nothing); a subclass (tests/support only,
     // boundary-confined) may bring its own admission but can never run a REAL live assembly — those adapters are refused before its admission is consulted, so test admission never reaches a real port.
@@ -62,9 +68,20 @@ export class Engine {
       else { if (liveAssemblyAttestation(adapters) !== null) throw new Error('ENGINE.REAL_ASSEMBLY_REQUIRES_EXACT_ENGINE'); new.target.admitLive({ adapters, ledger, mode }) }
     }
     else if (adapters?.simulated !== true) throw new Error('ENGINE.SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS')
+    this.#binding = Object.freeze({ simulated: mode === 'simulated', target: new.target, adapters })
     Object.assign(this, { ledger, policy, adapters, rng, hookFn: hook, snapshotRoot, mode, cfg: { ...ENGINE_DEFAULTS, ...cfg, renewal: { ...RENEWAL_DEFAULTS, ...(cfg.renewal ?? {}) }, retry: { ...RETRY_DEFAULTS, ...(cfg.retry ?? {}) }, technical: { ...TECH_DEFAULTS, ...(cfg.technical ?? {}) } } })
   }
   hook(name, ctx = {}) { this.hookFn?.(name, ctx) }
+  /**
+   * Doc 94 §7 test 5: the admission above is asked once, a record can end at any time after it. Asked again before every tick, round, admission and before any failure is charged (suspension.mjs activationEnded).
+   * Simulated engines need no activation; an answer that cannot be given is "no". This decides only waiting and bookkeeping: whether an operation may run is decided by its port, on every call.
+   */
+  activationHolds() {
+    const b = this.#binding; if (b?.simulated === true) return true
+    try { return (b.target === Engine ? realActivationHolds(b) : b.target.activationHolds(b)) === true } catch { return false }
+  }
+  /** What a tick answers while the activation has ended: no task is touched, no orphan is probed, nothing is counted; it asks again after the recheck time. */
+  activationHold() { return { progressed: false, held: true, code: ACTIVATION_ENDED, next_wakeup: this.ledger.now() + this.cfg.resourceRecheckMs } }
   /** Leases this controller process is running right now (the parallel scheduler); every OTHER live lease is an orphan of a dead controller or a crashed session. */
   inflight = new Set()
   /** Work slots (heavy tests) the scheduler holds for a task while its step runs: the task's own work is not counted against itself at admission. */
@@ -101,6 +118,7 @@ export class Engine {
     const L = this.ledger; const A = this.adapters; const now = L.now(); const t = L.getTask(taskId)
     if (t.cancelled) return { ok: false, kind: 'cancelled', codes: ['TASK.CANCELLED'] }
     if (this.cancelRequested.has(taskId)) return { ok: false, kind: 'wait', state: 'waiting_resources', reason: 'HOST_UNRESPONSIVE', eligible_at: now + this.cfg.resourceRecheckMs, codes: ['WATCHDOG.STEP_CEILING'] } // cooperative: stop at THIS boundary
+    if (!this.activationHolds()) return { ok: false, ...activationWait(this) } // the running session stops at THIS boundary, nothing new starts
     if (!L.requirementsIntact(taskId)) return { ok: false, kind: 'blocked', reason: 'OWNER_DECISION_REQUIRED', codes: ['TASK.REQUIREMENTS_TAMPERED'] }
     // D3.5: slots are per task. `own` = the asker's OWN live lease (continuing a session it holds); any other occupancy counts against the slot capacity (default 1 = the D3.4 single slot).
     const mine = L.leaseOfTask(taskId); const own = !!ownLease && !!mine && mine.lease_id === ownLease.lease_id && mine.state === 'active'
@@ -215,6 +233,7 @@ export class Engine {
   async #tick() {
     const L = this.ledger; const now = L.now()
     await this.deliverOutbox()
+    if (!this.activationHolds()) return this.activationHold()
     // recovery of an unverified/orphaned slot comes first: no new session may start while the old one is not proven dead. Since D3.5 this is task-scoped (every live lease this
     // controller is not itself running is an orphan, reconciled on its own); the sequential engine keeps the D3.4 rule that nothing else advances while any slot is stuck.
     const stuck = await this.reconcileOrphans({ reason: 'WORKER_TERMINATED' })
@@ -225,7 +244,7 @@ export class Engine {
       const r = await this.advance(row.task_id)
       if (r.progressed) return { progressed: true, task_id: row.task_id, action: r.action }
     }
-    return { progressed: false, next_wakeup: this.nextWakeup() }
+    return this.activationHolds() ? { progressed: false, next_wakeup: this.nextWakeup() } : this.activationHold()
   }
 
   /** D3.5 F2: withdraw what a changed dependency basis invalidated (all tasks, to a fixed point). @returns {string[]} the tasks newly withdrawn. */

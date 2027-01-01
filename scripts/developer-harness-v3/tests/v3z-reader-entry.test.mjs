@@ -2,6 +2,7 @@
 // and never made by `serve`, the custody rule of the signing key, observe_main ANSWERED and signed by the reader's own key, and the policy's expiry on both surfaces.
 // Synthetic signed policies, a stub of the native pipe helper and a GitHub double only: no account, credential, pipe helper binary, network or installed root is involved, and no gate is closed by this file.
 // The scenarios that serve run in a CHILD process of this very file (argv[2] === 'v3z-child') with a minimal environment: the signed runtime pin names exactly that process, so the real runtime validation runs unchanged.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, sign } from 'node:crypto'
@@ -28,7 +29,7 @@ import { exportEvidence, initReader, measureReader, readerConfigProblem, readerK
 import { loadPolicyForRoles } from '../transports/service-common.mjs'
 import { prepareAcceptanceGrant } from './support/acceptance-grant.mjs'
 import { ADM, BASE, CONFIG, KEY_ID, MAIN, REPO, RUN, URLS, ace, fakeCollect, github, pfDir, readerFixture } from './support/reader-fixture.mjs'
-import { sid } from './support/signed-policy.mjs'
+import { M1_ACCOUNTS, M1_ROLE_NAMES, sid } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CHILD = process.argv[2] === 'v3z-child'
@@ -151,22 +152,37 @@ SCENARIOS.answers = async () => {
   const calls = [call('observe_main')]; const g = grantFor(f, 'G-INTENT-EVALUATOR', calls); const o = await accept(f, g, calls); assert.deepEqual([o.complete, o.sid, o.calls], [true, RUN, [['observe_main', 'answered', null]]], JSON.stringify(o.calls))
   const v = verifyRemoteObservation(o.bodies[0].observation, { policy: f.signed.policy, now: Date.now() }); assert.equal(v.ok, true, JSON.stringify(v.problems)); assert.equal(o.bodies[0].observation.signature.key_id, KEY_ID)
   const p = o.bodies[0].observation.payload; assert.deepEqual([p.subject, p.state, p.details.sha, p.policy_revision, p.reader_identity], ['ref:main', 'present', MAIN, f.signed.revision, 'delivery_verifier']); assert.ok(f.seen.includes(`GET /repos/${REPO}/git/ref/heads/main`), 'read by the reader itself')
-  const mc = [call('read_merge_strategy')]; const m = await accept(f, grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc), mc); assert.equal(m.complete, true, JSON.stringify(m.calls)); assert.equal(m.bodies[0].settings.default_branch, 'main')
-  assert.equal((await accept(f, grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc), mc, f.RD)).complete, false, 'the controller-facing endpoint never admits the acceptance principal')
+  const mc = [call('read_merge_strategy')]; const m = await accept(f, grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc), mc); assert.deepEqual(m.calls, [['read_merge_strategy', 'refused', 'MILESTONE.ABOVE_CEILING']], 'a gate of a later milestone')
+  assert.equal((await accept(f, grantFor(f, 'G-INTENT-EVALUATOR', calls), calls, f.RD)).complete, false, 'the controller-facing endpoint never admits the acceptance principal')
   await s.close(); s = await start(f); assert.equal(s.ok, true); assert.deepEqual((await accept(f, g, calls)).calls, [['observe_main', 'refused', 'ACCEPTANCE.CALL_REPLAYED']], 'used before the restart'); await s.close()
   for (const x of ['', '-wal', '-shm']) rmSync(`${f.P.state.acceptance}${x}`, { force: true }); assert.equal((await start(f)).code, 'SERVICE.READER_NOT_INITIALIZED:acceptance', 'a lost store never makes a used grant usable again')
   // without the owner's baseline there is no acceptance surface at all
   const n = fixture({ baseline: false }); const t = await start(n); assert.equal(t.ok, true, JSON.stringify(t)); assert.equal(t.acceptance, null); assert.equal((await accept(n, grantFor(n, 'G-INTENT-EVALUATOR', calls), calls)).complete, false); await t.close()
 }
 
+const m1Policy = (without = null) => ({ fixture: { accounts: { controller_sid: M1_ACCOUNTS.controller_sid, roles: Object.fromEntries(Object.entries(M1_ACCOUNTS.roles).filter(([r]) => r !== without)) } } })
+const policyRoles = (f) => Object.keys(f.signed.policy.contract.live_authority.accounts.roles).sort()
+SCENARIOS.m1 = async () => {
+  // doc 94 D6 (step 5f A1): the reader initialises, starts and ANSWERS under the policy of M1 (the 15 roles, none of the three above the ceiling)
+  const f = fixture({ policy: m1Policy() }); const roles = policyRoles(f); assert.deepEqual(roles, [...M1_ROLE_NAMES], 'the policy used has exactly the 15 roles of M1'); for (const r of ['merge', 'production_release', 'production_recovery']) assert.equal(roles.includes(r), false, r)
+  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); assert.notEqual(s.acceptance, null)
+  const calls = [call('observe_main')]; const o = await accept(f, grantFor(f, 'G-INTENT-EVALUATOR', calls), calls); assert.deepEqual([o.complete, o.sid, o.calls], [true, RUN, [['observe_main', 'answered', null]]], JSON.stringify(o.calls)); await s.close()
+}
+SCENARIOS.m1missing = async () => {
+  // step 5f A2: the reader's own account (within M1) is not provisioned: not the ceiling but the missing account refuses, at the start AND at the initialisation, and nothing is made or stored
+  const f = fixture({ init: false, policy: m1Policy('delivery_verifier') }); const roles = policyRoles(f); assert.equal(roles.length, 14); assert.equal(roles.includes('delivery_verifier'), false)
+  const want = 'SERVICE.LIVE_AUTHORITY_REFUSED:CUSTODY.ROLE_NOT_PROVISIONED:delivery_verifier'
+  assert.deepEqual(await start(f), { ok: false, code: want }); assert.equal(existsSync(f.P.policyState), false, 'nothing stored'); assert.equal(existsSync(f.P.stateDir), false, 'no state made')
+  assert.deepEqual(initIt(f), { ok: false, code: want }); assert.equal(existsSync(f.P.stateDir), false, 'no state made by the initialisation either')
+}
 SCENARIOS.evidence = async () => {
   // evidence: the service's own rows in one file, also while it serves; it needs no policy and no owner root, changes nothing, and never makes a store
   const f = fixture({ init: false }); const { P } = f; const d = path.join(pfDir(f.tmp), 'PatelRep', 'dh3-service'); mkdirSync(d); const cfg = path.join(d, 'reader.json'); writeFileSync(cfg, JSON.stringify(f.config))
   const out = () => runReader([cfg, 'evidence'], { readTrustRoot: () => { throw new Error('not read') }, deps: f.deps }); const missing = { exit: 2, code: 'SERVICE.READER_NOT_INITIALIZED:acceptance' }
   assert.deepEqual(await out(), missing); assert.deepEqual([existsSync(P.stateDir), existsSync(P.evidence)], [false, false], 'nothing was made')
   assert.equal(initIt(f).ok, true); const none = await out(); assert.deepEqual([none.exit, none.out.rows], [0, []])
-  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); const calls = [call('observe_main')]; const mc = [call('read_merge_strategy')]; const g = grantFor(f, 'G-INTENT-EVALUATOR', calls); const m = grantFor(f, 'G-MERGE-STRATEGY-VERIFIED', mc)
-  assert.equal((await accept(f, g, calls)).complete, true); assert.equal((await accept(f, m, mc)).complete, true); const e = await out(); assert.equal(e.exit, 0, JSON.stringify(e)); assert.deepEqual(read(P.evidence), e.out)
+  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); const calls = [call('observe_main')]; const g = grantFor(f, 'G-INTENT-EVALUATOR', calls); const m = grantFor(f, 'G-INTENT-EVALUATOR', calls)
+  assert.equal((await accept(f, g, calls)).complete, true); assert.equal((await accept(f, m, calls)).complete, true); const e = await out(); assert.equal(e.exit, 0, JSON.stringify(e)); assert.deepEqual(read(P.evidence), e.out)
   assert.deepEqual([e.out.schema, e.out.version, e.out.account], ['patelrep.developer-harness-v3.reader-acceptance-rows', 1, 'dh3-reader']); assert.deepEqual(e.out.rows.map((r) => [r.grant_id, r.call_index, r.outcome]), [g, m].map((x) => [x.grant.grant_id, 0, 'answered']).sort((a, b) => (a[0] < b[0] ? -1 : 1)), 'the rows of every grant')
   assert.ok(!readFileSync(P.evidence, 'utf8').includes(MAIN), 'digests and codes only, never an answer')
   assert.equal(read(P.status).state, 'serving', 'the export leaves the status of the serving process alone'); assert.deepEqual((await accept(f, g, calls)).calls, [['observe_main', 'refused', 'ACCEPTANCE.CALL_REPLAYED']], 'the service goes on, and a used call stays used')
@@ -179,7 +195,8 @@ SCENARIOS.evidence = async () => {
 SCENARIOS.noledger = async () => {
   // the reader's issuer over the object that is no ledger: an operation that needs the ledger refuses (never an answer, never an exception), and a git fact is not composed either
   const f = fixture(); const git = createReaderGitFacts({ candidate: () => ({ ok: false, code: 'FACTS.NOT_COMPOSED' }) })
-  const asm = assembleReader({ config: { repository: REPO, appId: 123, installationId: 77, privateKeyFile: f.P.appKey, policyPin: f.signed.revision, account: 'dh3-reader' }, keyHandle: accountKeyHandle({ keyDir: f.keyDir, keyId: KEY_ID }), stateDir: f.P.stateDir, clientVerifier: { verify: async () => ({ ok: true }) }, fetchImpl: github([]) }); assert.equal(asm.ok, true, JSON.stringify(asm.problems))
+  const asm = assembleReader({ admission: OPEN, config: { repository: REPO, appId: 123, installationId: 77, privateKeyFile: f.P.appKey, policyPin: f.signed.revision, account: 'dh3-reader' }, keyHandle: accountKeyHandle({ keyDir: f.keyDir, keyId: KEY_ID }), stateDir: f.P.stateDir, clientVerifier: { verify: async () => ({ ok: true }) }, fetchImpl: github([]) }); assert.equal(asm.ok, true, JSON.stringify(asm.problems))
+  assert.equal((await asm.mergeSettings({})).default_branch, 'main', 'the merge settings as THIS assembly reads them (their acceptance gate is above the ceiling)')
   const issuer = asm.createIssuer({ policy: f.signed.policy, keyDir: f.keyDir, ledger: unreadableLedger(), storeFile: f.P.state.issuer, gitFacts: git, revocationWitness: new RevocationWitness(f.P.state.witness) })
   try {
     assert.equal((await asm.refresh()).ok, true); assert.equal((await issuer.handle('observe_main', {})).ok, true)
@@ -233,6 +250,7 @@ const runChild = (name) => {
 test('reader start: the refusal ORDER, one fixed code per stage, no state made by serve, the revision stored only after serving', () => runChild('order'))
 test('reader init: the state is made once, all or none, from the signed policy; nothing existing is completed or replaced', () => runChild('init'))
 test('reader answers: observe_main answered and signed by the reader\'s own key; a used grant stays used after a restart and after a lost store', () => runChild('answers'))
+test('reader under the policy of M1 (15 roles, none above the ceiling): initialises, starts and answers; without its own account (within M1) start and init refuse with that code (doc 94 D6)', () => { runChild('m1'); runChild('m1missing') })
 test('reader evidence: the service\'s own rows of every grant, while serving and after; no store is made and none is changed', () => runChild('evidence'))
 test('reader without a ledger: every issuer operation that needs one refuses, observe_main does not', () => runChild('noledger'))
 test('reader expiry: both surfaces refuse from the policy\'s expiry on, and the service closes', () => runChild('expiry'))

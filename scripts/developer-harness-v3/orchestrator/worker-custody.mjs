@@ -9,6 +9,7 @@
 // work, an unsafe history, an unknown task) places a durable WORKER HOLD — the worker itself then refuses every boot and reprovision over that work — and records it on every affected task, truthfully.
 // The simulated worker has no custody journal: its overlay never held the commits (sim-adapters.mjs), so simulation keeps the per-task preservation of the incident task only (explicitly `simulated`).
 import { captureWork, persistCheckpoint } from './preserve.mjs'
+import { activationEnded } from './suspension.mjs'
 
 const TRANSIENT = /(^|:)(SUPERVISOR\.(SESSION_ACTIVE|TESTS_ACTIVE|ACCEPTANCE_WINDOW_ACTIVE)|LIVE\.TRANSPORT_FAILED|ADAPTER\.TRANSPORT_FAILED|LIVE\.PORT_MISSING:.*|GENERATION\.[A-Z_]+)$/ // a transport failure (also wrapped by a capture) waits; a content refusal holds
 const SESSION_STAGES = Object.freeze(['planning', 'implementing', 'fixing'])
@@ -35,7 +36,7 @@ export async function preserveWorkerWide(e, { reason, initiator = null }) {
     return { ok: true, simulated: true, preserved: [] }
   }
   let inv = null; try { inv = await g.hostedWorktrees() } catch { inv = null }
-  if (!inv?.ok || !Array.isArray(inv.tasks) || !(inv.prior === null || Array.isArray(inv.prior?.unpreserved))) { const code = String(inv?.code ?? 'CUSTODY.INVENTORY_UNAVAILABLE'); return { ok: false, transient: TRANSIENT.test(code), code, failures: [{ task_id: initiator ?? '-', code }], preserved: [] } }
+  if (!inv?.ok || !Array.isArray(inv.tasks) || !(inv.prior === null || Array.isArray(inv.prior?.unpreserved))) { const code = String(inv?.code ?? 'CUSTODY.INVENTORY_UNAVAILABLE'); return { ok: false, transient: activationEnded(e) || TRANSIENT.test(code), code, failures: [{ task_id: initiator ?? '-', code }], preserved: [] } }
   const failures = []; const preserved = []
   // Gamma S9 (N1): an empty CURRENT inventory proves nothing about the disk. Work an ENDED instance left unpreserved (a stop, a lost or unverified VM, a supervisor restart) is still on it, the worker refuses
   // every boot and reprovision over it, and only the OWNER can release it: each such task is a PERMANENT preservation failure (a durable hold and a record on that task), never "preserved", never a resolved hold
@@ -56,7 +57,8 @@ export async function preserveWorkerWide(e, { reason, initiator = null }) {
     preserved.push({ task_id: h.task_id, checkpoint_digest: claim.checkpoint_digest, checkpoint_id: cp?.checkpoint_id ?? null })
   }
   if (failures.length) {
-    const transient = failures.every((f) => TRANSIENT.test(f.code))
+    const transient = activationEnded(e) || failures.every( // a refusal after the activation ended says nothing about the work: never a durable hold
+     (f) => TRANSIENT.test(f.code))
     if (!transient) holdWorker(e, { reason, failures, initiator })
     return { ok: false, transient, code: failures[0].code, failures, preserved }
   }

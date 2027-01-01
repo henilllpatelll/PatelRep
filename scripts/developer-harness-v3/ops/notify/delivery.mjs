@@ -17,6 +17,7 @@
 //   configuration (403 / 404)       transport config_rejected: rows parked, getMe probe, then ONE real half-open send decides
 //   permanent content rejection (400)  that row only: ONE minimal fixed-text fallback notice (event id + kind label + "see the dashboard"), then, if that is rejected too, `undeliverable` — a persistent,
 //                                   ACTIONABLE status on the dashboard; an unchanged invalid request is never retried
+import { activationLabel } from '../../orchestrator/milestone-state.mjs'
 import { looksSensitive } from '../redact.mjs'
 import { formatNotification, formatMinimalNotice } from './format.mjs'
 import { classify, SUMMARY_JOBS } from './policy.mjs'
@@ -39,9 +40,10 @@ const withTimeout = (p, ms) => new Promise((resolve) => {
 })
 
 export class TelegramDelivery {
-  constructor({ ledger, transport, chatId, cfg = {}, rng = Math.random }) {
+  /** `activation`: the controller's activation source (doc 94); every notice says what is active when it is SENT. Without one: inactive. */
+  constructor({ ledger, transport, chatId, cfg = {}, rng = Math.random, activation = null }) {
     if (!Number.isSafeInteger(chatId)) throw new Error('DELIVERY.CHAT_ID_REQUIRED')
-    Object.assign(this, { L: ledger, transport, chatId, rng, cfg: { ...DELIVERY_DEFAULTS, ...cfg } })
+    Object.assign(this, { L: ledger, transport, chatId, rng, activation, cfg: { ...DELIVERY_DEFAULTS, ...cfg } })
   }
   #set(id, from, to, f = {}) {
     const cols = Object.keys(f); const sets = ['state=?', 'updated_at=?', ...cols.map((c) => `${c}=?`)].join(',')
@@ -143,10 +145,10 @@ export class TelegramDelivery {
   }
 
   #text(r, fresh) {
-    const payload = (() => { try { return JSON.parse(r.payload_json) } catch { return {} } })(); const row = { outbox_id: r.outbox_id, kind: r.kind, task_id: r.task_id, payload }
-    if (fresh.fallback_level === 1) return formatMinimalNotice({ row })
-    if (row.kind === 'maintenance_alert' && SUMMARY_JOBS.includes(payload.job)) { const d = { delivery_id: r.delivery_id, outbox_id: r.outbox_id, payload }; return payload.job === 'notification_recovery' ? recoverySummaryText(this.L, d, this.L.now()) : stormSummaryText(this.L, d, this.L.now()) }
-    return formatNotification({ row, cls: { label: classify(row).label, severity: r.severity }, groupCount: fresh.group_count, resend: fresh.ambiguous_resends > 0 })
+    const payload = (() => { try { return JSON.parse(r.payload_json) } catch { return {} } })(); const row = { outbox_id: r.outbox_id, kind: r.kind, task_id: r.task_id, payload }; const label = activationLabel(this.activation)
+    if (fresh.fallback_level === 1) return formatMinimalNotice({ row, label })
+    if (row.kind === 'maintenance_alert' && SUMMARY_JOBS.includes(payload.job)) { const d = { delivery_id: r.delivery_id, outbox_id: r.outbox_id, payload }; return payload.job === 'notification_recovery' ? recoverySummaryText(this.L, d, this.L.now(), label) : stormSummaryText(this.L, d, this.L.now(), label) }
+    return formatNotification({ row, cls: { label: classify(row).label, severity: r.severity }, groupCount: fresh.group_count, resend: fresh.ambiguous_resends > 0, label })
   }
 
   async #deliver(r, out) {

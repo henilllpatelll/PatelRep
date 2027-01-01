@@ -15,21 +15,23 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
   const S = new Snapshotter(ledger, () => clock())
   const now = () => clock()
   const L = ledger
+  // doc 94: EVERY view says what is active, decided for this answer from the viewer's own activation source (cfg.activation)
+  const read = (fn) => S.read(() => ({ ...fn(), activation: activationOf(cfg.activation) }))
   return Object.freeze({
     sensitivity,
     overview() {
-      return S.read(() => {
+      return read(() => {
         const n = now(); const by = Object.fromEntries(L.db.prepare('SELECT state, COUNT(*) c FROM tasks GROUP BY state').all().map((x) => [x.state, x.c]))
         const active = L.db.prepare("SELECT task_id, state, priority, risk_class, cancelled, handoff_ready, head_sha, created_at, updated_at, state_revision FROM tasks WHERE state NOT IN ('completed','cancelled') ORDER BY priority, created_at, task_id LIMIT 12").all().map(taskSummaryRow)
-        return { view: 'overview', activation: activationOf(), tasks: { total: L.db.prepare('SELECT COUNT(*) c FROM tasks').get().c, by_state: by, active },
+        return { view: 'overview', tasks: { total: L.db.prepare('SELECT COUNT(*) c FROM tasks').get().c, by_state: by, active },
           health: healthOf(L, n, cfg), blockers: blockersOf(L, n).summary, recovery: recoverySystem(L, n).summary, governors: (({ subscription, resources }) => ({ subscription: { state: subscription.state, extra_usage: subscription.extra_usage }, resources: { pressure: resources.pressure } }))(governorsOf(L, n, cfg)) }
       })
     },
-    tasks(opts = {}) { return S.read(() => { const r = taskList(L, opts); return r.ok ? { view: 'tasks', ...r } : { view: 'tasks', error: r.code } }) },
-    task(taskId) { return S.read(() => { const r = taskDetail(L, taskId, { policy, now: now(), cfg, sensitivity }); return r.ok ? { view: 'task', ...r } : { view: 'task', error: r.code } }) },
+    tasks(opts = {}) { return read(() => { const r = taskList(L, opts); return r.ok ? { view: 'tasks', ...r } : { view: 'tasks', error: r.code } }) },
+    task(taskId) { return read(() => { const r = taskDetail(L, taskId, { policy, now: now(), cfg, sensitivity }); return r.ok ? { view: 'task', ...r } : { view: 'task', error: r.code } }) },
     /** Per-task recorded plan progress SIDE BY SIDE with independently verified completion. */
     progress({ limit = null } = {}) {
-      return S.read(() => {
+      return read(() => {
         const n = clampLimit(limit)
         const rows = L.db.prepare("SELECT task_id FROM tasks WHERE state NOT IN ('cancelled') ORDER BY (state='completed'), updated_at DESC, task_id LIMIT ?").all(n)
         return { view: 'progress', tasks: rows.map((r) => { const t = L.getTask(r.task_id); const plan = L.currentPlan(r.task_id); const done = plan ? plan.steps.filter((s) => s.status === 'done').length : 0
@@ -37,7 +39,7 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
       })
     },
     delivery({ limit = null } = {}) {
-      return S.read(() => {
+      return read(() => {
         const n = clampLimit(limit); const ph = DELIVERY_STATES.map(() => '?').join(',')
         const rows = L.db.prepare(`SELECT task_id FROM tasks WHERE state IN (${ph}) OR task_id IN (SELECT task_id FROM deliveries) ORDER BY updated_at DESC, task_id LIMIT ?`).all(...DELIVERY_STATES, n)
         return { view: 'delivery', tasks: rows.map((r) => { const t = L.getTask(r.task_id); const d = deliveryOf(L, t, { policy, now: now(), cfg })
@@ -49,7 +51,7 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
     },
     /** CI / staging view: the identities the approvals rest on, the latest remote observation and failure classification for every task in delivery. */
     ci({ limit = null } = {}) {
-      return S.read(() => {
+      return read(() => {
         const n = clampLimit(limit)
         const rows = L.db.prepare("SELECT task_id FROM tasks WHERE state IN ('publishing','ci_running','staging_verification','merge_eligible','remediation') AND cancelled=0 ORDER BY updated_at DESC LIMIT ?").all(n)
         return { view: 'ci', tasks: rows.map((r) => { const t = L.getTask(r.task_id); const d = deliveryOf(L, t, { policy, now: now(), cfg })
@@ -57,19 +59,19 @@ export function createProjection({ ledger, policy = null, clock = Date.now, cfg 
           staging_owner: (() => { const o = L.db.prepare("SELECT task_id, state, acquired_at FROM staging_reservations WHERE kind='shared_staging' AND state IN ('held','unresolved')").get(); return o ? { task_id: safeId(o.task_id), state: o.state, since: o.acquired_at } : null })() }
       })
     },
-    releases({ limit = null } = {}) { return S.read(() => ({ view: 'releases', releases: releasesView(L, { limit: clampLimit(limit) }),
+    releases({ limit = null } = {}) { return read(() => ({ view: 'releases', releases: releasesView(L, { limit: clampLimit(limit) }),
       production_owner: (() => { const o = L.db.prepare("SELECT release_id, state, acquired_at FROM release_reservations WHERE kind='production' AND state IN ('held','unresolved')").get(); return o ? { release_id: safeId(o.release_id), state: o.state, since: o.acquired_at } : null })() })) },
-    governors() { return S.read(() => ({ view: 'governors', ...governorsOf(L, now(), cfg) })) },
-    context() { return S.read(() => ({ view: 'context', ...contextSystem(L, now(), cfg) })) },
-    taskContext(taskId) { return S.read(() => ({ view: 'task_context', task_id: safeId(taskId), ...contextOf(L, taskId, now(), cfg) })) },
-    recovery() { return S.read(() => ({ view: 'recovery', ...recoverySystem(L, now()) })) },
-    blockers() { return S.read(() => ({ view: 'blockers', ...blockersOf(L, now()) })) },
+    governors() { return read(() => ({ view: 'governors', ...governorsOf(L, now(), cfg) })) },
+    context() { return read(() => ({ view: 'context', ...contextSystem(L, now(), cfg) })) },
+    taskContext(taskId) { return read(() => ({ view: 'task_context', task_id: safeId(taskId), ...contextOf(L, taskId, now(), cfg) })) },
+    recovery() { return read(() => ({ view: 'recovery', ...recoverySystem(L, now()) })) },
+    blockers() { return read(() => ({ view: 'blockers', ...blockersOf(L, now()) })) },
     /** NF-1: every outstanding (undelivered / possibly delivered) important notice, bounded and paginated; the phone (/notices) and the dashboard show this same list. */
-    notices({ cursor = null, limit = null, scope = 'important' } = {}) { return S.read(() => ({ view: 'notices', transport: transportOf(L, now()), ...noticesPage(L, now(), { cursor, limit: limit ?? 8, scope }) })) },
-    notifications(opts = {}) { return S.read(() => ({ view: 'notifications', ...notificationsView(L, now(), opts) })) },
-    health() { return S.read(() => ({ view: 'health', activation: activationOf(), ...healthOf(L, now(), cfg) })) },
+    notices({ cursor = null, limit = null, scope = 'important' } = {}) { return read(() => ({ view: 'notices', transport: transportOf(L, now()), ...noticesPage(L, now(), { cursor, limit: limit ?? 8, scope }) })) },
+    notifications(opts = {}) { return read(() => ({ view: 'notifications', ...notificationsView(L, now(), opts) })) },
+    health() { return read(() => ({ view: 'health', ...healthOf(L, now(), cfg) })) },
     /** Open challenges and the tasks they are for (the data a signer needs; never the signing material). */
-    decisions() { return S.read(() => ({ view: 'decisions', ...blockersOf(L, now()) })) },
+    decisions() { return read(() => ({ view: 'decisions', ...blockersOf(L, now()) })) },
     limits: Object.freeze({ page: PAGE }),
   })
 }

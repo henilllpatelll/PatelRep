@@ -19,7 +19,7 @@ import { AUTHORITY_STATE_FILES, D39_CHAIN, D39_CHAIN_OR_SUPERSEDED, authoritySta
 import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { resolveGit, trustedGit } from '../../authority/trusted-git.mjs'
 import { Ledger } from '../ledger/ledger.mjs'
-import { DeliveryIssuer } from '../issuer/delivery-issuer.mjs'
+import { SimulatedDeliveryIssuer } from './sim-issuer.mjs'
 import { RESTORE_SEAL_READER_EXTENSION } from '../issuer/release-reader.mjs'
 import { DeliveryController } from '../delivery/controller.mjs'
 import { EmergencyContainment } from '../containment/containment.mjs'
@@ -166,7 +166,7 @@ export async function createDeliveryHarness({ root, testActivation = false, hist
   const restoreAuthority = new RestoreAdmissionAuthority({ file: raFile, privateKey: createPrivateKey(readFileSync(raKey)) })
   for (const identity of ['delivery_verifier', 'trusted_publisher', 'task_ingress']) {
     const l = Ledger.openReadOnly(h.dirs.ledger, { clock: clock.now }); ro.push(l)
-    issuers[identity] = new DeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a), mergeSettings: () => github.mergeSettings() }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: [...issuerExtensions, RESTORE_SEAL_READER_EXTENSION], p10WorkflowBlobs, restoreAuthorities: [restoreAuthority.authority], restoreEpochWitness: (ledgerIdentity) => restoreAuthority.attestEpoch({ ledgerIdentity, at: clock.now() }) }) // D3.9-R A1: the mandatory gate's seal reader (appended: a full release reader, when given, answers first)
+    issuers[identity] = new SimulatedDeliveryIssuer({ identity, keyId: h.pol.keyIds[identity], keyDir: h.dirs.keys, ledger: l, policy: h.policy, reader: { view: () => github.view(), jobLog: (r, a) => github.jobLog(r, a), mergeSettings: () => github.mergeSettings() }, facts: simFacts, clock: clock.now, storeFile: path.join(h.dirs.issuer, `delivery-${identity}.sqlite`), extensions: [...issuerExtensions, RESTORE_SEAL_READER_EXTENSION], p10WorkflowBlobs, restoreAuthorities: [restoreAuthority.authority], restoreEpochWitness: (ledgerIdentity) => restoreAuthority.attestEpoch({ ledgerIdentity, at: clock.now() }) }) // D3.9-R A1: the mandatory gate's seal reader (appended: a full release reader, when given, answers first)
   }
   const credential = Object.freeze({ scope: 'publisher', simulated: true }) // held by the publisher adapter ONLY; never placed in a worker, a session or the environment
   const delivery = new DeliveryController({ engine: h.engine, verifier: issuers.delivery_verifier, publisherIssuer: issuers.trusted_publisher, ingress: issuers.task_ingress, publisher: github, credential, facts: dfacts,

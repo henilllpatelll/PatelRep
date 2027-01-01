@@ -1,5 +1,6 @@
 // Developer Harness V3 (D3.8) — plain-text rendering of projection views for Telegram. Pure: (projection view) -> string. No parse_mode, every value through safeText, bounded length.
 // Freshness is always spelled out ("current", "STALE 2h", "unknown"): a stale or unknown fact is never worded as a present-tense truth.
+import { activationLabel } from '../../orchestrator/milestone-state.mjs'
 import { safeText } from '../redact.mjs'
 
 export const MAX_REPLY = 3400
@@ -7,8 +8,8 @@ const age = (ms) => (ms < 90_000 ? `${Math.round(ms / 1000)}s` : ms < 5_400_000 
 export const fmtFact = (f, show = (v) => String(v)) => (!f || f.status === 'unknown' ? (f?.value != null ? `${show(f.value)} (UNKNOWN freshness)` : 'unknown') : f.status === 'stale' ? `${show(f.value)} (STALE ${age(f.age_ms)})` : `${show(f.value)} (current, ${age(f.age_ms)} old)`)
 const t = (x, n = 80) => safeText(x, n)
 // D3.9-E: ONE line from the shared projection about the trust controls. It repeats the projection's own words (value / trust state); it never upgrades them, and an engaged containment is always stated.
-const trustLines = (tc) => (tc ? [`trust controls (simulated self-reports, none independently verified): containment ${t(tc.containment.value, 20)}/${t(tc.containment.trust, 20)}${tc.containment.emergency ? ' EMERGENCY' : ''}; restore seal ${t(tc.restore_seal.value, 30)}/${t(tc.restore_seal.trust, 20)}; exclusion ${t(tc.exclusion.value, 20)}/${t(tc.exclusion.trust, 20)}`] : [])
-const head = (title, v) => [`${title}${v?.activation ? '' : ''}`, `[SIMULATED · V3 inactive · snapshot seq ${v?.snapshot?.authority_seq ?? '?'}]`]
+const trustLines = (tc) => (tc ? [`trust controls (${t(tc.overall.basis, 80)}): containment ${t(tc.containment.value, 20)}/${t(tc.containment.trust, 20)}${tc.containment.emergency ? ' EMERGENCY' : ''}; restore seal ${t(tc.restore_seal.value, 30)}/${t(tc.restore_seal.trust, 20)}; exclusion ${t(tc.exclusion.value, 20)}/${t(tc.exclusion.trust, 20)}`] : [])
+const head = (title, v) => [title, `[${v?.activation?.label ?? activationLabel()} · snapshot seq ${v?.snapshot?.authority_seq ?? '?'}]`]
 const cut = (lines) => { const s = lines.filter((l) => l !== null && l !== undefined).join('\n'); return s.length > MAX_REPLY ? `${s.slice(0, MAX_REPLY - 40)}\n… (truncated; see the dashboard)` : s }
 const days = (n) => `${n}`
 // NF-1: ONE line about the owner-notification channel, from the shared projection (the dashboard shows the same numbers). It is DELIVERY status only: it never says anything about task completion or production health.
@@ -20,9 +21,11 @@ const noticeLine = (nd) => {
 }
 const controllerShow = (x) => `${x.state ?? 'unknown'} (${x.mode ?? '?'}, tick ${x.tick_outcome ?? 'none'})${Array.isArray(x.restrictions) && x.restrictions.length ? ` — RESTRICTED by ${x.restrictions.slice(0, 3).map((r) => t(r, 40)).join(', ')}` : ''}`
 // D3.9-R2 (M10): the status summary names every trust restriction (containment / seal / exclusion); carrier-only text, it authorizes nothing
-const trustSummary = (tc) => (!tc?.overall ? 'trust controls: unknown' : `trust controls: ${t(tc.overall.status, 20)}${tc.overall.restrictive.length ? ` — RESTRICTED: ${tc.overall.restrictive.slice(0, 3).map((r) => t(r, 40)).join(', ')}` : ''} (simulated self-reports, none independently verified)`)
+const trustSummary = (tc) => (!tc?.overall ? 'trust controls: unknown' : `trust controls: ${t(tc.overall.status, 20)}${tc.overall.restrictive.length ? ` — RESTRICTED: ${tc.overall.restrictive.slice(0, 3).map((r) => t(r, 40)).join(', ')}` : ''} (${t(tc.overall.basis, 80)})`)
 // NF-5: the inbound (command polling) half of the Telegram transport, persisted separately from the send path: a healthy send path never hides an unhealthy poll
 const inboundLines = (ib) => (!ib ? [] : [`telegram inbound (commands): ${t(ib.state, 20)}${ib.last_code ? ` ${t(ib.last_code, 30)}` : ''}${ib.consecutive_failures ? ` · ${ib.consecutive_failures} failure(s)` : ''}${ib.backoff_until && ib.backoff_until > ib.as_of ? ` · next poll in ${age(ib.backoff_until - ib.as_of)}` : ''}`, ib.class_note ? `  (${t(ib.class_note, 160)})` : null])
+
+const milestonesOf = (a) => `V3 active: ${Object.entries(a.milestones).filter(([, m]) => m.active).map(([k]) => k).join(', ')}`
 
 export const render = {
   help: () => cut(['PatelRep engineering (read-only)', '/status  overview', '/tasks [state]  active tasks', '/task <id>  one task', '/progress  plan progress vs verified', '/ci  CI + staging', '/releases  releases + production', '/resources  host + slots', '/subscription  provider state',
@@ -30,7 +33,7 @@ export const render = {
     'Decisions: /decide <task> <unblock|cancel|resume_suspended> prints a request for your OWNER SIGNING DEVICE; /submit <signed envelope> carries the signature back. This chat alone can never authorize anything.', 'Nothing here can merge, release, change policy or run commands.']),
   status: (v) => cut([...head('Status', v), `tasks: ${v.tasks.total} (${Object.entries(v.tasks.by_state).map(([k, n]) => `${k} ${n}`).join(', ') || 'none'})`,
     `blockers: ${v.blockers.blocked_tasks} blocked, ${v.blockers.exhausted} exhausted, ${v.blockers.open_challenges} open decision(s)`, `recovery: ${v.recovery.open_incidents} incident(s), ${v.recovery.open_circuits} open circuit(s), ${v.recovery.unresolved_effects} unresolved effect(s)`,
-    `controller: ${fmtFact(v.health.controller, controllerShow)}`, trustSummary(v.health.trust_controls), noticeLine(v.health.notification_delivery), ...inboundLines(v.health.inbound), `subscription: ${fmtFact(v.governors.subscription.state)}`, `resources: ${fmtFact(v.governors.resources.pressure)}`, `gates: ${v.activation.gates.open} open, ${v.activation.gates.prepared} prepared, ${v.activation.gates.closed} closed, ${v.activation.gates.risk_accepted} risk-accepted (V3 NOT active)`]),
+    `controller: ${fmtFact(v.health.controller, controllerShow)}`, trustSummary(v.health.trust_controls), noticeLine(v.health.notification_delivery), ...inboundLines(v.health.inbound), `subscription: ${fmtFact(v.governors.subscription.state)}`, `resources: ${fmtFact(v.governors.resources.pressure)}`, `gates: ${v.activation.gates.open} open, ${v.activation.gates.prepared} prepared, ${v.activation.gates.closed} closed, ${v.activation.gates.risk_accepted} risk-accepted, ${v.activation.gates.awaiting_acceptance} awaiting acceptance (${v.activation.v3_active ? milestonesOf(v.activation) : 'V3 NOT active'})`]),
   tasks: (v) => cut([...head('Tasks', v), ...(v.error ? [`error: ${v.error}`] : v.tasks.map((x) => `${t(x.task_id, 40)}  ${x.state}${x.cancelled ? ' (cancelled)' : ''}${x.head_sha ? `  ${x.head_sha.slice(0, 8)}` : ''}`)), v.next_cursor ? `more: /tasks (page cursor ${t(v.next_cursor, 40)})` : null, `total ${v.totals?.tasks ?? '?'}`]),
   task: (v) => v.error ? cut([`task: ${v.error}`]) : cut([...head(`Task ${t(v.task.task_id, 40)}`, v), `state: ${v.task.state}${v.task.cancelled ? ' (cancelled)' : ''}${v.lifecycle.blocker_reason ? ` · blocked: ${t(v.lifecycle.blocker_reason, 40)}` : ''}`, `risk: ${v.task.risk_class} · head ${v.task.head_sha ? v.task.head_sha.slice(0, 12) : 'none yet'}`,
     v.plan ? `plan progress (RECORDED, not verified): ${v.plan.progress.done}/${v.plan.progress.total}` : 'plan: none yet', `independently verified: ${v.verification.completion.independently_verified ? 'YES' : 'no'} (${t(v.verification.completion.basis, 70)})`,

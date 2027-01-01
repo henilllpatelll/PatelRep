@@ -2,6 +2,7 @@
 // owner root, the fake GitHub of the simulated world, the inert worker, a fake Telegram, the pipe-helper STUB kernel. No live acceptance (C-19) is performed or claimed. Matrix: the seven gates; negatives: wrong
 // peer (controller, service account, unprovisioned), scope (operation / resource / bound / production effects), stale, replayed and mismatched grants and calls, wrong deployment identity and pins, incomplete
 // evidence; durable replay refusal across restart, cancellation and failure; the service's own evidence; and, separately, the INACTIVE production layer still refuses.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -38,6 +39,7 @@ import { kernelPipeStub } from './support/pipe-stub.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 import { rh, api, st, stopped } from './d37-helpers.mjs'
 import { attachLiveReader } from './support/live-release-reader.mjs'
+import { MILESTONES, ceilingAllows, classOf, portsWithinCeiling } from '../orchestrator/milestones.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const tmp = (p) => mkdtempSync(path.join(os.tmpdir(), p)); const BASE = 'c'.repeat(40); const NOW = Date.parse('2026-12-02T00:00:00Z'); const ACC = sid(15); const CTRL = sid(1)
@@ -85,6 +87,12 @@ test('E-13 scope: seven gates, each bound to its service role; no production eff
     if (port !== 'acceptance_reader') { assert.equal(LIVE_PORTS[port].role, g.role); if (sc.effect === 'write') assert.ok(['worker_supervisor', 'notifier'].includes(g.role), `${gate}: writes only on the disposable worker or the one owner notice`) }
     assert.equal(sc.exclusive, g.role === 'worker_supervisor' && sc.effect === 'write', `${gate} ${port}.${op}: every worker write needs the worker's own exclusivity`)
   }
+  // doc 94: the service asks the ceiling by GATE, so no gate may hold an operation of a later milestone than its own
+  const rank = (c) => MILESTONES.indexOf(c); assert.deepEqual(Object.keys(ACCEPTANCE_GATES).filter((g) => !ceilingAllows('gate', g)).sort(), ['G-MERGE-STRATEGY-VERIFIED', 'G-PRODUCTION-READER'])
+  for (const [gate, g] of Object.entries(ACCEPTANCE_GATES)) for (const [port, ops] of Object.entries(g.ops)) for (const op of Object.keys(ops)) if (port !== 'acceptance_reader') assert.ok(rank(classOf('port', port, op)) >= 0 && rank(classOf('port', port, op)) <= rank(classOf('gate', gate)), `${gate} ${port}.${op}`)
+  // the same question for the port operation itself: every call of a gate within the ceiling is within it too (so the check can never refuse today), and the check is asked for every call but the acceptance reader's (it has no class)
+  for (const [gate, g] of Object.entries(ACCEPTANCE_GATES)) if (ceilingAllows('gate', gate)) for (const [port, ops] of Object.entries(g.ops)) for (const op of Object.keys(ops)) assert.equal(port === 'acceptance_reader' ? classOf('port', port, op) === null : ceilingAllows('port', port, op), true, `${gate} ${port}.${op}`)
+  assert.match(readFileSync(new URL('../transports/acceptance-scope.mjs', import.meta.url), 'utf8').replace(/\/\/.*$/gm, ''), /const sc = acceptanceScope\(gate, c\.port, c\.op\); if \(!sc\) return 'ACCEPTANCE\.OP_NOT_IN_GATE'\s+if \(c\.port !== 'acceptance_reader' && !ceilingAllows\('port', c\.port, c\.op\)\) return 'MILESTONE\.ABOVE_CEILING'/, 'every call is asked the ceiling of its port operation')
   for (const [port, p] of Object.entries(LIVE_PORTS)) if (NEVER_ACCEPTED_ROLES.includes(p.role)) for (const op of Object.keys(p.ops)) for (const gate of Object.keys(ACCEPTANCE_GATES)) assert.equal(acceptanceScope(gate, port, op), null, `${gate}: ${port}.${op}`)
   const T = 'dh3-acceptance-0123abcd'; const ok = (gate, port, op, a) => acceptanceScope(gate, port, op).ok(a)
   assert.equal(ok('G-LIVE-ADAPTER', 'session_execution', 'run_unit', { task_id: 'task-prod-1', execution_id: 'x1', stage: 'implementing' }), false, 'a production task is out of scope')
@@ -111,13 +119,16 @@ test('E-13 reader gates G-REMOTE-READER, G-PRODUCTION-READER, G-MERGE-STRATEGY-V
   // G-REMOTE-READER correction: the live view carries the PR metadata the delivery rules compare, exactly as the publisher wrote it
   const pr = r1.bodies[0].view.prs.find((x) => x.number === h.github.s.prs[0].number); const simPr = h.github.s.prs[0]
   assert.ok(pr && typeof simPr.title === 'string' && /^[0-9a-f]{64}$/.test(simPr.body_digest)); assert.equal(pr.title, simPr.title); assert.equal(pr.body_digest, simPr.body_digest)
-  const r2 = await accept({ S, A, gate: 'G-PRODUCTION-READER', surf, calls: [{ port: 'production_reader', op: 'read_runs', args: {} }, { port: 'production_reader', op: 'read_runtime', args: {} }, { port: 'remote_reader', op: 'read_view', args: {} }] })
-  assert.equal(r2.record.complete, true); assert.equal(r2.bodies[2].view.production_unreachable, false, 'the COMPLETE production model was read')
-  const seen = r2.bodies[1].identities.api; assert.deepEqual([seen.url, seen.reachable, seen.identity.environment], ['https://api.sim.invalid/identity', true, 'production'], 'a reachable address is named too')
-  const r3 = await accept({ S, A, gate: 'G-MERGE-STRATEGY-VERIFIED', surf, calls: [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }] })
-  assert.equal(r3.record.complete, true); assert.deepEqual(r3.bodies[0].verdict, { ok: true, problems: [], ruleset_id: 17358515 })
-  live.world.faults.bypassActorsHidden = true; const r3b = await accept({ S, A, gate: 'G-MERGE-STRATEGY-VERIFIED', surf, calls: [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }] })
-  assert.equal(r3b.bodies[0].verdict.ok, false, 'a fact the credential cannot see is never defaulted'); assert.ok(r3b.bodies[0].verdict.problems.some((p) => /BYPASS_ACTORS/.test(p))); live.world.faults.bypassActorsHidden = false
+  // gates above the milestone ceiling (doc 94 test 7): a correct owner-signed grant is refused and nothing runs; what these reads answer is asked at the reader's own handlers
+  const ctx = { signal: new AbortController().signal }; const PR = live.reader.handlers.production_reader
+  for (const [gate, calls] of [['G-PRODUCTION-READER', [{ port: 'production_reader', op: 'read_runs', args: {} }]], ['G-PRODUCTION-READER', [{ port: 'remote_reader', op: 'read_view', args: {} }]], ['G-MERGE-STRATEGY-VERIFIED', [{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }]]]) {
+    const r = await accept({ S, A, gate, surf, calls }); assert.deepEqual([r.record.complete, codeOf(r)], [false, 'MILESTONE.ABOVE_CEILING'], gate); assert.deepEqual(surf.store.rows(r.envelope.grant.grant_id), [], 'no call was consumed')
+  }
+  assert.equal((await PR.read_runs({}, ctx)).status, 200); const seen = (await PR.read_runtime({}, ctx)).body.identities.api; assert.deepEqual([seen.url, seen.reachable, seen.identity.environment], ['https://api.sim.invalid/identity', true, 'production'], 'a reachable address is named too')
+  assert.equal((await live.reader.handlers.remote_reader.read_view({}, ctx)).body.view.production_unreachable, false, 'the COMPLETE production model was read')
+  const strategy = async () => (await extra.read_merge_strategy({}, ctx)).body.verdict; assert.deepEqual(await strategy(), { ok: true, problems: [], ruleset_id: 17358515 })
+  live.world.faults.bypassActorsHidden = true; const hidden = await strategy()
+  assert.equal(hidden.ok, false, 'a fact the credential cannot see is never defaulted'); assert.ok(hidden.problems.some((p) => /BYPASS_ACTORS/.test(p))); live.world.faults.bypassActorsHidden = false
   const r4 = await accept({ S, A, gate: 'G-INTENT-EVALUATOR', surf, calls: [{ port: 'acceptance_reader', op: 'observe_main', args: {} }] })
   assert.equal(r4.record.complete, true); const env = r4.bodies[0].observation; const v = verifyRemoteObservation(env, { policy: h.policy, now: h.clock.now(), expect: { subject: 'ref:main' } })
   assert.equal(v.ok, true, 'an AUTHENTICATED observation by the reader key'); assert.equal(v.observation.state, 'present'); assert.equal(r4.record.calls[0].acquisition.id, env.payload.read_id)
@@ -156,6 +167,17 @@ test('E-13 notifier gate G-TELEGRAM-LIVE: ONE static owner notice to the enrolle
   const free = await accept({ S, A, gate: 'G-TELEGRAM-LIVE', surf: tgSurf, calls: [{ ...n, args: { ...n.args, text: 'free text' } }] }); assert.equal(codeOf(free), 'ACCEPTANCE.RESOURCE_OUT_OF_SCOPE')
   const dest = await accept({ S, A, gate: 'G-TELEGRAM-LIVE', surf: tgSurf, calls: [{ ...n, args: { ...n.args, chat_id: 1 } }] }); assert.equal(codeOf(dest), 'ACCEPTANCE.RESOURCE_OUT_OF_SCOPE', 'no caller-chosen destination')
   assert.equal(sent.length, 1, 'nothing else was sent')
+})
+
+test('5h B-2 the watch\'s counter of acceptance writes through the real acceptance surface: a granted write that runs counts once; the replay of a used call is refused before its handler and counts nothing, a read counts nothing', async () => {
+  const f = inertWorker(); CLEAN.push(() => f.close?.()); const S = { policy: f.policy, root: f.root, trustRoot: { key_id: f.rootKeyId } }; const A = f.authority
+  const sup = createSupervisorHandlers({ authority: f.authority, backend: f.backend, testPlan: { units: { 'unit-a': { argv: [process.execPath, '--version'], cwd: '.', timeout_ms: 60_000 } } }, custody: f.custody() })
+  const wSurf = surface({ S, A, role: 'worker_supervisor', handlers: sup.worker_supervisor, resourceGuard: () => sup.acceptanceWindow(isAcceptanceTask) }); const T = `dh3-acceptance-${randomBytes(4).toString('hex')}`
+  const write = { port: 'worker_lifecycle', op: 'ensure_worker', args: { task_id: T } }; const read = { port: 'worker_lifecycle', op: 'worker_liveness', args: {} }
+  const env = grantFor({ S, A, gate: 'G-LIVE-ADAPTER', calls: [write, read] }); assert.equal(sup.lifecycle.acceptanceWrites(), 0)
+  const first = await raw(wSurf, frame(env, 0, write)); assert.equal(first.type !== undefined && first.code === undefined, true, JSON.stringify(first).slice(0, 200)); assert.equal(sup.lifecycle.acceptanceWrites(), 1, 'the granted write ran: counted once'); assert.equal(sup.lifecycle.windowOpen(), false)
+  for (let i = 0; i < 3; i += 1) { const again = await raw(wSurf, frame(env, 0, write)); assert.equal(typeof again.code, 'string', 'a used call is refused'); assert.equal(sup.lifecycle.acceptanceWrites(), 1, 'a replay never reaches its handler: the counter does not move'); assert.equal(sup.lifecycle.windowOpen(), false, 'and no window stays open') }
+  const look = await raw(wSurf, frame(env, 1, read)); assert.equal(look.code, undefined, JSON.stringify(look).slice(0, 200)); assert.equal(sup.lifecycle.acceptanceWrites(), 1, 'a granted read does not count')
 })
 
 test('E-13 worker gates G-LIVE-ADAPTER and G-LIVE-RECOVERY-ADAPTERS: one bounded disposable session and every recovery adapter on a worker hosting ONLY acceptance work; the acceptance generation alone never reaches production work', async () => {
@@ -317,7 +339,7 @@ test('E-13 transport: the acceptance surface served by the pinned pipe helper at
       return s.server?.refusals?.() ?? s.refusals()
     } finally { await s.close() }
   }
-  const prod = await servePipeAccountService({ authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => { served += 1; return { status: 200, body: {} } } } }, launcher: process.execPath, endpointFor })
+  const prod = await servePipeAccountService({ admission: OPEN, authority: A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => { served += 1; return { status: 200, body: {} } } } }, launcher: process.execPath, endpointFor })
   assert.ok((await refusedAt(prod, endpointFor(H), sid(3))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'the acceptance principal is refused by the controller-facing service\'s helper')
   const iss = await servePipe({ authority: A, role: 'issuer_tests', endpoint: endpointFor(`${I}-issuer`), onConnection: () => { served += 1 }, launcher: process.execPath, readyTimeoutMs: 3_000 })
   assert.ok((await refusedAt(iss, endpointFor(`${I}-issuer`), sid(9))).includes('PIPE.CLIENT_NOT_ALLOWED'), 'an issuer surface never admits the acceptance principal (no production signing authority)')
@@ -345,10 +367,10 @@ test('E-13 live entry: the worker supervisors\' REAL live entry (runtime validat
 test('E-13 inactive production layer (separately): the register still forbids live execution, every live port refuses before its transport, the live launcher refuses, and acceptance runs change none of it', async () => {
   const snapshot = GATES.map((g) => `${g.id}:${g.status}`).join()
   const g = liveExecutionAllowed(); assert.equal(g.allowed, false, 'correction 1: the register still forbids live execution'); for (const gate of Object.keys(ACCEPTANCE_GATES)) assert.ok(g.open.includes(gate), gate)
-  assert.ok(composeLive({ mode: 'live' }).problems.includes(`ACTIVATION.GATES_OPEN:${g.open.length}`), 'the live launcher refuses while any gate is open')
-  let touched = 0
-  for (const [id, p] of Object.entries(LIVE_PORTS)) { const port = createLivePort(id, { transport: { call: async () => { touched += 1 } } }); await assert.rejects(async () => port.call(Object.keys(p.ops)[0], {}, {}), (e) => e.code === 'ADAPTER.INACTIVE', id) }
-  assert.equal(touched, 0, 'no transport was reached')
+  assert.ok(composeLive({ mode: 'live' }).problems.includes('ACTIVATION.GATES_OPEN:17'), 'the live launcher refuses while a gate of the first milestone is open')
+  let touched = 0; const refused = []
+  for (const [id, p] of Object.entries(LIVE_PORTS)) { const make = () => createLivePort(id, { transport: async () => { touched += 1; return { status: 200 } } }); if (!portsWithinCeiling().includes(id)) { refused.push(id); assert.throws(make, (e) => e.code === 'MILESTONE.ABOVE_CEILING', id); continue } const port = make(); await assert.rejects(async () => port.call(Object.keys(p.ops)[0], {}, {}), (e) => e.code === 'ADAPTER.INACTIVE', id) }
+  assert.equal(touched, 0, 'no transport was reached'); assert.deepEqual(refused, ['merger', 'releaser', 'recovery', 'production_reader'], 'above the ceiling: not even minted')
   const { S, A } = signed(); const surf = surface({ S, A, role: 'delivery_verifier', handlers: { remote_reader: { read_view: async () => ({ status: 200, body: { n: 1 } }) } } })
   assert.equal((await accept({ S, A, gate: 'G-REMOTE-READER', surf, calls: [{ port: 'remote_reader', op: 'read_view', args: {} }] })).record.complete, true)
   assert.equal(GATES.map((x) => `${x.id}:${x.status}`).join(), snapshot, 'an acceptance run changes no gate'); assert.equal(Object.isFrozen(GATES), true); assert.equal(liveExecutionAllowed().allowed, false)

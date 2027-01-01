@@ -15,6 +15,7 @@
 // Limitation (stated): the brand proves which pinned module BUILT the transport; that the process itself runs reviewed code is the runtime closure pin's job (trusted-runtime.mjs validateRuntime).
 import { createHash } from 'node:crypto'
 import { types } from 'node:util'
+import { portsWithinCeiling } from '../milestones.mjs'
 import { LIVE_PORTS, callBinding, consumeRealPortAdmission } from './adapter-ports.mjs'
 
 /** The shared infrastructure every account-port transport runs on; each is pinned too (`transport_pins.shared[path] = sha256`) and checked against the code the registry actually loaded. */
@@ -73,5 +74,12 @@ export function consumeReviewedDispatch(dispatch, portId, op, { args, generation
 export const isReviewedTransport = (fn, portId) => typeof fn === 'function' && REVIEWED.get(fn)?.portId === portId
 /** The pinned identity of a minted transport (null for anything else). */
 export const reviewedTransportIdentity = (fn) => (typeof fn === 'function' ? REVIEWED.get(fn) ?? null : null)
-/** The REAL assembly's transport check: every port needs a transport minted for THAT port; a caller function, an unbranded or another port's transport is LIVE.TRANSPORT_NOT_REVIEWED:<port>. */
-export const reviewedTransportProblems = (transports) => Object.keys(LIVE_PORTS).filter((id) => !isReviewedTransport(plain(transports) ? transports[id] : undefined, id)).map((id) => `LIVE.TRANSPORT_NOT_REVIEWED:${id}`)
+/**
+ * The REAL assembly's transport check: every port within the ceiling needs a transport minted for THAT port; a caller function, an unbranded or another port's transport is LIVE.TRANSPORT_NOT_REVIEWED:<port>.
+ * Doc 94 D6: naming a port above the ceiling at all (an own key, whatever its value, enumerable or not) is LIVE.TRANSPORT_ABOVE_CEILING:<port>.
+ */
+export const reviewedTransportProblems = (transports) => {
+  const within = portsWithinCeiling()
+  return [...within.filter((id) => !isReviewedTransport(plain(transports) ? transports[id] : undefined, id)).map((id) => `LIVE.TRANSPORT_NOT_REVIEWED:${id}`),
+    ...(plain(transports) ? Object.getOwnPropertyNames(transports) : []).filter((id) => Object.hasOwn(LIVE_PORTS, id) && !within.includes(id)).map((id) => `LIVE.TRANSPORT_ABOVE_CEILING:${id}`)]
+}

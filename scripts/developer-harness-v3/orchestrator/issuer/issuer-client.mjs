@@ -16,7 +16,9 @@ export function createIssuerClient({ authority, launcher = null, endpointFor = (
     if (!Object.hasOwn(ROLE_OPS, role) || ROLE_OPS[role] !== op) return { ok: false, code: 'CLIENT.UNKNOWN_ROLE_OR_OPERATION' }
     const acct = authority.provisioning.roles[ISSUER_ROLE_OF_IDENTITY[role]]; if (!acct) return { ok: false, code: 'CLIENT.ISSUER_NOT_PROVISIONED' }
     let endpoint; try { endpoint = endpointFor(acct.handle_id) } catch { return { ok: false, code: 'CLIENT.ISSUER_NOT_PROVISIONED' } }
-    try { return await callIssuer({ connector, endpoint, expectedSid: acct.sid, op, params, timeoutMs }) } catch (e) { return { ok: false, code: 'CLIENT.ISSUER_UNREACHABLE', detail: String(e?.code ?? 'IPC.FAILED').slice(0, 60) } }
+    const once = () => callIssuer({ connector, endpoint, expectedSid: acct.sid, op, params, timeoutMs })
+    // asked once more for exactly one answer: ACTIVATION.UNAVAILABLE means the issuer could not decide in time (the first read of its record), so nothing was signed; an issuer signs at most once per subject anyway
+    try { const first = await once(); return first?.ok === false && first.code === 'ACTIVATION.UNAVAILABLE' ? await once() : first } catch (e) { return { ok: false, code: 'CLIENT.ISSUER_UNREACHABLE', detail: String(e?.code ?? 'IPC.FAILED').slice(0, 60) } }
   }
   return Object.freeze({
     testResults: (task_id, run_id) => ask('orchestrator', 'issue_test_results', { task_id, run_id }),

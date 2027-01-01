@@ -2,6 +2,7 @@
 // serveSupervisors) with the owner's acceptance configuration under a SYNTHETIC signed policy whose runtime pin is exactly THIS process (Node version, executable digest, no options, the inherited environment
 // names, the orchestrator/live closure), the stub pipe-helper kernel and the inert worker — so runtime validation, the durable generation fences, both pipe services and the acceptance surface with its worker
 // guard all run unchanged, with no seam. Modes: serve | none (no acceptance configured) | no-principal (the signed policy provisions no acceptance principal). It prints ONE JSON line.
+import { OPEN } from './open-admission.mjs'
 import { createHash, randomBytes, sign } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
@@ -37,7 +38,7 @@ const A = f.authority; const fenceFiles = {}
 for (const role of ['worker_supervisor', 'review_supervisor']) { fenceFiles[role] = path.join(dir, `${role}.fence`); DurableBrokerFence.initialize(fenceFiles[role], { authority: A.generationAuthority, ledgerIdentity: A.containment.ledger_identity }) }
 const endpointFor = (h) => accountEndpoint(h, { baseDir: dir })
 const out = { mode }
-const r = await serveSupervisors({ authority: A, backend: f.backend, testPlan: { units: { u: { argv: [process.execPath, '--version'], cwd: '.', timeout_ms: 60_000 } } }, fenceFiles, custodyFile: f.custodyFile, launcher: process.execPath, endpointFor,
+const r = await serveSupervisors({ admission: OPEN, authority: A, backend: f.backend, testPlan: { units: { u: { argv: [process.execPath, '--version'], cwd: '.', timeout_ms: 60_000 } } }, fenceFiles, custodyFile: f.custodyFile, launcher: process.execPath, endpointFor,
   acceptance: mode === 'none' ? null : { policy: f.policy, storeFile: path.join(dir, 'acceptance.sqlite'), baseline: BASE } })
 Object.assign(out, { ok: r.ok, code: r.code ?? null, problems: r.problems ?? null, acceptance: r.ok ? r.acceptance !== null : null })
 if (r.ok) {

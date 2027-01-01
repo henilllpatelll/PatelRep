@@ -101,16 +101,17 @@ export function createDashboard({ projection, ledger, decisions = null, policy =
       const b = await readBody(req, f); if (!b.ok) return deny(res, b.status, 'bad request')
       if (!sessions.checkCsrf(sid, b.form.get('csrf'))) { aud('post', 'denied', 'CSRF_TOKEN_INVALID', { path: p }); return deny(res, 403, 'csrf') }
       if (p === '/logout') { sessions.logout(sid); aud('logout', 'ok', null); return redirect(res, '/login', { 'set-cookie': 'dh3s=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' }) }
+      const decisionsPage = (status, o) => { const v = projection.decisions(); return html(res, status, 'Decisions', P.decisions(v, { csrf: sess.csrf, ...o }), { csrf: sess.csrf, view: v }) }
       if (p === '/decisions/challenge') {
         const task = b.form.get('task') ?? ''; const action = b.form.get('action') ?? ''
-        if (!ID.test(task) || !ACTIONS.includes(action) || !policy) { aud('owner_challenge_issue', 'denied', 'BAD_REQUEST'); return html(res, 400, 'Decisions', P.decisions(projection.decisions(), { csrf: sess.csrf, flash: { ok: false, text: 'invalid request' } }), { csrf: sess.csrf, view: null }) }
+        if (!ID.test(task) || !ACTIONS.includes(action) || !policy) { aud('owner_challenge_issue', 'denied', 'BAD_REQUEST'); return decisionsPage(400, { flash: { ok: false, text: 'invalid request' } }) }
         const r = issueChallenge(ledger, policy, { taskId: task, action, channel: 'dashboard' }); aud('owner_challenge_issue', r.ok ? 'ok' : 'denied', r.ok ? null : fixed(r.problems?.[0]), { task_id: task, action })
-        return html(res, r.ok ? 200 : 409, 'Decisions', P.decisions(projection.decisions(), { csrf: sess.csrf, flash: r.ok ? { ok: true, text: 'request prepared — nothing is authorized yet' } : { ok: false, text: `not possible now: ${(r.problems ?? []).slice(0, 3).map((x) => fixed(x)).join(', ')}` }, issued: r.ok ? { text: r.text, wire: encodeEnvelope(r.document) } : null }), { csrf: sess.csrf })
+        return decisionsPage(r.ok ? 200 : 409, { flash: r.ok ? { ok: true, text: 'request prepared — nothing is authorized yet' } : { ok: false, text: `not possible now: ${(r.problems ?? []).slice(0, 3).map((x) => fixed(x)).join(', ')}` }, issued: r.ok ? { text: r.text, wire: encodeEnvelope(r.document) } : null })
       }
       if (p === '/decisions/submit') {
         const raw = (b.form.get('envelope') ?? '').trim(); const d = raw.startsWith('{') ? (() => { try { return { ok: true, envelope: JSON.parse(raw) } } catch { return { ok: false, code: 'ENVELOPE.MALFORMED' } } })() : decodeEnvelope(raw)
         const r = !decisions ? { ok: false, code: 'OWNER.NOT_CONFIGURED', more: [] } : d.ok ? decisions.submit(d.envelope, { channel: 'dashboard', actor: 'owner:dashboard-session' }) : { ok: false, code: d.code, more: [] }
-        return html(res, r.ok ? 200 : 422, 'Decisions', P.decisions(projection.decisions(), { csrf: sess.csrf, flash: r.ok ? { ok: true, text: r.duplicate ? 'already applied (no change)' : `applied: ${r.action} on ${r.task_id}` } : { ok: false, text: `refused: ${fixed(r.code)}${r.more?.length ? ` (${r.more.slice(0, 3).map((x) => fixed(x)).join(', ')})` : ''}` } }), { csrf: sess.csrf })
+        return decisionsPage(r.ok ? 200 : 422, { flash: r.ok ? { ok: true, text: r.duplicate ? 'already applied (no change)' : `applied: ${r.action} on ${r.task_id}` } : { ok: false, text: `refused: ${fixed(r.code)}${r.more?.length ? ` (${r.more.slice(0, 3).map((x) => fixed(x)).join(', ')})` : ''}` } })
       }
       return deny(res, 404, 'not found')
     }

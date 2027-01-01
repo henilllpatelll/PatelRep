@@ -3,6 +3,7 @@
 // Synthetic signed policies, a stub of the native pipe helper and a disposable worker only: no account, key, task, pipe helper binary, VM or installed root is involved.
 // The scenarios that serve run in a CHILD process of this very file (argv[2] === 'v3z-child') with a minimal environment and no node options: the signed runtime pin names exactly that process (the runner's
 // own node options and a developer's environment are not part of it), so the real runtime validation runs unchanged.
+import { OPEN, admissionOf } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -26,7 +27,7 @@ import { expiryGuard } from '../transports/expiry-guard.mjs'
 import { LIMITS, composedAttestationFacts, composedPlan, composeBackend, initCustody, initFences, loadServicePolicy, measureRuntime, rootProblem, runMain, serviceConfigProblem, servicePaths, policyBoundGolden, startService, verifyConfigFile, verifyServiceRoot, writeStatus } from '../transports/service-entry.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 import { kernelPipeStub } from './support/pipe-stub.mjs'
-import { makeSignedPolicy, sid } from './support/signed-policy.mjs'
+import { M1_ACCOUNTS, M1_ROLE_NAMES, makeSignedPolicy, sid } from './support/signed-policy.mjs'
 
 const V3 = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const CHILD = process.argv[2] === 'v3z-child'
@@ -51,20 +52,21 @@ const fakeCollect = (profile, o = {}) => ({ programFiles: () => ('pf' in o ? o.p
 /** everything a start needs, in a temp account root: the signed policy under the owner root, the stub pipe helper, a config */
 const sha256 = (b) => createHash('sha256').update(b).digest('hex')
 /** image: {policy: bytes whose sha256 the signed policy names, file: bytes of the golden image on disk, sealed: sha256 in the sealed file} */
-function fixture({ init = true, bootstrap = true, image = null } = {}) {
+function fixture({ init = true, bootstrap = true, image = null, accounts = undefined, drop = null } = {}) {
   const tmp = tmpdir(); const root = path.join(tmp, 'AppData', 'Local', 'PatelRep', 'dh3'); mkdirSync(path.join(root, 'service'), { recursive: true })
   const rnd = randomBytes(3).toString('hex'); const WS = `ws-${rnd}`; const RS = `rs-${rnd}`
   const pin = kernelPipeStub(tmp, { sids: { [WS]: sid(2), [RS]: sid(2) }, controllerSid: sid(1) })
-  const signed = makeSignedPolicy({ issuedAt: Date.now() - 60_000, edit: (la) => { la.runtime = RUNTIME(); la.native_helpers.pipe = { ...pin }
+  const signed = makeSignedPolicy({ issuedAt: Date.now() - 60_000, ...(accounts ? { fixture: { accounts } } : {}), edit: (la) => { la.runtime = RUNTIME(); la.native_helpers.pipe = { ...pin }
     if (image) la.worker = { ...la.worker, image_sha256: sha256(image.policy) }
-    la.accounts.roles.worker_supervisor = { ...la.accounts.roles.worker_supervisor, handle_id: WS }; la.accounts.roles.review_supervisor = { ...la.accounts.roles.review_supervisor, handle_id: RS } } })
+    if (drop) delete la.accounts.roles[drop] // a role removed from the policy stays removed: the handle edits below only touch roles that exist
+    if (la.accounts.roles.worker_supervisor) la.accounts.roles.worker_supervisor = { ...la.accounts.roles.worker_supervisor, handle_id: WS }; if (la.accounts.roles.review_supervisor) la.accounts.roles.review_supervisor = { ...la.accounts.roles.review_supervisor, handle_id: RS } } })
   assert.ok(signed.policy, `fixture policy: ${signed.problems}`)
   const config = { schema: 'patelrep.developer-harness-v3.supervisor-service', version: 1, root, worker_id: 'w1', vm: { ram_mb: 2048, cpus: 2, accel: 'tcg' }, policy_pin: signed.revision,
     unit_plan: { units: { u: { argv: ['/usr/bin/true'], cwd: '.', timeout_ms: 60_000 } } }, ...(bootstrap ? { policy_bootstrap: { revision: signed.revision, sequence: 1 } } : {}) }
   const P = servicePaths(root); writeFileSync(P.policy, JSON.stringify(signed.envelope))
   const goldenFile = layout(root).worker('w1').golden
   if (image) { mkdirSync(path.dirname(goldenFile), { recursive: true }); writeFileSync(goldenFile, image.file); chmodSync(goldenFile, 0o444); writeFileSync(P.sealed, JSON.stringify({ sha256: image.sealed })) }
-  const deps = { collect: fakeCollect(tmp), backend: {}, launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: tmp }) }
+  const deps = { admission: OPEN, collect: fakeCollect(tmp), backend: {}, launcher: process.execPath, endpointFor: (h) => accountEndpoint(h, { baseDir: tmp }) }
   if (init) { assert.equal(initFences({ config, trustRoot: signed.trustRoot, deps }).ok, true); assert.equal(initCustody({ config, deps }).ok, true) }
   return { tmp, root, config, P, signed, deps, trustRoot: signed.trustRoot, profile: tmp, goldenFile }
 }
@@ -130,6 +132,25 @@ SCENARIOS.order = async () => {
   const s2 = await start(f); assert.equal(s2.ok, true, 'the endpoints were released: the same statement starts again'); await s2.close()
 }
 
+const UPPER_ROLES = ['merge', 'production_release', 'production_recovery']
+SCENARIOS.m1 = async () => {
+  // doc 94 D6 (step 5f A1): the supervisors start under the policy of M1 (the 15 roles, none of the three above the ceiling), serve both roles and release the endpoints again
+  const f = fixture({ accounts: M1_ACCOUNTS }); const roles = Object.keys(f.signed.policy.contract.live_authority.accounts.roles).sort()
+  assert.deepEqual(roles, [...M1_ROLE_NAMES], 'the policy used has exactly the 15 roles of M1'); for (const r of UPPER_ROLES) assert.equal(roles.includes(r), false, r)
+  const s = await start(f); assert.equal(s.ok, true, JSON.stringify(s)); assert.ok(s.handlers.worker_supervisor && s.handlers.review_supervisor, 'both services are served')
+  assert.deepEqual([read(f.P.status).state, read(f.P.status).revision], ['serving', f.signed.revision]); await s.close()
+  const again = await start(f); assert.equal(again.ok, true, 'the endpoints were released'); await again.close()
+}
+SCENARIOS.m1missing = async () => {
+  // step 5f A2: a role WITHIN M1 that the policy does not provision: not the ceiling but the missing account refuses, with the code that exists for it, and nothing is stored
+  for (const role of ['worker_supervisor', 'review_supervisor']) {
+    const f = fixture({ init: false, accounts: M1_ACCOUNTS, drop: role }); const roles = Object.keys(f.signed.policy.contract.live_authority.accounts.roles)
+    assert.equal(roles.length, 14); assert.equal(roles.includes(role), false); for (const r of UPPER_ROLES) assert.equal(roles.includes(r), false, r)
+    const want = `SERVICE.LIVE_AUTHORITY_REFUSED:CUSTODY.ROLE_NOT_PROVISIONED:${role}`
+    assert.deepEqual(await start(f), { ok: false, code: want }, role); assert.deepEqual([read(f.P.status).state, read(f.P.status).code], ['refused', want]); assert.equal(existsSync(f.P.policyState), false, 'nothing stored')
+    assert.deepEqual(initFences({ config: f.config, trustRoot: f.trustRoot, deps: f.deps }), { ok: false, code: want }, 'the initialisation asks the same question')
+  }
+}
 SCENARIOS.unprepared = async () => {
   // start: a root that was never prepared creates nothing, a refused start writes a status only where service\\ already exists, the status code is always fixed
   const f = fixture({ init: false }); rmSync(f.P.dir, { recursive: true, force: true })
@@ -280,6 +301,35 @@ SCENARIOS.exception = async () => {
   assert.deepEqual(initFences({ config: g.config, trustRoot: g.trustRoot, deps: g.deps }), { ok: false, code: 'SERVICE.RUNTIME_REFUSED:RUNTIME.ENV_REFUSED' }); assert.equal(existsSync(g.P.fences.worker_supervisor), false, 'nothing was written')
 }
 
+SCENARIOS.watch = async () => {
+  // 5h B-2: the activation watch as production wires it (`acceptance: null`, so no acceptance block is entered): with an account that gets no "active" answer the watch stops the held VM after 150 seconds, and the status file
+  // follows it (a code while the stop is not proven, none afterwards); close() ends the timer first and nothing is written after "stopped". The interval and the monotonic clock are replaced for the time of this scenario only
+  // (it runs in its own child process); every other interval goes to the real function.
+  const f = fixture(); const w = inertWorker(); const deps = { ...f.deps, admission: admissionOf(async () => 'ACTIVATION.NOT_ACTIVE'), backend: w.backend }
+  const realSI = globalThis.setInterval; const realCI = globalThis.clearInterval; const own = Object.getOwnPropertyDescriptor(performance, 'now'); const realNow = performance.now.bind(performance)
+  let frozen = false; let T = 0; const caught = []
+  globalThis.setInterval = (fn, ms, ...a) => { if (ms === 5000) { const h = { fn, ms, unrefd: false, cleared: false, unref() { h.unrefd = true; return h } }; caught.push(h); return h } return realSI(fn, ms, ...a) }
+  globalThis.clearInterval = (h) => { if (caught.includes(h)) { h.cleared = true; return undefined } return realCI(h) }
+  Object.defineProperty(performance, 'now', { value: () => (frozen ? T : realNow()), configurable: true, writable: true })
+  try {
+    const s = await startService({ config: f.config, trustRoot: f.trustRoot, deps }); assert.equal(s.ok, true, JSON.stringify(s))
+    assert.equal(caught.length, 1, 'exactly one interval of 5 seconds was started while serving, and none was started in an acceptance block (acceptance is null here)'); const timer = caught[0]; assert.equal(timer.unrefd, true, 'it does not keep the process alive')
+    const status = () => read(f.P.status); assert.deepEqual([status().state, status().code, status().revision], ['serving', null, f.signed.revision])
+    assert.equal((await w.backend.vm.start({ instanceId: 'i-watch' })).ok, true); assert.notEqual(await w.backend.vm.record(), null, 'a VM is held')
+    frozen = true; T = realNow(); const t0 = T; let at = 0; const to = async (sec) => { for (let x = at + 5; x <= sec; x += 5) { T = t0 + x * 1000; at = x; await timer.fn() } }
+    await to(150); assert.notEqual(await w.backend.vm.record(), null, 'refused for 145 seconds: the VM runs'); assert.equal(status().code, null)
+    w.knobs.vmStopUnproven = true
+    await to(155); assert.notEqual(await w.backend.vm.record(), null, 'the stop did not prove the end of the VM: the record stays')
+    assert.deepEqual([status().state, status().code, status().revision], ['serving', 'SUPERVISOR.STOP_UNPROVEN', f.signed.revision], 'the watch writes the code with the revision of the policy')
+    w.knobs.vmStopUnproven = false; await to(160); assert.deepEqual([status().state, status().code, status().revision], ['serving', null, f.signed.revision], 'measured gone at the next try: no code')
+    await s.close(); assert.equal(timer.cleared, true, 'close ends the timer'); const last = status(); assert.deepEqual([last.state, last.code], ['stopped', null])
+    assert.equal((await w.backend.vm.start({ instanceId: 'i-late' })).ok, true); const held = await w.backend.vm.record(); assert.notEqual(held, null)
+    await to(400); assert.deepEqual(status(), last, 'nothing is written after "stopped"'); assert.equal(await w.backend.vm.record(), held, 'a closed watch stops nothing, however long a VM is refused')
+  } finally {
+    globalThis.setInterval = realSI; globalThis.clearInterval = realCI; if (own) Object.defineProperty(performance, 'now', own); else delete performance.now
+  }
+}
+
 if (CHILD) {
   try { await SCENARIOS[process.argv[3]](); process.stdout.write('CHILD_OK\n'); process.exit(0) } catch (e) { process.stderr.write(`${e?.stack ?? e}\n`); process.exit(1) }
 }
@@ -289,8 +339,10 @@ const runChild = (name) => {
   assert.equal(r.status, 0, `scenario ${name}: ${r.stderr.slice(0, 3000)}`); assert.equal(r.stdout, 'CHILD_OK\n')
 }
 test('start: the refusal ORDER, one fixed code per stage, the stored revision committed only after serving, nothing left behind by a refusal', () => runChild('order'))
+test('start under the policy of M1 (15 roles, none above the ceiling): the supervisors serve; a role within M1 that the policy does not provision refuses with its own code (doc 94 D6)', () => { runChild('m1'); runChild('m1missing') })
 test('start: a root that was never prepared creates nothing, a refused start writes a status only where service\\ already exists, the status code is always fixed', () => runChild('unprepared'))
 test('start (production composition): the real VM backend is composed; missing host directories refuse; planning and attestation facts refuse (G-LIVE-ADAPTER)', () => runChild('compose'))
+test('5h B-2 the watch as production wires it (acceptance null): an account without an active answer has its held VM stopped after 150 seconds, the status file shows the unproven stop and its end, close ends the timer first', () => runChild('watch'))
 test('init: custody and fences are created once and never overwritten; a half-existing store refuses; a missing root is never created', () => runChild('init'))
 test('measure: names, the five value-pinned values, the executable and the closure digest, nothing else from the environment', () => runChild('measure'))
 test('runMain: usage, unreadable or invalid config, trust root read AFTER the config and recorded, modes dispatch; supervisor-main.mjs refuses cleanly with no installed root', () => runChild('runmain'))
@@ -357,7 +409,7 @@ test('expiry guard (C-M1): after the policy expires a request carrying deadline_
   const calls = { fence: 0, handler: 0 }; const notAfter = Date.now() + 1200
   const fence = { admit: () => { calls.fence += 1; return { ok: true, generation: 1 } } }
   const handlers = { worker_lifecycle: { worker_liveness: async (a, ctx) => { calls.handler += 1; if (a.hang) await new Promise((r) => ctx.signal.addEventListener('abort', r, { once: true })); return { status: 200, body: { ok: true } } }, ensure_worker: async () => { calls.handler += 1; return { status: 200, body: { ok: true } } } } }
-  const g = expiryGuard({ fence, handlers, notAfter }); const svcX = createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', handlers: g.handlers, fence: g.fence, clientVerifier: { verify: async () => ({ ok: true }) } })
+  const g = expiryGuard({ fence, handlers, notAfter }); const svcX = createAccountService({ admission: OPEN, role: 'worker_supervisor', account: 'dh3-worker', handlers: g.handlers, fence: g.fence, clientVerifier: { verify: async () => ({ ok: true }) } })
   const endpoint = process.platform === 'win32' ? `\\\\.\\pipe\\v3z-expiry-${randomBytes(4).toString('hex')}` : path.join(tmpdir(), 'expiry.sock'); await svcX.listen(endpoint)
   const call = (req) => new Promise((resolve) => { const sock = net.connect(endpoint); const dec = new FrameDecoder(MAX_RESPONSE_FRAME_BYTES); sock.on('connect', () => sock.write(encodeFrame({ v: FRAME_VERSION, type: 'request', id: randomBytes(16).toString('hex'), role: 'worker_supervisor', args: {}, ...req }, MAX_REQUEST_FRAME_BYTES))); sock.on('data', (d) => { for (const f of dec.push(d)) { resolve(f); sock.destroy() } }); sock.on('error', () => resolve(null)) })
   try {
@@ -373,8 +425,15 @@ test('expiry guard (C-M1): after the policy expires a request carrying deadline_
 test('expiry guard (timer race): a handler ended by the expiry timer is refused even when the clock still reads just before the expiry', async () => {
   const now = 1_000_000; const g = expiryGuard({ fence: null, notAfter: now + 20, clock: () => now, handlers: { p: {
     hang: async (a, ctx) => { await new Promise((r) => { ctx.signal.addEventListener('abort', r, { once: true }); setTimeout(r, 1000) }); return { status: 200 } }, quick: async () => ({ status: 200 }) } } })
-  await assert.rejects(g.handlers.p.hang({}), (e) => e.code === 'SERVICE.EXPIRED' && e.certain === true)
+  await assert.rejects(g.handlers.p.hang({}), (e) => e.code === 'SERVICE.EXPIRED' && !('certain' in e), 'the handler ran: never "certainly nothing happened"')
   assert.deepEqual(await g.handlers.p.quick({}), { status: 200 }, 'an answer given before the timer fires is kept')
+})
+
+test('expiry guard: a write that was carried out while the policy expired is answered as uncertain; only a handler that was never entered is a certain refusal', async () => {
+  let effects = 0; let now = 1000; const g = expiryGuard({ fence: null, notAfter: 5000, clock: () => now, handlers: { p: { write: async () => { effects += 1; now = 5000; return { status: 200, body: {} } }, own: async () => { throw Object.assign(new Error('x'), { code: 'HANDLER.REFUSED', certain: true }) } } } })
+  await assert.rejects(g.handlers.p.own({}), (e) => e.code === 'HANDLER.REFUSED' && e.certain === true, 'a refusal of the handler itself keeps its own mark')
+  await assert.rejects(g.handlers.p.write({}), (e) => e.code === 'SERVICE.EXPIRED' && !('certain' in e)); assert.equal(effects, 1)
+  await assert.rejects(g.handlers.p.write({}), (e) => e.code === 'SERVICE.EXPIRED' && e.certain === true); assert.equal(effects, 1, 'after the expiry the handler is not entered')
 })
 
 test('everything the service executes or trusts (F3) and the acceptance surface (F6): the gate checks QEMU, its DLL directory, the image and the seal; the acceptance handlers expire too', async () => {

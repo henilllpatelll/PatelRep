@@ -5,7 +5,7 @@
 //   verifyConfigFile      the configuration file's place, link count and administrator-only ACL chain, BEFORE it is parsed
 //   verifyAccountRoot     the configured root is exactly the RUNNING account's own root behind a protected DACL, BEFORE anything is read or written under it
 //   verifyRoleRoot        the same, and the running account is this machine's own account of that name (a program that may run as one account only)
-//   loadPolicyForRoles    owner root, signed policy, accepted-revision store (read only), the owner's pin, the live authority for the given roles
+//   loadPolicyForRoles    no role above the milestone ceiling, owner root, signed policy, accepted-revision store (read only), the owner's pin, the live authority for the given roles
 //   writeServiceStatus    the bounded status file (best effort, never creates a directory)
 //   runtimeReport         the facts an owner needs to write the signed policy's runtime pin
 //   holdService           the end of every start: the accepted revision is stored ONLY after serving, the status, the policy's expiry while serving, the orderly stop
@@ -21,6 +21,7 @@ import { parseStrictJson } from '../lib/strict-json.mjs'
 import { secretMaterialProblems } from '../orchestrator/live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { BASE_ENV_ALLOW, VALUE_PINNED_ENV, closureDigest, closureHazards, executableDigest } from '../orchestrator/live/trusted-runtime.mjs'
+import { ceilingAllows } from '../orchestrator/milestones.mjs'
 
 export const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 /** the file name of a service configuration in `<ProgramFiles>\PatelRep\dh3-service` (also the rule of infra/service-task.mjs, which plans the tasks that name it) */
@@ -142,6 +143,7 @@ export function writeServiceStatus(schema, P, state, code, revision) {
 /** @returns {{ok:true, loaded:object, authority:object}|{ok:false, code:string}} trust root, signed policy (`P.policy`, never older than `P.policyState` records), pin, live authority for `roles` (writes nothing) */
 export function loadPolicyForRoles({ config, trustRoot, P, roles }) {
   const no = (code) => ({ ok: false, code })
+  const above = roles.find((r) => !ceilingAllows('role', r)); if (above !== undefined) return no(fixedCode(`MILESTONE.ABOVE_CEILING:${above}`)) // doc 94 D6: before anything is read
   if (!isTrustRoot(trustRoot)) return no('SERVICE.TRUST_ROOT_REFUSED')
   const env = readStrictJsonFile(P.policy, { maxBytes: LIMITS.policyBytes, unreadable: 'SERVICE.POLICY_UNREADABLE' }); if (!env.ok) return no(env.code)
   const loaded = verifyAcceptedSignedPolicy(env.value, { trustRoot, stateFile: P.policyState, bootstrap: config.policy_bootstrap ?? null })

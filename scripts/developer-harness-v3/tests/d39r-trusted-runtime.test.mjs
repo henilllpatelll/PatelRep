@@ -8,6 +8,7 @@ import path from 'node:path'
 import { BASE_ENV_ALLOW, closureDigest, closureHazards, executableDigest, validateRuntime } from '../orchestrator/live/trusted-runtime.mjs'
 import { GATES } from '../orchestrator/activation-gates.mjs'
 import { LIVE_PORTS, PortRuntime, assembleTrusted, createLivePort, isLivePort } from '../orchestrator/live/adapter-ports.mjs'
+import { portsWithinCeiling } from '../orchestrator/milestones.mjs'
 import { RegisterBoundPortRuntime, createInertTestPort } from './support/inert-live-assembly.mjs'
 import { EmergencyContainment, containmentIdentity } from '../orchestrator/containment/containment.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
@@ -53,9 +54,9 @@ test('A5: raw bytes, identity and links — a symlink / junction, a hard link or
 test('A5 TRU-9 / SEC-15 reproduction (fixed): the trusted assembly establishes its facts ITSELF — a caller-authored `{ok:true}` runtime, a self-declared live port and a simulated or look-alike effect gate are refused against the real environment', async () => {
   const ports = Object.fromEntries(Object.keys(LIVE_PORTS).map((k) => [k, { kind: 'live', label: 'live' }]))
   const r = assembleTrusted({ runtime: { ok: true }, ports, effectGate: { simulated: false, problems: [], admit: () => ({ ok: true }) } }); assert.equal(r.ok, false)
-  assert.ok(r.problems.includes('RUNTIME.NOT_VALIDATED'), 'a self-attested runtime result is not a validation'); assert.ok(r.problems.includes('ASSEMBLY.EFFECT_GATE_NOT_TRUSTED')); assert.ok(r.problems.includes('ASSEMBLY.PORT_NOT_MINTED:merger'))
-  const h = await rh(); const r2 = assembleTrusted({ ports: Object.fromEntries(Object.keys(LIVE_PORTS).map((k) => [k, createLivePort(k)])), effectGate: h.merge.effectGate }); assert.ok(r2.problems.includes('ASSEMBLY.EFFECT_GATE_NOT_TRUSTED'), 'a SIMULATED gate is never a live gate')
-  assert.ok(!r2.problems.some((p) => p.startsWith('ASSEMBLY.PORT_NOT_MINTED')), 'minted ports pass the minted check'); assert.equal(isLivePort({ ...createLivePort('merger') }), false); assert.equal(r2.ok, false, 'and the assembly still refuses (gates, exclusion, runtime)'); h.close()
+  assert.ok(r.problems.includes('RUNTIME.NOT_VALIDATED'), 'a self-attested runtime result is not a validation'); assert.ok(r.problems.includes('ASSEMBLY.EFFECT_GATE_NOT_TRUSTED')); assert.ok(r.problems.includes('ASSEMBLY.PORT_NOT_MINTED:session_execution')); assert.ok(r.problems.includes('ASSEMBLY.PORT_ABOVE_CEILING:merger'), 'a port above the ceiling is refused by name, not as "not minted"'); assert.ok(!r.problems.includes('ASSEMBLY.PORT_NOT_MINTED:merger'))
+  const h = await rh(); const r2 = assembleTrusted({ ports: Object.fromEntries(portsWithinCeiling().map((k) => [k, createLivePort(k)])), effectGate: h.merge.effectGate }); assert.ok(r2.problems.includes('ASSEMBLY.EFFECT_GATE_NOT_TRUSTED'), 'a SIMULATED gate is never a live gate')
+  assert.ok(!r2.problems.some((p) => p.startsWith('ASSEMBLY.PORT_NOT_MINTED')), 'minted ports pass the minted check'); assert.equal(isLivePort({ ...createLivePort('publisher') }), false); assert.throws(() => createLivePort('merger'), (e) => e.code === 'MILESTONE.ABOVE_CEILING'); assert.equal(r2.ok, false, 'and the assembly still refuses (gates, exclusion, runtime)'); h.close()
 })
 
 test('A5 TRU-10: each write port accepts exactly the credential scope its CALLERS present (they used to disagree); writes need the generation fence AND read the containment switch themselves; transport errors are sanitized and in-flight aborts are explicit', async () => {

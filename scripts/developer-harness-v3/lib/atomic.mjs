@@ -60,6 +60,7 @@ function readJsonStateStrict(file, validate) {
  * `strict` (D3.5 second-round remediation; used by the host runner, whose lock authorizes REAL host workloads): a leftover takeover mutex is NEVER broken, however dead its breaker looks — breaking it is the
  * one step that still had a multi-racer window (a dead mutex replaced by a live one between judging and moving it). A strict acquirer reports LOCK.TAKEOVER_BUSY and an operator removes the leftover
  * `<file>.takeover` by hand after confirming no runner is active. Every ambiguous state (unreadable lock, busy mutex, replaced lock, AMBIGUOUS) already fails closed and so authorizes nothing.
+ * L1 (B2): `isHolderAlive` is asked only for a holder record (lock or mutex) whose pid is a safe whole number above 0; any other pid is judged null (unknown) here, for every caller, and so is never taken over.
  * `hook(name)` is a test-only interleaving point (never passed in production).
  */
 export function acquireLock(file, record, { isHolderAlive, hook = null, strict = false } = {}) {
@@ -69,6 +70,9 @@ export function acquireLock(file, record, { isHolderAlive, hook = null, strict =
   const mutexFile = `${file}.takeover`
   const create = (target, text) => { const fd = openSync(target, 'wx', 0o600); try { writeSync(fd, text); fsyncSync(fd) } finally { closeSync(fd) } }
   const objectRecord = (v) => v && typeof v === 'object'
+  // L1 (B2): the judgement of a holder, for the lock and for the takeover mutex. A record whose pid is not a safe whole number above 0 is judged null (unknown) and `isHolderAlive` is not even asked: such a pid says nothing
+  // that a liveness test could confirm (a test of a missing, text, fractional, huge or negative pid reads as "no such process" and would hand the lock over). This covers every caller.
+  const judge = (rec) => (typeof isHolderAlive === 'function' && Number.isSafeInteger(rec?.pid) && rec.pid > 0 ? isHolderAlive(rec) : null)
   for (let attempt = 0; attempt < 4; attempt += 1) {
     try { create(file, body); return { ok: true, nonce } } catch (e) {
       if (e.code !== 'EEXIST') return { ok: false, code: 'LOCK.IO_ERROR' }
@@ -76,7 +80,7 @@ export function acquireLock(file, record, { isHolderAlive, hook = null, strict =
     const held = readJsonState(file, objectRecord)
     if (!held.ok && held.code === 'STATE.ABSENT') continue // released between our create attempt and our read: simply try again
     if (!held.ok) return { ok: false, code: 'LOCK.HELD_UNREADABLE' } // unreadable / corrupt: never treated as stale
-    const alive = typeof isHolderAlive === 'function' ? isHolderAlive(held.value) : null
+    const alive = judge(held.value)
     if (alive !== false) return { ok: false, code: 'LOCK.HELD', holder: held.value }
     hook?.('judged_stale')
     // ---- serialized takeover
@@ -87,7 +91,7 @@ export function acquireLock(file, record, { isHolderAlive, hook = null, strict =
       const m = readJsonState(mutexFile, objectRecord)
       // an EMPTY / half-written mutex (its breaker crashed between create and write) is breakable once it is clearly old; a readable one only when its holder is verifiably dead
       const oldCorrupt = !m.ok && m.code === 'STATE.CORRUPT' && (() => { try { return Date.now() - statSync(mutexFile).mtimeMs > 10_000 } catch { return false } })()
-      const mAlive = m.ok && typeof isHolderAlive === 'function' ? isHolderAlive(m.value) : null
+      const mAlive = m.ok ? judge(m.value) : null
       if (mAlive !== false && !oldCorrupt) return { ok: false, code: 'LOCK.TAKEOVER_BUSY' }
       const dead = `${mutexFile}.dead.${process.pid}.${randomBytes(6).toString('hex')}`
       try { renameSync(mutexFile, dead) } catch { return { ok: false, code: 'LOCK.TAKEOVER_BUSY' } }

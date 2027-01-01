@@ -9,9 +9,11 @@
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { liveExecutionAllowed } from '../../orchestrator/activation-gates.mjs'
-import { EFFECT_GATE_BRAND } from '../../orchestrator/effects/brands.mjs'
-import { LIVE_PORTS, PortRuntime } from '../../orchestrator/live/adapter-ports.mjs'
+import { GATES } from '../../orchestrator/activation-gates.mjs'
+import { ACTIVATION_SOURCE_BRAND, EFFECT_GATE_BRAND } from '../../orchestrator/effects/brands.mjs'
+import { START_MILESTONE, evaluateMilestone, milestoneState, refusalsOf } from '../../orchestrator/milestone-state.mjs'
+import { MILESTONES } from '../../orchestrator/milestones.mjs'
+import { LIVE_PORTS, PortRuntime, portListOf } from '../../orchestrator/live/adapter-ports.mjs'
 import { composeAssembly } from '../../orchestrator/live/live-assembly.mjs'
 import { isLiveEngineAdapters } from '../../orchestrator/live/engine-adapters.mjs'
 import { validateRuntime } from '../../orchestrator/live/trusted-runtime.mjs'
@@ -21,30 +23,35 @@ import { Ledger } from '../../orchestrator/ledger/ledger.mjs'
 const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const underTmp = (f) => { const tmp = path.resolve(os.tmpdir()).toLowerCase(); const r = path.resolve(f).toLowerCase(); return r === tmp || r.startsWith(tmp + path.sep) }
 
-/** A PortRuntime that enforces a SYNTHETIC register (a test copy). Every other check is the production one. */
+/** A TEST activation source (never an installed one): a current record without awaiting gates for each named milestone. */
+export const testActivation = (milestones = MILESTONES, brand = ACTIVATION_SOURCE_BRAND) => { const s = Object.freeze({ current: (m) => (milestones.includes(m) ? { milestone: m, effect: 'activate', gates: [] } : null) }); brand.add(s); return s }
+const ACTIVE = testActivation()
+/** A PortRuntime that enforces a SYNTHETIC register (a test copy) under a test ceiling (default M3) and a test source. Every other check is the production one. */
 export class RegisterBoundPortRuntime extends PortRuntime {
-  #register
-  constructor(portId, { gates, ...rest } = {}) { if (!Array.isArray(gates)) throw new Error('PORT.TEST_REGISTER_REQUIRED'); super(portId, rest); this.#register = gates }
+  #register; #ceiling
+  constructor(portId, { gates, ceiling = 'M3', activation = ACTIVE, ...rest } = {}) { if (!Array.isArray(gates)) throw new Error('PORT.TEST_REGISTER_REQUIRED'); super(portId, { ...rest, activation }); this.#register = gates; this.#ceiling = ceiling }
   register() { return this.#register }
+  milestoneActive(milestone, gates) { return evaluateMilestone(milestone, this.activation, gates, this.#ceiling).active }
 }
 const TEST_PORTS = new WeakSet()
-export const createInertTestPort = (portId, { transport = null, gates, fence = null, containment = null } = {}) => {
+export const createInertTestPort = (portId, { transport = null, gates, fence = null, containment = null, activation, ceiling } = {}) => {
   if (!Array.isArray(gates)) throw new Error('PORT.TEST_REGISTER_REQUIRED')
-  const p = Object.freeze({ port: LIVE_PORTS[portId] ?? null, test: true, call: (opName, args, opts) => new RegisterBoundPortRuntime(portId, { transport, gates, fence, containment }).call(opName, args, opts) })
+  const p = Object.freeze({ port: LIVE_PORTS[portId] ?? null, test: true, call: (opName, args, opts) => new RegisterBoundPortRuntime(portId, { transport, gates, fence, containment, activation: activation ?? undefined, ceiling }).call(opName, args, opts) })
   TEST_PORTS.add(p); return p
 }
 export const isInertTestPort = (p) => TEST_PORTS.has(p)
 
 /** The checks of a TEST composition: synthetic register, a minted kernel-backed FIXTURE exclusion (`exclusionCheck`), the real validateRuntime with a controlled environment, temp ledgers only. */
-export function createInertTestEnv({ register, makePort, exclusionCheck, runtimeEnv = {} }) {
-  if (!Array.isArray(register) || typeof makePort !== 'function' || typeof exclusionCheck !== 'function') throw new Error('ASSEMBLY.TEST_ENV_INCOMPLETE')
+export function createInertTestEnv({ register, makePort, exclusionCheck, runtimeEnv = {}, ports = Object.keys(LIVE_PORTS) }) { // doc 94 D6: ALL ports by default, so the merge and release code stays testable; a test may name a narrower list
+  if (!Array.isArray(register) || typeof makePort !== 'function' || typeof exclusionCheck !== 'function' || !portListOf({ ports })) throw new Error('ASSEMBLY.TEST_ENV_INCOMPLETE')
   const reg = Object.freeze(register.map((g) => Object.freeze({ ...g })))
   return Object.freeze({
     register: reg, makePort,
-    transportProblems: (transports) => Object.keys(LIVE_PORTS).filter((id) => typeof transports?.[id] !== 'function').map((id) => `LIVE.TRANSPORT_MISSING:${id}`),
+    transportProblems: (transports) => [...ports.filter((id) => typeof transports?.[id] !== 'function').map((id) => `LIVE.TRANSPORT_MISSING:${id}`), ...Object.getOwnPropertyNames(transports ?? {}).filter((id) => Object.hasOwn(LIVE_PORTS, id) && !ports.includes(id)).map((id) => `LIVE.TRANSPORT_ABOVE_CEILING:${id}`)],
     ledgerProblem: (f) => (f === ':memory:' || (typeof f === 'string' && path.isAbsolute(f) && underTmp(f)) ? null : 'ASSEMBLY.TEST_LEDGER_OUTSIDE_TEMP'),
     assemblyEnv: Object.freeze({
-      gates: () => liveExecutionAllowed(reg), exclusion: (x) => exclusionCheck(x),
+      ports: Object.freeze([...ports]),
+      milestone: (activation) => milestoneState(START_MILESTONE, activation ?? ACTIVE, reg), exclusion: (x) => exclusionCheck(x),
       runtime: (pin) => { if (!pin || typeof pin !== 'object' || Object.hasOwn(pin, 'ok')) return { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }; const v = validateRuntime({ pin, root: V3_ROOT, env: runtimeEnv, execArgv: [] }); return v.ok ? v : { ok: false, problems: ['RUNTIME.NOT_VALIDATED', ...v.problems] } },
       effectGate: (g) => (EFFECT_GATE_BRAND.has(g) && g.problems.length === 0 ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }),
       portMinted: (p) => isInertTestPort(p),
@@ -56,18 +63,21 @@ const ATTESTATIONS = new WeakMap()
 /** The production composition (composeAssembly) under a test environment, plus a TEST attestation that only InertAssemblyEngine reads. */
 export function assembleInert(parts, env) {
   const c = composeAssembly(parts, env); if (!c.ok) return c
-  const attestation = Object.freeze({ test: true, register: env.register, ledgerFile: c.assembly.ledgerFile, plan: c.assembly.plan, exclusion: parts.exclusion })
+  const attestation = Object.freeze({ test: true, register: env.register, ledgerFile: c.assembly.ledgerFile, plan: c.assembly.plan, exclusion: parts.exclusion, activation: parts.activation ?? ACTIVE })
   ATTESTATIONS.set(c.assembly.adapters, attestation)
   return { ok: true, assembly: Object.freeze({ ...c.assembly, attestation }) }
 }
 export const inertAttestation = (adapters) => ATTESTATIONS.get(adapters) ?? null
 
-/** The production Engine with a TEST live admission: only an inert assembly of this module, every gate of ITS synthetic register closed, a temporary ledger, the assembly's own ledger. */
+/** The start milestone in the attestation's synthetic register, under the attestation's source. */
+const testStart = (att) => milestoneState(START_MILESTONE, att?.activation, att ? att.register : GATES)
+/** The production Engine with a TEST live admission: only an inert assembly of this module, the start milestone active in ITS synthetic register, a temporary ledger, the assembly's own ledger. */
 export class InertAssemblyEngine extends Engine {
+  static activationHolds({ adapters }) { return testStart(ATTESTATIONS.get(adapters) ?? null).active }
   static admitLive({ adapters, ledger, mode }) {
     const att = ATTESTATIONS.get(adapters) ?? null
-    const g = liveExecutionAllowed(att ? att.register : undefined) // no test attestation: the REAL register decides (and refuses)
-    if (mode !== 'live' || !g.allowed) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${g.open.length} activation gates open`)
+    const refusals = refusalsOf(milestoneState(START_MILESTONE, att?.activation, att ? att.register : GATES)) // no test attestation: the REAL register decides (and refuses)
+    if (mode !== 'live' || refusals.length) throw new Error(`ENGINE.LIVE_EXECUTION_DISABLED:${refusals.join() || 'MODE_NOT_LIVE'}`)
     if (!att || !isLiveEngineAdapters(adapters) || adapters.simulated !== false) throw new Error('ENGINE.LIVE_ADAPTERS_NOT_ASSEMBLED')
     const lf = ledger?.file ?? null
     if (!Ledger.isTempLedgerPath(lf)) throw new Error('ENGINE.TEST_ASSEMBLY_OUTSIDE_TEMP')

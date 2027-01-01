@@ -12,7 +12,7 @@ import { captureWork, persistCheckpoint } from './preserve.mjs'
 import { snapshotDirResolver, verifyCheckpoint } from './context-renewal.mjs'
 import { executeCleanup, planTaskCleanup } from './cleanup.mjs'
 import { reconcileSlot } from './recovery.mjs'
-import { suspendTechnically } from './suspension.mjs'
+import { ACTIVATION_ENDED, activationEnded, suspendTechnically } from './suspension.mjs'
 import { holdWorker, preserveWorkerWide } from './worker-custody.mjs'
 import { enqueueOutbox } from './ledger/intents.mjs'
 
@@ -109,6 +109,8 @@ function orphanLeaseNotice(L, lease, a) {
  */
 export async function superviseOrphan(e, lease, { reason = 'WORKER_TERMINATED' } = {}) {
   const L = e.ledger; const taskId = lease.task_id; const cfg = cfgOf(e); const t = L.getTask(taskId)
+  const heldNow = () => (activationEnded(e) ? { cleared: false, code: ACTIVATION_ENDED, next_at: L.now() + e.cfg.resourceRecheckMs } : null) // doc 94 §7 test 5: a refused stop is no attempt
+  { const h = heldNow(); if (h) return h }
   let st = terminationState(L, taskId); let bound = st?.lease_id === lease.lease_id
   const live = () => L.liveLeases().some((x) => x.lease_id === lease.lease_id)
   const row = () => attemptsOf(L, taskId, TERMINATION)
@@ -126,6 +128,7 @@ export async function superviseOrphan(e, lease, { reason = 'WORKER_TERMINATED' }
   }
   const r = await reconcileSlot(e, { reason, lease })
   if (r.cleared) { if (st) resetTermination(L, taskId); if (inc?.kind === TERMINATION && inc.detail?.lease_id === lease.lease_id) clearIncident(L, taskId); return r }
+  { const h = heldNow(); if (h) return h }
   if (!bound) { resetTermination(L, taskId); L.setMeta(terminationKey(taskId), JSON.stringify({ lease_id: lease.lease_id })) } // the count belongs to THIS lease, bound before anything is counted
   if (!t || t.cancelled) { const a = attempt(L, taskId, TERMINATION, cfg, r.code ?? null); if (a.exhausted) { L.recordRecovery(taskId, 'recovery_circuit_open', { incident: TERMINATION, attempts: a.attempts, reopen_at: a.next_at, cancelled: true }); orphanLeaseNotice(L, lease, a) } return { ...r, next_at: a.next_at } }
   const held = reportTermination(L, lease, r)
@@ -139,6 +142,7 @@ export async function superviseOrphan(e, lease, { reason = 'WORKER_TERMINATED' }
 async function goldenVerified(e, taskId) {
   let g = null; try { g = await e.adapters.worker.verifyGolden?.() } catch { g = null }
   if (g && g.read_only === true && typeof g.sha256 === 'string' && g.sha256 === g.sealed_sha256) return { ok: true, sha256: g.sha256 }
+  if (!g && activationEnded(e)) return { ok: false, held: true, code: ACTIVATION_ENDED } // no answer is not a mismatch: no quarantine, no owner ceremony
   quarantine(e.ledger, { taskId, kind: 'golden_image', ref: g?.sha256 ?? 'unknown', reason: g ? 'GOLDEN.INTEGRITY_MISMATCH' : 'GOLDEN.UNVERIFIABLE', evidence: { sealed: g?.sealed_sha256 ?? null, read_only: g?.read_only ?? null } })
   return { ok: false, code: g ? 'GOLDEN.INTEGRITY_MISMATCH' : 'GOLDEN.UNVERIFIABLE' }
 }
@@ -157,6 +161,7 @@ async function goldenBlocked(e, taskId, code) {
 /** Handle the task's pending incident. Called by the engine BEFORE any other step of that task. */
 export async function superviseIncident(e, taskId) {
   const L = e.ledger; const inc = pendingIncident(L, taskId); if (!inc) return { progressed: false }
+  if (activationEnded(e)) return { progressed: false } // the incident stays pending, its attempt is not used up
   const cfg = cfgOf(e); const bucket = BUCKET[inc.kind]; const t = L.getTask(taskId)
   if (t.cancelled) { clearIncident(L, taskId); return { progressed: true, action: 'incident_dropped_cancelled' } }
   if (inc.kind === 'golden_mismatch') { quarantine(L, { taskId, kind: 'golden_image', ref: inc.detail?.sha256 ?? 'reported', reason: 'GOLDEN.INTEGRITY_MISMATCH' }); return goldenBlocked(e, taskId, 'GOLDEN.INTEGRITY_MISMATCH') }
@@ -230,6 +235,7 @@ async function replaceWorker(e, taskId, inc, cfg) {
   }
   quarantine(L, { taskId, kind: 'worker_overlay', ref: inc.detail?.overlay ?? 'task-overlay', reason: inc.code ?? inc.kind, evidence: { preserved_checkpoint: keptId } })
   const g = await goldenVerified(e, taskId)
+  if (g.held) return { progressed: true, action: 'replacement_waits_for_activation' }
   if (!g.ok) return goldenBlocked(e, taskId, g.code)
   // V3 activation INT-04: in LIVE mode the worker being replaced must be proven stopped by the HOST (the VM's own job emptied under the pinned native helper) before a replacement is provisioned; a guest
   // statement never suffices. The work was already preserved above; the incident stays pending and retries after its back-off.

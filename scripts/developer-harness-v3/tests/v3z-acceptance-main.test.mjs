@@ -30,6 +30,8 @@ if (CHILD) process.on('exit', cleanup); else after(cleanup)
 const tmpdir = () => { const d = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'v3z-am-'))); dirs.push(d); return d }
 const read = (f) => JSON.parse(readFileSync(f, 'utf8'))
 const ACC = sid(15); const ACCOUNT = 'dh3-acceptance'; const GATES = ['G-REMOTE-READER', 'G-PRODUCTION-READER', 'G-MERGE-STRATEGY-VERIFIED', 'G-INTENT-EVALUATOR']
+/** the gates at or below the milestone ceiling M1: the owner is asked for these only */
+const ASKED = ['G-REMOTE-READER', 'G-INTENT-EVALUATOR']
 const call = (port, op, args = {}) => ({ port, op, args })
 const EXPECTED = {
   'G-REMOTE-READER': [call('release_range', 'read_main'), call('remote_reader', 'read_view'), call('ci_observer', 'read_checks', { head_sha: BASE })],
@@ -81,7 +83,7 @@ if (!CHILD)
   assert.deepEqual(Object.keys(GATE_CALLS), GATES); const c = { acceptance_baseline: BASE, production_run_ids: [7, 8] }
   for (const gate of GATES) { assert.deepEqual(GATE_CALLS[gate](c), EXPECTED[gate], gate); assert.equal(ACCEPTANCE_GATES[gate].role, 'delivery_verifier') }
   const request = (gate, n) => ({ schema: 'patelrep.developer-harness-v3.acceptance-request', version: 1, gate, baseline: BASE, policy_revision: 'a'.repeat(64), calls: GATE_CALLS[gate]({ ...c, production_run_ids: Array.from({ length: n }, (_, i) => i + 1) }) })
-  for (const gate of GATES) assert.equal(acceptanceRequestProblem(request(gate, 10)), null, gate); assert.equal(acceptanceRequestProblem(request('G-PRODUCTION-READER', 11)), 'ACCEPTANCE.CALL_BOUND_EXCEEDED', 'the bound of the configuration is the bound of the gate')
+  for (const gate of GATES) assert.equal(acceptanceRequestProblem(request(gate, 10)), ASKED.includes(gate) ? null : 'MILESTONE.ABOVE_CEILING', gate); assert.equal(ACCEPTANCE_GATES['G-PRODUCTION-READER'].ops.production_reader.read_artifacts.max, 10, 'the bound of the configuration is the bound of the gate')
 })
 
 if (!CHILD)
@@ -100,9 +102,9 @@ SCENARIOS.prepare = async () => {
   await no('SERVICE.TRUST_ROOT_REFUSED:TRUST_ROOT.NOT_INSTALLED', { trust: { ok: false, code: 'TRUST_ROOT.NOT_INSTALLED' } }); assert.deepEqual([read(P.status).schema, read(P.status).state], ['patelrep.developer-harness-v3.acceptance-status', 'refused'])
   await no('SERVICE.POLICY_PIN_MISMATCH', { over: { policy_pin: 'f'.repeat(64) } }); await no('ACCEPTANCE.ACCOUNT_NOT_THE_PRINCIPAL', { deps: { collect: fakeCollect(b.profile, { sid: sid(9), account: ACCOUNT, pf: pfDir(b.f.tmp) }) } })
   const policy = readFileSync(P.policy); rmSync(P.policy); await no('SERVICE.POLICY_UNREADABLE'); writeFileSync(P.policy, policy)
-  // the four requests; written again after a change of the configuration
-  const check = (over = {}) => { for (const gate of GATES) { const r = read(P.request(gate)); assert.equal(acceptanceRequestProblem(r), null, gate); assert.deepEqual([r.gate, r.policy_revision, r.baseline, r.calls], [gate, b.f.signed.revision, over.acceptance_baseline ?? BASE, GATE_CALLS[gate]({ ...b.config, ...over })]) } }
-  const r = await b.program('prepare'); assert.equal(r.exit, 0, JSON.stringify(r)); assert.deepEqual(r.out, { ok: true, policy_revision: b.f.signed.revision, baseline: BASE, requests: GATES.map((gate) => ({ gate, calls: EXPECTED[gate].length, file: P.request(gate) })) }); check(); assert.deepEqual(readdirSync(P.folder).sort(), GATES.map((g) => `request-${g}.json`).sort())
+  // the requests; written again after a change of the configuration
+  const check = (over = {}) => { for (const gate of ASKED) { const r = read(P.request(gate)); assert.equal(acceptanceRequestProblem(r), null, gate); assert.deepEqual([r.gate, r.policy_revision, r.baseline, r.calls], [gate, b.f.signed.revision, over.acceptance_baseline ?? BASE, GATE_CALLS[gate]({ ...b.config, ...over })]) } }
+  const r = await b.program('prepare'); assert.equal(r.exit, 0, JSON.stringify(r)); assert.deepEqual(r.out, { ok: true, policy_revision: b.f.signed.revision, baseline: BASE, requests: ASKED.map((gate) => ({ gate, calls: EXPECTED[gate].length, file: P.request(gate) })) }); check(); assert.deepEqual(readdirSync(P.folder).sort(), ASKED.map((g) => `request-${g}.json`).sort())
   const over = { acceptance_baseline: 'e'.repeat(40), production_run_ids: [9] }; assert.equal((await b.program('prepare', { over })).exit, 0); check(over); assert.equal(b.sent, 0); assert.equal(existsSync(P.policyState), false, 'this program stores no accepted revision')
   // the folder must be a real folder of this root
   rmSync(P.folder, { recursive: true }); writeFileSync(P.folder, 'x'); assert.deepEqual(await b.program('prepare'), { exit: 2, code: 'ACCEPTANCE.FOLDER_NOT_MADE' }); rmSync(P.folder); const elsewhere = path.join(b.f.tmp, 'elsewhere'); mkdirSync(elsewhere)
@@ -110,11 +112,11 @@ SCENARIOS.prepare = async () => {
 }
 
 SCENARIOS.run = async () => {
-  // the whole way for the four gates: prepare, the owner signs with the real tool, run, the service's own rows, the reviewer's check
+  // the whole way for the gates up to the ceiling: prepare, the owner signs with the real tool, run, the service's own rows, the reviewer's check
   const b = bench(); const { P, f } = b; assert.deepEqual(await b.program('run'), { exit: 2, code: 'ACCEPTANCE.NO_GRANT' }, 'before prepare'); assert.equal((await b.program('prepare')).exit, 0); assert.deepEqual(await b.program('run'), { exit: 2, code: 'ACCEPTANCE.NO_GRANT' })
-  for (const gate of GATES) await ownerSigns(b, gate); const s = await b.reader()
-  for (const gate of GATES) rmSync(P.request(gate)) // `run` never reads a request file
-  const r = await b.program('run'); assert.equal(r.exit, 0, JSON.stringify(r)); assert.equal(r.out.complete, true); assert.deepEqual(r.out.results.map((x) => [x.gate, x.outcome]), GATES.map((g) => [g, 'complete'])); const { at, ...last } = read(P.lastRun); assert.deepEqual(last, r.out); assert.ok(Number.isFinite(Date.parse(at)))
+  for (const gate of ASKED) await ownerSigns(b, gate); const s = await b.reader()
+  for (const gate of ASKED) rmSync(P.request(gate)) // `run` never reads a request file
+  const r = await b.program('run'); assert.equal(r.exit, 0, JSON.stringify(r)); assert.equal(r.out.complete, true); assert.deepEqual(r.out.results.map((x) => [x.gate, x.outcome]), ASKED.map((g) => [g, 'complete'])); const { at, ...last } = read(P.lastRun); assert.deepEqual(last, r.out); assert.ok(Number.isFinite(Date.parse(at)))
   const rows = b.rows(); const all = {}
   for (const x of r.out.results) {
     const envelope = read(P.grant(x.gate)); assert.equal(x.folder, P.run(x.gate, digestOf(envelope))); assert.deepEqual(readdirSync(x.folder).sort(), ['bodies.json', 'grant.json', 'record.json', 'request.json'])
@@ -122,13 +124,12 @@ SCENARIOS.run = async () => {
     assert.equal(record.service.measured_sid, RUN); const own = rows.filter((y) => y.grant_id === x.grant_id); const c = (o) => checkAcceptanceEvidence({ envelope: grant, record, bodies, serviceRows: own, trustRoot: f.signed.plainRoot, serviceSid: RUN, ...o })
     assert.deepEqual([c().ok, c().status, c().closes_gate], [true, 'SERVICE_EVIDENCE_CONSISTENT', false], `${x.gate}: ${c().code}`); assert.equal(c({ serviceRows: rows.filter((y) => y.grant_id !== x.grant_id) }).ok, false, 'the rows of the other grants are not its rows'); all[x.gate] = bodies
   }
-  assert.deepEqual(all['G-PRODUCTION-READER'][1].identities, Object.fromEntries(['api', 'ready', 'web'].map((n) => [n, { url: f.config.production_urls[n], reachable: false, status: 404 }])), 'each answer names the address it came from')
-  assert.equal(rows.length, Object.values(EXPECTED).flat().length, 'one row for each call, and none else'); assert.equal(all['G-REMOTE-READER'][0].main, MAIN); assert.equal(all['G-INTENT-EVALUATOR'][0].observation.payload.details.sha, MAIN); assert.equal(all['G-MERGE-STRATEGY-VERIFIED'][0].settings.default_branch, 'main')
-  for (const id of [7, 8]) assert.ok(f.seen.includes(`GET /repos/${REPO}/actions/runs/${id}/artifacts`), `run ${id}`); assert.ok(f.seen.includes(`GET /repos/${REPO}/commits/${BASE}/check-runs`)); assert.ok(f.seen.includes('GET /health'), 'the public identity address was read by the reader')
+  assert.equal(rows.length, ASKED.flatMap((g) => EXPECTED[g]).length, 'one row for each call, and none else'); assert.equal(all['G-REMOTE-READER'][0].main, MAIN); assert.equal(all['G-INTENT-EVALUATOR'][0].observation.payload.details.sha, MAIN)
+  assert.ok(f.seen.includes(`GET /repos/${REPO}/commits/${BASE}/check-runs`)); assert.ok(!f.seen.some((x) => x.includes('/artifacts')), 'no production read without its gate')
   // a second call runs nothing again, and an old grant does not hide a new one
   const seen = f.seen.length; const sent = b.sent; const bytes = readFileSync(P.lastRun, 'utf8'); assert.deepEqual(await b.program('run'), { exit: 2, code: 'ACCEPTANCE.EVERY_GRANT_ALREADY_RUN' }); assert.deepEqual([f.seen.length, b.sent, readFileSync(P.lastRun, 'utf8')], [seen, sent, bytes])
   const later = { deps: { clock: () => Date.now() + 3 * 3600_000 } }; assert.equal((await b.program('run', later)).code, 'ACCEPTANCE.EVERY_GRANT_ALREADY_RUN', 'a grant that was run and has expired since is no error')
-  assert.equal((await b.program('prepare')).exit, 0); rmSync(P.grant('G-INTENT-EVALUATOR')); await ownerSigns(b, 'G-INTENT-EVALUATOR'); const n = await b.program('run'); assert.deepEqual([n.exit, n.out.complete, n.out.results.map((x) => x.outcome)], [0, true, ['already_run', 'already_run', 'already_run', 'complete']]); assert.equal(b.runs().length, 5)
+  assert.equal((await b.program('prepare')).exit, 0); rmSync(P.grant('G-INTENT-EVALUATOR')); await ownerSigns(b, 'G-INTENT-EVALUATOR'); const n = await b.program('run'); assert.deepEqual([n.exit, n.out.complete, n.out.results.map((x) => x.outcome)], [0, true, ['already_run', 'complete']]); assert.equal(b.runs().length, 3)
   assert.equal(existsSync(P.policyState), false); await s.close()
 }
 
@@ -139,11 +140,11 @@ SCENARIOS.refused = async () => {
   await refused(I, () => grantFile(b, I, { from: -600_000, to: -1 }), 'ACCEPTANCE.GRANT_NOT_CURRENT'); await refused(I, () => grantFile(b, I, { from: 300_000, to: 600_000 }), 'ACCEPTANCE.GRANT_NOT_CURRENT')
   await refused(I, () => grantFile(b, I, { root: keyPair() }), 'ACCEPTANCE.GRANT_SIGNATURE_INVALID'); await refused(I, () => { const e = grantFile(b, I); e.grant.not_after += 1; writeFileSync(P.grant(I), JSON.stringify(e)) }, 'ACCEPTANCE.GRANT_SIGNATURE_INVALID')
   await refused(I, () => grantFile(b, I, { over: { baseline: 'e'.repeat(40) } }), 'ACCEPTANCE.BASELINE_MISMATCH'); await refused(I, () => grantFile(b, I, { over: { policy_revision: 'e'.repeat(64) } }), 'ACCEPTANCE.POLICY_REVISION_MISMATCH'); await refused(I, () => grantFile(b, I, { over: { principal_sid: sid(1) } }), 'ACCEPTANCE.PRINCIPAL_MISMATCH')
-  await refused(I, () => grantFile(b, I, { gate: 'G-MERGE-STRATEGY-VERIFIED' }), 'ACCEPTANCE.GRANT_FOR_ANOTHER_REQUEST'); await refused(I, () => grantFile(b, I, { gate: 'G-TELEGRAM-LIVE', calls: [call('owner_notifier', 'send_notice')] }), 'ACCEPTANCE.GATE_NOT_THIS_SERVICE')
+  await refused(I, () => grantFile(b, I, { gate: 'G-REMOTE-READER' }), 'ACCEPTANCE.GRANT_FOR_ANOTHER_REQUEST'); await refused(I, () => grantFile(b, I, { gate: 'G-TELEGRAM-LIVE', calls: [call('owner_notifier', 'send_notice')] }), 'ACCEPTANCE.GATE_NOT_THIS_SERVICE')
   // a correctly signed grant for other calls than this configuration makes: fewer, more, another order, other arguments
   const [main, view, checks] = EXPECTED['G-REMOTE-READER']; const other = call('ci_observer', 'read_checks', { head_sha: MAIN })
   for (const calls of [[view], [main, view], [main, view, checks, main], [view, main, checks], [main, view, other]]) await refused('G-REMOTE-READER', () => grantFile(b, 'G-REMOTE-READER', { calls }), 'ACCEPTANCE.GRANT_FOR_ANOTHER_REQUEST')
-  await refused('G-PRODUCTION-READER', () => grantFile(b, 'G-PRODUCTION-READER'), 'ACCEPTANCE.GRANT_FOR_ANOTHER_REQUEST', { over: { production_run_ids: [7, 9] } })
+  for (const gate of GATES.filter((g) => !ASKED.includes(g))) await refused(gate, () => grantFile(b, gate), 'MILESTONE.ABOVE_CEILING') // correct and owner-signed, but of a later milestone
   // no JSON, a key twice, too large, a folder in its place
   await refused(I, () => writeFileSync(P.grant(I), 'x'), 'ACCEPTANCE.GRANT_UNREADABLE:JSON.SYNTAX'); await refused(I, () => writeFileSync(P.grant(I), '{"grant":1,"grant":2}'), 'ACCEPTANCE.GRANT_UNREADABLE:JSON.DUPLICATE_KEY'); await refused(I, () => writeFileSync(P.grant(I), `"${'x'.repeat(ACCEPTANCE_FRAME_BYTES)}"`), 'ACCEPTANCE.GRANT_UNREADABLE'); await refused(I, () => writeFileSync(P.grant(I), '{}'), 'ACCEPTANCE.GRANT_MALFORMED')
   mkdirSync(P.grant(I)); assert.deepEqual((await b.program('run')).out.results, [{ gate: I, outcome: 'refused', code: 'ACCEPTANCE.GRANT_UNREADABLE' }]); rmSync(P.grant(I), { recursive: true })
@@ -183,8 +184,8 @@ const runChild = (name) => {
   const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'v3z-child', name], { env, encoding: 'utf8', windowsHide: true, timeout: 150_000 })
   assert.equal(r.status, 0, `scenario ${name}: ${r.stderr.slice(0, 3000)}`); assert.equal(r.stdout, 'CHILD_OK\n')
 }
-test('acceptance prepare: one request for each gate, from the configuration and the signed policy only; every refusal leaves nothing behind', () => runChild('prepare'))
-test('acceptance run: prepare, the owner\'s real grant tool, run, the service\'s own rows and the reviewer\'s check agree for the four gates; nothing is run twice', () => runChild('run'))
+test('acceptance prepare: one request for each gate up to the milestone ceiling, from the configuration and the signed policy only; every refusal leaves nothing behind', () => runChild('prepare'))
+test('acceptance run: prepare, the owner\'s real grant tool, run, the service\'s own rows and the reviewer\'s check agree for every gate up to the milestone ceiling; nothing is run twice', () => runChild('run'))
 test('acceptance refusals: a grant that is not exactly for these calls, now, by the owner, sends nothing and leaves no folder; it does not stop the next grant', () => runChild('refused'))
 test('acceptance without an answer: the run is recorded as incomplete, the program says so, and the grant is spent', () => runChild('down'))
 test('acceptance program: two modes, no other; the real program refuses at the configuration gate', () => runChild('program'))

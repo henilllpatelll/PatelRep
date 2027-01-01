@@ -4,6 +4,7 @@
 // supervisor handlers through the REAL account service, IPC client and port transports, behind the worker account's OWN durable broker generation fence; the worker itself is the disposable fixture
 // (tests/support/inert-worker.mjs: real git on temporary repositories, a scripted CLI stub, job proofs from the real native-helper-driver with a pinned STUB helper). Every other port refuses.
 // Nothing here reaches a VM, account, provider, credential, network or production state, and no activation gate is touched.
+import { OPEN } from './open-admission.mjs'
 import { mkdtempSync } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import os from 'node:os'
@@ -57,7 +58,7 @@ export async function liveWorld({ knobs = {}, supervisorConfig = {}, wrap = null
   // the served set delegates every operation to the REAL handlers, or to `served.wrap(real)` while a test installs one answer double (never the fence, the service or the transport)
   const served = { wrap }
   const delegating = Object.fromEntries(WORKER_PORTS.map((p) => [p, Object.fromEntries(Object.keys(handlers.worker_supervisor[p]).map((op) => [op, (a, ctx) => (served.wrap ? served.wrap(handlers.worker_supervisor) : handlers.worker_supervisor)[p][op](a, ctx)]))]))
-  const svc = createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', handlers: delegating, fence: new BrokerFence(null, { authority: issuer.authority, ledgerIdentity }), clientVerifier: OK })
+  const svc = createAccountService({ admission: OPEN, role: 'worker_supervisor', account: 'dh3-worker', handlers: delegating, fence: new BrokerFence(null, { authority: issuer.authority, ledgerIdentity }), clientVerifier: OK })
   const ep = endpoint(); await svc.listen(ep)
   const ipc = createIpcClient({ endpoint: ep, role: 'worker_supervisor', expectedSid: f.authority.provisioning.roles.worker_supervisor.sid, peerVerifier: OK })
   const workerTransports = Object.fromEntries(WORKER_PORTS.map((p) => [p, createPortTransport({ portId: p, ipc, timeoutMs: 120_000 })]))

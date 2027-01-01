@@ -61,7 +61,7 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
   const authority = a.authority; const pin = nativeHelperPin(authority, 'job')
   // Gamma S8 (fixture fidelity): `bootWipes` (default ON) is the real guest's root sanitizer (infra/cloud-init.mjs SANITIZER_PY): EVERY boot empties the worker home — every task worktree, the scratch, notes and
   // prompts — so a worktree never survives a VM stop and start here either; `bundleLimitReads` records the largest commits bundle the supervisor read (the early 2 MiB bound)
-  const K = Object.assign({ reusedPid: false, goldenTamper: false, readOnly: true, unsafeArgv: false, guestKill: true, startFails: false, overlayDiscards: false, bootWipes: true, waitEmptyFails: false, terminateFails: false }, knobs)
+  const K = Object.assign({ reusedPid: false, goldenTamper: false, readOnly: true, unsafeArgv: false, guestKill: true, startFails: false, overlayDiscards: false, bootWipes: true, waitEmptyFails: false, terminateFails: false, vmStopUnproven: false }, knobs)
   const custodyFile = path.join(dir, 'custody', 'worker-custody.json'); WorkerCustody.initialize(custodyFile) // the owner's provisioning of the worker account's custody journal
   const reads = { bundleMax: 0 }
   const children = new Set(); const jobs = new Set(); let vm = null; const kept = new Map()
@@ -76,7 +76,7 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
   const backend = {
     paths: { worktree, tasksRoot: () => path.join(dir, 'tasks'), mirror: () => mirror, notes: (x) => path.join(dir, 'notes', `${sha(x).slice(0, 16)}.md`), scratch: (n) => path.join(dir, 'scratch', n) },
     git: async (cwd, args, o) => git(cwd, args, o),
-    async stat(root, rel) { const f = path.join(root, rel); let st; try { st = lstatSync(f) } catch { return { type: 'missing' } } return { type: st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : st.isDirectory() ? 'dir' : 'other', size: st.size, executable: (st.mode & 0o111) !== 0 && process.platform !== 'win32' } },
+    async stat(root, rel) { const f = path.join(root, rel); let st; try { st = lstatSync(f) } catch (e) { return { type: e?.code === 'ENOENT' || e?.code === 'ENOTDIR' ? 'missing' : 'unknown' } } return { type: st.isSymbolicLink() ? 'link' : st.isFile() ? 'file' : st.isDirectory() ? 'dir' : 'other', size: st.size, executable: (st.mode & 0o111) !== 0 && process.platform !== 'win32' } },
     async read(root, rel, max) { const b = readFileSync(path.join(root, rel)); return b.subarray(0, max + 1) },
     async readGuest(file, max) { return existsSync(file) ? readFileSync(file).subarray(0, max) : null },
     async remove(file) { rmSync(file, { force: true }) },
@@ -108,23 +108,30 @@ export function inertWorker({ knobs = {}, edit = null } = {}) {
       // conversation at a time and the FIRST proof kept and answered to every later waitEmpty / terminate (the raw driver handle answers a second call NATIVE.JOB_ALREADY_FINISHED instead)
       return { ok: true, child: c, job: serializedJob({ alive: j.alive, closeWithoutProof: () => j.closeWithoutProof(), waitEmpty: (o) => (K.waitEmptyFails ? Promise.resolve({ verified: false, code: 'TEST.NO_PROOF' }) : j.waitEmpty(o)), terminate: (o) => { c.kill(); return K.terminateFails ? Promise.resolve({ verified: false, code: 'TEST.NO_PROOF' }) : j.terminate(o) } }) }
     },
-    async runInJob({ jobId, argv, cwd }) {
+    async runInJob({ jobId, argv, cwd, signal: stop = null }) {
+      if (stop?.aborted) return { ok: false, code: 'TESTS.ABORTED' } // as the real backend: nothing was started
       const j = await job(jobId); if (!j.ok) return j
       const c = track(spawn(argv[0], argv.slice(1), { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })); let output = ''; c.stdout.on('data', (d) => { output += d }); c.stderr.on('data', () => {})
-      const [status, signal] = await new Promise((r) => c.once('exit', (s, g) => r([s, g])))
-      return { ok: true, job: serializedJob(j), status, signal, timed_out: false, output } // Gamma S11: the production wrapper (vm-backend.mjs runInJob)
+      let aborted = false; const end = () => { aborted = true; c.kill() }; if (stop?.aborted) end(); else stop?.addEventListener('abort', end, { once: true })
+      const [status, signal] = await new Promise((r) => c.once('exit', (s, g) => r([s, g]))); stop?.removeEventListener('abort', end)
+      return { ok: true, job: serializedJob(j), status, signal, aborted, timed_out: false, output } // Gamma S11: the production wrapper (vm-backend.mjs runInJob)
     },
     vm: {
       async record() { return vm?.record ?? null },
       async liveness(rec) { const up = !!vm && rec === vm.record && vm.job.alive(); return { supervisor: up, qemu: up && !K.reusedPid ? true : !up ? false : false, qemuImage: up ? 'qemu-system-x86_64.exe' : null, reused: up && K.reusedPid } },
       async start({ instanceId }) {
+        if (vm?.job.alive()) return { ok: false, code: 'WORKER.ALREADY_RUNNING' } // as the real backend
         if (K.startFails) return { ok: false, code: 'WORKER.START_FAILED' }
         if (K.bootWipes) for (const d of ['tasks', 'scratch', 'notes']) { rmSync(path.join(dir, d), { recursive: true, force: true }); mkdirSync(path.join(dir, d)) } // the sanitizer: nothing of /home/worker survives a boot
         const j = await job('dh3-worker-vm'); if (!j.ok) return j; vm = { job: j, record: { schema: 'patelrep.developer-harness-v3.vm-supervisor', supervisor_pid: process.pid, qemu_pid: 4242, marker: `dh3:test:${instanceId}`, state: 'running' } }; return { ok: true }
       },
       /** the VM dies under the supervisor (host interruption / QEMU crash): no stop, no proof; the disk keeps what it held until the next boot */
-      crash() { if (vm) { vm.job.closeWithoutProof(); vm = null } },
-      async stop({ jobId }) { if (!vm) return { verified: false }; const r = await vm.job.terminate({ timeoutMs: 10_000 }); vm = null; return jobId === 'dh3-worker-vm' && r.verified ? { verified: true, job_result: r.proof } : { verified: false } },
+      crash() { if (vm) { vm.job.closeWithoutProof(); vm = null } }, // the SUPERVISOR PROCESS dies with its VM and starts again: the new process has no record (tests that restart the supervisor)
+      /** only the VM dies, the supervisor process lives on: as the real backend, the record stays (helper and qemu gone) until the next boot replaces it */
+      crashVm() { if (vm) vm.job.closeWithoutProof() },
+      // `vmStopUnproven` (5h B-1, as the real driver): the helper's answer is terminated through the driver but the PROOF is dropped, the record stays, and the helper's input is closed (closeWithoutProof) — the VM
+      // is then gone and measured so, a second terminate answers NATIVE.JOB_ALREADY_FINISHED, and a test that wants "measured running" sets the liveness itself
+      async stop({ jobId }) { if (!vm || jobId !== 'dh3-worker-vm') return { verified: false }; const r = await vm.job.terminate({ timeoutMs: 10_000 }); if (K.vmStopUnproven) { vm.job.closeWithoutProof(); return { verified: false } } if (r.verified) vm = null; return r.verified ? { verified: true, job_result: r.proof } : { verified: false } },
       async golden() { return { path: golden, sealed_sha256: K.goldenTamper ? 'f'.repeat(64) : goldenSha, read_only: K.readOnly } },
       async hashFile(f) { return sha(readFileSync(f)) },
       async buildGoldenCandidate() { const c = path.join(dir, 'candidate.qcow2'); writeFileSync(c, 'rebuilt candidate'); return { ok: true, path: c, inputs_verified: true } },

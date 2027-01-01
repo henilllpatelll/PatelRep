@@ -188,7 +188,7 @@ test('stale and expired leases cannot act: a fenced-off worker\'s lease check an
 
 test('prohibitions: live mode and non-simulated adapters are refused; the D3.2 evaluator denies customer-agent, billing and bypass actions; D3.4 never requests bypass or fallback models', async () => {
   const h = H()
-  assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /ENGINE\.LIVE_EXECUTION_DISABLED:\d+ activation gates open/)
+  assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: h.adapters, mode: 'live', snapshotRoot: h.dirs.snapshots }), /ENGINE\.LIVE_EXECUTION_DISABLED:ACTIVATION\.GATES_OPEN:\d+,MILESTONE\.NO_CURRENT_RECORD:M1$/)
   assert.throws(() => new Engine({ ledger: h.ledger, policy: h.policy, adapters: { ...h.adapters, simulated: false }, snapshotRoot: h.dirs.snapshots }), /SIMULATED_MODE_REQUIRES_SIMULATED_ADAPTERS/)
   // D3.6 formal closure (doc 77): before, "every gate unclosed". D3.4 still closes none (historical register: 0 closed); the only closed gates are the owner-reviewed D3.6 set, and live mode stays refused
   const open = liveExecutionAllowed(); assert.equal(open.allowed, false); assert.ok(open.open.length >= 15); assert.equal(historicalCounts().closed, 0, 'D3.4 closes no activation gate'); assert.deepEqual(closedIds(GATES), [...APPROVED_CLOSED], 'the only closed gates are the reviewed closure sets (doc 77 D3.6, doc 79 worker gates)'); assert.equal(liveExecutionAllowed(GATES.map((g) => ({ ...g, status: 'closed' }))).allowed, true)

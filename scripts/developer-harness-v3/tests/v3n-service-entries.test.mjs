@@ -25,13 +25,13 @@ const entry = (mode) => new Promise((resolve) => {
 
 test('E-13 reader live entry: runtime validated against the signed pin, the reader assembly in its own account, the controller surface and — only when configured — the acceptance surface through the pinned helper; acceptance reads are the reader\'s own, observe_main never unsigned', async () => {
   const s = await entry('reader'); assert.equal(s.ok, true, brief(s)); assert.equal(s.acceptance, true)
-  assert.equal(s.merge.complete, true, JSON.stringify(s.merge)); assert.equal(s.merge.measured, s.reader_sid, 'the reader account, measured by the pinned helper')
-  assert.equal(s.merge.bodies[0].settings.default_branch, 'main'); assert.equal(typeof s.merge.bodies[0].verdict, 'object', 'the reader\'s own read and the trusted contract\'s judgment')
+  assert.equal(s.main.complete, true, JSON.stringify(s.main)); assert.equal(s.main.measured, s.reader_sid, 'the reader account, measured by the pinned helper')
+  assert.equal(s.main.bodies[0].main, 'a'.repeat(40), 'the reader\'s own read'); assert.deepEqual(s.merge.calls, [['read_merge_strategy', 'refused', 'MILESTONE.ABOVE_CEILING']], 'a gate of a later milestone')
   assert.deepEqual(s.rows, ['answered'], 'the service\'s own evidence row')
-  assert.ok(s.github.some((x) => x === 'POST /app/installations/77/access_tokens') && s.github.includes('GET /repos/henilllpatelll/PatelRep/rulesets/11'), 'read with the reader account\'s OWN App credential')
+  assert.ok(s.github.some((x) => x === 'POST /app/installations/77/access_tokens') && s.github.includes('GET /repos/henilllpatelll/PatelRep/git/ref/heads/main') && !s.github.some((x) => x.includes('/rulesets')), 'read with the reader account\'s OWN App credential')
   assert.deepEqual(s.observe.calls, [['observe_main', 'failed', 'READER.ISSUER_NOT_CONFIGURED']], 'no issuer configured: after a fresh read, observe_main is refused by the entry\'s issuer stand-in, never answered unsigned')
   assert.equal(s.controller_surface.complete, false, 'the controller-facing endpoint never admits the acceptance principal'); assert.notEqual(s.controller_surface.calls[0]?.[1], 'answered')
-  const none = await entry('reader-none'); assert.equal(none.ok, true, brief(none)); assert.equal(none.acceptance, false); assert.equal(none.merge.complete, false, 'no acceptance surface unless configured')
+  const none = await entry('reader-none'); assert.equal(none.ok, true, brief(none)); assert.equal(none.acceptance, false); assert.equal(none.main.complete, false, 'no acceptance surface unless configured')
   const np = await entry('reader-no-principal'); assert.deepEqual([np.ok, np.code], [false, 'ACCEPTANCE.PRINCIPAL_NOT_PROVISIONED'], 'configured but not servable: nothing is served')
   const bi = await entry('reader-bad-issuer'); assert.deepEqual([bi.ok, bi.code], [false, 'READER.POLICY_NOT_PINNED'], 'the reader issuer only under the pinned policy')
 })
@@ -43,6 +43,12 @@ test('E-13 notifier live entry: runtime validated, its OWN durable generation fe
   assert.equal(s.controller_surface.complete, false, 'the controller-facing endpoint never admits the acceptance principal'); assert.equal(s.sent.length, 1)
   const none = await entry('notifier-none'); assert.equal(none.ok, true); assert.equal(none.acceptance, false); assert.equal(none.notice.complete, false)
   const np = await entry('notifier-no-principal'); assert.deepEqual([np.ok, np.code], [false, 'ACCEPTANCE.PRINCIPAL_NOT_PROVISIONED'])
+})
+test('E-13 notifier live entry under the policy of M1 (15 roles, none above the ceiling): it serves and delivers the notice; without its own account (within M1) the service itself refuses (doc 94 D6)', async () => {
+  const roles = ['acceptance_client', 'controller', 'delivery_verifier', 'issuer_generation', 'issuer_independent_review', 'issuer_restore_admission', 'issuer_revocation', 'issuer_security_review', 'issuer_task_ingress', 'issuer_tests', 'issuer_trusted_publisher', 'notifier', 'publisher', 'review_supervisor', 'worker_supervisor']
+  const s = await entry('notifier-m1'); assert.equal(s.ok, true, brief(s)); assert.deepEqual(s.policy_roles, roles, 'the policy used has exactly the 15 roles of M1, none of merge, production_release, production_recovery')
+  assert.equal(s.notice.complete, true, JSON.stringify(s.notice)); assert.deepEqual(s.notice.bodies[0], { delivered: true }); assert.deepEqual(s.sent, [{ host: 'api.telegram.org', chat: 4242 }])
+  const m = await entry('notifier-m1-missing'); assert.deepEqual([m.ok, m.code], [false, 'PIPE.ROLE_NOT_PROVISIONED'], brief(m)); assert.equal(m.policy_roles.length, 14); assert.equal(m.policy_roles.includes('notifier'), false); assert.equal(m.sent, undefined, 'nothing was served, nothing sent')
 })
 
 test('E-13 service entries fail closed before anything is served: a non-policy authority, an unvalidated runtime, an unprovisioned or misconfigured account; the production layer stays inactive', async () => {

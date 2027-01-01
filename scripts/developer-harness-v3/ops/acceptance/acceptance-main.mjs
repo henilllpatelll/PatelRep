@@ -19,6 +19,7 @@ import { hostCollectors } from '../../infra/accounts.mjs'
 import { atomicWriteJson } from '../../lib/atomic.mjs'
 import { digestOf } from '../../lib/canonical.mjs'
 import { ROLE_ACCOUNTS } from '../../orchestrator/live/custody.mjs'
+import { ceilingAllows } from '../../orchestrator/milestones.mjs'
 import { ACCEPTANCE_FRAME_BYTES, ACCEPTANCE_GATES, ACCEPTANCE_REQUEST_SCHEMA, ACCEPTANCE_ROLE, acceptanceRequestProblem, verifyAcceptanceGrant } from '../../transports/acceptance-scope.mjs'
 import { accountEndpoint } from '../../transports/ipc-client.mjs'
 import { createPipeConnector, serverIdentityOf } from '../../transports/pipe-helper.mjs'
@@ -63,10 +64,10 @@ function open({ config, trustRoot, deps }) {
 }
 const requestFor = (gate, config, revision) => ({ schema: ACCEPTANCE_REQUEST_SCHEMA, version: 1, gate, baseline: config.acceptance_baseline, policy_revision: revision, calls: GATE_CALLS[gate](config) })
 
-/** `prepare`: the requests, checked with the rule the signing device applies. Written again on every call (they hold nothing but the inputs above). */
+/** `prepare`: the requests of the gates at or below the milestone ceiling, checked with the rule the signing device applies. Written again on every call (they hold nothing but the inputs above). */
 export function prepareRequests({ config, trustRoot, deps = {} }) {
   const O = open({ config, trustRoot, deps }); if (!O.ok) return O
-  const requests = Object.keys(GATE_CALLS).map((gate) => requestFor(gate, config, O.authority.revision))
+  const requests = Object.keys(GATE_CALLS).filter((gate) => ceilingAllows('gate', gate)).map((gate) => requestFor(gate, config, O.authority.revision)) // the owner is never asked for a grant every service refuses
   for (const r of requests) { const p = acceptanceRequestProblem(r); if (p) return { ok: false, code: `ACCEPTANCE.REQUEST_REFUSED:${r.gate}:${p}` } }
   try { mkdirSync(O.P.folder) } catch (e) { if (e?.code !== 'EEXIST') return { ok: false, code: 'ACCEPTANCE.FOLDER_NOT_MADE' } }
   if (!realDir(O.P.folder)) return { ok: false, code: 'ACCEPTANCE.FOLDER_NOT_MADE' }

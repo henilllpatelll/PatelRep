@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildInvocation, buildTrustedLaunch, buildWorkerEnvironment, CLAUDE_INSTALL_PATH, evaluateLaunch, guestSessionCommand, MANAGED_SETTINGS, parseBinaryFacts, runSession, shellQuote, verifyBinary, verifyEffectiveSettings } from '../runtime/launcher.mjs'
+import { buildInvocation, buildTrustedLaunch, buildWorkerEnvironment, CLAUDE_INSTALL_PATH, evaluateLaunch, guestSessionCommand, isPidAlive, MANAGED_SETTINGS, parseBinaryFacts, runSession, shellQuote, verifyBinary, verifyEffectiveSettings } from '../runtime/launcher.mjs'
 import { checkCredentialEnvironment, checkLauncherControlled } from '../authority/spend.mjs'
 import { buildPolicy, evidence, ISOLATED_ENV, NOW, trustedFor } from './helpers.mjs'
 import { admitAiWork, nextGovernorState, normalizeAuthStatus } from '../runtime/subscription-governor.mjs'
@@ -234,4 +234,15 @@ test('lock takeover is STRICT: a dead holder behind a leftover takeover mutex is
     rmSync(`${lock}.takeover`) // the operator removed the leftover: the dead holder is taken over automatically, and the session releases ITS lock by nonce
     const ok = await runSession({ ...base(dir), spawnSession: () => fakeChild(FIX, { closeAfterMs: 50 }) }); assert.equal(ok.ok, true); assert.equal(existsSync(lock), false, 'released with the acquire nonce')
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('L1 B1: isPidAlive is false ONLY when the system says ESRCH; success, EPERM, any other error and a pid that is no safe whole number above 0 are "not proven gone" (true) and are never signalled', () => {
+  const real = process.kill; const calls = []; const answer = (err) => { process.kill = (pid) => { calls.push(pid); if (err === null) return true; throw Object.assign(new Error(String(err)), { code: err }) } }
+  try {
+    for (const [err, want] of [['ESRCH', false], ['EPERM', true], ['EINVAL', true], ['EIO', true], ['ERR_INVALID_ARG_TYPE', true], [null, true]]) { answer(err); assert.equal(isPidAlive(4242424), want, String(err)) }
+    answer('ESRCH'); calls.length = 0
+    for (const bad of [undefined, null, '4242', {}, [], 1.5, 0, -1, NaN, Infinity, 2 ** 53]) assert.equal(isPidAlive(bad), true, `${String(bad)}: not proven gone, although the system would say ESRCH`)
+    assert.deepEqual(calls, [], 'such a pid is never signalled (0 and negative values address groups)'); assert.equal(isPidAlive(1), false, 'a positive whole number is asked, and ESRCH answers false')
+  } finally { process.kill = real }
+  assert.equal(isPidAlive(process.pid), true); for (const bad of [undefined, null, 'x', {}, 1.5, 2 ** 40, -1, 0]) assert.equal(isPidAlive(bad), true, `real kill: ${String(bad)}`)
 })

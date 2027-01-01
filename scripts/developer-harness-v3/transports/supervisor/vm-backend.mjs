@@ -38,7 +38,34 @@ export const WORKER_SCRIPTS = Object.freeze({
   test: 'cd -- "$1" || exit 125; shift; exec "$@"',
   /** $1 byte cap, then argv: binary output as base64, cut at the cap (the cut fails the pipeline) */
   binary: 'set -o pipefail; m=$1; shift; "$@" | head -c "$m" | base64 -w0',
+  /**
+   * L1 (A1) $1 the path (relative to the working directory): the guest's own judgement of ONE path. Success prints `S|<type>|<size>|<mode>` (never the name). The marker DH3_STAT_ABSENT is printed only when ALL hold:
+   * stat ended with exactly 1 (the dynamic loader and a missing program end with 127, sudo and the shell with codes of their own), its error text begins with `stat: cannot stat` (GNU stat: `cannot stat` and `cannot statx`; it
+   * prints the name it was called with in front: `/usr/bin/stat: cannot stat 'none': ...`), and it ENDS with the message of ENOENT or ENOTDIR. The text of a failure ends with the system's message, never with the name (a name
+   * chosen by the worker stands in the middle), so a name cannot imitate that end. Everything else ends with 1.
+   */
+  stat: 'o=$(LC_ALL=C /usr/bin/stat -c "S|%F|%s|%a" -- "$1" 2>&1); s=$?; if [ "$s" -eq 0 ]; then printf "%s\\n" "$o"; exit 0; fi; [ "$s" -eq 1 ] || exit 1; '
+    + 'case "$o" in "/usr/bin/stat: cannot stat"*|"stat: cannot stat"*) ;; *) exit 1;; esac; '
+    + 'case "$o" in *": No such file or directory"|*": Not a directory") printf "DH3_STAT_ABSENT\\n"; exit 0;; esac; exit 1',
 })
+
+/** L1 (A5): the answer of `pgrep -c -u worker; true` as a count: only when the call ended with 0 and its output is exactly digits (at most 7); an empty or any other output is no "0 processes" but no answer (null). */
+export function processCount(r) {
+  const s = typeof r?.out === 'string' ? r.out.trim() : ''
+  return r?.code === 0 && /^\d{1,7}$/.test(s) ? { count: Number(s) } : null
+}
+
+/**
+ * L1 (A1): the host's judgement of the answer of WORKER_SCRIPTS.stat (`r`: { code, out }, as runGuest answers). 'missing' only for exit status 0 and exactly the marker; a type only for exit status 0 and exactly the form
+ * `S|<type>|<digits>|<octal digits>`; everything else (a failed ssh, sudo or shell, a timeout or a cut output = code null, any other text) is { type: 'unknown' }.
+ */
+export function statAnswer(r) {
+  if (!r || r.code !== 0 || typeof r.out !== 'string') return { type: 'unknown' }
+  if (/^DH3_STAT_ABSENT\n?$/.test(r.out)) return { type: 'missing' }
+  const m = /^S\|([a-z ]{1,40})\|(\d{1,16})\|([0-7]{1,6})\n?$/.exec(r.out); if (!m) return { type: 'unknown' }
+  const [, t, s, mode] = m
+  return { type: t === 'regular file' || t === 'regular empty file' ? 'file' : t === 'directory' ? 'dir' : t === 'symbolic link' ? 'link' : 'other', size: Number(s), executable: (parseInt(mode, 8) & 0o111) !== 0 }
+}
 const BASE_ENV = Object.freeze({ PATH: GUEST.path, HOME: GUEST.home, LC_ALL: 'C' })
 export const guestCommand = ({ cwd, env = {}, argv }) => workerCommand({ ...BASE_ENV, ...env }, WORKER_SCRIPTS.inDir, [GUEST.tasks, `${GUEST.dh3}/scratch`, cwd, ...argv])
 export const sessionCommand = ({ env, prompt, argv, timeoutS }) => `${workerCommand(env, WORKER_SCRIPTS.session, [prompt, '/usr/bin/timeout', '--kill-after=15s', `${timeoutS}s`, ...argv])}${exitLine}`
@@ -55,6 +82,50 @@ export function serializedJob(job) {
   return Object.freeze({ alive: () => job.alive(), proof: () => proof, closeWithoutProof: () => job.closeWithoutProof?.(),
     waitEmpty: (o) => run(async () => (proof ? { verified: true, proof } : keep(await job.waitEmpty(o)))),
     terminate: (o) => run(async () => (proof ? { verified: true, proof } : keep(await job.terminate(o)))) })
+}
+
+/**
+ * The stop of the VM's job (vm.stop answers it), for `entry` = { job, record } (null: no VM). A job id other than the job's own touches nothing. The guest's poweroff over ssh is asked only while the helper
+ * still lives and only ONCE for each VM record (`poweroffSent`, set before the call; it blocks for up to 30 s and its failure is no answer). Then the job is terminated; a termination that is not verified (or that
+ * throws) ends with closeWithoutProof (the helper's input closes, the kernel kills the whole job) as the LAST step and the answer stays `verified: false`: only a proof is a proof, what is left is measured.
+ * @returns {Promise<{verified:true, job_result:object}|{verified:false}>}
+ */
+export async function stopVmJob(entry, jobId, poweroff) {
+  if (!entry || entry.job.jobId !== jobId) return { verified: false }
+  if (entry.poweroffSent !== true && entry.job.alive()) { entry.poweroffSent = true; try { poweroff() } catch { /* the job termination below is the stop */ } }
+  let r = { verified: false }; try { r = await entry.job.terminate({ timeoutMs: 60_000 }) } catch { r = { verified: false } }
+  if (r?.verified === true) return { verified: true, job_result: r.proof }
+  try { entry.job.closeWithoutProof() } catch { /* already closed */ }
+  return { verified: false }
+}
+
+/** Is there no process with this pid? true only when the operating system itself says so (ESRCH); success, EPERM, any other error and a pid that is no safe integer above 0 (never signalled: 0 and negative values address groups) are not. */
+export function processAbsent(pid, kill = process.kill) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try { kill(pid, 0); return false } catch (e) { return e?.code === 'ESRCH' }
+}
+
+/**
+ * Is the recorded QEMU process still ours? A pure judgement of the answer of processFacts, asked for the record's QEMU pid AND this process's own pid (the positive control: an answer that does not contain this
+ * process proves nothing, because an empty answer can also be a query that failed without an error). `qemu`: true = ours; false = PROVEN not there or not ours (no such pid, in an answer that holds this process AND
+ * confirmed by `absent`, a second, independent answer; another image; a readable command line without our -name); null = unknown (no usable answer, a missing pid that `absent` does not confirm, an image name or
+ * command line that cannot be read, a start time that is unreadable or more than 10 s away). `absent(pid)` is called only when the pid is not in the answer; only the answer true confirms (no function, a throw or
+ * anything else = unknown). `reused`: a process with the recorded pid exists and is not proven to be ours. Nothing may boot beside a process that might be ours, and nothing counts as gone that was not proven gone.
+ * @returns {{qemu:boolean|null, qemuImage:string|null, reused:boolean}}
+ */
+export function qemuIdentity({ facts, record, vmName, selfPid, absent = null }) {
+  const unknown = { qemu: null, qemuImage: null, reused: false }
+  if (!Array.isArray(facts) || !Number.isSafeInteger(selfPid) || !Number.isSafeInteger(record?.qemu_pid) || record.qemu_pid <= 0) return unknown
+  if (!facts.every((p) => p !== null && typeof p === 'object' && !Array.isArray(p))) return unknown // something that is no object: the query proves nothing
+  if (!facts.some((p) => p.pid === selfPid)) return unknown
+  const q = facts.find((p) => p.pid === record.qemu_pid)
+  if (!q) { let gone = false; try { gone = typeof absent === 'function' && absent(record.qemu_pid) === true } catch { gone = false } return gone ? { qemu: false, qemuImage: null, reused: false } : unknown }
+  const image = typeof q.name === 'string' && q.name.length > 0 ? q.name : null; const cmd = typeof q.cmdline === 'string' && q.cmdline.length > 0 ? q.cmdline : null
+  if ((image !== null && !/^qemu-system-x86_64\.exe$/i.test(image)) || (cmd !== null && !cmd.includes(`-name ${vmName}`))) return { qemu: false, qemuImage: image, reused: true }
+  if (image === null || cmd === null) return { qemu: null, qemuImage: image, reused: true }
+  const started = Date.parse(record.qemu_start)
+  if (!Number.isFinite(q.created_ms) || !Number.isFinite(started) || Math.abs(q.created_ms - started) > 10_000) return { qemu: null, qemuImage: image, reused: true }
+  return { qemu: true, qemuImage: image, reused: false }
 }
 
 /**
@@ -105,13 +176,28 @@ export class JobChannel extends EventEmitter {
 }
 
 /**
- * @param {{authority:object, W:object, cfg:{name:string, ram_mb:number, cpus:number, accel:string, ssh_port?:number}, L:{qemu:string, qemuImg:string}, hostDir:string, golden:{path:string, sealedFile:string},
- *          candidateBuilder?:Function, attestationFacts:Function, plan:Function}} o
+ * Wait for the end of a test job: its channel closed, its time ran out, or `signal` fired (a cancel, a deadline, the end of the policy or of the activation record). In the last two cases the job is told to end and the
+ * wait is over at once; whether it ended is proven by the caller through the job handle, never here. @returns {Promise<'closed'|'timeout'|'aborted'>}
  */
-export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candidateBuilder = null, attestationFacts, plan }) {
+export function channelEnd(ch, { timeoutMs, signal = null }) {
+  return new Promise((resolve) => {
+    const over = (how) => { clearTimeout(t); signal?.removeEventListener('abort', stop); resolve(how) }
+    const stop = () => { ch.kill(); over('aborted') }
+    const t = setTimeout(() => { ch.kill(); over('timeout') }, timeoutMs); ch.once('close', () => over('closed'))
+    if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true })
+  })
+}
+
+/**
+ * @param {{authority:object, W:object, cfg:{name:string, ram_mb:number, cpus:number, accel:string, ssh_port?:number}, L:{qemu:string, qemuImg:string}, hostDir:string, golden:{path:string, sealedFile:string},
+ *          candidateBuilder?:Function, attestationFacts:Function, plan:Function, exec?:Function}} o  `exec(W, cfg, command, { input, timeoutMs })` answers { code, out } as sshExec does (default: sshExec).
+ *          L1 (F3): `exec` carries EVERY guest call of the backend, so it is for TESTS ONLY (they answer the guest calls with it, to test the judgement of a failed call over the real backend). Production never names it:
+ *          transports/service-entry.mjs calls createVmBackend without it, and a source test (v3r-worker-custody) keeps it that way.
+ */
+export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candidateBuilder = null, attestationFacts, plan, exec = sshExec }) {
   if (!isPolicyAuthority(authority)) throw Object.assign(new Error('SUPERVISOR.AUTHORITY_NOT_POLICY'), { code: 'SUPERVISOR.AUTHORITY_NOT_POLICY' })
   const jobPin = nativeHelperPin(authority, 'job'); let vm = null // {job, record}
-  const ssh = (command, o = {}) => sshExec(W, cfg, command, o)
+  const ssh = (command, o = {}) => exec(W, cfg, command, o)
   const runGuest = (cwd, env, argv, { input = null, timeoutMs = 120_000 } = {}) => ssh(guestCommand({ cwd, env, argv }), { input, timeoutMs }) // Gamma S8 (T5): cd INSIDE the worker's shell
   async function inJob({ jobId, guestCommand }) {
     const out = path.join(hostDir, 'jobs', `${jobId}-${randomUUID()}.out`); writeFileSync(out, '', { mode: 0o600 })
@@ -121,7 +207,7 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
   return Object.freeze({
     paths: Object.freeze({ worktree: (t) => `${GUEST.tasks}/${safeName(t)}`, tasksRoot: () => GUEST.tasks, mirror: () => GUEST.mirror, notes: (x) => `${GUEST.dh3}/notes/${safeName(x)}.md`, scratch: (n) => `${GUEST.dh3}/scratch/${n}` }),
     async git(cwd, args, { env = {}, input = null, timeoutMs = 120_000 } = {}) { const r = runGuest(cwd, env, [GUEST.git, ...args], { input, timeoutMs }); return { code: r.code, stdout: Buffer.from(r.out, 'utf8'), stderr: '' } },
-    async stat(root, rel) { const r = runGuest(root, {}, ['/usr/bin/stat', '-c', '%F|%s|%a', '--', rel]); if (r.code !== 0) return { type: 'missing' }; const [t, s, m] = r.out.trim().split('|'); return { type: t === 'regular file' || t === 'regular empty file' ? 'file' : t === 'directory' ? 'dir' : t === 'symbolic link' ? 'link' : 'other', size: Number(s), executable: (parseInt(m, 8) & 0o111) !== 0 } },
+    async stat(root, rel) { return statAnswer(runGuest(root, {}, ['/bin/sh', '-c', WORKER_SCRIPTS.stat, 'sh', rel])) }, // L1 (A1): 'missing' only on the guest's own word that this path does not exist; every failure of the call is 'unknown'
     async read(root, rel, max) { const r = runGuest(root, {}, ['/bin/sh', '-c', 'head -c "$1" -- "$2" | base64 -w0', 'sh', String(max + 1), rel]); return r.code === 0 ? Buffer.from(r.out.trim(), 'base64') : null },
     async readGuest(file, max) { const r = runGuest('/', {}, ['/bin/sh', '-c', 'test -f "$2" || exit 0; head -c "$1" -- "$2" | base64 -w0', 'sh', String(max), file]); return r.code === 0 ? Buffer.from(r.out.trim(), 'base64') : null },
     async remove(file) { runGuest('/', {}, ['/bin/rm', '-f', '--', file]) },
@@ -147,7 +233,7 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
       return { code: r.code, stdout: out }
     },
     async keepCandidate({ candidate_sha, bundle }) { writeFileSync(path.join(hostDir, 'candidates', `${candidate_sha}.bundle`), bundle, { mode: 0o600 }) },
-    async guestProcesses() { const r = ssh('pgrep -c -u worker; true', { timeoutMs: 60_000 }); const n = Number(r.out.trim()); return r.code === 0 && Number.isSafeInteger(n) ? { count: n } : null },
+    async guestProcesses() { return processCount(ssh('pgrep -c -u worker; true', { timeoutMs: 60_000 })) },
     async killGuestProcesses() { return killWorkerProcesses(W, cfg) === true },
     async spawnSession({ jobId, argv, env, stdin, timeoutMs }) {
       const prompt = `${GUEST.dh3}/prompts/${safeName(jobId)}.txt`
@@ -158,19 +244,19 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
       const job = serializedJob(j.job) // Gamma S8 (T2): the channel and the handlers share ONE serialized helper conversation and its first proof
       return { ok: true, job, child: new JobChannel(job, j.out) }
     },
-    async runInJob({ jobId, argv, cwd, timeoutMs, env }) {
+    async runInJob({ jobId, argv, cwd, timeoutMs, env, signal = null }) {
+      if (signal?.aborted) return { ok: false, code: 'TESTS.ABORTED' } // nothing was started
       const j = await inJob({ jobId, guestCommand: testCommand({ env, cwd, argv, timeoutS: Math.ceil(timeoutMs / 1000) }) }); if (!j.ok) return j
       const job = serializedJob(j.job); const ch = new JobChannel(job, j.out); let output = ''; ch.stdout.on('data', (d) => { if (output.length < 1024 * 1024) output += String(d) })
-      const timedOut = await new Promise((r) => { const t = setTimeout(() => { ch.kill(); r(true) }, timeoutMs + 20_000); ch.once('close', () => { clearTimeout(t); r(false) }) })
-      const status = ch.code; return { ok: true, job, status, signal: null, timed_out: timedOut || status === 124 || status === 137 || ch.reason === 'OUTPUT_LIMIT', output }
+      const end = await channelEnd(ch, { timeoutMs: timeoutMs + 20_000, signal })
+      const status = ch.code; return { ok: true, job, status, signal: null, aborted: end === 'aborted', timed_out: end === 'timeout' || status === 124 || status === 137 || ch.reason === 'OUTPUT_LIMIT', output }
     },
     vm: Object.freeze({
       async record() { return vm?.record ?? null },
       async liveness(record) {
         if (!vm || record !== vm.record) return { supervisor: false, qemu: false, qemuImage: null, reused: false }
-        const f = processFacts([record.qemu_pid]); const q = Array.isArray(f) ? f.find((p) => p.pid === record.qemu_pid) : null
-        const qOk = !!q && /^qemu-system-x86_64\.exe$/i.test(q.name ?? '') && Math.abs((q.created_ms ?? NaN) - Date.parse(record.qemu_start)) <= 10_000 && (q.cmdline ?? '').includes(`-name ${cfg.name}`)
-        return { supervisor: vm.job.alive(), qemu: f === null ? null : qOk, qemuImage: q?.name ?? null, reused: !!q && !qOk }
+        let f = null; try { f = processFacts([record.qemu_pid, process.pid]) } catch { f = null } // this process's own pid is the positive control (qemuIdentity)
+        return { supervisor: vm.job.alive(), ...qemuIdentity({ facts: f, record, vmName: cfg.name, selfPid: process.pid, absent: processAbsent }) }
       },
       async start({ instanceId }) {
         if (vm?.job.alive()) return { ok: false, code: 'WORKER.ALREADY_RUNNING' }
@@ -183,10 +269,9 @@ export function createVmBackend({ authority, W, cfg, L, hostDir, golden, candida
         return { ok: true }
       },
       async stop({ jobId }) {
-        if (!vm) return { verified: false }
-        try { sshExec(W, cfg, 'sudo -n systemctl poweroff --no-block', { timeoutMs: 30_000 }) } catch { /* the job termination below is the stop */ }
-        const r = vm.job.jobId === jobId ? await vm.job.terminate({ timeoutMs: 60_000 }) : { verified: false }; vm = null
-        return r.verified ? { verified: true, job_result: r.proof } : { verified: false }
+        const r = await stopVmJob(vm, jobId, () => sshExec(W, cfg, 'sudo -n systemctl poweroff --no-block', { timeoutMs: 30_000 }))
+        if (r.verified) vm = null // the record stays while the end of the VM is not proven: record() and liveness() keep telling the truth, and ensure_worker boots only after helper and qemu are measured gone
+        return r
       },
       async golden() { let sealed = null; try { sealed = JSON.parse(readFileSync(golden.sealedFile, 'utf8')).sha256 } catch { sealed = null } let ro = false; try { ro = (statSync(golden.path).mode & 0o222) === 0 } catch { ro = false } return { path: golden.path, sealed_sha256: sealed, read_only: ro } },
       hashFile: (file) => new Promise((resolve) => { const h = createHash('sha256'); createReadStream(file).on('data', (d) => h.update(d)).on('error', () => resolve(null)).on('end', () => resolve(h.digest('hex'))) }),

@@ -117,7 +117,7 @@ test('static: the helper digests of a real-root policy are recorded by exactly o
   const stmt = "if (requireInstalledHelpers === true || rootRequiresInstalledHelpers(policy.signed.key_id)) for (const h of Object.values(la.native_helpers)) REAL_HELPER_DIGESTS.add(h.sha256)"
   assert.equal(src.split(stmt).length - 1, 1, 'the exact production statement, once')
   const at = src.indexOf(stmt); assert.ok(src.indexOf("if (problems.length) return { ok: false, problems: [...new Set(problems)] }") < at, 'after the refusals'); assert.ok(at < src.indexOf('AUTHORITIES.add(authority)'), 'before the authority is published')
-  assert.equal((src.match(/REAL_HELPER_DIGESTS\.add\(/g) ?? []).length, 1, 'no other writer of the registry'); assert.equal((src.match(/\brootRequiresInstalledHelpers\b/g) ?? []).length, 2, 'the predicate is defined once and used once')
+  assert.equal((src.match(/REAL_HELPER_DIGESTS\.add\(/g) ?? []).length, 1, 'no other writer of the registry'); assert.equal((src.match(/\brootRequiresInstalledHelpers\b/g) ?? []).length, 3, 'the predicate is defined once and used twice: here and for the milestone ceiling (tests/v4c-milestone-callers.test.mjs)')
   assert.match(src, /export const rootRequiresInstalledHelpers = \(keyId\) => !\(typeof keyId === 'string' && keyId\.startsWith\('test-'\)\)/, 'the exact predicate')
   assert.doesNotMatch(src, /REAL_HELPER_DIGESTS\.(delete|clear)\(/, 'nothing removes a mark')
 })

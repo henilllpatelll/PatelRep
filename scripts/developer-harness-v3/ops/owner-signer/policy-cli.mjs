@@ -6,7 +6,7 @@
 //
 // WHERE IT RUNS: on the owner's SEPARATE SIGNING DEVICE (never on the host that runs the controller, never inside a worker or candidate environment). It is an ordinary file, NOT a dh3 subcommand: no
 // dh3 process, controller, ledger, dashboard or Telegram code is imported. The only authority modules it reads are the loader's own pure checks (authority/contract.mjs), the trust-root text rules
-// (authority/trust-root.mjs) and the policy classifier (authority/policy-version.mjs).
+// (authority/trust-root.mjs) and the policy classifier (authority/policy-version.mjs). From the controller's code it reads only the milestone table (orchestrator/milestones.mjs: data and pure rules, no import).
 //
 // sign-policy, in this order (it refuses with a FIXED exit code and a fixed `REFUSED POLICY_CLI.<CODE>` line at the FIRST failure; nothing is signed and nothing is written on any refusal):
 //   1. strict arguments (unknown, duplicate or missing -> USAGE); --expires-in-days an integer 1..30; --out must not exist yet;
@@ -16,7 +16,8 @@
 //      now: that is normal at renewal); the new bundle names it as its parent and --sequence is its sequence + 1 (else CHAIN_BREAK). Without --parent the bundle must have parent_revision null and
 //      --sequence 1 (else PARENT_REQUIRED). A first policy, and a policy whose parent stands under ANOTHER owner root, must be the reviewed authority-contract.json shipped with this tool plus only the owner's own
 //      fields (CEREMONY_FIELDS): no parent signed by this owner shows what changed, so any other difference is refused (CONTRACT_NOT_REVIEWED). EVERY policy with a worker pin,
-//      a renewal too, must carry both "not attested" marks of lib/worker-not-attested.mjs: a digest that has no definition yet cannot be reviewed by anyone (WORKER_DIGESTS_UNDEFINED), and none may pin a Node option (NODE_OPTIONS_PINNED). A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
+//      a renewal too, must carry both "not attested" marks of lib/worker-not-attested.mjs: a digest that has no definition yet cannot be reviewed by anyone (WORKER_DIGESTS_UNDEFINED), and none may pin a Node option (NODE_OPTIONS_PINNED).
+//      No policy, under any root, may provision a role, enable an action or turn on forward fixes above the milestone ceiling (ABOVE_CEILING, doc 94 D6). Only the NEW bundle is asked: a parent may hold them, so a renewal can drop them. A change of owner root prints a prominent ROOT CHANGE notice: consumers accept it only through an owner bootstrap naming {revision, sequence, root_fingerprint};
 //   4. the private key is read (an ENCRYPTED PKCS#8 key reads its passphrase as the FIRST stdin line, before anything else); the key it derives must be the bundle's contract.owner_root_of_trust (by
 //      key identity) and --key-id must be that root's key id (else ROOT_KEY_MISMATCH). This happens BEFORE the owner is asked to confirm anything;
 //   5. the statement {revision, parent_revision, sequence, issued_at: now, expires_at: now + days} is built and the owner is SHOWN (stderr) the revision, parent, sequence, both times, the root key id and
@@ -52,6 +53,7 @@ import { digestOf, isPlainObject, v as valid } from '../../lib/canonical.mjs'
 import { liveAuthorityChanges, liveAuthorityLines } from '../../lib/policy-summary.mjs'
 import { parseStrictJson } from '../../lib/strict-json.mjs'
 import { ATTESTED_LATER_FIELDS, bothNotAttested } from '../../lib/worker-not-attested.mjs'
+import { MILESTONE_CEILING, policyCeilingProblems } from '../../orchestrator/milestones.mjs'
 
 /** Fixed exit codes. 0 is the ONLY success. */
 export const EXIT = Object.freeze({ SIGNED: 0, USAGE: 2, INPUT: 3, CHAIN: 4, NOT_CONFIRMED: 5, KEY: 6, IO: 7, SELF_CHECK: 8 })
@@ -216,6 +218,7 @@ async function signPolicy(args, { stdin, say, refuse, nowMs }) {
   const la = bundle.contract.live_authority
   if (la !== undefined && !bothNotAttested(la.worker)) return refuse('WORKER_DIGESTS_UNDEFINED', EXIT.INPUT, `${ATTESTED_LATER_FIELDS.join(' and ')} have no definition yet: every policy, a renewal too, must carry the "not attested" mark in both`)
   if (la !== undefined && la.runtime.exec_argv.length) return refuse('NODE_OPTIONS_PINNED', EXIT.INPUT, 'every V3 service starts without a Node option')
+  const above = policyCeilingProblems(bundle.contract); if (above.length) return refuse('ABOVE_CEILING', EXIT.INPUT, `this code runs milestone ${MILESTONE_CEILING} at most: ${above.slice(0, 10).map(safe).join(' | ')}`)
 
   // 4. the private key (a passphrase, when needed, is the FIRST stdin line)
   if (o['--key-id'] !== root.key_id) return refuse('ROOT_KEY_MISMATCH', EXIT.KEY, '--key-id is not the bundle owner_root_of_trust key id')

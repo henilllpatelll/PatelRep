@@ -5,6 +5,7 @@ import { readFileSync, readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GATES } from '../orchestrator/activation-gates.mjs'
+import { portsWithinCeiling } from '../orchestrator/milestones.mjs'
 import { LIVE_PORTS, PortRuntime, assembleTrusted, createLivePort, evaluateAssembly } from '../orchestrator/live/adapter-ports.mjs'
 import { RegisterBoundPortRuntime, createInertTestPort } from './support/inert-live-assembly.mjs'
 import { BrokerFence } from '../orchestrator/exclusion/generation.mjs'
@@ -29,8 +30,10 @@ test('every port is declared with a credential role, an operation allowlist (rea
 
 test('INACTIVE configuration: createLivePort (the only production factory) refuses EVERY operation of EVERY port and never touches the transport', async () => {
   const s = spy(); const fence = new BrokerFence(null, { authority: ISS.authority, ledgerIdentity: 'led-1' })
+  const above = ['merger', 'releaser', 'recovery', 'production_reader']; assert.deepEqual(Object.keys(LIVE_PORTS).filter((name) => !portsWithinCeiling().includes(name)), above)
   for (const [name, p] of Object.entries(LIVE_PORTS)) for (const opName of Object.keys(p.ops)) {
-    const port = createLivePort(name, { transport: s.t, fence, containment: C }); await assert.rejects(() => port.call(opName, {}, { credential: cred(p.role), generation: T[1] }), (e) => e.code === 'ADAPTER.INACTIVE', `${name}.${opName}`)
+    const o = { transport: s.t, fence, containment: C }; if (above.includes(name)) assert.throws(() => createLivePort(name, o), (e) => e.code === 'MILESTONE.ABOVE_CEILING', `${name} is never minted`)
+    const port = above.includes(name) ? new PortRuntime(name, o) : createLivePort(name, o); await assert.rejects(() => port.call(opName, {}, { credential: cred(p.role), generation: T[1] }), (e) => e.code === 'ADAPTER.INACTIVE', `${name}.${opName}`)
   }
   assert.equal(s.calls.length, 0, 'the transport was never invoked'); assert.throws(() => new PortRuntime('nope'), /PORT.UNKNOWN/)
 })
@@ -48,9 +51,9 @@ test('PortRuntime enforcement with controlled doubles (gates injected CLOSED her
 })
 
 test('trusted assembly: against the REAL environment it always refuses; the pure decision accepts only a complete, non-simulated, non-fixture assembly and then yields a PLAN, never a controller', () => {
-  const real = assembleTrusted({}); assert.equal(real.ok, false); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:27') /* D3.6 formal closure (doc 77): 43 - 5; worker-gate closure (doc 79): 43 - 7 closed (before: 43) */ && real.problems.includes('EXCLUSION.OS_LOCK_NOT_HELD') && real.problems.includes('RUNTIME.NOT_VALIDATED')); assert.equal(real.problems.filter((p) => p.startsWith('ASSEMBLY.PORT_MISSING')).length, 18)
+  const real = assembleTrusted({}); assert.equal(real.ok, false); assert.ok(real.problems.includes('ACTIVATION.GATES_OPEN:17') /* D3.6 formal closure (doc 77): 43 - 5; worker-gate closure (doc 79): 43 - 7 closed (before: 43) */ && real.problems.includes('EXCLUSION.OS_LOCK_NOT_HELD') && real.problems.includes('RUNTIME.NOT_VALIDATED')); assert.equal(real.problems.filter((p) => p.startsWith('ASSEMBLY.PORT_MISSING')).length, 14) /* doc 94 D6: the ports within the ceiling (before: all 18) */
   assert.equal(assembleTrusted({ runtime: { ok: true }, ports: Object.fromEntries(Object.keys(LIVE_PORTS).map((k) => [k, { kind: 'live' }])) }).ok, false, 'a fully-populated assembly STILL refuses today (gates + exclusion)')
-  const env = { gates: () => ({ allowed: true, open: [] }), exclusion: (x) => (x === 'MINTED' ? { ok: true } : { ok: false, code: 'EXCLUSION.NOT_TRUSTED' }), runtime: (r) => (r?.ok ? { ok: true, problems: [] } : { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }), effectGate: (g) => (g === 'GATE' ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }) }
+  const env = { ports: Object.keys(LIVE_PORTS), milestone: () => ({ active: true, open: [], problems: [] }), exclusion: (x) => (x === 'MINTED' ? { ok: true } : { ok: false, code: 'EXCLUSION.NOT_TRUSTED' }), runtime: (r) => (r?.ok ? { ok: true, problems: [] } : { ok: false, problems: ['RUNTIME.NOT_VALIDATED'] }), effectGate: (g) => (g === 'GATE' ? { ok: true } : { ok: false, code: 'ASSEMBLY.EFFECT_GATE_NOT_TRUSTED' }) }
   const ports = Object.fromEntries(Object.keys(LIVE_PORTS).map((k) => [k, { kind: 'live', label: 'live' }])); const good = { exclusion: 'MINTED', runtime: { ok: true }, ports, effectGate: 'GATE' }
   const ok = evaluateAssembly(good, env); assert.equal(ok.ok, true); assert.deepEqual(ok.plan, Object.keys(LIVE_PORTS))
   const bad = (p) => evaluateAssembly({ ...good, ...p }, env).problems

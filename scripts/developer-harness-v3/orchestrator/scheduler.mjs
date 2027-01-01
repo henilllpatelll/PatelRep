@@ -14,7 +14,7 @@
 import { D33_THRESHOLDS } from '../runtime/resource-governor.mjs'
 import { acquireWork, closeWork, liveWork, materializeWork, supersedeWork } from './ledger/slots.mjs'
 import { createHash } from 'node:crypto'
-import { safeCode, suspendTechnically } from './suspension.mjs'
+import { ACTIVATION_ENDED, activationEnded, safeCode, suspendTechnically } from './suspension.mjs'
 import { withDeadline } from './delivery/watchdog.mjs'
 
 export const SCHED_DEFAULTS = Object.freeze({ agingMs: 30 * 60_000, agingStep: 10, maxPassesBeforeReserve: 6, maxDeterministicPerRound: 8, heavyReservationMb: 1536, reasoningReservationMb: 768, maxStepExceptions: 3, stepExceptionBackoffMs: 60_000, // guest minimums of the D3.3 governor (heavy 1536, reasoning 768)
@@ -173,6 +173,7 @@ export class Scheduler {
   async #round() {
     const e = this.e; const L = this.L; const A = e.adapters
     await e.deliverOutbox()
+    if (activationEnded(e)) return { progressed: false, held: true, code: ACTIVATION_ENDED, ran: [], errors: [], skipped: [], stuck: [], next_wakeup: L.now() + e.cfg.resourceRecheckMs } // doc 94 §7 test 5: like the engine's tick
     const stuck = new Set((await e.reconcileOrphans({ reason: 'WORKER_TERMINATED' })).map((s) => s.task_id))
     for (const w of liveWork(L)) { if (e.inflightWork.has(w.work_id) || e.detached.has(w.task_id)) { stuck.add(w.task_id); continue } let v = null; try { v = await A.tests?.verifyStopped?.(w) } catch { v = null } if (supersedeWork(L, { workId: w.work_id, stopVerified: v?.verified === true }).ok !== true) stuck.add(w.task_id) } // rounds never overlap: a live work lease here is an orphan
     // rounds never overlap: a pre-launch reservation still held here belongs to a round that died with its controller
@@ -206,7 +207,7 @@ export class Scheduler {
     this.releaseFinishedClaims()
     const progressed = results.filter((x) => x.progressed)
     const errors = admitted.map((r, i) => (results[i].error ? { id: r.id, code: results[i].error } : null)).filter(Boolean)
-    const wake = [e.nextWakeup(), ...this.#backoffWakeups()].filter((x) => Number.isFinite(x))
+    const wake = [e.nextWakeup(), ...this.#backoffWakeups(), activationEnded(e) ? L.now() + e.cfg.resourceRecheckMs : null].filter((x) => Number.isFinite(x))
     return { progressed: progressed.length > 0, ran: admitted.map((r, i) => ({ id: r.id, kind: r.kind, action: results[i].action ?? null })), errors, skipped: plan.skipped, stuck: [...stuck], next_wakeup: wake.length ? Math.min(...wake) : null }
   }
 
@@ -226,7 +227,7 @@ export class Scheduler {
   }
   /** The step wrapper that NEVER rejects: an unexpected exception becomes a recorded, bounded failure of that one task. */
   async #runStep(r) {
-    try { const x = await this.#runOne(r); if (x.progressed) this.L.db.prepare('DELETE FROM meta WHERE key=?').run(`step_exc:${r.id}`); return x } catch (err) { return { progressed: false, error: this.#noteStepException(r.id, err) } }
+    try { const x = await this.#runOne(r); if (x.progressed) this.L.db.prepare('DELETE FROM meta WHERE key=?').run(`step_exc:${r.id}`); return x } catch (err) { return { progressed: false, error: activationEnded(this.e) ? ACTIVATION_ENDED : this.#noteStepException(r.id, err) } }
   }
   #stepExc(id) { try { return JSON.parse(this.L.meta(`step_exc:${id}`) ?? 'null') } catch { return null } }
   #backoffWakeups() { return this.L.db.prepare("SELECT value FROM meta WHERE key LIKE 'step_exc:%'").all().map((r) => { try { return JSON.parse(r.value).next_at } catch { return null } }).filter((x) => Number.isFinite(x) && x > this.L.now()) }

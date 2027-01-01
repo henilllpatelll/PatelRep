@@ -29,7 +29,7 @@ const isFile = (f) => { try { return statSync(f).isFile() } catch { return false
 const isDir = (f) => { try { return statSync(f).isDirectory() } catch { return false } }
 
 /** @returns {string[]} every reason the reader cannot be assembled (empty = assemble) */
-export function readerAssemblyProblems({ config, keyHandle, stateDir, clientVerifier, fetchImpl }) {
+export function readerAssemblyProblems({ config, keyHandle, stateDir, clientVerifier, admission, fetchImpl }) {
   const p = []
   if (!plain(config)) return ['READER.CONFIG_MISSING']
   for (const k of Object.keys(config)) if (!READER_CONFIG_KEYS.includes(k)) p.push(`READER.UNKNOWN_CONFIG:${String(k).slice(0, 40)}`)
@@ -43,16 +43,17 @@ export function readerAssemblyProblems({ config, keyHandle, stateDir, clientVeri
   if (typeof stateDir !== 'string' || !path.isAbsolute(stateDir) || !isDir(stateDir)) p.push('READER.STATE_DIR_INVALID')
   else { try { new CheckpointStore(stateDir).latest() } catch (e) { p.push(`READER.CHECKPOINT_STORE:${String(e?.code ?? 'UNREADABLE').replace(/^WITNESS\./, '').slice(0, 40)}`) } }
   if (!clientVerifier || typeof clientVerifier.verify !== 'function') p.push('READER.CLIENT_VERIFIER_MISSING')
+  if (!admission || typeof admission.check !== 'function') p.push('READER.ADMISSION_MISSING')
   if (typeof fetchImpl !== 'function') p.push('READER.FETCH_MISSING')
   return p
 }
 
 /**
- * @param {{config:object, keyHandle:object, fetchImpl?:Function, stateDir:string, clientVerifier:{verify:Function}, clock?:()=>number, notAfter?:number|null}} o  notAfter: the served operations refuse from then on (`handlers` is the unguarded set the reader itself uses)
+ * @param {{config:object, keyHandle:object, fetchImpl?:Function, stateDir:string, clientVerifier:{verify:Function}, admission:{check:Function}, clock?:()=>number, notAfter?:number|null}} o  admission: asked for every served operation; notAfter: the served operations refuse from then on (`handlers` is the unguarded set the reader itself uses)
  * @returns {{ok:false, problems:string[]}|{ok:true, service:object, refresh:Function, readerSource:object, checkpointStore:CheckpointStore, createIssuer:(deps:object)=>object, handlers:object}}
  */
-export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch, stateDir, clientVerifier, clock = Date.now, notAfter = null }) {
-  const problems = readerAssemblyProblems({ config, keyHandle, stateDir, clientVerifier, fetchImpl })
+export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch, stateDir, clientVerifier, admission, clock = Date.now, notAfter = null }) {
+  const problems = readerAssemblyProblems({ config, keyHandle, stateDir, clientVerifier, admission, fetchImpl })
   if (problems.length) return { ok: false, problems: [...new Set(problems)] }
   const repository = config.repository
   const tokens = createInstallationTokenProvider({ role: 'delivery_verifier', appId: config.appId, installationId: config.installationId, privateKeyFile: config.privateKeyFile, repository, fetchImpl, clock })
@@ -64,7 +65,7 @@ export function assembleReader({ config, keyHandle, fetchImpl = globalThis.fetch
   let productionModel = null
   if (['api', 'ready', 'web'].every((n) => named.has(n))) { try { productionModel = createProductionModel({ client, fetchImpl, endpoints: config.runtimeEndpoints, healthStore: fileHealthStore(path.join(stateDir, 'production-health.jsonl')), clock }) } catch (e) { return { ok: false, problems: [String(e?.code ?? 'PRODUCTION.MODEL_INVALID')] } } }
   const reader = createReaderHandlers({ client, clock, fetchImpl, ...(config.windowMs ? { windowMs: config.windowMs } : {}), runtimeEndpoints: config.runtimeEndpoints ?? [], claimRequestIds: () => retained.requestIds(), productionModel })
-  const service = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', handlers: expiryGuard({ fence: null, handlers: reader.handlers, notAfter, clock }).handlers, clientVerifier, clock })
+  const service = createAccountService({ role: 'delivery_verifier', account: 'dh3-reader', handlers: expiryGuard({ fence: null, handlers: reader.handlers, notAfter, clock }).handlers, clientVerifier, admission, clock })
   // the issuer's remote state: the reader's own handlers, read in-process (no controller, no IPC), through remote-state's validation
   const localPort = Object.freeze({ call: async (op, args) => { const h = reader.handlers.remote_reader?.[op]; if (typeof h !== 'function') throw fail('READER.OPERATION_NOT_ALLOWED'); return h(args, {}) } })
   const own = Object.freeze({ credentialFor: (role) => { if (role !== 'delivery_verifier') throw fail('READER.ROLE_REFUSED'); return Object.freeze({ scope: 'delivery_verifier' }) } })

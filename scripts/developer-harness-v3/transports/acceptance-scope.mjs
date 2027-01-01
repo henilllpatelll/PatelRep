@@ -14,6 +14,7 @@ import { canonicalize, digestOf } from '../lib/canonical.mjs'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
 import { provisioningProblems } from '../orchestrator/live/custody.mjs'
 import { staticNotice } from '../orchestrator/live/escalation.mjs'
+import { ceilingAllows } from '../orchestrator/milestones.mjs'
 
 export const ACCEPTANCE_GRANT_DOMAIN = 'patelrep-developer-harness-v3-acceptance-grant\n'
 export const ACCEPTANCE_GRANT_SCHEMA = 'patelrep.developer-harness-v3.acceptance-grant'
@@ -99,11 +100,16 @@ export function grantTemplate({ grantId, gate, baseline, identity, principalSid,
     calls: calls.map((c) => ({ port: c.port, op: c.op, call_digest: callDigest(c.port, c.op, c.args) })) }
 }
 
-/** every call inside its gate, and no operation more often than the gate allows @returns {string|null} the refusal */
+/**
+ * The gate at or below the milestone ceiling of this code (doc 94 D6: the acceptance surface needs no activation record, but no grant reaches a gate above the ceiling), every call inside its gate, and no operation more often
+ * than the gate allows. The service, the client and the signing device each run it in their own process. @returns {string|null} the refusal
+ */
 function callBoundsProblem(gate, calls) {
+  if (!ceilingAllows('gate', gate)) return 'MILESTONE.ABOVE_CEILING'
   const counts = new Map()
   for (const c of calls) {
     const sc = acceptanceScope(gate, c.port, c.op); if (!sc) return 'ACCEPTANCE.OP_NOT_IN_GATE'
+    if (c.port !== 'acceptance_reader' && !ceilingAllows('port', c.port, c.op)) return 'MILESTONE.ABOVE_CEILING' // the port operation itself must be within the ceiling too (the reader's acceptance port is no live port and has no class)
     const k = `${c.port}.${c.op}`; counts.set(k, (counts.get(k) ?? 0) + 1); if (counts.get(k) > sc.max) return 'ACCEPTANCE.CALL_BOUND_EXCEEDED'
   }
   return null

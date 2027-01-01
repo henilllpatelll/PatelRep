@@ -3,6 +3,7 @@
 // repositories, a scripted CLI stub, job proofs from the real native-helper-driver with a pinned STUB helper), the REAL supervisor handlers, the REAL account service + IPC client + broker generation fence over
 // loopback pipes, the REAL live engine adapters, and the REAL engine / session runner / recovery supervisor over the simulation harness (engine mode `simulated`; the LIVE engine mode of the same paths is exercised by v3p-early-termination and v3q-replacement-recovery).
 // Nothing here reaches a VM, account, provider, network or production state.
+import { OPEN } from './support/open-admission.mjs'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
@@ -16,6 +17,7 @@ import { GenerationIssuer } from '../orchestrator/issuer/generation-issuer.mjs'
 import { createSnapshot, partitionFiles, snapshotDigestOf } from '../orchestrator/snapshot.mjs'
 import { createHarness } from '../orchestrator/sim/harness.mjs'
 import { runSessionStage } from '../orchestrator/session-runner.mjs'
+import { captureWork, persistCheckpoint } from '../orchestrator/preserve.mjs'
 import { reconcileSlot } from '../orchestrator/recovery.mjs'
 import { createAccountService } from '../transports/account-service.mjs'
 import { createIpcClient } from '../transports/ipc-client.mjs'
@@ -132,6 +134,16 @@ test('Recovery continuity refusals: missing file, mismatched content, unpreserva
   assert.deepEqual(await w.call('worker_git', 'worktree_state', { task_id: t }), { state: 'missing' }, 'the boot wiped every worktree, as the real guest does')
 })
 
+test('Recovery continuity quiescence: a guest process left over, with no unit, test or worktree effect running, refuses an in-place restore BEFORE anything is judged (certain, no git call, nothing changed); a clean guest restores', async () => {
+  const w = worker(); const t = await prepared(w); const { wt, head } = seedWork(w.f, t); const { ref } = await checkpointOf(w, t, head)
+  const guest = w.f.backend.guestProcesses; const git = w.f.backend.git; let gits = 0; w.f.backend.git = async (...a) => { gits += 1; return git(...a) }
+  w.f.backend.guestProcesses = async () => ({ count: 1 }) // a process the supervisor does not track: only the quiescence check sees it (5h B-3: the idle re-check does not)
+  const state = treeState(w.f, wt); const n = gits
+  await assert.rejects(w.port('worker_git').prepare_worktree(restoreArgs(t, ref), { generation: 1 }), (e) => e.code === 'SUPERVISOR.SESSION_ACTIVE' && e.certain === true)
+  assert.equal(gits, n, 'nothing was judged: no git call'); assert.deepEqual(treeState(w.f, wt), state, 'nothing changed')
+  w.f.backend.guestProcesses = guest; assert.equal((await w.call('worker_git', 'prepare_worktree', restoreArgs(t, ref))).ok, true, 'the same restore works on a clean guest')
+})
+
 test('Recovery continuity interrupted restoration: a crash inside the convergence never touches a checkpointed file and the restore completes on retry; a VM change or an unverified convergence is never answered as restored', async () => {
   const w = worker(); const t = await prepared(w); const { wt, head } = seedWork(w.f, t); const { ref } = await checkpointOf(w, t, head)
   const git0 = w.f.backend.git; let crash = 'checkout'
@@ -156,7 +168,7 @@ test('Recovery continuity interrupted restoration: a crash inside the convergenc
 async function liveWorker({ wrap = null } = {}) {
   const w = worker(); const handlers = wrap ? wrap(w, w.h.worker_supervisor) : w.h.worker_supervisor
   const gi = new GenerationIssuer(); const ledgerIdentity = `v3m-ledger-${randomBytes(4).toString('hex')}`
-  const svc = createAccountService({ role: 'worker_supervisor', account: 'dh3-worker', handlers, fence: new BrokerFence(null, { authority: gi.authority, ledgerIdentity }), clientVerifier: OK })
+  const svc = createAccountService({ admission: OPEN, role: 'worker_supervisor', account: 'dh3-worker', handlers, fence: new BrokerFence(null, { authority: gi.authority, ledgerIdentity }), clientVerifier: OK })
   const ep = endpoint(); await svc.listen(ep); services.push(svc)
   const ipc = createIpcClient({ endpoint: ep, role: 'worker_supervisor', expectedSid: w.f.authority.provisioning.roles.worker_supervisor.sid, peerVerifier: OK })
   const ports = Object.fromEntries(['session_execution', 'worker_lifecycle', 'worker_git', 'worker_tests'].map((p) => { const t = createPortTransport({ portId: p, ipc, timeoutMs: 120_000 }); return [p, Object.freeze({ call: (op, args, o = {}) => t(op, args, { signal: o.signal, generation: o.generation }) })] }))
@@ -272,4 +284,49 @@ test('Recovery continuity replaced worker (Gamma closeout §3): a worktree that 
   assert.equal(h.ledger.getCheckpoint(cp.checkpoint_id).verified, 1, 'the checkpoint is kept and still verifies (never consumed)')
   for (const bad of ['incident_reported', 'checkpoint_unusable', 'checkpoint_none_recoverable', 'uncommitted_work_not_preserved']) assert.ok(!kinds(h, id).includes(bad), bad)
   assert.ok(existsSync(path.join(h.dirs.snapshots, cp.snapshot_ref, 'manifest.json')), 'the snapshot is kept'); assert.equal(h.ledger.db.prepare('SELECT COUNT(*) c FROM action_intents WHERE task_id=?').get(id).c, 0, 'no external effect')
+})
+
+// ---- L1 (A3, A4): "missing" and "dead" only on positive evidence
+test('L1 A4: an in-place restore answers SNAPSHOT.WORKTREE_UNREADABLE only for a CERTAIN content refusal of the capture (CAPTURE.*); a failed call goes on (uncertain), changes nothing and costs no checkpoint', async () => {
+  const w = worker(); const t = await prepared(w); const { wt, head } = seedWork(w.f, t); const { ref } = await checkpointOf(w, t, head); const s0 = treeState(w.f, wt); const stat0 = w.f.backend.stat
+  const via = (stat) => { w.f.backend.stat = stat; return w.call('worker_git', 'prepare_worktree', restoreArgs(t, ref)) }
+  const fails = (rel, make) => async (root, r) => { if (r === rel) return make(); return stat0(root, r) }
+  const K = 'apps/mobile/new.txt'
+  await assert.rejects(via(fails(K, () => ({ type: 'unknown' }))), (e) => e.code === 'CAPTURE.PATH_STATE_UNKNOWN' && e.certain !== true, 'a failed stat is uncertain')
+  await assert.rejects(via(fails(K, () => { throw Object.assign(new Error('X'), { code: 'TEST.CERTAIN', certain: true }) })), (e) => e.code === 'TEST.CERTAIN' && e.certain === true, 'a certain refusal that is no content refusal of the capture (an abort, a stop) goes on as it is')
+  await assert.rejects(via(fails(K, () => { throw Object.assign(new Error('X'), { code: 'CAPTURE.LOOKALIKE' }) })), (e) => e.code === 'CAPTURE.LOOKALIKE' && e.certain !== true, 'a CAPTURE code that is not certain is no answer')
+  assert.deepEqual(treeState(w.f, wt), s0, 'nothing changed')
+  assert.deepEqual(await via(fails(K, () => ({ type: 'other' }))), { ok: false, code: 'SNAPSHOT.WORKTREE_UNREADABLE' }, 'a certain content refusal is still the answer'); assert.deepEqual(treeState(w.f, wt), s0)
+  w.f.backend.stat = stat0; const r = await w.call('worker_git', 'prepare_worktree', restoreArgs(t, ref)); assert.equal(r.ok, true, 'the same reference restores when the call works')
+})
+
+test('L1 A3 (the worst case): a failed connection during a renewal is no clean capture: no new verified checkpoint is made, the older one stays the newest and usable, and the renewal itself ends without the work being lost', async () => {
+  const L = await liveWorker(); let down = false; let id = null; let seeded = null
+  const git0 = L.f.backend.git; const stat0 = L.f.backend.stat
+  L.f.backend.git = async (cwd, a, o) => (down ? { code: 255, stdout: Buffer.alloc(0), stderr: '' } : git0(cwd, a, o)); L.f.backend.stat = async (root, rel) => (down ? { type: 'unknown' } : stat0(root, rel))
+  const h = createHarness({ root: tmp('v3m-down-'), cfg: { cliVersion: '2.1.0' }, hook: (name, ctx) => { if (name === 'after_unit' && ctx.taskId === id && seeded === null) { seeded = sessionWork(L.f, id); h.clock.advance(31 * 60_000); down = true } } }); harnesses.push(h)
+  useLive(h, L.live); id = implementingTask(h, L, 'Add the offline queue indicator. LIMIT')
+  // an older verified checkpoint of the same task, made while the connection works
+  const task = h.ledger.getTask(id); assert.equal((await L.live.worker.ensure(task)).ok, true); assert.equal((await L.live.git.prepareWorktree(task, {})).ok, true)
+  sessionWork(L.f, id, { commit: false }); const cap0 = await captureWork(h.engine, id, null); assert.equal(cap0.error, undefined, JSON.stringify(cap0).slice(0, 200)); const p0 = persistCheckpoint(h.engine, id, cap0, { reason: 'EARLIER', stage: 'implementing', always: true }); assert.equal(p0.ok, true)
+  const older = h.ledger.latestCheckpoint(id); assert.equal(older.verified, 1); const count = () => h.ledger.db.prepare('SELECT COUNT(*) c FROM checkpoints WHERE task_id=?').get(id).c; assert.equal(count(), 1)
+  // the capture itself: a failed call is an ERROR, never a clean empty "missing"
+  down = true; const cap1 = await captureWork(h.engine, id, null); assert.deepEqual([cap1.error, cap1.worktree, cap1.files], ['CAPTURE.WORKTREE_STATE_UNKNOWN', 'unknown', 0])
+  const p1 = persistCheckpoint(h.engine, id, cap1, { reason: 'DIRECT', stage: 'implementing', always: true }); assert.deepEqual([p1.ok, p1.problems], [false, ['CAPTURE.WORKTREE_STATE_UNKNOWN']])
+  assert.equal(h.ledger.latestCheckpoint(id).checkpoint_id, older.checkpoint_id, 'the older checkpoint is still the newest'); assert.equal(count(), 1); assert.equal(h.ledger.getCheckpoint(older.checkpoint_id).verified, 1)
+  down = false; assert.equal((await captureWork(h.engine, id, null)).error, undefined, 'the opposite: with the connection back the same capture is clean')
+  // the renewal of a real stage: the connection fails right at the renewal boundary
+  down = false; seeded = null; const out = await runSessionStage(h.engine, id, SPEC)
+  assert.notEqual(out.status, 'done', JSON.stringify(out).slice(0, 300)); down = false
+  assert.equal(count(), 1, 'no new checkpoint was made during the failure'); assert.equal(h.ledger.latestCheckpoint(id).checkpoint_id, older.checkpoint_id); assert.ok(seeded !== null, 'the renewal boundary was reached'); assert.ok(h.ledger.recoveryHistory(id).some((r) => r.kind === 'uncommitted_work_not_preserved' && /^CONTEXT_RENEWAL:/.test(String(r.detail?.reason)) && String(r.detail?.problems).includes('CAPTURE.WORKTREE_STATE_UNKNOWN')), `the renewal's own capture failed: ${kinds(h, id).join()}`)
+  assert.equal(existsSync(path.join(L.f.worktree(id), 'apps/mobile/feature.txt')), true, 'the uncommitted work is still there')
+})
+
+test('L1 F4 (A4): a failed call at the SECOND judgement of an in-place restore (after the convergence) is uncertain: no SNAPSHOT.* answer, the worktree stays dirty in custody, and the same call again without the failure ends ok', async () => {
+  const w = worker(); const t = await prepared(w); const { head } = seedWork(w.f, t); const { ref } = await checkpointOf(w, t, head); const git0 = w.f.backend.git; const stat0 = w.f.backend.stat; let converged = false
+  w.f.backend.git = async (cwd, a, o) => { if (a.includes('read-tree')) converged = true; return git0(cwd, a, o) } // the convergence starts with read-tree: everything judged after it is the SECOND judgement
+  w.f.backend.stat = async (root, r) => (converged ? { type: 'unknown' } : stat0(root, r))
+  await assert.rejects(w.call('worker_git', 'prepare_worktree', restoreArgs(t, ref)), (e) => e.code === 'CAPTURE.PATH_STATE_UNKNOWN' && e.certain !== true && !/^SNAPSHOT\./.test(e.code), 'uncertain, never a SNAPSHOT.* answer')
+  assert.ok(converged, 'the failure was injected after the convergence'); assert.equal(w.h.custody.inventory().tasks.find((x) => x.task_id === t)?.state, 'dirty', 'custody stays dirty')
+  w.f.backend.git = git0; w.f.backend.stat = stat0; const r = await w.call('worker_git', 'prepare_worktree', restoreArgs(t, ref)); assert.equal(r.ok, true, 'the same call without the failure ends ok')
 })

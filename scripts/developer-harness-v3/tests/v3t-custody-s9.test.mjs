@@ -236,14 +236,34 @@ test('Q3 journal write failure: a failed durable mark changes nothing — the un
     renameSync(file, bak); mkdirSync(file); writeFileSync(path.join(file, 'x'), 'x') // every write of the journal now fails (a rename onto a directory), on every platform and account
     await assert.rejects(hs.session_execution.run_unit(unitArgs('q3a'), X())); assert.equal(existsSync(target), false, 'the unit never ran')
     assert.equal(stateOf(h.custody, 't1'), 'preserved', 'memory is still what is durable'); assert.equal(diskState(bak, 't1'), 'preserved'); assert.equal(h.state().active, null)
-    await assert.rejects(hs.worker_lifecycle.stop_worker({}, X())); assert.notEqual(h.state().instance, null, 'no stop happened, none is claimed')
-    assert.equal((await hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: f.goldenSha }, X())).body.code, 'WORKER.STOP_NOT_PROVEN')
     rmSync(file, { recursive: true, force: true }); renameSync(bak, file)
     assert.equal((await hs.session_execution.run_unit(unitArgs('q3b'), X())).body.unit_status, 'unit_limit'); assert.equal(existsSync(target), true)
     assert.equal(diskState(file, 't1'), 'dirty', 'the retried mark was written (never skipped as already so) before the unit ran')
+    renameSync(file, bak); mkdirSync(file); writeFileSync(path.join(file, 'x'), 'x') // the journal fails again: now the stop itself cannot write the end of the instance
+    // 5h B-1 (B1): the failed journal write never keeps the VM alive — it is stopped all the same, the write error is what the caller gets, and the stop is NOT recorded as proven (the journal still holds the instance as live)
+    // the error is the one of the journal write itself: the same file refuses custody.endInstance the same way (the probe leaves the journal instance in memory as it was)
+    const norm = (e) => `${e?.code}|${e?.syscall}|${String(e?.message).replace(/\.[\w.-]+\.tmp/g, '.TMP')}`; const inst = h.custody.instanceId; let probe = null; try { h.custody.endInstance({ reason: 'STOPPED' }) } catch (e) { probe = e }
+    assert.ok(probe, 'fixture: the broken journal cannot be written'); assert.equal(h.custody.instanceId, inst, 'a failed write leaves the journal instance in memory'); assert.notEqual(inst, null, 'fixture: an instance is live'); assert.equal(stateOf(h.custody, 't1'), 'dirty', 'and the state of the worktree')
+    await assert.rejects(hs.worker_lifecycle.stop_worker({}, X()), (e) => norm(e) === norm(probe)); assert.equal(h.state().instance, null, 'a stop that threw leaves no admitted instance: nothing runs on what it was ending')
+    assert.equal(await f.backend.vm.record(), null, 'the VM was stopped although the journal could not be written'); assert.equal(diskState(bak, 't1'), 'dirty', 'the journal still holds the work as it was')
+    const target2 = path.join(f.worktree('t1'), 'apps', 'mobile', 'u2.txt'); assert.equal(existsSync(target2), false, 'fixture: a file no unit has written yet')
+    await assert.rejects(hs.session_execution.run_unit({ ...unitArgs('q3c'), prompt: `LIMIT\nMODIFY:${target2}` }, X())); assert.equal(existsSync(target2), false, 'a failed stop leaves no admitted instance: no unit runs on what the custody has ended'); assert.equal(diskState(bak, 't1'), 'dirty')
+    assert.equal((await hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: f.goldenSha }, X())).body.code, 'WORKER.STOP_NOT_PROVEN')
+    rmSync(file, { recursive: true, force: true }); renameSync(bak, file)
     f.backend.vm.crash(); const c2 = new WorkerCustody(file)
     assert.deepEqual(c2.inventory().prior?.unpreserved, ['t1'], 'after a restart the work is unpreserved'); assert.equal(c2.bootAllowed().ok, false)
   } finally { f.close() }
+})
+
+test('Q3 opposite (5h B-1): with a journal that CAN be written the stop is proven and the overlay is judged by the custody gate alone — refused over unpreserved work, allowed over preserved work', async () => {
+  let w = await handlerWorld(); try {
+    assert.equal((await w.hs.worker_lifecycle.stop_worker({}, X())).body.verified, true)
+    assert.equal((await w.hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: w.f.goldenSha }, X())).body.code, 'WORKER.PRIOR_WORK_UNPRESERVED', 'the stop is proven; the work t1 left is not preserved')
+  } finally { w.f.close() }
+  w = await handlerWorld(); try {
+    assert.equal((await w.confirm()).preserved, true); assert.equal((await w.hs.worker_lifecycle.stop_worker({}, X())).body.verified, true)
+    assert.equal((await w.hs.worker_lifecycle.reprovision_overlay({ task_id: 't1', golden_sha256: w.f.goldenSha }, X())).body.ok, true)
+  } finally { w.f.close() }
 })
 
 // ---- Q4: the acceptance namespace is reserved at the one production admission boundary (Ledger.submitTask)

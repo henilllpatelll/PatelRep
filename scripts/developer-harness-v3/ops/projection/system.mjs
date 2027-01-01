@@ -2,7 +2,9 @@
 //
 // Governor and heartbeat facts come from the controller's persisted `controller_observations` (written by ops/observer.mjs), never from an adapter call made on behalf of a viewer, so the
 // dashboard and Telegram cannot trigger a probe, a session, a billing re-verification or any other effect by looking. Everything carries its own freshness; unknown stays unknown.
-import { GATES, liveExecutionAllowed } from '../../orchestrator/activation-gates.mjs'
+import { GATES } from '../../orchestrator/activation-gates.mjs'
+import { AWAITING_ACCEPTANCE, START_MILESTONE, activationLabel, gateSatisfiedUnder, milestoneActive, milestoneState, milestoneWords, refusalsOf } from '../../orchestrator/milestone-state.mjs'
+import { MILESTONES } from '../../orchestrator/milestones.mjs'
 import { SCHEMA_VERSION } from '../../orchestrator/ledger/schema.mjs'
 import { GOVERNOR_DEFAULTS } from '../../runtime/subscription-governor.mjs'
 import { fact, latestObservation, DEFAULTS, clampLimit } from './core.mjs'
@@ -17,12 +19,14 @@ import { trustControlsOf } from './trust.mjs'
 const parse = (s, d = null) => { try { return JSON.parse(s) } catch { return d } }
 const count = (L, sql, ...a) => L.db.prepare(sql).get(...a).c
 
-export function activationOf() {
-  const g = liveExecutionAllowed()
+/** Doc 94: what is active is DECIDED (milestone-state.mjs), never a fixed text. `source` = the viewer's own activation source (projection cfg `activation`); without one nothing is shown as active. */
+export function activationOf(source = null) {
+  const milestones = Object.fromEntries(MILESTONES.map((m) => { const s = milestoneState(m, source); return [m, { active: s.active, reasons: refusalsOf(s) }] })); const active = milestones[START_MILESTONE].active
   const by = (s) => GATES.filter((x) => x.status === s).length
-  return { mode: 'SIMULATED', v3_active: false, live_execution_allowed: g.allowed, v2_authoritative: true,
-    banner: 'Developer Harness V3 is SIMULATED and INACTIVE. V2 policy, DH-01 and the existing gates remain authoritative; nothing shown here authorizes a merge, release or activation.',
-    gates: { total: GATES.length, open: by('open'), prepared: by('prepared'), closed: by('closed'), risk_accepted: by('risk_accepted') }, open_gate_ids: g.open }
+  return { mode: active ? 'LIVE' : 'SIMULATED', label: activationLabel(source), v3_active: active, live_execution_allowed: active, milestones, v2_authoritative: true,
+    banner: active ? `Developer Harness V3: ${milestoneWords(source)}. Nothing shown here authorizes a merge, release or activation.`
+      : 'Developer Harness V3 is SIMULATED and INACTIVE. V2 policy, DH-01 and the existing gates remain authoritative; nothing shown here authorizes a merge, release or activation.',
+    gates: { total: GATES.length, open: by('open'), prepared: by('prepared'), closed: by('closed'), risk_accepted: by('risk_accepted'), awaiting_acceptance: by(AWAITING_ACCEPTANCE) }, open_gate_ids: GATES.filter((x) => !gateSatisfiedUnder(x, source)).map((x) => x.id) }
 }
 
 /** Track 1: the cancelled-lease owner notice of one lease — QUEUED (the outbox row exists) is not DELIVERED: `owner_notice_delivery` is the telegram delivery state of that row (null: not classified or not sent yet). */
@@ -126,7 +130,7 @@ export function controllerHealth(L, now, cfg = {}) {
   const e = comp.engine; const bad = (f) => f.status === 'current' && f.value?.ok === false
   const state = e.status === 'unknown' ? 'engine_unknown' : e.status === 'stale' ? 'engine_stale' : (bad(e) || bad(comp.maintenance) || bad(comp.observers)) ? 'degraded' : 'healthy'
   const note = { engine_unknown: 'no engine progression has been reported: nothing else proves the controller is running', engine_stale: 'the engine has not reported recently: the controller may be inactive', degraded: 'a component reports a failure', healthy: 'engine, maintenance and observers report ok' }[state]
-  const value = { mode: 'simulated', state, note, tick_outcome: e.value?.outcome ?? null, engine: e.value ?? null, maintenance: comp.maintenance.value ?? null, observers: comp.observers.value ?? null }
+  const value = { mode: milestoneActive(START_MILESTONE, cfg.activation) ? 'live' : 'simulated', state, note, tick_outcome: e.value?.outcome ?? null, engine: e.value ?? null, maintenance: comp.maintenance.value ?? null, observers: comp.observers.value ?? null }
   return { ...fact(value, { asOf: e.as_of, freshUntil: e.fresh_until ?? null, now, basis: 'engine component report (maintenance and observers are separate, own-freshness reports)' }), components: comp }
 }
 

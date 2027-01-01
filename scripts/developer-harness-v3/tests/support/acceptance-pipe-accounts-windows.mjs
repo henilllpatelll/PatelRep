@@ -9,6 +9,7 @@
 //   by the server role and forgotten; nothing here is or can stand for the owner's policy). Pipes with a wrong access list come from acceptance-pipe-objects-windows.ps1.
 // It lives with the test tooling because it signs its own synthetic policy: no production folder may hold that (INT-03, P14).
 // It creates no account, changes no right, reads no secret and never sees a password. The judge is pure and judges against the tables below, never against what an observation says about itself.
+import { OPEN } from './open-admission.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, sign } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
@@ -26,8 +27,8 @@ import { accountEndpoint, createIpcClient } from '../../transports/ipc-client.mj
 import { SERVER_PROOF, clientIdentityOf, createPipeConnector, servePipe, servePipeAccountService, serverIdentityOf } from '../../transports/pipe-helper.mjs'
 import { HEX64, SID_RE, helperEnv, sha256, sleep } from '../../native/acceptance-pipe-peer-windows.mjs'
 
-const ROLE = 'delivery_verifier'; const BASELINE = 'c'.repeat(40); const GATE = 'G-MERGE-STRATEGY-VERIFIED'
-const CALLS = Object.freeze([{ port: 'acceptance_reader', op: 'read_merge_strategy', args: {} }])
+const ROLE = 'delivery_verifier'; const BASELINE = 'c'.repeat(40); const GATE = 'G-INTENT-EVALUATOR'
+const CALLS = Object.freeze([{ port: 'acceptance_reader', op: 'observe_main', args: {} }])
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const fail = (code, tool) => Object.assign(new Error(code), { code, tool })
@@ -139,13 +140,13 @@ export async function runServer(C, W = LIVE) {
   const g = prepareAcceptanceGrant({ gate: GATE, calls: CALLS, baseline: BASELINE, authority: Q.authority, notBefore: Date.now() - 60_000, notAfter: Date.now() + 900_000 })
   const grant = { grant: g, signature: { alg: 'ed25519', key_id: Q.s.trustRoot.key_id, value: sign(null, grantMessage(g), Q.s.root.privateKey).toString('base64') } }
   const seen = { ctl_calls: 0, name_calls: 0, acceptance_calls: 0, raw_clients: [], raw_received: 0 }
-  const service = (endpoint, tag) => servePipeAccountService({ authority: K.authority, role: ROLE, handlers: { remote_reader: { read_view: async () => { seen[`${tag}_calls`] += 1; return { status: 200, body: reply(tag) } } } }, launcher: W.launcher, endpointFor: () => endpoint })
+  const service = (endpoint, tag) => servePipeAccountService({ admission: OPEN, authority: K.authority, role: ROLE, handlers: { remote_reader: { read_view: async () => { seen[`${tag}_calls`] += 1; return { status: 200, body: reply(tag) } } } }, launcher: W.launcher, endpointFor: () => endpoint })
   const must = (r, what) => { if (!r.ok) throw fail(`ACCOUNTS.${what}_${String(r.code).replaceAll('.', '_')}`); return r }
   let tool = null
   try {
     const ctl = must(await service(N.ctl, 'ctl'), 'CTL'); open.push(ctl)
     const raw = must(await servePipe({ authority: K.authority, role: ROLE, endpoint: N.raw, launcher: W.launcher, onConnection: (c) => { seen.raw_clients.push(clientIdentityOf(c)); c.on('data', (d) => { seen.raw_received += d.length; c.end(rawAnswer()) }) } }), 'RAW'); open.push(raw)
-    const acc = must(await serveAcceptance({ authority: Q.authority, policy: Q.s.policy, role: ROLE, handlers: {}, extraHandlers: { read_merge_strategy: async () => { seen.acceptance_calls += 1; return { status: 200, body: reply('acceptance') } } },
+    const acc = must(await serveAcceptance({ authority: Q.authority, policy: Q.s.policy, role: ROLE, handlers: {}, extraHandlers: { observe_main: async () => { seen.acceptance_calls += 1; return { status: 200, body: reply('acceptance') } } },
       storeFile: path.join(C.dir, 'server', 'acceptance.sqlite'), baseline: BASELINE, launcher: W.launcher, endpointFor: () => N.acc }), 'ACC'); open.push(acc)
     put(C, 'server', 'ready', { controller: { envelope: K.s.envelope, root: K.s.plainRoot }, acceptance: { envelope: Q.s.envelope, root: Q.s.plainRoot }, grant })
 

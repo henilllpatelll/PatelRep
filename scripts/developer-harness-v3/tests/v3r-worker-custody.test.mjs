@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { randomFillSync } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { runSessionStage } from '../orchestrator/session-runner.mjs'
@@ -14,7 +14,8 @@ import { workerHold } from '../orchestrator/worker-custody.mjs'
 import { isAcceptanceTask } from '../transports/acceptance-scope.mjs'
 import { createSupervisorHandlers } from '../transports/supervisor/supervisor-handlers.mjs'
 import { WorkerCustody } from '../transports/supervisor/worker-custody.mjs'
-import { JobChannel, WORKER_SCRIPTS, guestCommand, serializedJob, sessionCommand, testCommand } from '../transports/supervisor/vm-backend.mjs'
+import { JobChannel, WORKER_SCRIPTS, createVmBackend, guestCommand, processCount, serializedJob, sessionCommand, statAnswer, testCommand } from '../transports/supervisor/vm-backend.mjs'
+import { registryDataProblems } from './support/registry-data.mjs'
 import { inertWorker } from './support/inert-worker.mjs'
 import { SPEC, TEST_PLAN, implementingTask, liveWorld, supported } from './support/live-recovery-world.mjs'
 
@@ -196,4 +197,139 @@ test('T5 guest commands: cd, the prompt redirect and its removal run INSIDE the 
     const p = `${root}/prompt.txt`; writeFileSync(p, 'hello\n'); const s = spawnSync('sh', ['-c', WORKER_SCRIPTS.session, 'dh3', p, 'cat'], { encoding: 'utf8' })
     assert.equal(s.stdout, 'hello\n'); assert.equal(existsSync(p), false, 'the worker removes its own prompt')
   }
+})
+
+// ---- L1 (A1, A5): "missing" only on the guest's own word. The REAL stat script runs in a REAL shell (Git's sh.exe on Windows, /bin/sh elsewhere); no shell FAILS these tests, it never skips them. The names carry no
+// backslash and no drive letter, and the working directory is a folder of the test, so Windows and Linux judge the same text.
+const posixShell = () => (process.platform === 'win32' ? [path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'sh.exe'), 'C:\\Program Files\\Git\\bin\\sh.exe'] : ['/bin/sh']).find((s) => existsSync(s)) ?? null
+function guestStat(dir, rel, { script = WORKER_SCRIPTS.stat, env = {} } = {}) {
+  const sh = posixShell(); assert.ok(sh, 'no POSIX shell found (Git sh.exe on Windows, /bin/sh elsewhere): this test needs one and never skips')
+  const r = spawnSync(sh, ['-c', script, 'sh', rel], { cwd: dir, encoding: 'utf8', timeout: 30_000, env: { ...process.env, ...env } })
+  assert.equal(r.error, undefined, `the shell did not run: ${r.error}`)
+  return { code: r.status, out: String(r.stdout ?? '') }
+}
+
+test('L1 A1: the real stat script in a real shell: a type only for a path that exists, "missing" only on the guest\'s own ENOENT or ENOTDIR, every other failure is unknown, and a name cannot imitate the marker', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'l1-stat-')); writeFileSync(path.join(dir, 'f.txt'), 'abc'); mkdirSync(path.join(dir, 'd')); writeFileSync(path.join(dir, 'DH3_STAT_ABSENT'), 'x')
+  const kind = (rel) => statAnswer(guestStat(dir, rel)).type
+  assert.deepEqual([statAnswer(guestStat(dir, 'f.txt')).type, statAnswer(guestStat(dir, 'f.txt')).size], ['file', 3]); assert.equal(kind('d'), 'dir')
+  assert.equal(kind('none'), 'missing'); assert.equal(kind('none/deeper/still'), 'missing'); assert.equal(kind('f.txt/below'), 'missing', 'ENOTDIR: a file in the middle of the path'); assert.equal(kind('-x'), 'missing', 'a name that looks like an option is a name')
+  assert.equal(kind('DH3_STAT_ABSENT'), 'file', 'a file named like the marker is a file: the name is never printed')
+  const tooLong = `${'a'.repeat(300)}: No such file or directory` // "File name too long" is not ENOENT, whatever the name ends with
+  for (const rel of [tooLong, `line\n${tooLong}`, 'b'.repeat(300)]) { const r = guestStat(dir, rel); assert.equal(statAnswer(r).type, 'unknown', JSON.stringify(rel.slice(0, 30))); assert.ok(r.code === 1 && !r.out.includes('DH3_STAT_ABSENT'), `exit 1 and no marker: ${r.code} ${JSON.stringify(r.out)}`) }
+  if (process.platform !== 'win32') { // names with ":" and a directory without rights cannot be made on Windows; the rules above and the table below hold there
+    writeFileSync(path.join(dir, 'x: No such file or directory'), 'y'); assert.equal(kind('x: No such file or directory'), 'file', 'an existing file whose name ends with the error text is a file')
+    mkdirSync(path.join(dir, 'locked')); writeFileSync(path.join(dir, 'locked', 'inner'), 'z'); chmodSync(path.join(dir, 'locked'), 0)
+    try { assert.notEqual(process.getuid(), 0, 'this run is root: root reads a directory without rights, so the case "no permission" proves nothing here (run as a user that is not root)'); assert.equal(kind('locked/inner'), 'unknown', 'no permission is not "missing"') } finally { chmodSync(path.join(dir, 'locked'), 0o700) }
+  }
+})
+
+test('L1 A1: the marker needs ALL of stat exit status 1, the begin of the stat message and its end: the loader (127), another status, another begin and another end each give unknown', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'l1-fake-')); const fake = path.join(dir, 'fake-stat'); writeFileSync(fake, '#!/bin/sh\nprintf "%s\\n" "$MSG" >&2\nexit "$CODE"\n'); chmodSync(fake, 0o755)
+  assert.ok(WORKER_SCRIPTS.stat.includes('LC_ALL=C /usr/bin/stat '), 'the real program is called by its absolute path with LC_ALL=C')
+  const script = WORKER_SCRIPTS.stat.replace('LC_ALL=C /usr/bin/stat ', 'LC_ALL=C ./fake-stat ') // only the program is replaced; every check of the script is the real one
+  const NF = ': No such file or directory'; const LOADER = `error while loading shared libraries: libselinux.so.1: cannot open shared object file${NF}`
+  const cases = [[1, `/usr/bin/stat: cannot stat 'n'${NF}`, 'missing'], [1, `stat: cannot statx 'n': Not a directory`, 'missing'], [1, `/usr/bin/stat: cannot statx 'n'${NF}`, 'missing'],
+    [127, `/usr/bin/stat: ${LOADER}`, 'unknown'], [127, `/usr/bin/stat: cannot stat 'n'${NF}`, 'unknown'], [2, `/usr/bin/stat: cannot stat 'n'${NF}`, 'unknown'], [0, `/usr/bin/stat: cannot stat 'n'${NF}`, 'unknown'],
+    [1, `/usr/bin/stat: ${LOADER}`, 'unknown'], [1, `x: error while loading shared libraries: libselinux.so.1: cannot open shared object file${NF}`, 'unknown'],
+    [1, "/usr/bin/stat: cannot stat 'n': Permission denied", 'unknown'], [1, `/usr/bin/stat: cannot stat 'a${NF}': Input/output error`, 'unknown'], [1, `/usr/bin/stat: cannot stat 'n'${NF}: more`, 'unknown']]
+  for (const [code, msg, want] of cases) {
+    const r = guestStat(dir, 'n', { script, env: { CODE: String(code), MSG: msg } })
+    assert.equal(statAnswer(r).type, want, `${code} ${msg}`); if (want === 'missing') assert.equal(r.out, 'DH3_STAT_ABSENT\n'); else assert.ok(!r.out.includes('DH3_STAT_ABSENT'), `${code} ${msg}: no marker`)
+  }
+})
+
+test('L1 A1: statAnswer is pure: a type only for exit status 0 and exactly the form, missing only for exit status 0 and exactly the marker, everything else unknown', () => {
+  const ans = (code, out) => statAnswer({ code, out })
+  assert.deepEqual(ans(0, 'DH3_STAT_ABSENT\n'), { type: 'missing' }); assert.deepEqual(ans(0, 'DH3_STAT_ABSENT'), { type: 'missing' })
+  for (const [code, out] of [[0, 'DH3_STAT_ABSENT\nextra'], [0, 'xDH3_STAT_ABSENT\n'], [0, ' DH3_STAT_ABSENT\n'], [0, 'DH3_STAT_ABSENT\n\n'], [1, 'DH3_STAT_ABSENT\n'], [255, 'DH3_STAT_ABSENT\n'], [null, 'DH3_STAT_ABSENT\n'], [0, ''], [255, ''], [null, ''], [0, 'garbage'],
+    [0, 'S|directory|0|755\nDH3_STAT_ABSENT\n'], [0, 'S|regular file|x|644\n'], [0, 'S|regular file|3|9\n'], [0, 'S|regular file|3\n'], [0, 'S|regular file|3|644|more\n'], [0, 'S|regular file|3|644\nS|regular file|3|644\n'], [1, 'S|regular file|3|644\n'], [null, 'S|regular file|3|644\n'], [0, 'S||3|644\n']]) assert.deepEqual(ans(code, out), { type: 'unknown' }, `${code} ${JSON.stringify(out)}`)
+  for (const bad of [undefined, null, {}, { code: 0 }, { code: 0, out: null }, { code: 0, out: Buffer.from('DH3_STAT_ABSENT\n') }]) assert.deepEqual(statAnswer(bad), { type: 'unknown' })
+  assert.deepEqual(ans(0, 'S|regular file|3|644\n'), { type: 'file', size: 3, executable: false }); assert.deepEqual(ans(0, 'S|regular empty file|0|755\n'), { type: 'file', size: 0, executable: true }); assert.deepEqual(ans(0, 'S|directory|4096|755'), { type: 'dir', size: 4096, executable: true })
+  assert.equal(ans(0, 'S|symbolic link|7|777\n').type, 'link'); assert.equal(ans(0, 'S|fifo|0|644\n').type, 'other'); assert.equal(ans(0, 'S|character special file|0|600\n').type, 'other')
+})
+
+test('L1 A5: a count of guest processes only when the call ended with 0 and the answer is exactly digits: an empty answer is no "0"', () => {
+  for (const [code, out, want] of [[0, '0\n', { count: 0 }], [0, '12\n', { count: 12 }], [0, '1234567', { count: 1234567 }], [0, '', null], [0, '\n', null], [0, ' \n', null], [0, 'x', null], [0, '1.5', null], [0, '-1', null], [0, '12345678', null], [0, '1 2', null], [0, '3\n4\n', null], [255, '3\n', null], [null, '3\n', null], [1, '0\n', null]]) assert.deepEqual(processCount({ code, out }), want, `${code} ${JSON.stringify(out)}`)
+  assert.equal(processCount(undefined), null); assert.equal(processCount({ code: 0 }), null)
+})
+
+test('L1 A1, A5 over the REAL backend object: stat and guestProcesses judge every failed call (ssh 255, a timeout, a cut output, an empty answer) as unknown / no answer, never as "missing" or 0 processes', async () => {
+  const f = inertWorker(); const dir = mkdtempSync(path.join(os.tmpdir(), 'l1-backend-')); let answer = null; const seen = []
+  try {
+    const real = createVmBackend({ authority: f.authority, W: {}, cfg: {}, L: {}, hostDir: dir, golden: { path: path.join(dir, 'g'), sealedFile: path.join(dir, 's') }, attestationFacts: async () => null, plan: async () => ({ ok: false }), exec: (W, cfg, command) => { seen.push(command); return answer } })
+    const stat = async (a) => { answer = a; return real.stat('/home/worker/tasks', 'x') }
+    assert.deepEqual(await stat({ code: 0, out: 'DH3_STAT_ABSENT\n' }), { type: 'missing' }); assert.ok(seen[0].includes(' -c ') && seen[0].includes('DH3_STAT_ABSENT'), 'the fixed stat script is the one that runs')
+    assert.equal((await stat({ code: 0, out: 'S|directory|4096|755\n' })).type, 'dir')
+    for (const bad of [{ code: 255, out: '' }, { code: null, out: '' }, { code: 255, out: 'DH3_STAT_ABSENT\n' }, { code: 1, out: '' }, { code: 0, out: '' }, { code: 0, out: 'ssh: connect to host failed\n' }]) assert.deepEqual(await stat(bad), { type: 'unknown' }, JSON.stringify(bad))
+    const count = async (a) => { answer = a; return real.guestProcesses() }
+    assert.deepEqual(await count({ code: 0, out: '3\n' }), { count: 3 }); assert.deepEqual(await count({ code: 0, out: '0\n' }), { count: 0 })
+    for (const bad of [{ code: 0, out: '' }, { code: 255, out: '' }, { code: null, out: '' }, { code: 0, out: 'x\n' }]) assert.equal(await count(bad), null, JSON.stringify(bad))
+  } finally { f.close() }
+})
+
+test('L1 A3: a failed connection to ONE task\'s worktree is never "missing": the capture says CAPTURE.WORKTREE_STATE_UNKNOWN, nothing is replaced, the worker is held intact and the work stays', async () => {
+  for (const down of ['connection', 'git alone']) {
+    const W = await liveWorld(); try {
+      const { h, f } = W; const C = await W.controller(); const A = implementingTask(h, W.main, 'task A'); const B = implementingTask(h, W.main, 'task B')
+      await work(W, C, A, 'a'); const b = await work(W, C, B, 'b'); const git0 = f.backend.git; const stat0 = f.backend.stat; const bDir = path.basename(f.worktree(B))
+      f.backend.git = async (cwd, a, o) => (cwd === f.worktree(B) ? { code: 255, stdout: Buffer.alloc(0), stderr: '' } : git0(cwd, a, o)) // ssh itself failed for B's worktree
+      f.backend.stat = async (root, rel) => (down === 'connection' && rel === bDir ? { type: 'unknown' } : stat0(root, rel)) // 'git alone': the directory is there, only git failed
+      const r = await replaceFor(W, C, A); assert.equal(r.action, 'quarantined_intact', `${down}: ${kinds(h, A).join()}`)
+      assert.ok(!W.calls.includes('worker_lifecycle.reprovision_overlay') && !W.calls.includes('worker_lifecycle.stop_worker'), `${down}: nothing stopped or reprovisioned`)
+      assert.ok(existsSync(path.join(b.wt, 'apps/mobile/feature.txt')) && f.git(b.wt, ['rev-parse', 'HEAD']).stdout.toString().trim() === b.head, `${down}: B's work is intact`)
+      assert.ok(workerHold(h.ledger)?.tasks?.some((x) => x.task_id === B), `${down}: a durable worker hold names B`); assert.ok(JSON.stringify(h.ledger.recoveryHistory(B)).includes('CAPTURE.WORKTREE_STATE_UNKNOWN'), `${down}: the reason is recorded: ${kinds(h, B).join()}`)
+    } finally { await W.close() }
+  }
+})
+
+// L1 F3: `exec` of createVmBackend carries EVERY guest call and is for tests only: the production entry never names it
+// L1 N3: the production code is every source file of this folder except tests/ and node_modules/ (no call of git: the test must also run in an installed copy). The WORD createVmBackend, not only the text "createVmBackend(", is counted: an import under another name would pass the narrow count.
+const PRODUCTION_ENTRY = 'transports/service-entry.mjs'; const PRODUCTION_DEFINITION = 'transports/supervisor/vm-backend.mjs'
+function productionSources(dir = new URL('..', import.meta.url), rel = '') {
+  const out = []; for (const e of readdirSync(new URL(rel, dir), { withFileTypes: true })) {
+    const r = `${rel}${e.name}`; if (e.isDirectory()) { if (e.name !== 'tests' && e.name !== 'node_modules') out.push(...productionSources(dir, `${r}/`)) } else if (/\.(mjs|cjs|js|mts|ts)$/.test(e.name)) out.push([r, readFileSync(new URL(r, dir), 'utf8')])
+  } return out
+}
+// The ONE exception is the mutation registry, by its EXACT path: it is PURE DATA (tests/support/registry-data.mjs): the word may stand in it as the text of its tuples (inside string literals) and nowhere else. A use, an escaped name,
+// a template or anything else that is not data makes the registry impure, and then it is judged like every other file. Every other file (another list included) is judged as before.
+const MUTATION_REGISTRY = 'ops/sim/mutations-gamma.mjs'
+/** the problems of a set of production sources [[path, text]]: the word stands only in the definition and in the entry (one import, one call); the call names no exec and spreads nothing */
+function createVmBackendProblems(files) {
+  const problems = []; const registry = files.find(([r]) => r === MUTATION_REGISTRY); const notData = registry ? registryDataProblems(registry[1]) : []
+  if (notData.length) problems.push(`the mutation registry is not pure data: ${notData.join('; ')}`)
+  const holders = files.filter(([r, s]) => (r !== MUTATION_REGISTRY || notData.length > 0) && /\bcreateVmBackend\b/.test(s)).map(([r]) => r).sort()
+  if (holders.join() !== [PRODUCTION_ENTRY, PRODUCTION_DEFINITION].sort().join()) problems.push(`the word createVmBackend stands in: ${holders.join(', ') || 'no file'}`)
+  const entry = files.find(([r]) => r === PRODUCTION_ENTRY)?.[1] ?? ''; const def = files.find(([r]) => r === PRODUCTION_DEFINITION)?.[1] ?? ''
+  if ((def.match(/\bexport function createVmBackend\(/g) ?? []).length !== 1) problems.push('the definition is not there exactly once')
+  const calls = [...entry.matchAll(/\bcreateVmBackend\s*\(/g)]
+  if ((entry.match(/\bcreateVmBackend\b/g) ?? []).length !== 2 || calls.length !== 1 || (entry.match(/^import \{ createVmBackend \} from '\.\/supervisor\/vm-backend\.mjs'$/gm) ?? []).length !== 1) problems.push('the entry is not exactly one import and one call')
+  if (calls.length === 1) { let d = 0; let call = ''; for (let i = entry.indexOf('(', calls[0].index); i < entry.length; i += 1) { if (entry[i] === '(') d += 1; else if (entry[i] === ')' && (d -= 1) === 0) { call = entry.slice(calls[0].index, i + 1); break } }
+    if (!/attestationFacts/.test(call) || /\bexec\b/.test(call) || call.includes('...')) problems.push(`the call names exec, spreads something or is not the production call: ${call.slice(0, 120)}`) }
+  return problems
+}
+test('L1 F3 + N3: createVmBackend has exactly one production caller (the service entry), which names no exec; the same reading finds a second caller, an aliased import and a call with exec', () => {
+  const files = productionSources()
+  assert.ok(files.some(([r]) => r === PRODUCTION_ENTRY) && files.some(([r]) => r === PRODUCTION_DEFINITION) && files.length > 50, `the folder was read (${files.length} files)`); assert.ok(!files.some(([r]) => /^tests\/|node_modules/.test(r)), 'tests/ and node_modules/ are not production')
+  assert.deepEqual(createVmBackendProblems(files), [], 'the production sources')
+  const entry = files.find(([r]) => r === PRODUCTION_ENTRY)[1]; const others = files.filter(([r]) => r !== PRODUCTION_ENTRY)
+  const problems = (entryText, more = []) => createVmBackendProblems([[PRODUCTION_ENTRY, entryText], ...more, ...others])
+  assert.deepEqual(problems(entry), [], 'the unchanged entry in the same arrangement')
+  assert.ok(problems(entry.replace(/plan: composedPlan \}\)/, 'plan: composedPlan, exec: x => x })')).some((p) => /names exec/.test(p)), 'a call that names exec is found')
+  assert.ok(problems(entry.replace(/plan: composedPlan \}\)/, 'plan: composedPlan, exec })')).some((p) => /names exec/.test(p)), 'a call that names exec as a shorthand is found')
+  assert.ok(problems(entry.replace(/plan: composedPlan \}\)/, '...more, plan: composedPlan })')).some((p) => /spreads/.test(p)), 'a call that spreads an object (which could carry exec) is found')
+  assert.ok(problems(`${entry}\nconst b2 = createVmBackend({ attestationFacts })\n`).some((p) => /exactly one import and one call/.test(p)), 'a second call in the entry is found')
+  assert.ok(problems(entry.replace("import { createVmBackend } from './supervisor/vm-backend.mjs'", "import { createVmBackend as mk } from './supervisor/vm-backend.mjs'").replace('createVmBackend({', 'mk({')).some((p) => /exactly one import and one call/.test(p)), 'an aliased import in the entry is found')
+  assert.ok(problems(entry, [['transports/other.mjs', 'const b = createVmBackend({ attestationFacts })']]).some((p) => /stands in/.test(p)), 'a second caller in another file is found')
+  assert.ok(problems(entry, [['lib/other.mjs', "import { createVmBackend as mk } from '../transports/supervisor/vm-backend.mjs'\nexport const b = mk({})"]]).some((p) => /stands in/.test(p)), 'an aliased import in another file is found')
+  // the registry may hold the word only as data (the exact path); the opposite cases, each found: a real use, a real call between two comments that each hold one double quote, a template literal, an escaped identifier, eval of a string,
+  // a real use plus an escaped word in the data, and the word in any other file
+  const registry = files.find(([r]) => r === MUTATION_REGISTRY)?.[1]; assert.ok(typeof registry === 'string' && /\bcreateVmBackend\b/.test(registry), 'the registry was read and names the word as data'); assert.deepEqual(registryDataProblems(registry), [], 'the registry is pure data')
+  const BS = String.fromCharCode(92); const LS = String.fromCharCode(0x2028); const withRegistry = (text) => [...files.filter(([r]) => r !== MUTATION_REGISTRY), [MUTATION_REGISTRY, text]]
+  for (const [what, planted] of [['a real use', '\nexport const b = createVmBackend({ attestationFacts })\n'], ['a real call between two comments that each hold one double quote', '\n// a quote "\nconst b = createVmBackend({})\n// another quote "\n'], ['a template literal', '\nconst b = `${createVmBackend({})}`\n'],
+    ['an escaped identifier', `\nconst b = createVmBack${BS}u0065nd({})\n`], ['eval of a string', '\neval("1 + 1")\n'],
+    ['an own export that calls the constructor (only names and signs the registry uses)', '\nexport const M1 = Object["constructor"]("return 1")()\n'], ['a real use behind U+2028 in a comment line', `\n// a comment${LS}const b = createVmBackend({})\n`]]) assert.ok(createVmBackendProblems(withRegistry(`${registry}${planted}`)).some((p) => /not pure data/.test(p)), `${what} planted in the registry is found`)
+  assert.ok(createVmBackendProblems(withRegistry(`${registry.replace('createVmBackend', `createVmBack${BS}u0065nd`)}\nexport const b = createVmBackend({ attestationFacts })\n`)).some((p) => /not pure data/.test(p)), 'one real use plus one escaped word in the data is found')
+  assert.ok(createVmBackendProblems(withRegistry(`${registry}\nexport const b = createVmBackend({ attestationFacts })\n`)).some((p) => /stands in/.test(p) && p.includes(MUTATION_REGISTRY)), 'an impure registry is judged like every other file')
+  for (const other of ['ops/sim/mutations-gamma2.mjs', 'ops/sim/mutations-d39.mjs', 'ops/sim/sub/mutations-gamma.mjs', 'orchestrator/mutations-gamma.mjs']) assert.ok(createVmBackendProblems([...files, [other, registry]]).some((p) => /stands in/.test(p) && p.includes(other)), `the word in ${other} is found`)
 })

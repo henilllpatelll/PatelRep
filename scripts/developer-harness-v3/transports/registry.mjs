@@ -12,6 +12,7 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { LIVE_PORTS } from '../orchestrator/live/adapter-ports.mjs'
+import { portsWithinCeiling } from '../orchestrator/milestones.mjs'
 import { provisioningProblems } from '../orchestrator/live/custody.mjs'
 import { liveAuthorityFromPolicy } from '../orchestrator/live/policy-authority.mjs'
 import { SHARED_TRANSPORT_MODULES, mintReviewedTransport, sha256Of, transportPinProblem } from '../orchestrator/live/reviewed-transports.mjs'
@@ -22,7 +23,7 @@ import { createPipeConnector } from './pipe-helper.mjs'
 export const V3_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const HEX = /^[0-9a-f]{64}$/
 const plain = (x) => x !== null && typeof x === 'object' && !Array.isArray(x) && Object.getPrototypeOf(x) === Object.prototype
-const notReviewed = () => Object.keys(LIVE_PORTS).map((id) => `LIVE.TRANSPORT_NOT_REVIEWED:${id}`)
+const notReviewed = () => portsWithinCeiling().map((id) => `LIVE.TRANSPORT_NOT_REVIEWED:${id}`)
 
 /** Read a module file that must be a regular, unlinked file strictly inside `root`. @returns {{ok:true, abs:string, bytes:Buffer}|{ok:false, code:string}} */
 function readModule(root, rel, tag) {
@@ -70,11 +71,12 @@ async function mintFrom({ transportPins, provisioning, peerVerifier, moduleRoot 
   // (2) one well-formed pin per port, nothing else
   for (const id of Object.keys(ports)) if (!Object.hasOwn(LIVE_PORTS, id)) problems.push(`TRANSPORT.PIN_UNKNOWN_PORT:${String(id).slice(0, 40)}`)
   for (const id of Object.keys(LIVE_PORTS)) { if (!Object.hasOwn(ports, id)) { problems.push(`TRANSPORT.PIN_MISSING:${id}`); continue } const pp = transportPinProblem(id, ports[id]); if (pp) problems.push(pp) }
-  // (3) the accounts and the peer verifier the account ports need
-  const roles = [...new Set(Object.values(PORT_TRANSPORT_TABLE).filter((t) => t.kind === 'ipc').map((t) => t.role))]
+  // (3) the accounts and the peer verifier the account ports need (doc 94 D6: only for the ports within the ceiling; the pins above cover every port)
+  const within = portsWithinCeiling(); const built = Object.entries(PORT_TRANSPORT_TABLE).filter(([id]) => within.includes(id))
+  const roles = [...new Set(built.filter(([, t]) => t.kind === 'ipc').map(([, t]) => t.role))]
   problems.push(...provisioningProblems(provisioning, roles))
   if (!peerVerifier || typeof peerVerifier.verify !== 'function') problems.push('TRANSPORT.PEER_VERIFIER_MISSING')
-  for (const [id, t] of Object.entries(PORT_TRANSPORT_TABLE)) if (t.kind === 'local' && !plain(localDeps[id])) problems.push(`TRANSPORT.LOCAL_DEPS_MISSING:${id}`)
+  for (const [id, t] of built) if (t.kind === 'local' && !plain(localDeps[id])) problems.push(`TRANSPORT.LOCAL_DEPS_MISSING:${id}`)
   if (problems.length) return { ok: false, problems: [...new Set([...problems, ...notReviewed()])] }
 
   // (4) build and mint, port by port; any failure refuses the whole set
@@ -82,6 +84,7 @@ async function mintFrom({ transportPins, provisioning, peerVerifier, moduleRoot 
   for (const [id, t] of Object.entries(PORT_TRANSPORT_TABLE)) {
     const pin = ports[id]; const m = readModule(moduleRoot, pin.module, id); if (!m.ok) { problems.push(m.code); continue }
     if (sha256Of(m.bytes) !== pin.sha256) { problems.push(`TRANSPORT.PIN_MISMATCH:${id}`); continue }
+    if (!within.includes(id)) continue // doc 94 D6: the pin of a port above the ceiling is checked to the byte, but its module is never imported for it and nothing is minted
     let mod; try { mod = await import(`${pathToFileURL(m.abs).href}?sha256=${pin.sha256}`) } catch { problems.push(`TRANSPORT.MODULE_LOAD_FAILED:${id}`); continue }
     const again = readModule(moduleRoot, pin.module, id); if (!again.ok || sha256Of(again.bytes) !== pin.sha256) { problems.push(`TRANSPORT.MODULE_CHANGED_DURING_LOAD:${id}`); continue }
     if (!t.export || typeof mod[t.export] !== 'function') { problems.push(`TRANSPORT.MODULE_EXPORT_MISSING:${id}`); continue }

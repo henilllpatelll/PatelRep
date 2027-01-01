@@ -147,7 +147,23 @@ test('S11 held work (S9 N1) through Engine.tick: an owner stop leaves the work a
     let calls = 0; for (let i = 0; i < 12; i += 1) calls += (await tickAt(W, e, h.clock.now() + 15 * 60_000)).calls.length
     need(calls === 0, `RECHECKED_WHILE_THE_OWNER_DECIDES:${calls}`); need(h.ledger.getTask(A).lifecycle.blocker_reason === 'OWNER_DECISION_REQUIRED', 'ESCALATED_OVER_THE_OWNER_HOLD'); need(packages(h, A) === 1, 'PACKAGE_DUPLICATED')
     assert.deepEqual(v, [], 'held work is the owner\'s decision, never an exhausted isolation failure')
-    // the owner releases the retained work (custody procedure) and resolves the task: ONE re-check, a fresh epoch; after an out-of-band stop the controller cannot re-prove that stop (honest: still held)
+    // the owner releases the retained work (custody procedure) and resolves the task: ONE re-check. 5h B-1 (point 3): the owner's stop was host-proven and no VM was started since, so the re-check's stop is answered
+    // with that KEPT proof: the lease is superseded on it (basis worker_stop), incident and attempts are cleared, no further package, the task is not blocked
+    const inv = W.handlers.custody.inventory(); W.handlers.custody.ownerRelease({ instance_id: inv.prior.instance_id, tasks: inv.prior.unpreserved, note: 'test: owner extracted the work offline' })
+    assert.ok(e.ownerResolve(A, 'owner-released-the-work').ok); const re = await tickAt(W, e, h.clock.now() + 1000)
+    assert.ok(re.calls.includes('worker_lifecycle.terminate_session'), `one re-check after the owner's resolution (${J(re.calls)})`)
+    assert.ok(!h.ledger.liveLeases().some((l) => l.task_id === A), 'the lease is superseded on the kept proof of the owner\'s stop')
+    assert.equal(h.ledger.recoveryHistory(A).filter((r) => r.kind === 'worker_recovered').at(-1)?.detail?.termination_basis, 'worker_stop')
+    assert.equal(termRow(h, A), null, 'incident and attempts are cleared'); assert.equal(packages(h, A), 1, 'no further package'); assert.notEqual(h.ledger.getTask(A).state, 'blocked', 'the task is not blocked')
+  } finally { await W.close() }
+})
+
+test('S11 held work, opposite of the kept proof (5h B-1): the supervisor RESTARTED between the owner\'s stop and the re-check — no kept proof, so the re-check cannot prove it: still held, attempt 1, the lease stays', { skip: !supported }, async () => {
+  const { W, h, C, A } = await heldLeaseWorld({ cancelAt: 0, spawnAnswer: 'throw' }); const e = C.engine
+  try {
+    fixture((await settle(W.handlers.worker_supervisor.worker_lifecycle.stop_worker({}, X()))).verified === true, 'the owner\'s host-proven stop (outside the controller)')
+    const first = await tickAt(W, e, h.clock.now()); fixture(first.r.held === true && h.ledger.getTask(A).lifecycle.blocker_reason === 'OWNER_DECISION_REQUIRED', `held for the owner (${J(first.r)})`)
+    W.restartSupervisor() // the supervisor process restarts: no kept proof any more (the new handlers load the same journal; its instance ended unpreserved)
     const inv = W.handlers.custody.inventory(); W.handlers.custody.ownerRelease({ instance_id: inv.prior.instance_id, tasks: inv.prior.unpreserved, note: 'test: owner extracted the work offline' })
     assert.ok(e.ownerResolve(A, 'owner-released-the-work').ok); const re = await tickAt(W, e, h.clock.now() + 1000)
     assert.ok(re.calls.includes('worker_lifecycle.terminate_session'), `one re-check after the owner's resolution (${J(re.calls)})`); assert.equal(termRow(h, A)?.attempts, 1, 'a fresh epoch')
